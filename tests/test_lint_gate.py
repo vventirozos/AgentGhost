@@ -775,7 +775,8 @@ def unbound_except_reads(tree: ast.AST) -> list:
         for tryn in own:
             if not isinstance(tryn, ast.Try):
                 continue
-            body_nodes = [n for stmt in tryn.body for n in _own_scope(stmt)]
+            # root=False: a def standing in the try is a scope of its own, as in the walk above (§5AZ)
+            body_nodes = [n for stmt in tryn.body for n in _own_scope(stmt, root=False)]
             body_bound = _binding_counts(body_nodes, owner=fn)
             for handler in tryn.handlers:
                 read = _names_read_in(handler)
@@ -817,6 +818,15 @@ def test_except_handler_reads_a_name_its_try_may_not_bind():
         + "\n\nBind the name before the `try` (see tools/file_system.py "
           "`_wrote`): an exception from an earlier statement otherwise "
           "makes the handler raise NameError instead of reporting.")
+
+
+def test_a_helper_defined_inside_the_try_does_not_count_as_the_trys_own_binding():
+    """§5AZ: a name bound before the try and set again by a nested helper was reported; bound by the try alone it
+    still is, with such a helper beside it."""
+    src = ("def f():\n{0}    try:\n        def begins():\n            nonlocal t\n            t = 2\n"
+           "{1}        go(begins)\n    except Exception:\n        print(t)\n")
+    assert unbound_except_reads(ast.parse(src.format("    t = 1\n", ""))) == []
+    assert [h[1] for h in unbound_except_reads(ast.parse(src.format("", "        t = 1\n")))] == ["t"]
 
 
 def test_the_except_binding_enumeration_fires():

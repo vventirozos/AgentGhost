@@ -2520,7 +2520,7 @@ FIRST_STEP_ESTIMATE_S = 120.0
 #: metadata keys only the system or the owner's `action=budget` may write
 BUDGET_METADATA_KEYS = (
     "steps_cap", "steps_used", "runtime_cap_seconds", "runtime_used_seconds",
-    "tool_call_cap", "tool_call_used", "checkpoint_every", "no_progress_streak", "server_failed_ts",
+    "tool_call_cap", "tool_call_used", "checkpoint_every", "no_progress_streak",
     "steps_since_checkpoint", "step_in_flight", "autopilot_paused", "last_autoadvance_ts",
     "unattended_runtime_seconds", "unattended_runtime_cap_seconds",
     "unattended_day", "unattended_steps_today", "unattended_per_day",    # §4UL decision 3B
@@ -2706,9 +2706,9 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
         _rest = rest_reason(meta)
         if _rest is not None:
             return _rest_today(store, project_id, *_rest)
-        if 0 <= time.time() - float(meta.get("server_failed_ts") or 0) < SERVER_RETRY_S:
+        if await _server_down(context):
             _stamp_autoadvanced(store, project_id)
-            return AdvanceResult(True, None, "blocked", "the model server failed a moment ago — autopilot tries again "
+            return AdvanceResult(True, None, "blocked", f"{SERVER_DOWN_PREFIX} — autopilot asks it again "
                                                         f"within {int(SERVER_RETRY_S // 60)} min")
         t0 = time.time()
         timeout = UNATTENDED_STEP_TIMEOUT_S if step_timeout_s is None else float(step_timeout_s)
@@ -2725,6 +2725,8 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
         except asyncio.TimeoutError:
             res = _after_abort(store, project_id, claimed, t0,
                                "timeout", f"step passed its {int(timeout)} s cap")
+            if res.classification == "timeout" and not await model_server_answers(context):
+                res = AdvanceResult(True, res.task_id, "blocked", f"{MODEL_SERVER_FAILED_PREFIX} — {res.summary}")
         except asyncio.CancelledError:
             # §4SD open items r4 (review MAJOR): the step stopped from outside
             # (a scheduled/probe batch at its limit, a Stop) — `advance_once`
@@ -2773,10 +2775,10 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
             m["unattended_runtime_seconds"] = float(m.get("unattended_runtime_seconds") or 0) + _elapsed
             if _worked:                                   # §4UL: the daily allowance counts tasks worked on
                 m["unattended_steps_today"] = int(m.get("unattended_steps_today") or 0) + 1
-            if str(res.summary or "").startswith(MODEL_SERVER_FAILED_PREFIX):
-                m["server_failed_ts"] = time.time()
             return m
         _bump_meta(store, project_id, _book)
+        if str(res.summary or "").startswith(MODEL_SERVER_FAILED_PREFIX):
+            _SERVER_DOWN["until"] = time.time() + SERVER_RETRY_S
     finally:
         def _leave(m):
             cur = m.get("step_in_flight")
@@ -2829,9 +2831,14 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
 
 #: §5AZ (operator 12-28): attempts of ONE task that left it where it was, on any days and across restarts → FAILED
 TASK_ATTEMPTS_MAX = 3
-#: §5AZ: after a step the model server failed, the project's next unattended step waits this long (it is neither a
-#: no-progress step nor a free retry at every idle tick)
+#: §5AZ: after a step the model server failed, no project's next unattended step starts for this long, and then only
+#: once the server answers (the step is neither a no-progress step nor a free retry at every idle tick)
 SERVER_RETRY_S = 900.0
+#: this process: no unattended step before this time (0 = the server is not known to be down)
+_SERVER_DOWN = {"until": 0.0}
+SERVER_DOWN_PREFIX = "the model server does not answer"
+#: how long the one-token question to the main server may take
+SERVER_ASK_S = 30.0
 #: …and how many attempts that left a new or changed file are not counted as one (each starts the count again); past
 #: them every attempt counts, so a turn that rewrites its files for ever still ends
 TASK_PROGRESS_MAX = 6
@@ -2839,6 +2846,42 @@ TASK_PROGRESS_MAX = 6
 TASK_JOB_WAIT_S = 86400.0
 #: an unattended turn that ended while its own background job still runs: the task waits for the job
 JOB_WAIT_PREFIX = "the task's background job still runs (task back to PENDING)"
+
+
+async def model_server_answers(context) -> bool:
+    """One token asked of the main server, with a short limit. In the background lane, so it never competes with an
+    owner's request; inside a scheduled batch (itself a request, which that lane would wait for) as the batch's own.
+    True when there is no client to ask."""
+    from ..utils.aio import wait_for
+    from .model_profile import no_think_kwargs
+    from .project_turns import _outer_request_id
+    ask = getattr(getattr(context, "llm_client", None), "chat_completion", None)
+    if not callable(ask):
+        return True
+    try:
+        await wait_for(ask({"model": getattr(getattr(context, "args", None), "model", "default"),
+                            "messages": [{"role": "user", "content": "ok"}], "max_tokens": 1, "temperature": 0.0,
+                            "stream": False, "chat_template_kwargs": no_think_kwargs()},
+                           is_background=not _outer_request_id(), timeout=SERVER_ASK_S,
+                           task_label="autopilot-server-check"), SERVER_ASK_S)
+        return True
+    except Exception as e:  # noqa: BLE001 — any failure is "no answer"
+        logger.warning("autopilot: the model server did not answer (%s: %s)", type(e).__name__, e)
+        return False
+
+
+async def _server_down(context) -> bool:
+    """Autopilot waits for the model server. When the wait is over it is asked again, once; an answer ends the wait."""
+    left = _SERVER_DOWN["until"] - time.time()
+    if not _SERVER_DOWN["until"]:
+        return False
+    if 0 < left <= SERVER_RETRY_S:
+        return True
+    _SERVER_DOWN["until"] = time.time() + SERVER_RETRY_S        # (another project's tick does not ask beside this one)
+    if not await model_server_answers(context):
+        return True
+    _SERVER_DOWN["until"] = 0.0
+    return False
 
 
 def _is_attempt(res, short: bool = False) -> bool:
@@ -2870,6 +2913,20 @@ def _jobs_of(context, task_id) -> list:
     except Exception:  # noqa: BLE001
         logger.debug("task jobs not read", exc_info=True)
         return []
+
+
+def _cancel_jobs(context, task_id) -> set:
+    """Stops the given-up task's own running jobs (each holds one of the few job places); the ids that were stopped."""
+    out = set()
+    try:
+        from ..sandbox.jobs import get_job_supervisor
+        sup = get_job_supervisor(getattr(context, "sandbox_manager", None))
+        for e in _jobs_of(context, task_id):
+            if str(e.get("state") or "") == "running" and sup.cancel(e.get("id"))[0]:
+                out.add(str(e.get("id")))
+    except Exception:  # noqa: BLE001
+        logger.warning("jobs of the given-up task %s not stopped", task_id, exc_info=True)
+    return out
 
 
 def _job_live(e) -> bool:
@@ -2962,7 +3019,15 @@ async def _book_attempt(context, store, project_id, res, t0: float, short: bool 
                 return
             left = [f for f in dict.fromkeys(f for t in tries for f in (t.get("files") or []))
                     if (Path(store._default_workspace(project_id)) / f).is_file()]
+        stopped = await asyncio.to_thread(_cancel_jobs, context, tid)
+        jobs = await asyncio.to_thread(_jobs_of, context, tid) if stopped else jobs
+        with _get_project_lock(project_id):
+            plan = ProjectPlan(store, project_id)               # read again: the lock was free while the jobs stopped
+            node = plan.tree.nodes.get(tid)
+            if node is None or node.status not in (TaskStatus.PENDING, TaskStatus.READY):
+                return
             ran = [f"{e.get('id')} {e.get('state')}"
+                   + (" (stopped with the task)" if str(e.get("id")) in stopped else "")
                    + (f" (exit {e['exit_code']})" if e.get("exit_code") is not None else "") for e in jobs]
             why = (f"{n} attempts on autopilot got nowhere; the last one: {last}"
                    + (f". Its background jobs: {', '.join(ran[-6:])}" if ran else "")
@@ -3489,6 +3554,9 @@ async def _advance_many_body(context, project_id, store, *, max_tasks, owner_req
                              "status": (store.get_task(res.task_id) or {}).get("status"),
                              "summary": res.summary})
             stop_reason = "task_unclosed"         # §4UY P15: reopened, not FAILED — never re-picked in the batch
+            break
+        if cls == "blocked" and res.summary.startswith(SERVER_DOWN_PREFIX):
+            stop_reason = "model_server_failed"
             break
         if cls == "blocked" and res.task_id and res.summary.startswith(MODEL_SERVER_FAILED_PREFIX):
             advanced.append({"task_id": res.task_id, "classification": res.classification,

@@ -24,6 +24,7 @@ from tests.test_4ul_autopilot_turns import _FakeTools, _ctx, _executor
 def _turns(monkeypatch):
     monkeypatch.setenv("GHOST_PROJECT_TASK_TURNS", "1")
     PA._NOTIFIED_HOLDS.clear()
+    PA._SERVER_DOWN["until"] = 0.0
 
 
 @pytest.fixture
@@ -1240,7 +1241,7 @@ async def test_a_dead_model_server_does_not_rest_the_project_for_the_day(ctx, st
     monkeypatch.setattr(PA.time, "time", lambda: now[0])
     for i in range(4):
         await _step(ctx, pid)
-        assert "tries again" in (await _step(ctx, pid)).summary and len(turns) == i + 1
+        assert "asks it again" in (await _step(ctx, pid)).summary and len(turns) == i + 1
         now[0] += PA.SERVER_RETRY_S + 1
     up.append(1)
     await _step(ctx, pid)
@@ -1263,7 +1264,15 @@ async def test_a_deferred_step_outside_autopilot_gives_its_claim_back(ctx, store
 def _jobs(monkeypatch):
     from ghost_agent.sandbox import jobs as J
     jobs = []
-    monkeypatch.setattr(J, "get_job_supervisor", lambda _s: SimpleNamespace(list_entries=lambda: jobs))
+
+    def cancel(jid):
+        for j in jobs:
+            if j["id"] == jid and j["state"] == "running":
+                j["state"] = "cancelled"
+                return True, "stopped"
+        return False, "nothing to cancel"
+    monkeypatch.setattr(J, "get_job_supervisor", lambda _s: SimpleNamespace(list_entries=lambda: [dict(j) for j in jobs],
+                                                                        cancel=cancel))
 
     def start(kw, **more):
         jobs.append({"id": f"job-{len(jobs) + 1}", "state": "running", "started_by": kw["request_id"],
@@ -1294,12 +1303,16 @@ async def test_a_job_that_dies_every_time_ends_its_task(ctx, store, monkeypatch,
         if i % 10 == 0:
             day()
         for j in jobs:
-            j.update(state="failed", exit_code=137)
+            if j["state"] == "running":
+                j.update(state="failed", exit_code=137)
         await PA.advance_unattended(ctx, pid, tool_runner=lambda *x, **k: None, coding_executor=_executor(),
                                     step_timeout_s=185 if how == "short turn" else None)
     assert runs == [a] * (1 + PA.TASK_ATTEMPTS_MAX) + [b]                    # the first job is free
     row = store.get_task(a)
     assert row["status"] == "FAILED" and "job-1 failed (exit 137)" in row["failure_reason"]
+    assert "job-4 cancelled (stopped with the task)" in row["failure_reason"] and "job-1 failed (stopped" not in \
+        row["failure_reason"]
+    assert [j["state"] for j in jobs] == ["failed"] * 3 + ["cancelled"]
     assert store.get_task(b)["status"] == "DONE" and len(ctx.pushes) == 1
 
 
@@ -1420,3 +1433,142 @@ def test_a_link_or_a_pipe_in_the_project_is_not_read(store, tmp_path):
     os.mkfifo(root / "pipe")
     marks = PA._file_marks(store, pid, ["ok.txt", "link", "dir/secret", "pipe", "gone"])
     assert list(marks) == ["ok.txt"] and marks["ok.txt"].startswith("4:")
+
+
+class _Server:
+    """The main server: answers, or hangs."""
+
+    def __init__(self, ctx, up):
+        self.up, self.asked = up, []
+        ctx.llm_client.chat_completion = self.chat
+
+    async def chat(self, payload, **kw):
+        self.asked.append((payload, kw))
+        if not self.up:
+            await asyncio.sleep(60)
+        return {"choices": [{"message": {"content": ""}}]}
+
+
+_READ_TIMEOUT = ("CRITICAL: An unexpected error occurred while communicating with the LLM (ReadTimeout). "
+                 "Please try again in a moment. [ATTEMPT_ABORTED_UPSTREAM]")
+
+
+def _breaks(how):
+    if how == "turn limit":
+        raise asyncio.TimeoutError()
+    if how == "raises":
+        raise OSError("connection lost")
+    return _READ_TIMEOUT
+
+
+@pytest.mark.parametrize("how", ["read timeout", "turn limit", "raises"])
+async def test_a_server_that_hangs_all_night_fails_no_task(ctx, store, monkeypatch, how):
+    """Fails where a turn a hung server ended is an attempt of its task: by morning every project's tasks are FAILED
+    one after the other. Or where every project goes on asking for turns meanwhile."""
+    monkeypatch.setattr(PA, "SERVER_ASK_S", 0.01)
+    srv, turns = _Server(ctx, up=False), []
+    plans = [_plan(store, f"Build {t}", f"Test {t}", title=t) for t in ("Ferry", "Island", "Port")]
+
+    async def go(close, tools, kw):
+        turns.append(1)
+        if not srv.up:
+            return _breaks(how)
+        await _build(tools)
+        t = next(t["id"] for pid, _ in plans for t in store.list_tasks(pid) if t["status"] == "IN_PROGRESS")
+        await close(t, "DONE", "ok")
+    _model(monkeypatch, store, go)
+    now = [PA.time.time()]
+    monkeypatch.setattr(PA.time, "time", lambda: now[0])
+    for _ in range(8 * 12):                                     # eight hours, a tick of each project every five minutes
+        for pid, _ids in plans:
+            await _step(ctx, pid)
+        now[0] += 300
+    assert len(turns) == 1 and len(srv.asked) <= 1 + 8 * 4      # one turn found out; then one question a wait
+    assert {t["status"] for pid, _ in plans for t in store.list_tasks(pid)} == {"PENDING"} and ctx.pushes == []
+    srv.up = True
+    now[0] += PA.SERVER_RETRY_S
+    for _ in range(2):
+        for pid, _ids in plans:
+            await _step(ctx, pid)
+    assert {t["status"] for pid, _ in plans for t in store.list_tasks(pid)} == {"DONE"} and len(turns) == 7
+
+
+@pytest.mark.parametrize("how", ["read timeout", "turn limit", "raises"])
+async def test_a_turn_that_always_breaks_on_a_healthy_server_ends_its_task(ctx, store, monkeypatch, how):
+    """Fails where a broken turn is free without a look at the server. One question per broken turn, one token, in the
+    lane that gives way to the owner."""
+    srv = _Server(ctx, up=True)
+    pid, (a, b) = _plan(store, "Read the huge file", "Write the page")
+
+    async def go(close, tools, kw):
+        if _mine(store, pid) == a:
+            return _breaks(how)
+        await _build(tools)
+        await close(b, "DONE", "ok")
+    _model(monkeypatch, store, go)
+    await _all_steps(ctx, monkeypatch, pid, 5)
+    assert [store.get_task(t)["status"] for t in (a, b)] == ["FAILED", "DONE"] and len(ctx.pushes) == 1
+    assert len(srv.asked) == PA.TASK_ATTEMPTS_MAX
+    assert all(p["max_tokens"] == 1 and kw["is_background"] is True for p, kw in srv.asked)
+
+
+async def test_inside_a_scheduled_batch_the_question_does_not_wait_for_the_batch(ctx, store, monkeypatch):
+    """Fails where the question goes to the background lane there: it waits for the batch's own request, and a healthy
+    server reads as down. The batch says why it stopped."""
+    monkeypatch.setattr(PA, "SERVER_ASK_S", 0.01)
+    srv = _Server(ctx, up=True)
+    tok = request_id_context.set("sched-abc")
+    try:
+        assert await PA.model_server_answers(ctx) and srv.asked[0][1]["is_background"] is False
+        pid, _ = _plan(store, "Build the page")
+        PA._SERVER_DOWN["until"] = PA.time.time() + 100
+        res = await PA.advance_many(ctx, pid, max_tasks=2, owner_requested=False, tool_runner=lambda *a, **k: None,
+                                    coding_executor=_executor())
+    finally:
+        request_id_context.reset(tok)
+    assert res.stop_reason == "model_server_failed"
+
+
+@pytest.mark.parametrize("up,left", [(False, 0), (True, 1)])
+async def test_a_step_cut_at_its_cap_asks_too(ctx, store, monkeypatch, up, left):
+    """Fails where a hung server that outlasts the step's own cap still costs the task an attempt."""
+    monkeypatch.setattr(PA, "SERVER_ASK_S", 0.01)
+    monkeypatch.setattr(PT, "TASK_TURN_TIMEOUT_S", 1.0)
+    srv = _Server(ctx, up)
+    pid, (a,) = _plan(store, "Build the page")
+
+    async def cut(c, p, claim_sink=None, **kw):
+        store.update_task(a, status="IN_PROGRESS")
+        claim_sink.append(a)
+        raise asyncio.TimeoutError()
+    monkeypatch.setattr(PA, "advance_once", cut)
+    await PA.advance_unattended(ctx, pid, step_timeout_s=90)
+    assert await _attempts(store, pid, a) == left and store.get_task(a)["status"] == "PENDING"
+    assert len(srv.asked) == 1 and bool(PA._SERVER_DOWN["until"]) is not up
+
+
+async def test_the_owner_coming_during_the_question_is_a_deferral(ctx, store, monkeypatch):
+    """Fails where a question that gave way to the owner reads as a dead server and stops every project."""
+    pid, (a,) = _plan(store, "Build the page")
+
+    async def chat(payload, **kw):
+        ctx.llm_client.foreground_requests = 1
+        raise RuntimeError("gave way")
+    ctx.llm_client.chat_completion = chat
+
+    async def go(close, tools, kw):
+        return _READ_TIMEOUT
+    _model(monkeypatch, store, go)
+    res = await _step(ctx, pid)
+    assert res.classification == "deferred" and not PA._SERVER_DOWN["until"]
+    assert await _attempts(store, pid, a) == 0
+
+
+async def test_a_task_the_owner_took_while_its_job_was_stopped_is_theirs(ctx, store, monkeypatch):
+    """Fails where the give-up writes FAILED over a run that claimed the task meanwhile."""
+    pid, (a,) = _plan(store, "Build the page")
+    _timeouts(monkeypatch, store, pid, {a}, [])
+    monkeypatch.setattr(PA, "_cancel_jobs", lambda c, t: (store.update_task(t, status="IN_PROGRESS"), set())[1])
+    for _ in range(3):
+        await _step(ctx, pid)
+    assert store.get_task(a)["status"] == "IN_PROGRESS" and ctx.pushes == []

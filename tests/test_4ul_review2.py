@@ -614,8 +614,9 @@ async def test_a_model_server_abort_is_not_a_free_retry(turns_on, monkeypatch, s
     res = await _unattended_step(store, pid)
     assert res.task_id == tid and "model server failed" in res.summary
     again = await _unattended_step(store, pid)
-    assert again.task_id is None and "tries again" in again.summary      # §5AZ: it waits, never spins…
+    assert again.task_id is None and "asks it again" in again.summary      # §5AZ: it waits, never spins…
     monkeypatch.setattr(PA, "SERVER_RETRY_S", 0.0)
+    monkeypatch.setitem(PA._SERVER_DOWN, "until", 0.0)
     for _ in range(3):
         res = await _unattended_step(store, pid)
     md = store.get_project(pid)["metadata"]
