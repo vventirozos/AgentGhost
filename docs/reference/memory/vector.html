@@ -261,6 +261,13 @@ time_penalty = age_days / (30 · log(retrieval_count + e))</code></pre>
     </ol>
     On a copy of the live store: 43 MB → 2.5 MB of SQLite, and 58 MB → 168 KB of index.</li>
 </ul>
+<h2 id="5ba">&sect;5BA (2026-12-28): NUL characters</h2>
+<ul>
+  <li><strong>No NUL character is stored.</strong> Some PDFs give text with NUL characters in it. One such row makes the store's text index fail SQLite's integrity check, and then every backup is refused. Every write to the collection (documents and metadata) now turns a NUL into a space (<code>memory/nul_text.py</code>). The fact graph does the same with names.</li>
+  <li><strong>An older store repairs itself</strong> once, at the next start: the texts are cleaned, ids, vectors and metadata stay, the row counts are compared before the change is kept, and the text index is rebuilt. <code>nul_text.json</code> beside the store records that it is done, and the old ids, so that a repaired memory is still found by its text. If a later backup finds the index malformed, it repairs and tries once more. Only the process that holds the store's writer lock repairs.</li>
+  <li><strong>Failing backups are said.</strong> When at least two attempts in a row failed over an hour or more, you get one message; when backups work again, one more. <code>check_health</code> shows the age of the last good backup and the number of failed attempts since.</li>
+</ul>
+
 <h2 id="4mr">§4MR (2026-10-09): snapshots from a child process; every repair script takes the lock</h2>
 <ul>
   <li><strong>The daily snapshot is taken from a child process</strong> (<code>memory.snapshot.take_snapshot_isolated</code>), while the dream holds <code>VectorMemory._get_lock()</code>. Taken inside the agent process, the copy of <code>chroma.sqlite3</code> tore while the agent wrote vectors: chroma writes through its own bundled SQLite, and POSIX file locks do not exclude within one process. A reviewer measured 6 of 6 copies torn. Verification refused every one, so the cost was a missed daily backup. Across processes the file locks hold (5 of 5 clean); holding the in-process lock also pauses the agent's own writers for the copy.</li>

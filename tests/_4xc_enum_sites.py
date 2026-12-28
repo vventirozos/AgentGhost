@@ -498,6 +498,18 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/recall_rules.py', '_removed', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/nul_text.py', '_read', '.read_text'):
+        'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
+    ('memory/nul_text.py', 'stored_id', 'os.stat (stat)'):
+        'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
+    ('memory/snapshot.py', 'failing_since', '.read_text'):
+        'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
+    ('memory/snapshot.py', 'note_attempt', '.unlink'):
+        'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
+    ('utils/provenance.py', '_owner_files', '.read_text'):
+        'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
+    ('utils/provenance.py', '_change_owner_files', '.mkdir'):
+        'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
     ('memory/snapshot.py', '_copy_sandbox', 'os.walk'):
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
     ('memory/snapshot.py', '_copy_tree', '.mkdir'):

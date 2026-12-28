@@ -172,7 +172,7 @@ def test_the_store_is_read_once_and_again_only_for_a_malformed_index(vm, home):
     """Fails where the whole store is read before every backup, or where rows written after the one repair (by the
     previous version, after a rollback) stop the backups again."""
     _spoil(vm, OLD[:6])
-    assert nul_text.repair(vm.chroma_dir)["rows"] == 2
+    assert nul_text.repair(vm.chroma_dir)["rows"] == 6
     assert nul_text.repair(vm.chroma_dir) == {}
     _spoil(vm, OLD[6:])
     assert nul_text.repair(vm.chroma_dir) == {}                        # not read: the marker says it is done
@@ -389,6 +389,29 @@ def test_a_recall_that_found_nothing_is_not_outside_content(box, tmp_path):
     P.note_user_message("Save the dentist we agreed on.")
     P.note_tool_result("recall", {"query": "boat registration"}, reason_code=getattr(out, "reason_code", None))
     assert P.untrusted_seen() == [] and _save(tmp_path)[1] == "Dr Example"
+
+
+@pytest.mark.parametrize("text,own", [("Save the dentist from this letter.", True),
+                                      ("[message from another channel member (Markos)] see my letter", False)])
+def test_a_picture_in_the_chat_is_the_owners_when_the_owner_sent_it(monkeypatch, tmp_path, text, own):
+    """Fails where a picture put in the chat is of unknown origin, or another person's picture in the same thread is
+    taken for the owner's."""
+    import base64
+    from tests import test_4kv_slack12_fixes as H
+    raw, orig = b"\x89PNG\r\n\x1a\n", H._recording_agent
+
+    def with_vision(mp, tp):
+        agent, ctx, x = orig(mp, tp)
+        ctx.llm_client.vision_clients, ctx.sandbox_dir = [object()], str(tmp_path)
+        return agent, ctx, x
+    monkeypatch.setattr(H, "_recording_agent", with_vision)
+    msgs = [{"role": "user", "content": [{"type": "text", "text": text}, {"type": "image_url", "image_url": {
+        "url": "data:image/png;base64," + base64.b64encode(raw).decode()}}]}]
+    if not own:
+        msgs += [{"role": "assistant", "content": "Seen."}, {"role": "user", "content": "Save the dentist from it."}]
+    asyncio.run(H._drive(monkeypatch, tmp_path, [("say", "Done."), ("say", "x")], messages=msgs))
+    saved = list(tmp_path.rglob("vision_*.png"))
+    assert len(saved) == 1 and P.is_owner_file(saved[0], tmp_path) is own
 
 
 # the library: a document made from the owner's upload
