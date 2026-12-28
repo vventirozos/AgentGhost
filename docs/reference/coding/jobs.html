@@ -259,6 +259,37 @@ STDOUT/STDERR:
   logged <strong>once per job</strong> (<code>main._DEFER_LOGGED</code>). It used to print on every sweep, about 15
   lines in one 40-minute turn.</p>
 
+  <h3>What a wake survives, and where it ends (&sect;5AZ, 2026-12-28)</h3>
+  <ul>
+    <li><strong>A follow-up the agent goes down under is run at most twice.</strong> The attempt is counted in the
+    host's launch record when the turn holds the lock, just before the model is asked; a wake put off costs none. The
+    second one tells the model that an earlier one was cut and to check what is already done. After that the owner is
+    told once, with the job's state and exit code. Before, every boot ran it again, for ever.</li>
+    <li><strong>The sweep goes on while a follow-up runs.</strong> Wakes run in one task of their own, one at a time.
+    Lifetime cap, log cap and landings used to stand still for the length of the turn. Shutdown waits for the follow-up
+    as before.</li>
+    <li><strong>A lost result is told.</strong> A job in the launch record whose row in <code>.jobs/registry.json</code>
+    is gone (deleted, damaged) and that nobody was told about is recorded for the owner once as &ldquo;result
+    lost&rdquo;. Launches of older versions, cancelled, collected and probe jobs are not. A finished row still owed a
+    wake is not trimmed with the other 20; at most 100 of them are kept.</li>
+    <li><strong>A chain ends.</strong> The launch record counts how many follow-ups in a row led to the job. The 20th is
+    recorded for the owner and not followed up. A job started by an owner's request begins at 0.</li>
+    <li><strong>One page per result.</strong> When the follow-up itself notified the owner, its conclusion is kept in
+    the ledger without a second page. A notification the hourly limit refused does not count.</li>
+    <li><strong>The capped notice tells how the job ended</strong>, exit code included; it used to say
+    &ldquo;finished&rdquo; for a failed one.</li>
+    <li><strong>The workspace is not believed.</strong> A command can write <code>.jobs/registry.json</code>. A job's
+    project, process and container, and how it ended, are read from the host's launch record; a row that says
+    &ldquo;done&rdquo; without a landing the agent saw goes back to running.</li>
+    <li><strong><code>cancel</code> of a job that had just finished</strong> keeps its result and says so, instead of
+    writing &ldquo;cancelled&rdquo; over the exit code.</li>
+    <li><strong>A command the agent did not outlive before promotion</strong> has no row, so nothing capped it. The host
+    notes it in <code>system/sandbox_job_inflight.json</code> while it waits; the next boot ends it and removes its
+    files, only when its container is the one running now and its own pid file agrees. In doubt it is left and logged.
+    <code>.jobs/job-*</code> files that belong to nothing are removed after 7 days.</li>
+  </ul>
+  <p>Tests: <code>tests/test_5az_jobs.py</code>.</p>
+
   <h2>The two rails</h2>
   <h3>1. Progress, not merely liveness</h3>
   <p>Without this the feature is just a slower timeout. A job earns promotion

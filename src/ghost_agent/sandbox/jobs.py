@@ -204,6 +204,40 @@ def _current_probe_root() -> str:
         return ""
 
 
+_WAKE_RID_RE = re.compile(r"^(?:sub-)?(job-[0-9a-f]{8})(?:#|$)")
+
+
+def _wake_job_of(request_id: str) -> str:
+    """§5AZ: the job whose follow-up turn ``request_id`` is, or runs inside ("" = none)."""
+    rid = str(request_id or "")
+    m = _WAKE_RID_RE.match(rid)
+    if m is None and rid:
+        try:
+            from ..memory.projects import request_root
+            m = _WAKE_RID_RE.match(str(request_root(rid) or ""))
+        except Exception:  # noqa: BLE001
+            m = None
+    return m.group(1) if m else ""
+
+
+#: §5AZ: runs this process is supervising in the foreground (no registry row yet) — a restart starts it empty
+_LIVE_INFLIGHT: set = set()
+
+
+def _other_live_agent(pid) -> bool:
+    """Is ``pid`` another process of this machine that is still there? Unknown counts as yes."""
+    try:
+        p = int(pid)
+        if p == os.getpid():
+            return False
+        os.kill(p, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except Exception:  # noqa: BLE001 — not a number, or not ours to ask
+        return True
+
+
 def is_promoted_result(text) -> bool:
     """True when an execute result describes a command that was DETACHED and
     is still running — neither a success nor a failure, and never evidence
@@ -223,6 +257,12 @@ _LOG_READ_CAP = 32 * 1024 * 1024
 # Terminal rows kept in the registry. It is a worklist, not an archive: the
 # output of a collected job is already in the model's context.
 _MAX_TERMINAL_ROWS = 20
+#: §5AZ: finished rows still owed a wake are kept past the limit above (a trimmed one was never told to anyone), up
+#: to this many. Past it the oldest goes, and `lost_launches` tells the owner about it.
+_MAX_OWED_ROWS = 100
+#: §5AZ: `.jobs/job-*` files that belong to no row and no known run are removed at boot after this long (a job cannot
+#: run longer than budget + 6 h + the margin)
+_ORPHAN_FILE_AGE_S = 7 * 86400.0
 # Registry cap on a stored command string. The re-run guard declines to match
 # at or above this length, since the stored copy is a prefix.
 _MAX_COMMAND_CHARS = 2000
@@ -452,6 +492,9 @@ class SandboxJobSupervisor:
         # jids already warned about a bad sentinel (one line per job, not
         # one per poll tick).
         self._warned_nonce: set = set()
+        self._cut_unknown = True                 # §5AZ: the first `reap` (at boot) runs `reap_cut_runs`
+        self._cut_left: set = set()
+        self._warned_state: set = set()          # §5AZ: likewise for a state the host did not see
         # §4NS C1: the HOST-ONLY launch ledger — who started each job, with
         # what command, and whether it was woken. `registry.json` is on the
         # bind mount: a command in the sandbox wrote a row
@@ -461,6 +504,12 @@ class SandboxJobSupervisor:
         self._launch_store: Optional[Path] = (
             self._nonce_store.with_name("sandbox_job_launches.json")
             if self._nonce_store is not None else None)
+        # §5AZ: HOST-ONLY too — the foreground runs that have no registry row yet, with the process and container
+        # each was started as. A run its agent did not outlive is ended and cleaned at the next boot from it.
+        self._inflight_store: Optional[Path] = (
+            self._nonce_store.with_name("sandbox_job_inflight.json")
+            if self._nonce_store is not None else None)
+        self._inflight_lock = threading.Lock()
 
     # -- nonce store (host-only, §4GI) ---------------------------------------
 
@@ -621,11 +670,12 @@ class SandboxJobSupervisor:
         return {str(k): v for k, v in (data or {}).items()
                 if valid_job_id(k) and isinstance(v, dict)}
 
-    def _save_launches(self, data: Dict[str, dict]) -> None:
+    def _save_launches(self, data: Dict[str, dict]) -> bool:
         if self._launch_store is None:
-            return
+            return False
         if len(data) > self._LAUNCH_STORE_MAX:
-            for k in sorted(data, key=lambda j: float(data[j].get("at") or 0))[
+            # §5AZ: a delivered one goes before one still owed
+            for k in sorted(data, key=lambda j: (not data[j].get("woken"), float(data[j].get("at") or 0)))[
                     : len(data) - self._LAUNCH_STORE_MAX]:
                 data.pop(k, None)
         try:
@@ -634,16 +684,174 @@ class SandboxJobSupervisor:
                 f".{os.getpid()}.{threading.get_ident():x}.{uuid.uuid4().hex[:8]}.tmp")
             _write_text_nofollow(tmp, json.dumps(data))
             os.replace(tmp, self._launch_store)
+            return True
         except Exception as e:  # noqa: BLE001 — a lost ledger = no wakes (fail closed)
             logger.warning("sandbox job launch ledger not written: %s", e)
+            return False
 
-    def _record_launch(self, jid: str, started_by: str, command: str) -> None:
+    def _workspace_id(self) -> str:
+        try:
+            return str(Path(self.sandbox.host_workspace).resolve())
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _record_launch(self, jid: str, started_by: str, command: str, entry: Optional[dict] = None) -> None:
+        """``entry``: the registry row as the host wrote it. Its record then holds everything the host must not read
+        back from the sandbox (§5AZ): project, process, and later the landing (`_land`). A record without
+        it (older code) is trusted only for its starter and command, as before, and is never called lost."""
         with self._lock:
             data = self._load_launches()
+            _parent = data.get(_wake_job_of(started_by))
             data[jid] = {"started_by": str(started_by or ""), "probe_root": _current_probe_root(),
                          "command": str(command or "")[:_MAX_COMMAND_CHARS],
-                         "at": time.time(), "woken": False}
+                         "at": time.time(), "woken": False,
+                         # §5AZ: how many follow-up turns lead to this job; an owner's (or any other) request: 0
+                         "generation": (self._count(_parent, "generation") + 1) if isinstance(_parent, dict) else 0}
+            if isinstance(entry, dict):
+                data[jid]["row"] = {k: entry.get(k) for k in ("project_id", "pid", "container_id")}
+                data[jid]["workspace"] = self._workspace_id()
             self._save_launches(data)
+
+    @staticmethod
+    def _count(rec, field: str) -> int:
+        """A counter of a launch record; 0 when absent (an older record) or not a number."""
+        try:
+            return max(0, int((rec or {}).get(field) or 0))
+        except (TypeError, ValueError, AttributeError):
+            return 0
+
+    def _host_view(self, jid: str, entry: dict, rec) -> dict:
+        """§5AZ: the row with the host's own facts. The registry is on the bind mount: a command could write its
+        running job "done, exit 0", or into another project, and was believed — the job left supervision and woke the
+        agent with that. A terminal state counts only with the landing the host recorded; without one the row goes
+        back to RUNNING and the next sweep judges the real process and exit file."""
+        if not isinstance(rec, dict) or not isinstance(rec.get("row"), dict):
+            return entry
+        entry = {**entry, **rec["row"], "started_by": rec.get("started_by") or "",
+                 "command": rec.get("command") or ""}
+        if entry.get("state") == STATE_RUNNING:
+            return entry
+        landing = rec.get("landing")
+        if isinstance(landing, dict) and landing.get("state") in _STATES:
+            entry.update({k: landing.get(k) for k in ("state", "exit_code")})
+        elif not rec.get("woken"):
+            if jid not in self._warned_state:
+                self._warned_state.add(jid)
+                pretty_log("Job State Rejected",
+                           f"{jid}: the registry says {entry.get('state')!r}, but the agent did not see it end — "
+                           f"still supervised on its real process", level="WARNING", icon=Icons.SHIELD)
+            entry.update(state=STATE_RUNNING, exit_code=None)
+            for k in ("reported_at", "woken_at", "finished_at"):
+                entry.pop(k, None)
+        return entry
+
+    # -- foreground runs the agent may not outlive (§5AZ) ----------------------
+
+    def _load_inflight(self) -> Dict[str, dict]:
+        if self._inflight_store is None or not self._inflight_store.is_file():
+            return {}
+        try:
+            data = json.loads(_read_bytes_nofollow(
+                self._inflight_store, max_bytes=8 << 20).decode("utf-8", "replace"))
+        except Exception:  # noqa: BLE001 — corrupt → nothing known, nothing killed
+            return {}
+        return {str(k): v for k, v in (data.items() if isinstance(data, dict) else ())
+                if valid_job_id(k) and isinstance(v, dict)}
+
+    def _set_inflight(self, jid: str, rec: Optional[dict]) -> None:
+        """Note (or forget) a foreground run. Never raises: the run matters more than its note."""
+        if self._inflight_store is None:
+            return
+        if rec is not None:
+            _LIVE_INFLIGHT.add(jid)
+        try:
+            with self._inflight_lock:
+                data = self._load_inflight()
+                if rec is None and jid not in data:
+                    return
+                data.pop(jid, None)
+                if rec is not None:
+                    data[jid] = rec
+                self._inflight_store.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._inflight_store.with_suffix(
+                    f".{os.getpid()}.{threading.get_ident():x}.{uuid.uuid4().hex[:8]}.tmp")
+                _write_text_nofollow(tmp, json.dumps(data))
+                os.replace(tmp, self._inflight_store)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("sandbox foreground-run note not written: %s", e)
+        finally:
+            if rec is None:
+                _LIVE_INFLIGHT.discard(jid)      # after its record: `reap_cut_runs` never sees one without the other
+
+    def _note_inflight(self, jid: str, pid, cleanup_paths=None) -> None:
+        self._set_inflight(jid, {"pid": pid, "container_id": self._container_generation(), "agent_pid": os.getpid(),
+                                 "workspace": self._workspace_id(), "at": time.time(),
+                                 "cleanup_paths": [str(x) for x in (cleanup_paths or [])]})
+
+    def reap_cut_runs(self) -> Dict[str, List[str]]:
+        """§5AZ, at the first `reap` (boot): a command the previous agent process was still waiting for has no registry row, so it had no
+        lifetime cap, no log cap, and its files stayed for good. End it and remove its files — only when the host
+        recorded its process, its container is the one running now, the pid is alive in it and its own pid file agrees.
+        Anything unclear is left and logged. Files with no row and no record go after `_ORPHAN_FILE_AGE_S`."""
+        out: Dict[str, List[str]] = {"ended": [], "cleaned": [], "left": []}
+        self._cut_unknown = False
+        with self._lock:
+            rows = self._load()
+            if getattr(self, "_registry_unreadable", False):
+                self._cut_unknown = True
+                return out
+            for jid, rec in self._load_inflight().items():
+                if jid in _LIVE_INFLIGHT or rec.get("workspace") != self._workspace_id():
+                    continue
+                if jid in rows:
+                    self._set_inflight(jid, None)            # it was promoted: the row decides
+                    continue
+                if _other_live_agent(rec.get("agent_pid")):
+                    out["left"].append(jid)
+                    continue
+                ident, alive = self._stamped_state(rec) if rec.get("container_id") else (None, None)
+                if ident is None or (ident is True and alive is None):
+                    self._cut_unknown = True             # no answer from the container yet: the sweep asks again
+                    out["left"].append(jid)
+                    continue
+                if ident is True and alive:
+                    if self._read_pid(jid) != rec.get("pid") or not self._kill_pgroup(rec.get("pid")):
+                        out["left"].append(jid)
+                        continue
+                    out["ended"].append(jid)
+                else:
+                    out["cleaned"].append(jid)
+                self._cleanup_files(jid, drop_log=True, entry=rec)
+                self._release_nonce(jid)
+                self._set_inflight(jid, None)
+            self._clean_old_files(set(rows) | set(self._load_inflight()) | _LIVE_INFLIGHT, out)
+        if out["ended"] or out["cleaned"] or set(out["left"]) != self._cut_left:
+            self._cut_left = set(out["left"])
+            pretty_log("Cut Runs", "commands of the previous agent process: "
+                       + ", ".join(f"{len(v)} {k}" for k, v in out.items() if v)
+                       + (f" (left alone, not verified: {', '.join(out['left'][:5])})" if out["left"] else ""),
+                       icon=Icons.STOP, level="WARNING" if out["left"] else "INFO")
+        return out
+
+    def _clean_old_files(self, known: set, out: Dict[str, List[str]]) -> None:
+        try:
+            from ..utils.host_paths import pinned_parent
+            ages: Dict[str, float] = {}
+            root = Path(self.sandbox.host_workspace).resolve()
+            with pinned_parent(root, _host_path_under(root, self.host_dir / "registry.json",
+                                                      self.sandbox.host_workspace)) as (dfd, _n):
+                for name in os.listdir(dfd):
+                    jid = name.split(".", 1)[0]
+                    if (valid_job_id(jid) and jid not in known
+                            and name[len(jid):] in (".cmd.sh", ".log", ".pid", ".exit", ".exit.tmp")):
+                        ages[jid] = max(ages.get(jid, 0.0),
+                                        os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mtime)
+            for jid, newest in ages.items():
+                if time.time() - newest > _ORPHAN_FILE_AGE_S:
+                    self._cleanup_files(jid, drop_log=True)
+                    out["cleaned"].append(jid)
+        except (OSError, ValueError):
+            pass
 
     # -- paths / registry ----------------------------------------------------
 
@@ -718,9 +926,11 @@ class SandboxJobSupervisor:
         if not isinstance(data, dict):
             return {}
         clean: Dict[str, dict] = {}
+        launches = self._load_launches() if data else {}
         for key, entry in data.items():
             if not (valid_job_id(key) and isinstance(entry, dict)):
                 continue
+            entry = self._host_view(key, entry, launches.get(key))
             try:
                 pid = int(entry.get("pid"))
                 deadline = float(entry.get("deadline_at"))
@@ -970,6 +1180,15 @@ class SandboxJobSupervisor:
             entry["reported_at"] = None
             entry["woken_at"] = None
         try:
+            # §5AZ: the host's own record of it first — a terminal row without one is not believed (`_host_view`).
+            # A stop asked for (``notify`` False) owes no wake: its launch is settled here, never "lost" later.
+            launches = self._load_launches()
+            if isinstance(launches.get(jid), dict):
+                launches[jid]["landing"] = {"state": state, "exit_code": entry.get("exit_code"), "at": now}
+                if not notify:
+                    launches[jid]["woken"] = True
+                if not self._save_launches(launches):
+                    raise RuntimeError("the job's landing could not be recorded")
             self._save(reg)
         except Exception:
             entry.clear()
@@ -1540,6 +1759,7 @@ class SandboxJobSupervisor:
             # abandonment, a socket error on the read). Outside the guard,
             # that leaves a live process with no row, no TTL and no reaper.
             launcher_pid = self._launch(jid, dict(exec_kwargs or {}))
+            self._note_inflight(jid, launcher_pid, cleanup_paths)
             _armed = _tool_stop_arm("execute")     # §4RZ step 5: a stop may still kill it
             try:
                 return self._supervise(jid, cmd, launcher_pid, budget=budget,
@@ -1577,6 +1797,8 @@ class SandboxJobSupervisor:
             self._cleanup_files(jid, drop_log=True,
                                 entry={"cleanup_paths": cleanup_paths})
             raise
+        finally:
+            self._set_inflight(jid, None)
 
     def start_detached(self, cmd: str, *, workdir: str = None, label: str = None,
                        project_id=None, started_via: str = "run") -> Tuple[Optional[dict], str]:
@@ -1600,6 +1822,7 @@ class SandboxJobSupervisor:
         launcher_pid = None
         try:
             launcher_pid = self._launch(jid, {"workdir": wd})
+            self._note_inflight(jid, launcher_pid)
             pid = None
             for _ in range(20):
                 pid = self._read_pid(jid)
@@ -1626,6 +1849,8 @@ class SandboxJobSupervisor:
                     pass
             self._cleanup_files(jid, drop_log=True)
             raise
+        finally:
+            self._set_inflight(jid, None)
 
     def _supervise(self, jid: str, cmd: str, launcher_pid, *, budget: float,
                    window: float, workdir: str, label, project_id,
@@ -1919,7 +2144,7 @@ class SandboxJobSupervisor:
                 entry["started_via"] = str(started_via)
             reg[jid] = entry
             self._save(reg)
-            self._record_launch(jid, entry["started_by"], entry.get("command") or cmd)
+            self._record_launch(jid, entry["started_by"], entry.get("command") or cmd, entry)
         pretty_log(
             "Job Promoted",
             f"{jid} still running at {int(ran_s)}s (pid {pid}) — detached "
@@ -1983,8 +2208,43 @@ class SandboxJobSupervisor:
             r["started_by"] = rec.get("started_by") or ""
             r["probe_root"] = rec.get("probe_root") or ""        # §5AT r2 F4: "" in a record of older code
             r["command"] = rec.get("command") or ""
+            r["wake_attempts"] = self._count(rec, "wake_attempts")            # §5AZ
+            r["generation"] = self._count(rec, "generation")
             out.append(r)
         return out
+
+    def begin_wake(self, job_id) -> int:
+        """§5AZ: a follow-up turn for this job starts NOW — count it on disk before the model runs. ``woken`` is
+        written only after the turn, so a turn the agent did not outlive was run again at every boot, with nothing
+        saying it had run before."""
+        jid = str(job_id or "")
+        with self._lock:
+            launches = self._load_launches()
+            rec = launches.get(jid)
+            if not isinstance(rec, dict):
+                return 0
+            rec["wake_attempts"] = self._count(rec, "wake_attempts") + 1
+            self._save_launches(launches)
+            return rec["wake_attempts"]
+
+    def lost_launches(self) -> List[dict]:
+        """§5AZ: jobs this host started in this workspace whose registry row is gone although nobody was told how
+        they ended (a command removed or damaged `.jobs/registry.json`, or the row was trimmed). Nothing compared the
+        two records, so such a job ended in silence. The caller tells the owner and then calls `mark_woken`.
+        Records of older code are left out: it did not note a cancelled job there, so a missing row proves nothing.
+        Nothing is concluded from a registry that cannot be read now."""
+        with self._lock:
+            if not Path(self.sandbox.host_workspace).is_dir():
+                return []
+            rows = self._load()
+            if getattr(self, "_registry_unreadable", False):
+                return []
+            here = self._workspace_id()
+            return [{"id": jid, "started_by": rec.get("started_by") or "", "probe_root": rec.get("probe_root") or "",
+                     "command": rec.get("command") or "", "landing": rec.get("landing")}
+                    for jid, rec in self._load_launches().items()
+                    if jid not in rows and not rec.get("woken")
+                    and here and rec.get("workspace") == here]
 
     def mark_woken(self, job_id) -> bool:
         """Stamp one row as woken. Called after the wake landed."""
@@ -2039,6 +2299,8 @@ class SandboxJobSupervisor:
 
         Safe to call from anywhere at any cadence: it is the only writer of
         terminal states and every transition is idempotent."""
+        if self._cut_unknown:
+            self.reap_cut_runs()
         changed: List[dict] = []
         with self._lock:
             reg = self._load()
@@ -2182,10 +2444,17 @@ class SandboxJobSupervisor:
              if e.get("state") != STATE_RUNNING),
             key=lambda kv: float(kv[1].get("finished_at")
                                  or kv[1].get("promoted_at") or 0.0))
-        excess = len(terminal) - _MAX_TERMINAL_ROWS
-        if excess <= 0:
+        # §5AZ: a row still owed a wake stays (a long deferral trimmed three of 23: never woken, never told)
+        launches = self._load_launches() if len(terminal) > _MAX_TERMINAL_ROWS else {}
+        owed = [(k, e) for k, e in terminal if "woken_at" in e and not e["woken_at"]
+                and isinstance(launches.get(k), dict) and not launches[k].get("woken")]
+        _owed = {k for k, _ in owed}
+        done = [(k, e) for k, e in terminal if k not in _owed]
+        drop = (done[:max(0, len(terminal) - _MAX_TERMINAL_ROWS)]
+                + owed[:max(0, len(owed) - _MAX_OWED_ROWS)])
+        if not drop:
             return False
-        for key, entry in terminal[:excess]:
+        for key, entry in drop:
             reg.pop(key, None)
             self._cleanup_files(key, drop_log=True, entry=entry)
         return True
@@ -2210,6 +2479,13 @@ class SandboxJobSupervisor:
             if entry.get("state") != STATE_RUNNING:
                 return False, (f"Job {jid} is already {entry.get('state')} "
                                f"— nothing to cancel.")
+            # §5AZ: it may have ended by itself since the last sweep — then its exit code is the answer, not
+            # "cancelled" over it. No wake: whoever asked for the stop is told here.
+            code = self._read_exit(jid)
+            if code is not None:
+                self._land(jid, entry, reg, STATE_DONE, notify=False, exit_code=int(code))
+                return False, (f"Job {jid} had already finished (exit {code}) — nothing to cancel. Its output is in "
+                               f"{self.log_rel_path(jid)}.")
             # Same rule as reap: never signal a pid from a dead container
             # generation — it belongs to an unrelated process now (§4XD M3:
             # judged against the identity read after the container exists).

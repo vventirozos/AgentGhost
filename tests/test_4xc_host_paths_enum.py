@@ -176,6 +176,8 @@ ALLOWED = {
     ("sandbox/jobs.py", "SandboxJobSupervisor._write_script", ".mkdir"): "same `.jobs` mkdir",
     ("sandbox/jobs.py", "SandboxJobSupervisor._save_launches", ".mkdir"): "launch ledger: beside the workspace, not in it",
     ("sandbox/jobs.py", "SandboxJobSupervisor._save_launches", "os.replace"): "launch ledger: outside the sandbox",
+    ("sandbox/jobs.py", "SandboxJobSupervisor._set_inflight", ".mkdir"): "foreground-run notes: outside the sandbox",
+    ("sandbox/jobs.py", "SandboxJobSupervisor._set_inflight", "os.replace"): "foreground-run notes: outside the sandbox",
     ("sandbox/jobs.py", "SandboxJobSupervisor._save_nonces", ".mkdir"): "nonce store: outside the sandbox",
     ("sandbox/jobs.py", "SandboxJobSupervisor._save_nonces", "os.replace"): "nonce store: outside the sandbox",
     # --- tools/browser.py

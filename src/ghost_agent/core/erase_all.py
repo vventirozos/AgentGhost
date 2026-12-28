@@ -49,7 +49,8 @@ KEEP_ALWAYS_PREFIXES = ("system/tokenizer",)         # tokenizer/, tokenizers-*/
 #: unsafe (`outside_files.json` is what marks a downloaded file as untrusted)
 KEEP_WITH_FILES = frozenset({
     "outside_files.json", "outside_files.json.lock", "system/member_files.json", "system/file_versions",
-    "system/sandbox_job_launches.json", "system/sandbox_job_nonces.json", "system/projects_digest.json",
+    "system/sandbox_job_launches.json", "system/sandbox_job_nonces.json", "system/sandbox_job_inflight.json",
+    "system/projects_digest.json",
     "system/agent_screenshots.json", "system/turn_scratch_pending.json",   # §5AT r2: which files are the agent's check files
     *(f"system/memory/{db}{tail}" for db in ("projects.db", "runs.db", "lab_inventory.db")
       for tail in ("", "-wal", "-shm")),

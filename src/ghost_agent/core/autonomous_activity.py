@@ -518,12 +518,15 @@ class ActivityLog:
 # --------------------------------------------------------------------------
 
 def load_offset(path) -> Optional[int]:
-    """Saved digest offset, or ``None`` on first run (caller baselines)."""
+    """Saved digest offset, or ``None`` on first run (caller baselines).
+    OSError when the file is there but cannot be read NOW (§5AZ): "first run"
+    would baseline past everything the owner was not shown yet."""
     try:
-        p = Path(path)
-        if not p.exists():
-            return None
-        return int(json.loads(p.read_text()).get("offset", 0))
+        return int(json.loads(Path(path).read_text()).get("offset", 0))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise
     except Exception:  # noqa: BLE001
         return None
 
@@ -544,13 +547,38 @@ _consumers_lock = threading.Lock()
 
 def load_consumer_offset(path, consumer: str) -> Optional[int]:
     """Saved offset for ``consumer``, or ``None`` when this consumer has
-    never acked (caller baselines to EOF instead of replaying history)."""
+    never acked (caller baselines to EOF instead of replaying history).
+
+    §5AZ: a file that cannot be read is not "never acked" — every client then
+    started at the end of the ledger and the notices waiting for it were gone.
+    Unreadable now (OSError): raised, the caller asks for a retry. Damaged:
+    the copy `save_consumer_offset` keeps beside it."""
     try:
-        data = json.loads(Path(path).read_text())
+        data = _read_offsets(path)
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        data = _offsets_copy(path)
+    try:
         val = data.get(str(consumer))
         return None if val is None else int(val)
-    except Exception:  # noqa: BLE001
+    except (TypeError, ValueError):
         return None
+
+
+def _read_offsets(path) -> dict:
+    data = json.loads(Path(path).read_text())
+    if not isinstance(data, dict):
+        raise ValueError("not a map of positions")
+    return data
+
+
+def _offsets_copy(path) -> dict:
+    """The positions as last saved, from the copy; {} when there is none."""
+    try:
+        return _read_offsets(f"{path}.bak")
+    except (OSError, ValueError):
+        return {}
 
 
 def save_consumer_offset(path, consumer: str, offset: int) -> bool:
@@ -559,9 +587,7 @@ def save_consumer_offset(path, consumer: str, offset: int) -> bool:
         with _consumers_lock:
             p = Path(path)
             try:
-                data = json.loads(p.read_text())
-                if not isinstance(data, dict):
-                    data = {}
+                data = _read_offsets(p)
             except FileNotFoundError:
                 data = {}
             except ValueError as je:
@@ -569,7 +595,9 @@ def save_consumer_offset(path, consumer: str, offset: int) -> bool:
                 # consumer's position and they miss notifications (§4MD MINOR 5)
                 from ..utils.json_store import preserve_corrupt
                 preserve_corrupt(p, je, "notification consumer offsets")
-                data = {}
+                data = _offsets_copy(p)
+                if data:
+                    data = {**data, str(consumer): None}       # §5AZ: written below even when unchanged
             except OSError as e:
                 logger.warning("consumer offsets unreadable (%s) — not saved", e)
                 return False
@@ -586,6 +614,7 @@ def save_consumer_offset(path, consumer: str, offset: int) -> bool:
             p.parent.mkdir(parents=True, exist_ok=True)
             from ..utils.json_store import write_json_atomic
             write_json_atomic(p, data, indent=None)
+            write_json_atomic(f"{p}.bak", data, indent=None)
             return True
     except Exception as e:  # noqa: BLE001
         logger.warning("consumer watermark save failed: %s", e)
@@ -878,6 +907,17 @@ def owner_awaits(records, last_activity=None, now=None) -> bool:
     return False
 
 
+def within_last(ts, now: float, window_s: float) -> bool:
+    """§5AZ: did ``ts`` happen in the ``window_s`` seconds before ``now``? A
+    time AHEAD of ``now`` is from before the clock was set back: it counts for
+    nothing (it used to fill an hourly limit until the clock caught up).
+    Wall time on purpose — a monotonic clock stands still while a Mac sleeps."""
+    try:
+        return -1.0 <= now - float(ts) < window_s
+    except (TypeError, ValueError):
+        return False
+
+
 #: §4LD: a scheduled task PAGES the owner at most this often; the rest of its
 #: results are recorded (activity log) without paging
 SCHEDULED_NOTIFY_PER_HOUR = 4
@@ -896,7 +936,7 @@ def _scheduled_severity(job_id: str, ok: bool, now: Optional[float] = None) -> s
     _SCHED_LAST_OK[job_id] = ok
     if not ok and prev is False:
         return SEVERITY_INFO                       # still failing: already told
-    recent = [t for t in _SCHED_PAGES.get(job_id, []) if now - t < 3600]
+    recent = [t for t in _SCHED_PAGES.get(job_id, []) if within_last(t, now, 3600)]
     if len(recent) >= SCHEDULED_NOTIFY_PER_HOUR:
         # §4NS: EVERY page counts — a task flapping ok/fail at interval:60
         # paged 60 times an hour, because transitions and recoveries
@@ -916,11 +956,13 @@ def record_scheduled_result(log: Optional[ActivityLog], *, job_id: str,
                             task_name: str = "", content=None,
                             ok: bool = True,
                             duration_s: Optional[float] = None,
-                            limit: int = 300, status: str = "") -> None:
+                            limit: int = 300, status: str = "",
+                            already_paged: bool = False) -> None:
     """Sink a scheduled turn's CONCLUSION into the ledger (severity=notify —
     a cron job's whole point is "tell me what you found"). Previously the
     final content was discarded and only pass/fail reached the workspace
-    task ledger. Never raises."""
+    task ledger. ``already_paged``: the turn itself notified the owner — the
+    conclusion is kept in the ledger without a second page (§5AZ). Never raises."""
     if log is None:
         return
     try:
@@ -937,7 +979,8 @@ def record_scheduled_result(log: Optional[ActivityLog], *, job_id: str,
         if duration_s is not None:
             meta["duration_s"] = f"{float(duration_s):.1f}"
         log.record("scheduled_task", summary,
-                   severity=_scheduled_severity(job_id, bool(ok)), **meta)
+                   severity=(SEVERITY_INFO if already_paged
+                             else _scheduled_severity(job_id, bool(ok))), **meta)
     except Exception as e:  # noqa: BLE001
         logger.debug("record_scheduled_result failed: %s", e)
 
@@ -954,6 +997,25 @@ def record_scheduled_notice(log: Optional[ActivityLog], *, job_id: str, task_nam
                    severity=SEVERITY_NOTIFY if page else SEVERITY_INFO, job_id=job_id, ok="False")
     except Exception as e:  # noqa: BLE001
         logger.debug("record_scheduled_notice failed: %s", e)
+
+
+def paged_by_turn(log: Optional[ActivityLog], since: int, request_id: str) -> bool:
+    """§5AZ: did the turn ``request_id`` itself send the owner a notification after byte ``since`` of the ledger? Read
+    from what was WRITTEN: a message the hourly limit refused is no page. (``<id>#2``: the id of a turn that found its
+    own in use.) Never raises."""
+    if log is None or not request_id:
+        return False
+    try:
+        while True:
+            recs, new = log.read_since(since, severity=SEVERITY_NOTIFY)
+            if any(r.phase == "agent_message"
+                   and str(r.meta.get("req_id") or "").split("#", 1)[0] == request_id for r in recs):
+                return True
+            if new <= since:
+                return False
+            since = new
+    except Exception:  # noqa: BLE001
+        return False
 
 
 _JOB_WAKE_ID_RE = re.compile(r"^(?:sub-)?job-")
@@ -1041,6 +1103,6 @@ __all__ = [
     "valid_consumer_name",
     "render_activity_digest", "render_activity_report",
     "render_activity_brief",
-    "summarize_turn_content", "record_scheduled_result",
+    "summarize_turn_content", "record_scheduled_result", "within_last", "paged_by_turn",
     "get_activity_log",
 ]
