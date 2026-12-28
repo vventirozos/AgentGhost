@@ -655,6 +655,37 @@ def test_a_save_waits_for_an_upload_that_is_still_being_read(box, tmp_path, slow
     assert held == "Dr Example", out
 
 
+@pytest.mark.parametrize("look, held", [
+    ([("recall", {"query": "harbour"}), ("execute", {"command": "cat scan.txt"})], True),
+    ([("vision_analysis", {"action": "describe_picture", "target": "scan.txt"})], True),
+    # the first of two files is not in the upload, the second is: the save stays refused
+    ([("vision_analysis", {"action": "describe_picture", "target": "other.txt"}),
+      ("vision_analysis", {"action": "describe_picture", "target": "scan.txt"})], False)])
+def test_a_memory_waits_too_and_every_file_must_be_in_the_upload(box, vm, slow_reader, look, held):
+    """Fails where `remember` or a command's file does not wait for the reading, and where a later file that is the
+    owner's hides an earlier one that is not."""
+    import threading
+    data = b"scan"
+    (box / "docs.zip").write_bytes(_archive("zip", {"scan.txt": data}))
+    P.note_owner_upload(box, box / "docs.zip")
+    _file(box, "scan.txt", data, owner=False)
+    _file(box, "other.txt", b"other", owner=False)
+    P.note_user_message("Read the scan I uploaded and remember what matters.")
+    for tool, args in look:
+        P.note_tool_result(tool, args)
+    threading.Timer(0.5, slow_reader.set).start()
+    out = asyncio.run(M.tool_remember("Markos keeps the spare key at the harbour office", vm))
+    assert ("Not done" not in out) is held, out
+
+
+def test_an_upload_over_a_downloaded_file_is_the_owners(box):
+    """Fails where the name keeps the mark of what was downloaded there before."""
+    p = _file(box, "a.txt", b"from the web", owner=False)
+    assert P.note_outside_file(p, "example.org")
+    assert P._norm_abs(p) in P._ledger_rows()
+    assert P.is_owner_file(_file(box, "a.txt", b"mine"), box)
+
+
 def test_the_wait_ends_and_a_file_that_is_not_in_the_upload_stays_refused(box, tmp_path, slow_reader, monkeypatch):
     """Fails where a save waits for ever, where "still being read" counts as the owner's, and where a save that has
     nothing to do with the upload waits for it."""
@@ -668,9 +699,11 @@ def test_the_wait_ends_and_a_file_that_is_not_in_the_upload_stays_refused(box, t
     assert pm.load()["root"]["city"] == "Kos" and time.time() - t < 1
     monkeypatch.setattr(P, "UPLOADS_WAIT_S", 0.3)
     P.note_tool_result("vision_analysis", {"action": "describe_picture", "target": "other.jpg"})
-    assert _save(tmp_path)[1] is None
+    t = time.time()
+    assert _save(tmp_path)[1] is None and time.time() - t < 5
     slow_reader.set()
     asyncio.run(P.uploads_read())
+    assert not P._READING
     assert _save(tmp_path)[1] is None
 
 
@@ -1040,14 +1073,14 @@ def test_two_profile_values_are_never_a_pair(tmp_path):
     assert [_cleanup(ctx) for _ in range(2)] == [0, 0]
 
 
-@pytest.mark.parametrize("ending", ["whole", "breaks", "client gone", "no id, breaks"])
+@pytest.mark.parametrize("ending", ["whole", "breaks", "client gone", "no id, client gone"])
 def test_the_stored_conversation_names_the_save_however_the_stream_ends(ending, box, tmp_path):
     """Fails where a reply that broke off before its end left no word, anywhere, of what was saved from the file."""
     from tests.test_5au_ending import DONE, LONG, OWNER, REPORT_TURNS, Env, call, frames, httpx, shown, sse, text, until
 
     async def go():
         last = (frames(sse({"content": "Saved the "}), exc=httpx.ReadError("x")) if "breaks" in ending
-                else text(LONG, 0.02) if ending == "client gone" else text("Saved the dentist."))
+                else text(LONG, 0.02) if "client gone" in ending else text("Saved the dentist."))
         env = Env(tmp_path, [last]).forced_final()
         await asyncio.to_thread(_file, tmp_path / "sandbox", "letter.jpg", b"\xff\xd8 letter")
         (tmp_path / "pm").mkdir()
@@ -1063,7 +1096,7 @@ def test_the_stored_conversation_names_the_save_however_the_stream_ends(ending, 
         env.llm.script[1] = call("update_profile", {"key": "dentist", "value": "Dr Example"}, "c1")
         headers = {**OWNER, "X-Ghost-Stream": "final"} if ending.startswith("no id") else None
         r = env.req(ASK, rid="" if headers else "r1", headers=headers)
-        if ending == "client gone":
+        if "client gone" in ending:
             await until(lambda: "Sentence" in shown(r)[0])
             r.gone.set()
         await r.task
