@@ -498,7 +498,7 @@ def _idle_phase_failed(agent, ran: list, phase: str, err) -> None:
     seen = getattr(agent, "_idle_fail_warned", None)
     if not isinstance(seen, dict):
         seen = agent._idle_fail_warned = {}
-    if now - seen.get(phase, 0.0) >= _IDLE_FAIL_WARN_EVERY_S:
+    if not 0 <= now - seen.get(phase, 0.0) < _IDLE_FAIL_WARN_EVERY_S:      # §5AZ: a stamp ahead of the clock is old
         seen[phase] = now
         logger.warning("idle phase %s failed: %s: %s", phase, type(err).__name__, err)
     else:
@@ -510,6 +510,37 @@ def _idle_phase_failed(agent, ran: list, phase: str, err) -> None:
             ran.append(f"{phase}(failed)")
     except Exception:  # noqa: BLE001
         pass
+
+
+def _foreground_live(ctx) -> bool:
+    """§5AZ: a request (the owner's, a member's, a scheduled one) or a foreground model call runs right now."""
+    lc = getattr(ctx, "llm_client", None)
+    return any(isinstance(n, int) and n > 0 for n in (getattr(lc, "foreground_requests", 0),
+                                                     getattr(lc, "foreground_tasks", 0)))
+
+
+def _clamp_future_stamps(agent, ctx) -> None:
+    """§5AZ: every idle stamp is a naive local time, compared with now. After the clock steps back (a corrected
+    clock, the autumn hour) a stamp lies in the future and held its job — or, for the activity clock, every job —
+    for the size of the step. Called once per tick, before anything reads them."""
+    now = datetime.datetime.now()
+    for obj, names in ((ctx, ("last_activity_time", "last_real_activity_time", "last_owner_activity_time")),
+                       (agent, ("_idle_window_at", *(k for k in list(getattr(agent, "__dict__", ()))
+                                                     if k.startswith("_last_") and k.endswith("_at"))))):
+        for name in names:
+            v = getattr(obj, name, None)
+            if isinstance(v, datetime.datetime) and v.tzinfo is None and v > now:
+                setattr(obj, name, now)
+
+
+#: §5AZ: how soon an idle job whose model call was deferred is tried again (its own cooldown is hours)
+_DEFERRED_RETRY_S = 600.0
+
+
+def _anchor_after_deferral(cooldown_s: float) -> datetime.datetime:
+    """The ``_last_*_at`` value that makes a job due again in `_DEFERRED_RETRY_S` (never later than its cooldown):
+    a deferred call did not run, so it must not cost the whole cooldown."""
+    return datetime.datetime.now() - datetime.timedelta(seconds=max(0.0, cooldown_s - _DEFERRED_RETRY_S))
 
 
 def _idle_anchor_path(ctx):
@@ -16201,6 +16232,7 @@ class GhostAgent:
             _audit(operator_reporter(_plog, _I))
         except Exception:      # noqa: BLE001 — never break the tick
             pass
+        _clamp_future_stamps(self, ctx)     # §5AZ: before anything below compares with now
         # §4NY: the check files (screenshots, throwaway test scripts) a turn
         # queued 30 min ago — after the late verifier has read them — and
         # trash days past 7
@@ -16335,7 +16367,8 @@ class GhostAgent:
         # Phase 1: Process Short-Term Journal (>120s idle)
         if idle_secs > self._bio_scaled(120) and getattr(ctx, 'journal', None) is not None:
             since_last_journal = (datetime.datetime.now() - self._last_journal_at).total_seconds()
-            if since_last_journal >= self._bio_cooldown(self._JOURNAL_COOLDOWN):
+            # §5AZ: after drains that moved nothing the next one waits longer; a new item ends the wait
+            if since_last_journal >= self._bio_cooldown(self._journal_wait_s()):
                 has_items = False
                 try:
                     # Route through the guarded pending_count() (not a raw
@@ -16363,10 +16396,15 @@ class GhostAgent:
                     # processor on every tick. Mirrors the pattern in
                     # phases 2 / 2.5 / 2.6 / 2.7 / 3.
                     self._last_journal_at = datetime.datetime.now()
+                    self._journal_drain_moved = None
                     try:
                         await self.process_journal_queue()
+                    except Exception as _jq_err:  # noqa: BLE001 — §5AZ: booked; the later jobs still run
+                        self._journal_drain_moved = False
+                        _idle_phase_failed(self, _idle_ran, "memory-journal", _jq_err)
                     finally:
                         self._last_journal_at = datetime.datetime.now()
+                    self._note_journal_drain(self._journal_drain_moved is not False)
                     # Do NOT reset last_activity_time here: that clock
                     # tracks *user* idleness and is what phases 2/3 gate
                     # on. Resetting it on internal work starves the later
@@ -16374,7 +16412,15 @@ class GhostAgent:
                     # if phase 1 keeps firing every few minutes).
                     # Per-phase cooldowns already prevent immediate refire
                     # of this phase.
-                    return
+                    # §5AZ: a drain that moved nothing does not end the tick: one
+                    # item that kept failing (or the model server down) stopped
+                    # the backup, the tidy, autopilot and the day records for as
+                    # long as the owner was away. Unless someone is here now.
+                    if self._journal_drain_moved is not False or _foreground_live(ctx):
+                        return
+                    idle_secs = (datetime.datetime.now()
+                                 - max(ctx.last_activity_time,
+                                       getattr(self, "_idle_window_at", datetime.datetime.min))).total_seconds()
 
         # Phase 2: the MAINTENANCE pass (10–60 min idle; §4NM: renamed from
         # "dream" — `core/dream.py`'s `Dreamer` keeps its name). Project
@@ -16406,6 +16452,7 @@ class GhostAgent:
                         # try and the work INSIDE it — pretty_log has raised in
                         # production (OSError 28).
                         self._last_dream_at = datetime.datetime.now()
+                        _dream_deferred = False
                         try:
                             # §4CB R2 A-MIN-9: import inside the try — a
                             # first-import failure outside it escaped with
@@ -16418,6 +16465,7 @@ class GhostAgent:
                             # pass stamps at every terminal site; strings remain
                             # only as a fallback for mocked Dreamers.
                             _outcome = getattr(dreamer, "last_dream_outcome", None)
+                            _dream_deferred = isinstance(_outcome, dict) and _outcome.get("deferred") is True
                             if isinstance(_outcome, dict):
                                 _wrote = bool(_outcome.get("side_output")
                                               or _outcome.get("phase") == "ran")
@@ -16478,6 +16526,9 @@ class GhostAgent:
                             # unreachable. The `_last_dream_at` cooldown alone
                             # prevents a refire.
                             self._last_dream_at = datetime.datetime.now()
+                            if _dream_deferred:      # §5AZ: a request took the model — again soon, no backoff
+                                self._dream_skip_streak = 0
+                                self._last_dream_at = _anchor_after_deferral(self._DREAM_COOLDOWN)
 
         # Phase 2.6b: store hygiene. Until §4TD this was the lesson index's
         # orphan reconcile and twin heal (a phase of its own since §4Q Lens-B,
@@ -16713,6 +16764,7 @@ class GhostAgent:
                 finally:
                     self._last_autoadvance_at = datetime.datetime.now()
 
+        from .llm import BackgroundDeferred as _BgDeferred
         # Phase 2.8: Selfhood narrative consolidation (15-60 min idle).
         # Re-generates the agent's first-person running diary from the
         # recent autobiographical experiences + self-state thread. The
@@ -16749,6 +16801,7 @@ class GhostAgent:
                     self._last_narrative_at = datetime.datetime.now()
                     # (§4TD: the diary no longer folds in "recent mistakes"
                     # from the lesson store — that store is removed.)
+                    _narr_deferred = False
                     try:
                         text = await self_model.consolidate_narrative()
                         if text:
@@ -16760,13 +16813,17 @@ class GhostAgent:
                                 f"narrative regenerated ({len(text)} chars): {preview}…",
                                 icon=Icons.BRAIN_THINK,
                             )
+                    except _BgDeferred as e:      # §5AZ: not written, the old text stands; tried again soon
+                        _narr_deferred = True
+                        logger.info("selfhood-narrative deferred: %s", e)
                     except Exception as e:
                         logger.warning(f"Narrative consolidation phase failed: {e}")
                         # r2 m1: appended only on success, so list it here
                         _idle_ran.append("selfhood-narrative")
                         _idle_notes["selfhood-narrative"] = "FAILED (see the warning above)"
                     finally:
-                        self._last_narrative_at = datetime.datetime.now()
+                        self._last_narrative_at = (_anchor_after_deferral(cooldown) if _narr_deferred
+                                                   else datetime.datetime.now())
 
         # (Phase 2.8b — the stale open-questions listing — is removed, §4TB
         # 2026-11-05: open questions went with the `self_state` tool, their
@@ -16801,6 +16858,7 @@ class GhostAgent:
                 datetime.datetime.now() - self._last_workspace_narrative_at
             ).total_seconds()
             if since_last_ws >= self._bio_cooldown(ws_cooldown):
+                _narr_deferred = False
                 try:
                     from ..workspace import WorkspaceModel as _WorkspaceModel
                     ws = getattr(ctx, 'workspace_model', None)
@@ -16816,13 +16874,17 @@ class GhostAgent:
                                 f"narrative regenerated ({len(text)} chars): {preview}…",
                                 icon=Icons.BRAIN_THINK,
                             )
+                except _BgDeferred as e:      # §5AZ: not written, the old text stands; tried again soon
+                    _narr_deferred = True
+                    logger.info("workspace-narrative deferred: %s", e)
                 except Exception as e:
                     logger.warning(f"Workspace narrative phase failed: {e}")
                     if "workspace-narrative" not in _idle_ran:   # r2 m1
                         _idle_ran.append("workspace-narrative")
                     _idle_notes["workspace-narrative"] = "FAILED (see the warning above)"
                 finally:
-                    self._last_workspace_narrative_at = datetime.datetime.now()
+                    self._last_workspace_narrative_at = (_anchor_after_deferral(ws_cooldown) if _narr_deferred
+                                                         else datetime.datetime.now())
 
         # §4LF / §4SZ: the idle WINDOW rolls over every hour of quiet. The 10–60
         # min jobs above are gated by `idle_secs <= 3600`; without a roll, a long
@@ -16880,6 +16942,39 @@ class GhostAgent:
                          "(window is %.0f < idle <= %.0f)",
                          idle_secs, self._bio_scaled(900), self._bio_scaled(3600))
 
+    #: §5AZ: the wait before the next drain after 0, 1, 2+ drains in a row that moved nothing
+    _JOURNAL_BACKOFF_S = (_JOURNAL_COOLDOWN, 300, 1800)
+
+    def _journal_pending(self) -> int:
+        try:
+            n = self.context.journal.pending_count()
+            return n if isinstance(n, int) else 0
+        except Exception:  # noqa: BLE001 — the drain's own gate says it
+            return 0
+
+    def _journal_wait_s(self) -> float:
+        """§5AZ: the journal's cooldown now. More items waiting than the last fruitless drain left = a new item:
+        the short wait again (it may be readable, and it shows whether the worker is up)."""
+        n = int(getattr(self, "_journal_idle_drains", 0) or 0)
+        if n and self._journal_pending() > getattr(self, "_journal_left", 0):
+            n = self._journal_idle_drains = 0
+        return self._JOURNAL_BACKOFF_S[min(n, len(self._JOURNAL_BACKOFF_S) - 1)]
+
+    def _note_journal_drain(self, moved: bool) -> None:
+        self._journal_idle_drains = 0 if moved else int(getattr(self, "_journal_idle_drains", 0) or 0) + 1
+        self._journal_left = self._journal_pending()
+
+    def _worker_answered_since(self, ts: float) -> bool:
+        """§5AZ: did a node of the worker pool complete a REAL call after ``ts`` (the circuit breaker's record;
+        heartbeats do not count)?"""
+        lc = getattr(self.context, "llm_client", None)
+        try:
+            status = lc.circuit_breaker.get_status()
+            return ts > 0 and any(float((status.get(n.get("url")) or {}).get("last_success_at") or 0) > ts
+                                  for n in (lc.worker_clients or []))
+        except Exception:  # noqa: BLE001 — no record: no evidence
+            return False
+
     #: drains an item may fail with every worker node down before it joins
     #: the bounded retry path (review r1: a poison item blocked the queue)
     _NODE_DOWN_MAX = 6
@@ -16893,6 +16988,7 @@ class GhostAgent:
             JOURNAL_MAX_TIMEOUTS as _JRL_TIMEOUTS,
             ConsolidationGateError as _GateError,
             JOURNAL_MAX_GATE_RETRIES as _JRL_GATE,
+            ConsolidationDeferred as _Deferred,
         )
         # `hasattr` was the wrong test: every isolated run sets
         # `context.journal = None` (core/isolation), which PASSES hasattr
@@ -16903,6 +16999,7 @@ class GhostAgent:
 
         items = await asyncio.to_thread(self.context.journal.pop_all)
         if not items: return
+        self._journal_drain_moved = False      # §5AZ: True once an item reached its end (read, skipped, dropped)
 
         # §4NN: tag was "Hippocampus" (the memory-journal consolidation pass);
         # the "Waking up to process N buffered memories..." entry line went —
@@ -16930,6 +17027,7 @@ class GhostAgent:
             # Re-queued items (transient failure / user-return suspension)
             # are NOT acked: their staged copy is the crash backstop until
             # the requeued copy is durably back in the queue file.
+            self._journal_drain_moved = True
             try:
                 # §4YV: a forget may have edited the staged copy while the item was being read
                 _left = _after_forgets(self.context.journal, entry)
@@ -16940,8 +17038,13 @@ class GhostAgent:
         for i, item in enumerate(items):
             if respect_idle:
                 idle_secs = (datetime.datetime.now() - self.context.last_activity_time).total_seconds()
-                if idle_secs < 30:
-                    pretty_log("Memory Journal", f"owner returned — paused with {len(items)-i} item(s) left", icon=Icons.STOP)
+                # §5AZ: …or any request runs: a scheduled one never moves the
+                # activity clock, and each item would wait its 600 s behind it
+                _live = getattr(getattr(self.context, "llm_client", None), "foreground_requests", 0)
+                _live = isinstance(_live, int) and _live > 0
+                if idle_secs < 30 or _live:
+                    pretty_log("Memory Journal", f"{'owner returned' if idle_secs < 30 else 'a request is running'} — "
+                               f"paused with {len(items)-i} item(s) left", icon=Icons.STOP)
                     await asyncio.to_thread(self.context.journal.push_front, requeue + items[i:] + _nd_failed)
                     requeue, _nd_failed = [], []
                     break
@@ -16995,6 +17098,19 @@ class GhostAgent:
                 except Exception:
                     _done_digests.append(str(item.get("type", "?")))
                 await asyncio.to_thread(_ack_terminal, item)
+            except _Deferred as e:
+                # §5AZ: the call was never made (a live request held the main
+                # server for its whole wait). Everything goes back as it was —
+                # no counter moves — and the drain ends: the next item would
+                # wait just as long. It read as "failed" and the item was lost.
+                pretty_log("Memory Journal", f"a request has the model — {len(items) - i} item(s) wait for the "
+                           f"next idle window: {e}", icon=Icons.STOP)
+                if _committed:
+                    item["committed"] = _committed
+                await asyncio.to_thread(self.context.journal.push_front,
+                                        requeue + [item] + items[i + 1:] + _nd_failed)
+                requeue, _nd_failed = [], []
+                break
             except _NodeDown as e:
                 # The worker failed this item. Review r1: the pool books ANY
                 # failure (a 90 s ReadTimeout, a 4xx) as a node failure, so
@@ -17090,9 +17206,15 @@ class GhostAgent:
         # time (review r3: a 6-h age rule drained the journal in a long
         # outage); a lone failing item waits for the next item to prove the
         # worker up — every owner turn appends one.
+        # §5AZ: …or for another real call the worker completed since the last
+        # drain in which items failed (the breaker's record): it answers, but
+        # not these items. No such call: the item stays, on the backed-off wait.
+        _up = bool(_nd_failed) and self._worker_answered_since(float(getattr(self, "_journal_failed_ts", 0) or 0))
+        if _nd_failed:
+            self._journal_failed_ts = time.time()
         _nd_keep = []
         for _it in _nd_failed:
-            _nd = int(_it.get("node_down", 0) or 0) + (1 if processed and _nd_row < 2 else 0)
+            _nd = int(_it.get("node_down", 0) or 0) + (1 if (processed and _nd_row < 2) or _up else 0)
             if _nd <= self._NODE_DOWN_MAX:
                 _it["node_down"] = _nd
                 _nd_keep.append(_it)
@@ -17392,12 +17514,22 @@ class GhostAgent:
                 if not isinstance(answer.get("lasting"), bool):
                     raise ValueError("no clear answer")
             except Exception as exc:  # noqa: BLE001 — as before the question existed: the value is written
+                self._raise_if_deferred(exc)
                 pretty_log("Profile Check", f"{field}: not known whether the value lasts ({type(exc).__name__}) — "
                            "written as before", icon=Icons.WARN)
                 break                       # a worker that does not answer is not asked again for the next value
             if _matters.is_passing(answer):
                 out.append(pair)
         return out
+
+    @staticmethod
+    def _raise_if_deferred(exc: BaseException) -> None:
+        """§5AZ: a deferred call was never made, so it answers nothing: the journal item goes back whole and is read
+        again later, instead of being dropped or stored on a guess."""
+        from .llm import BackgroundDeferred
+        from ..memory.journal import ConsolidationDeferred
+        if isinstance(exc, BackgroundDeferred):
+            raise ConsolidationDeferred(str(exc)) from exc
 
     async def _only_a_request(self, fact: str, said: str, model_name: str) -> bool:
         """§4YZ: does this note only repeat what the owner asked for, or a topic they touched? One short worker call, only
@@ -17414,6 +17546,7 @@ class GhostAgent:
                 task_label="memory about")
             return extract_json_from_text(data["choices"][0]["message"]["content"]).get("about_user") is False
         except Exception as exc:  # noqa: BLE001 — a fact is never lost to this
+            self._raise_if_deferred(exc)
             logger.debug("request check skipped: %s: %s", type(exc).__name__, exc)
             return False
 
@@ -17441,6 +17574,7 @@ class GhostAgent:
                            icon=Icons.MEM_SAVE)
             return tag
         except Exception as exc:  # noqa: BLE001 — the fact itself is never lost to this
+            self._raise_if_deferred(exc)
             logger.debug("matter tag skipped: %s: %s", type(exc).__name__, exc)
             return {}
 
@@ -17552,6 +17686,7 @@ class GhostAgent:
                     # drain loop to re-queue the journal item — the old
                     # log-and-swallow path dropped the consolidation
                     # permanently (the item was already popped).
+                    self._raise_if_deferred(_ue)
                     from ..memory.journal import is_upstream_transient as _iut, ConsolidationNodeDown as _NodeDown
                     from .llm import OffMainNodeUnavailable as _OffMainDown
                     if isinstance(_ue, _OffMainDown):

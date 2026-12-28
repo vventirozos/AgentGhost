@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 from .agent import extract_json_from_text
+from .llm import BackgroundDeferred
 from ..utils.component_guard import _is_real_component
 from ..utils.logging import Icons, pretty_log
 from ..memory.experience import sync_experience_index
@@ -106,12 +107,14 @@ class Dreamer:
     def __init__(self, agent_context):
         self.context = agent_context
         self.memory = agent_context.memory_system
+        self._deferred = False
 
     def _maintenance_due(self) -> bool:
         """Store maintenance runs at most every STORE_MAINTENANCE_EVERY_S —
         across Dreamers (the stamp lives on the context, see `_remember`)."""
         last = float(_recall_state(self.context, "_last_store_maintenance") or 0)
-        return time.time() - last >= self.STORE_MAINTENANCE_EVERY_S
+        now = time.time()
+        return last > now or now - last >= self.STORE_MAINTENANCE_EVERY_S      # §5AZ: a stamp ahead of the clock is due
 
     #: §4NC: the store maintenance runs from the housekeeping cycle at most
     #: this often (graph compression may ask Nova).
@@ -238,6 +241,7 @@ class Dreamer:
         B-M1): None = did not conclude (raise); phase "skipped" with
         side_output True when a housekeeping step produced something."""
         self.last_dream_outcome = None
+        self._deferred = False           # §5AZ: a model call of this pass gave way to a request
         if not self.memory or not self.memory.collection:
             self.last_dream_outcome = {"phase": "error", "side_output": False,
                                        "summary": "maintenance: memory system not available"}
@@ -311,12 +315,15 @@ class Dreamer:
             except Exception as _mx:  # noqa: BLE001 — never fails the pass
                 logger.debug("store maintenance skipped: %s", _mx)
                 _graph_due = "failed"   # §4PQ r1: not "cleaned"
+            if self._deferred:           # §5AZ: the merges were not asked about: due again next pass, not in 6 h
+                _remember(self.context, "_last_store_maintenance", 0)
         _summary = maintenance_summary(
             project_digests, _mbf, _snap, _graph_due,
             self._maint_counts["graph_pruned"], self._maint_counts["graph_merged"],
             self._maint_counts.get("reconcile", ""))
         self.last_dream_outcome = {"phase": "skipped",
                                    "side_output": bool(project_digests or _mbf or _maint),
+                                   "deferred": self._deferred,
                                    "summary": _summary}
         msg = "Housekeeping cycle done."
         if project_digests:
@@ -428,12 +435,18 @@ class Dreamer:
         if mdir is None:
             return ""
         home = Path(mdir).parent.parent
-        from ..memory.snapshot import latest_snapshot, take_snapshot_isolated
+        from ..memory.snapshot import latest_snapshot, newest_snapshot_age, take_snapshot_isolated
         dest = home / "system" / "backups"
         last = latest_snapshot(dest)
         import time as _t
-        if last is not None and _t.time() - last.stat().st_mtime < self.SNAPSHOT_EVERY_S:
-            return ""
+        # §5AZ: a snapshot stamped ahead of the clock (it was corrected since) says nothing about today: the newest
+        # one that is not decides, or the daily backup stopped for the size of the correction
+        if last is not None:
+            _age = _t.time() - last.stat().st_mtime
+            if _age < 0:
+                _age = await asyncio.to_thread(newest_snapshot_age, dest)
+            if _age < self.SNAPSHOT_EVERY_S:
+                return ""
         # §5AS r2 (S2-m1): a store that is empty where it is known to have held rows refuses the snapshot BEFORE
         # the copy (it was copied whole, verified and discarded on every idle pass), and is said once per
         # `SNAPSHOT_EVERY_S`, not on every pass
@@ -442,7 +455,7 @@ class Dreamer:
         if _pre:
             _text = "; ".join(_pre)
             if (_SNAPSHOT_REFUSAL.get("text") != _text
-                    or _t.time() - _SNAPSHOT_REFUSAL.get("at", 0.0) >= self.SNAPSHOT_EVERY_S):
+                    or not 0 <= _t.time() - _SNAPSHOT_REFUSAL.get("at", 0.0) < self.SNAPSHOT_EVERY_S):
                 _SNAPSHOT_REFUSAL.update(text=_text, at=_t.time())
                 pretty_log("Store Snapshot", "NOT taken: " + _text[:300], level="ERROR", icon=Icons.FAIL)
             return "store snapshot FAILED"
@@ -461,8 +474,11 @@ class Dreamer:
             pretty_log("Store Snapshot", "FAILED verification — not published: "
                        + "; ".join(res.get("problems") or [])[:200], level="ERROR", icon=Icons.FAIL)
             return "store snapshot FAILED"
+        _left = int(res.get("skipped") or 0)
         pretty_log("Store Snapshot", f"{res['files']} files, {res['bytes'] // (1 << 20)} MB, verified in "
-                   f"{res['seconds']}s → {Path(res['path']).name}", icon=Icons.MEM_SAVE)
+                   f"{res['seconds']}s → {Path(res['path']).name}"
+                   + (f"; {_left} project path(s) NOT in it (reasons in its MANIFEST.json)" if _left else ""),
+                   icon=Icons.MEM_SAVE)
         return f"snapshot {Path(res['path']).name}"
 
     async def _reconcile_memory_stores(self) -> str:
@@ -536,6 +552,10 @@ class Dreamer:
             logger.info("memory reconcile skipped an invariant: %s", why)
         return summary
 
+    #: §5AZ: file heads read in one pass at most, and binaries remembered at most
+    MANIFEST_READS_PER_PASS = 64
+    MANIFEST_SEEN_MAX = 20000
+
     async def _backfill_file_manifests(self, model_name: str,
                                        max_files: int = 4,
                                        max_projects: int = 2) -> int:
@@ -554,7 +574,17 @@ class Dreamer:
         store = getattr(self.context, "project_store", None)
         if store is None or not _is_real_component(store):
             return 0
-        candidates = []  # (project_id, rel, host_path)
+        candidates = []  # (project_id, rel, host_path, head)
+        # §5AZ: files already looked at, by (path, size, mtime). `binary`: never described, so never read again while
+        # unchanged. `tried`: asked about without a usable line — they go to the back of the queue. Both used to take
+        # the pass's four places again every time, and nothing behind them was ever reached.
+        seen = _recall_state(self.context, "_manifest_seen")
+        if not isinstance(seen, dict):
+            seen = {"binary": set(), "tried": set()}
+            _remember(self.context, "_manifest_seen", seen)
+        if len(seen["binary"]) > self.MANIFEST_SEEN_MAX:
+            seen["binary"].clear()
+        reads = 0
         try:
             # ALL non-archived projects, recent-first. The original
             # `[:max_projects]` slice consumed the budget on the top-2
@@ -606,7 +636,33 @@ class Dreamer:
                             continue
                     except (OSError, ValueError):
                         continue
-                    candidates.append((pid, rel, host))
+                    key = (str(host), _lst.st_size, _lst.st_mtime_ns)
+                    if key in seen["binary"] or key in seen["tried"]:
+                        continue
+                    if reads >= self.MANIFEST_READS_PER_PASS:
+                        break
+                    reads += 1
+                    # BOUNDED read. This used to be `read_text()[:1500]`, which pulls
+                    # the whole file into RAM to keep 1.5 KB of it — a registered
+                    # 483 KB minified bundle costs 483 KB to describe.
+                    try:
+                        # §4XC r2 D: read through the pinned walk from the sandbox root, never resolved — a leaf link
+                        # to a host file (the CRIT: `read_capped_verified(realpath(...))` read it) is refused, a
+                        # folder swapped for a link too, a FIFO never waited on
+                        from ..utils.host_paths import read_agent_path
+                        raw = read_agent_path(host, 4096, sandbox_dir=_sb or Path(ws))
+                    except Exception:
+                        seen["tried"].add(key)
+                        continue
+                    # A NUL byte means binary (registered deliverables include
+                    # `data.db`, head `SQLite format 3\x00…`). Feeding that to the LLM
+                    # buys a hallucinated description that is then stored PERMANENTLY
+                    # in the manifest, which is worse than no description at all.
+                    if b"\x00" in raw:
+                        logger.debug("manifest backfill: skipping binary %s", rel)
+                        seen["binary"].add(key)
+                        continue
+                    candidates.append((pid, rel, key, raw.decode("utf-8", errors="replace")[:1500]))
                     found_here += 1
                     if len(candidates) >= max_files:
                         break
@@ -614,38 +670,15 @@ class Dreamer:
                 logger.debug("manifest candidate scan skipped (%s): %s", pid, e)
             if found_here:
                 contributing += 1
-            if len(candidates) >= max_files or contributing >= max_projects:
+            if (len(candidates) >= max_files or contributing >= max_projects
+                    or reads >= self.MANIFEST_READS_PER_PASS):
                 break
         if not candidates:
+            if reads < self.MANIFEST_READS_PER_PASS:
+                seen["tried"].clear()       # the queue is through: the ones without a line get another turn next pass
             return 0
 
-        blocks = []
-        described_candidates = []
-        for pid, rel, host in candidates:
-            # BOUNDED read. This used to be `read_text()[:1500]`, which pulls
-            # the whole file into RAM to keep 1.5 KB of it — a registered
-            # 483 KB minified bundle costs 483 KB to describe.
-            try:
-                # §4XC r2 D: read through the pinned walk from the sandbox root, never resolved — a leaf link
-                # to a host file (the CRIT: `read_capped_verified(realpath(...))` read it) is refused, a
-                # folder swapped for a link too, a FIFO never waited on
-                from ..utils.host_paths import read_agent_path
-                raw = read_agent_path(host, 4096, sandbox_dir=_sb or Path(ws))
-            except Exception:
-                continue
-            # A NUL byte means binary (registered deliverables include
-            # `data.db`, head `SQLite format 3\x00…`). Feeding that to the LLM
-            # buys a hallucinated description that is then stored PERMANENTLY
-            # in the manifest, which is worse than no description at all.
-            if b"\x00" in raw:
-                logger.debug("manifest backfill: skipping binary %s", rel)
-                continue
-            head = raw.decode("utf-8", errors="replace")[:1500]
-            described_candidates.append((pid, rel, host))
-            blocks.append(f"FILE {len(blocks) + 1}: {rel}\n---\n{head}\n---")
-        candidates = described_candidates
-        if not candidates:
-            return 0
+        blocks = [f"FILE {n}: {rel}\n---\n{head}\n---" for n, (_pid, rel, _key, head) in enumerate(candidates, 1)]
         prompt = (
             "For each file below, write ONE line (max 25 words) describing "
             "what the file IS and DOES in its project — concrete nouns "
@@ -677,12 +710,17 @@ class Dreamer:
             import re as _re
             parsed = json.loads(_re.search(r"\{[\s\S]*\}", content).group())
             descs = parsed.get("descriptions") or []
+        except BackgroundDeferred as e:
+            self._deferred = True
+            logger.debug("manifest backfill deferred: %s", e)
+            return 0
         except Exception as e:
             logger.debug("manifest backfill LLM call failed: %s", e)
             return 0
 
         described = 0
-        for (pid, rel, _host), desc in zip(candidates, descs):
+        seen["tried"].update(key for _p, _r, key, _h in candidates)
+        for (pid, rel, _key, _head), desc in zip(candidates, descs):
             d = " ".join(str(desc or "").split())
             if len(d) < 8:
                 continue  # empty/garbage line — leave undescribed for retry
@@ -718,7 +756,7 @@ class Dreamer:
         _confirmed_pairs = []           # §5AS (G4): the fuzzy pairs the worker said yes to
         fuzzy = [c for c in candidates if c.get("kind") == "fuzzy"]
         llm = getattr(self.context, "llm_client", None)
-        if fuzzy and llm is not None:
+        if fuzzy and llm is not None and not self._deferred:
             pair_lines = "\n".join(
                 f"{i + 1}. \"{c['old_node']}\" vs \"{c['new_node']}\""
                 for i, c in enumerate(fuzzy)
@@ -775,6 +813,9 @@ class Dreamer:
                                 if i not in confirmed]
                         if _rej:
                             await asyncio.to_thread(graph.record_rejected_merge_pairs, _rej)
+            except BackgroundDeferred as ce:
+                self._deferred = True
+                logger.debug("graph merge confirmation deferred: %s", ce)
             except Exception as ce:
                 logger.debug(f"Graph merge confirmation failed (fuzzy pairs skipped): {ce}")
         if not merges:

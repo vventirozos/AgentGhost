@@ -61,6 +61,13 @@ def _is_repair_copy(name: str) -> bool:
 #: restored `projects.db` without its folders is inconsistent (r2) — minus
 #: any single file bigger than this (a downloaded model, a dataset)
 SANDBOX_FILE_MAX = 50 << 20
+#: §5AZ (owner's decision): hidden project files are copied (`.git`, `.env`); every name starting with "." was left
+#: out before. Left out by name: installed packages and caches, which are made again (the browser profile among them
+#: — it holds cookies), and the agent's own temp folder.
+_SANDBOX_CACHES = {"node_modules", ".venv", "__pycache__", ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+                   ".ipynb_checkpoints", ".browser_profile", ".tox", ".nox", ".npm", ".ghost_tmp", ".DS_Store"}
+#: rows of ``skipped`` a manifest lists at most (their number is always whole)
+SKIPPED_LISTED = 200
 
 
 def _sqlite_backup(src: Path, dst: Path) -> None:
@@ -77,11 +84,18 @@ def _sha256(p: Path) -> str:
     return h.hexdigest()
 
 
-def _copy_sandbox(sandbox: Path, out: Path) -> list:
+def _copy_sandbox(sandbox: Path, out: Path, skipped: Optional[list] = None, caches: Optional[list] = None) -> list:
     """The sandbox is MODEL-WRITABLE: copied with `copytree_nofollow`
     (every entry opened O_NOFOLLOW relative to its parent fd — a planted
     link can never pull a host file into the snapshot), skipping caches and
-    any file over `SANDBOX_FILE_MAX`."""
+    any file over `SANDBOX_FILE_MAX`. ``skipped`` receives ``{"path",
+    "reason"}`` for everything that is not in the copy, ``caches`` the cache
+    folders left out on purpose (§5AZ: the copy said "verified" and named none)."""
+    skipped = [] if skipped is None else skipped
+    caches = [] if caches is None else caches
+
+    def _rel(p) -> str:
+        return "sandbox/" + os.path.relpath(str(p), str(sandbox))
     if not sandbox.is_dir():
         return []
     from ..tools.file_system import copytree_nofollow
@@ -89,17 +103,23 @@ def _copy_sandbox(sandbox: Path, out: Path) -> list:
     def _ignore(dirpath, names):
         skip = set()
         for n in names:
-            if n.startswith(".") or n in ("node_modules", "__pycache__", ".venv"):
+            if n in _SANDBOX_CACHES:
                 skip.add(n)
+                caches.append(_rel(os.path.join(dirpath, n)))
                 continue
             try:
                 st = os.lstat(os.path.join(dirpath, n))
                 if st.st_size > SANDBOX_FILE_MAX and not os.path.isdir(os.path.join(dirpath, n)):
                     skip.add(n)
+                    skipped.append({"path": _rel(os.path.join(dirpath, n)),
+                                    "reason": f"{st.st_size >> 20} MB, over the {SANDBOX_FILE_MAX >> 20} MB limit"})
             except OSError:
-                skip.add(n)
+                pass                    # the copy itself meets it and says why
         return skip
-    copytree_nofollow(sandbox, out, sandbox, ignore=_ignore, dirs_exist_ok=True)
+    real = os.path.realpath(str(sandbox))      # the copy names its entries by the resolved path
+    for line in copytree_nofollow(sandbox, out, sandbox, ignore=_ignore, dirs_exist_ok=True) or []:
+        path, _sep, why = str(line).rpartition(": ")
+        skipped.append({"path": "sandbox/" + os.path.relpath(path, real), "reason": why})
     manifest = []
     for root, _dirs, names in os.walk(out):          # our own copy, not the sandbox
         for n in names:
@@ -432,6 +452,30 @@ def latest_snapshot(dest_root: Path) -> Optional[Path]:
     return done[-1] if done else None
 
 
+def newest_snapshot_age(dest_root: Path) -> float:
+    """§5AZ: seconds since the newest complete snapshot that is not stamped ahead of the clock (``inf``: none)."""
+    ages = []
+    for p in (dest_root.iterdir() if dest_root.is_dir() else ()):
+        try:
+            if _ours(p, False):
+                ages.append(time.time() - p.stat().st_mtime)
+        except OSError:
+            continue
+    return min((a for a in ages if a >= 0), default=float("inf"))
+
+
+def _make_private(root: Path) -> None:
+    """§5AZ: a snapshot holds the projects' `.env` and `.git` now: every entry loses its group and other bits. The
+    folder itself is closed from the moment it is made (`take_snapshot`); this is for what is copied elsewhere from
+    it. Raises: a copy that cannot be closed is not published."""
+    for base, dirs, names in os.walk(root):
+        for n in dirs + names:
+            p = os.path.join(base, n)
+            st = os.lstat(p)
+            if not stat.S_ISLNK(st.st_mode) and st.st_mode & 0o077:
+                os.chmod(p, stat.S_IMODE(st.st_mode) & ~0o077)
+
+
 def take_snapshot_isolated(home: Path, dest_root: Optional[Path] = None, tag: str = "auto",
                            hold=None, timeout_s: float = 1800.0) -> dict:
     """`take_snapshot` from a CHILD process, while holding ``hold`` (the
@@ -492,11 +536,13 @@ def take_snapshot(home: Path, dest_root: Optional[Path] = None, tag: str = "auto
     name, _n = base, 1
     try:
         dest_root.mkdir(parents=True, exist_ok=True)
+        if dest_root == system / "backups":     # the agent's own folder (older snapshots in it too); never a --dest
+            os.chmod(dest_root, 0o700)
         while True:
             part = dest_root / f"{name}.partial"
             if not (dest_root / name).exists():
                 try:
-                    part.mkdir()
+                    part.mkdir(mode=0o700)
                     if not (dest_root / name).exists():
                         break
                     part.rmdir()
@@ -509,7 +555,11 @@ def take_snapshot(home: Path, dest_root: Optional[Path] = None, tag: str = "auto
                 "problems": [f"{type(e).__name__}: {e}"]}
     try:
         manifest = _copy_tree(system, part)
-        manifest += _copy_sandbox(Path(home) / "sandbox", part / "sandbox")
+        skipped: list = []
+        caches: list = []
+        manifest += _copy_sandbox(Path(home) / "sandbox", part / "sandbox", skipped, caches)
+        os.chmod(part, 0o700)
+        _make_private(part)
         problems = verify_snapshot(part)
         # §5AS (V3): …and its stores are not EMPTY where they are known to have held rows — such a copy is not
         # published, so it does not count towards KEEP and never pushes the last good snapshot out
@@ -523,7 +573,7 @@ def take_snapshot(home: Path, dest_root: Optional[Path] = None, tag: str = "auto
         return {"ok": False, "path": None, "files": 0, "bytes": 0,
                 "problems": [f"{type(e).__name__}: {e}"], "seconds": round(time.time() - t0, 1)}
     out = {"ok": not problems, "path": None, "files": len(manifest),
-           "bytes": sum(m["bytes"] for m in manifest), "problems": problems}
+           "bytes": sum(m["bytes"] for m in manifest), "problems": problems, "skipped": len(skipped)}
     if problems:
         logger.warning("snapshot %s NOT published — %s", name, "; ".join(problems[:3]))
         _rmtree(part)
@@ -533,8 +583,11 @@ def take_snapshot(home: Path, dest_root: Optional[Path] = None, tag: str = "auto
             # review r4: a full disk here raised out of take_snapshot (and the
             # scripts that call it directly) and left the .partial behind
             (part / "MANIFEST.json").write_text(json.dumps(
-                {"created": name, "home": str(home), "taken_at": t0, "stores": stores, "files": manifest},
-                indent=1), encoding="utf-8")
+                {"created": name, "home": str(home), "taken_at": t0, "stores": stores,
+                 "skipped_count": len(skipped), "skipped": skipped[:SKIPPED_LISTED],
+                 "caches_left_out_count": len(caches), "caches_left_out": caches[:SKIPPED_LISTED],
+                 "files": manifest}, indent=1), encoding="utf-8")
+            os.chmod(part / "MANIFEST.json", 0o600)
             os.replace(part, final)
         except OSError as e:            # a full disk, or its name published meanwhile
             _rmtree(part)

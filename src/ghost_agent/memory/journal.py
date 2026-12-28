@@ -58,6 +58,12 @@ class ConsolidationNodeDown(RetryableConsolidationError):
     ``JOURNAL_MAX_RETRIES`` and drop the owner's facts."""
 
 
+class ConsolidationDeferred(RetryableConsolidationError):
+    """§5AZ: the background call was deferred — never sent, because a live
+    request held the main server (which is the worker since §4ZR). Says
+    nothing about the item or the worker: no counter moves, the drain ends."""
+
+
 #: §4WM r1 (D10): how many times an item whose GATES raised is re-queued
 #: (§4WM r2, E10: counted under the item's own ``gate_retries``, not ``retries``)
 JOURNAL_MAX_GATE_RETRIES = 1
