@@ -737,6 +737,8 @@ async def test_a_research_run_put_off_writes_no_brief(ctx, store, what):
     async def own(topic, out):
         raise BackgroundDeferred("busy")
     with pytest.raises(BackgroundDeferred):
+        if what == "own summarizer":
+            ctx.llm_client = None                               # nothing behind it that would put the step off too
         if what == "topics":
             await research_project(ctx, pid, tool_runner=runner)
         else:
@@ -853,8 +855,9 @@ async def test_the_turn_lock_stops_the_clock_only_until_it_is_taken():
             await asyncio.sleep(0.05)
         assert clock.total() < 0.02
         with parked():
+            await asyncio.sleep(0.03)
             with parked():                                      # two waits at once are one stretch of time
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.02)
         assert 0.04 < clock.total() < 0.09
         before = clock.total()
         await asyncio.sleep(0.03)
@@ -871,14 +874,29 @@ async def test_a_short_turn_at_the_end_of_a_batch_is_not_an_attempt(ctx, store, 
     await PA.advance_unattended(ctx, pid, tool_runner=lambda *x, **k: None, coding_executor=_executor(),
                                 step_timeout_s=cap)
     assert await _attempts(store, pid, a) == tries
+    from ghost_agent.utils.aio import park_clock
+    assert park_clock.get() is None                             # the step's clock ends with it
+
+
+async def test_a_short_turn_that_broke_by_itself_is_an_attempt(ctx, store, monkeypatch):
+    """Fails where little time excuses every end: a turn that crashes at once would be tried for ever."""
+    pid, (a,) = _plan(store, "Build the importer")
+
+    async def go(close, tools, kw):
+        raise ValueError("bad plan")
+    _model(monkeypatch, store, go)
+    monkeypatch.setattr(PT, "_time_for_turn", lambda: 130.0)
+    await _step(ctx, pid)
+    assert await _attempts(store, pid, a) == 1
 
 
 async def test_the_batchs_own_time_limit_is_the_turns_time_too(ctx, store, monkeypatch):
     """Fails where the turn's time is read from the step's cap: a scheduled batch near its end gives less."""
     pid, (a,) = _plan(store, "Build the importer")
     _timeouts(monkeypatch, store, pid, {a}, [])
-    monkeypatch.setattr(PT, "_time_for_turn", lambda: 130.0)
-    await _step(ctx, pid)
+    for left in (130.0, 10.0):                                  # a short turn; not even one
+        monkeypatch.setattr(PT, "_time_for_turn", lambda: left)
+        await _step(ctx, pid)
     assert await _attempts(store, pid, a) == 0
 
 
@@ -1092,9 +1110,13 @@ async def test_a_turn_that_ends_while_its_own_job_runs_waits_for_it(ctx, store, 
         res = await _step(ctx, pid)
     assert turns == [a] and "background job" in res.summary                        # nothing beside the job
     assert not store.get_project(pid)["metadata"].get("no_progress_streak")
+    own = await PA.advance_once(ctx, pid, owner_requested=True, tool_runner=lambda *x, **k: None,
+                                coding_executor=_executor(), exclude_ids={b})
+    assert turns == [a, a] and own.task_id == a                                    # the owner's own run may
+    store.update_task(a, status="PENDING")
     jobs[0]["state"] = "done"
     await _step(ctx, pid)
-    assert turns == [a, a] and store.get_task(a)["status"] == "DONE"
+    assert turns == [a, a, a] and store.get_task(a)["status"] == "DONE"
 
 
 @pytest.mark.parametrize("how", ["add", "task goes back"])
@@ -1221,3 +1243,15 @@ async def test_a_dead_model_server_does_not_rest_the_project_for_the_day(ctx, st
     up.append(1)
     await _step(ctx, pid)
     assert store.get_task(a)["status"] == "DONE" and ctx.pushes == []
+
+
+async def test_a_deferred_step_outside_autopilot_gives_its_claim_back(ctx, store):
+    """Fails where only the unattended step's own clean-up frees the task: here nobody else does."""
+    from ghost_agent.core.llm import BackgroundDeferred
+    pid = store.create_project("Ferry lines", kind="GENERAL")
+    t = store.add_task(pid, "Compare the ferry lines")
+
+    async def busy(_d):
+        raise BackgroundDeferred("busy")
+    res = await PA.advance_once(ctx, pid, llm_classifier=busy)
+    assert res.classification == "deferred" and store.get_task(t)["status"] == "PENDING"

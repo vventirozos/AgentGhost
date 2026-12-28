@@ -2840,11 +2840,11 @@ JOB_WAIT_PREFIX = "the task's background job still runs (task back to PENDING)"
 
 
 def _is_attempt(res, short: bool = False) -> bool:
-    """Did this step try its task? Not when it never ran or could not: the model server failed, no turn could
-    start, or it ran out of time without having had most of a turn's (``short``: it waited behind the owner's
-    requests, or started at the end of a batch). (A deferral, a stop, a lab or job wait never get here.)"""
+    """Did this step try its task? Not when it never ran or could not: no turn could start, or it ran out of time without having had most of a turn's (``short``: it waited behind the owner's
+    requests, or started at the end of a batch). (A deferral, a stop, a lab or job wait and a failed model server
+    never get here.)"""
     text = str(res.summary or "")
-    if text.startswith((MODEL_SERVER_FAILED_PREFIX, TASK_TURN_UNAVAILABLE_PREFIX)):
+    if text.startswith(TASK_TURN_UNAVAILABLE_PREFIX):
         return False
     return not (short and (text.startswith(OUT_OF_TIME_PREFIX) or res.classification == "timeout"))
 
