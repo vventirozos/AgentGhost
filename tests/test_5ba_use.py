@@ -188,6 +188,26 @@ def test_a_page_that_still_shows_it_does_not_bring_it_back():
     assert "4711" not in (store.root / "deleted.jsonl").read_text()
 
 
+def test_a_page_that_is_some_requests_behind_does_not_bring_it_back():
+    """Fails where a second page, open since before the last requests, stores the older messages again; or where the
+    same question, asked anew after the delete, is dropped with its new reply."""
+    app, agent = make_app()
+    c, store = TestClient(app), agent.context.session_store
+    old = [U("the code of the shed is 4711"), A("the reply"), U("and the boat?"), A("the reply")]
+    for n in (1, 3):
+        c.post("/api/chat", json={"session_id": "s1", "messages": old[:n]}, headers=OWNER)
+    c.post("/api/chat", json={"session_id": "s1", "messages": old + [U("ok then")]}, headers=OWNER)
+    c.delete("/api/sessions/s1", headers=OWNER)
+    for behind in (2, 4):
+        store._buried = None                            # the process has started again
+        c.post("/api/chat", json={"session_id": "s1", "messages": old[:behind] + [U("another")]}, headers=OWNER)
+        assert [m["content"] for m in store.get("s1").messages if m["role"] == "user"][0] == "another", behind
+        assert "4711" not in json.dumps(store.get("s1").to_dict())
+    fresh = [old[0], A("a new reply"), U("another")]
+    assert store.without_deleted("s1", fresh) == fresh
+    assert "4711" not in (store.root / "deleted.jsonl").read_text()
+
+
 def test_the_same_words_as_the_newest_request_are_not_dropped():
     """Fails where a new request with the words of a deleted one is taken for the deleted one."""
     app, agent = make_app()
