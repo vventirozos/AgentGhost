@@ -14,6 +14,7 @@ from chromadb.config import Settings
 
 from ..utils.logging import Icons, pretty_log
 from ..utils.helpers import get_utc_timestamp
+from . import nul_text
 
 #: Sort "Chapter 9." before "Chapter 10." — a manual's own numbering is the
 #: document order, and a plain string sort puts 10 before 9.
@@ -100,7 +101,8 @@ def _embedder_sidecar_mismatch(sidecar_path, current_model: str,
       * sidecar present, model matches      → None (normal boot)
       * sidecar present, model differs      → mismatch (refuse)
       * no sidecar, store EMPTY             → None (fresh store; caller stamps)
-      * no sidecar, store NON-empty         → mismatch (legacy MiniLM store)
+      * no sidecar, store NON-empty         → None, logged (§5BA: a restored store or an old backup must start;
+                                              the caller stamps it)
     """
     p = Path(sidecar_path)
     try:
@@ -127,12 +129,9 @@ def _embedder_sidecar_mismatch(sidecar_path, current_model: str,
             pass
         return None
     if fragment_count > 0:
-        return (
-            f"the vector store holds {fragment_count} fragments but carries no "
-            f"embedder fingerprint — it predates the fingerprint (i.e. it was "
-            f"embedded with all-MiniLM-L6-v2) while the agent is configured "
-            f"for '{current_model}'"
-        )
+        logger.warning("the vector store at %s holds %d fragments and no record of the model that embedded them; "
+                       "taken as embedded with '%s'. If lookups find nothing that fits, run "
+                       "scripts/reembed_memory.py", p.parent, fragment_count, current_model)
     return None
 
 
@@ -326,13 +325,52 @@ class _WatchedCollection:
             raise AttributeError(name)
         return getattr(self._real, name)
 
+    def _call(self, name, args, kwargs):
+        """§5BA: one guard for every row written or looked up, whoever calls: no NUL reaches the store (it broke the
+        text index, and with it every backup), and a lookup by text or by its md5 finds a row that was repaired.
+        Vectors are passed as they are."""
+        args = tuple(nul_text.clean(a) for a in args)
+        kwargs = {k: v if k.endswith("embeddings") else nul_text.clean(v) for k, v in kwargs.items()}
+        ids = [kwargs["ids"]] if isinstance(kwargs.get("ids"), str) else kwargs.get("ids")
+        if isinstance(ids, (list, tuple)) and ids:
+            if name == "delete":              # every copy of that text: a rollback can have stored it a second time
+                at = getattr(self._owner, "chroma_dir", None)
+                ids = [x for i in ids for x in [i] + nul_text.other_ids(at, i)]
+            else:
+                ids = [self.row_id(i) for i in ids]
+            kwargs["ids"] = list(dict.fromkeys(ids)) if name in ("get", "delete") else ids
+        return getattr(self._real, name)(*args, **kwargs)
+
+    def row_id(self, text_id):
+        """The id of the row that holds the text whose md5 is ``text_id``: the same, except for a repaired row."""
+        other = nul_text.other_ids(getattr(self._owner, "chroma_dir", None), text_id)
+        if not other:
+            return text_id
+        there = set(self._real.get(ids=[text_id] + [i for i in other if i != text_id], include=[]).get("ids") or ())
+        return next((i for i in [text_id] + other if i in there), text_id)
+
+    def add(self, *args, **kwargs):
+        return self._call("add", args, kwargs)
+
+    def upsert(self, *args, **kwargs):
+        return self._call("upsert", args, kwargs)
+
+    def update(self, *args, **kwargs):
+        return self._call("update", args, kwargs)
+
+    def get(self, *args, **kwargs):
+        return self._call("get", args, kwargs)
+
+    def query(self, *args, **kwargs):
+        return self._call("query", args, kwargs)
+
     def delete(self, *args, **kwargs):
         from . import store_watch
         real, owner = self._real, self._owner
         with owner._get_lock():
             before = store_watch.counted(real.count)
             try:
-                return real.delete(*args, **kwargs)
+                return self._call("delete", args, kwargs)
             finally:
                 store_watch.removed_on_purpose(getattr(owner, "chroma_dir", None), "vector",
                                                before, store_watch.counted(real.count))
@@ -440,6 +478,11 @@ class VectorMemory:
         # caught below: a second writer must not open chroma at all)
         from .store_lock import acquire_writer_lock
         acquire_writer_lock(self.chroma_dir, "VectorMemory")
+        # §5BA: rows an older version stored with NUL characters, once per store, while nothing else has it open
+        try:
+            nul_text.repair(self.chroma_dir)
+        except Exception as e:  # noqa: BLE001 — tried again before the next backup
+            logger.warning("vector store: NUL repair failed, nothing was changed: %s", e)
         try:
             self.client = chromadb.PersistentClient(
                 path=str(self.chroma_dir),
@@ -468,7 +511,8 @@ class VectorMemory:
             # Only enforce against a REAL Chroma collection. A MagicMock's
             # count() coerces to int 1, which would make every mocked-store
             # test look like a populated legacy store and hard-exit.
-            _is_real = type(self.collection).__module__.startswith("chromadb")
+            # §5BA: the collection itself, not its wrapper (since the wrapper came the guard never ran)
+            _is_real = type(self.collection._real).__module__.startswith("chromadb")
             try:
                 _count = int(self.collection.count()) if _is_real else 0
             except Exception:
@@ -988,7 +1032,7 @@ class VectorMemory:
                 path = self._document_text_path(filename)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_suffix(path.suffix + ".tmp")
-                tmp.write_text(json.dumps(dict(record, filename=str(filename))))
+                tmp.write_text(json.dumps(nul_text.clean(dict(record, filename=str(filename)))))
                 os.replace(tmp, path)
             except Exception as e:  # noqa: BLE001
                 logger.error(f"Document text write failed for {filename}: {e}")
@@ -1154,7 +1198,7 @@ class VectorMemory:
         """
         if len(text) < 5:
             return self.ADD_TOO_SHORT
-        mem_id = hashlib.md5(text.encode("utf-8")).hexdigest()
+        text, mem_id = self._text_and_id(text)
         metadata = meta or {"timestamp": get_utc_timestamp(), "type": "auto"}
         with self._get_lock():
             existing = self.collection.get(ids=[mem_id], include=["metadatas"])
@@ -1272,6 +1316,13 @@ class VectorMemory:
         pretty_log("Memory Save", text, icon=Icons.MEM_SAVE)
         return self.ADD_STORED
 
+    def _text_and_id(self, text: str):
+        """§5BA: ``(the text as the store keeps it, the id of its row)`` — an id is the md5 of the text, but a row
+        that held NUL characters keeps the id it had (`nul_text`)."""
+        text = nul_text.clean(text)
+        _id = hashlib.md5(text.encode("utf-8")).hexdigest()
+        return text, self.collection.row_id(_id) if isinstance(self.collection, _WatchedCollection) else _id
+
     def stored_type(self, text: str):
         """The ``type`` of the row this EXACT text already occupies, or None
         when the text is not stored (or the probe failed).
@@ -1295,7 +1346,7 @@ class VectorMemory:
         answers None — the probe could not tell, which is what None means.
         """
         try:
-            mem_id = hashlib.md5((text or "").encode("utf-8")).hexdigest()
+            _, mem_id = self._text_and_id(text or "")
             got = self.collection.get(ids=[mem_id], include=["metadatas"])
         except Exception as e:  # noqa: BLE001 — a probe, never a failure
             logger.debug("stored_type probe failed: %s", e)
@@ -1459,6 +1510,7 @@ class VectorMemory:
             on re-ingest.
         """
         try:
+            filename, chunks = nul_text.clean(filename), nul_text.clean(chunks)     # §5BA: the ids hash what is stored
             if not _batch:
                 # A first, cheap dedup. NOT the authoritative one (§5AS V10: this
                 # comment said it closed the race; the lock is released right after
@@ -2148,6 +2200,8 @@ class VectorMemory:
                 {"type": {"$in": list(self.DOCUMENT_ROW_TYPES)}}]})
             self._update_library_index(filename, "remove")
             self.clear_ingest_marker(filename)
+            from ..utils.provenance import note_document_origin
+            note_document_origin(filename, False)          # §5BA: the next document of this name may be another's
             # §4PP: its temporary/kept record (summarised videos) goes with the
             # catalogue line — a record outliving the document made a later
             # re-summary permanent (r4); the reconciler drops it too
@@ -2652,7 +2706,7 @@ class VectorMemory:
             return False, "replacement must be at least 5 chars"
         try:
             with self._get_lock():
-                old_id = hashlib.md5(match.encode("utf-8")).hexdigest()
+                match, old_id = self._text_and_id(match)
                 got = self.collection.get(
                     ids=[old_id], include=["documents", "metadatas"])
                 if got and got.get("ids"):
@@ -2687,7 +2741,7 @@ class VectorMemory:
                                        f"specific. Matches: {previews}")
                     old_id, old_doc, old_meta = hits[0]
                     old_meta = dict(old_meta or {})
-                new_id = hashlib.md5(replacement.encode("utf-8")).hexdigest()
+                replacement, new_id = self._text_and_id(replacement)
                 # §5AS (V6): the corrected text is CURRENT — the old row's `superseded`
                 # mark went onto it with the rest of the metadata, so correcting a
                 # superseded note left the correction hidden like the note it replaced.
@@ -2749,7 +2803,7 @@ class VectorMemory:
             return False, "match must be non-empty"
         try:
             with self._get_lock():
-                old_id = hashlib.md5(match.encode("utf-8")).hexdigest()
+                match, old_id = self._text_and_id(match)
                 got = self.collection.get(ids=[old_id], include=["documents"])
                 if got and got.get("ids"):
                     old_doc = (got.get("documents") or [""])[0]

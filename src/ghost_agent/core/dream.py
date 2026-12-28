@@ -352,6 +352,7 @@ class Dreamer:
             snap = await self._maybe_snapshot() or ""
         except Exception as e:  # noqa: BLE001
             pretty_log("Store Snapshot", f"FAILED: {type(e).__name__}: {e}"[:240], level="ERROR", icon=Icons.FAIL)
+            self._note_backup(f"{type(e).__name__}: {e}")
             snap = "store snapshot FAILED"
         try:
             await asyncio.to_thread(self._purge_forget_archives)
@@ -425,6 +426,19 @@ class Dreamer:
             logger.debug("graph archive purge skipped: %s", e)
         return out
 
+    def _note_backup(self, problem: str) -> None:
+        """§5BA: the owner hears once that backups keep failing and once that they work again (`snapshot.note_attempt`)."""
+        log, mdir = getattr(self.context, "activity_log", None), _real_dir(getattr(self.context, "memory_dir", None))
+        if mdir is None:
+            return
+        try:
+            from ..memory.snapshot import note_attempt
+            from .autonomous_activity import SEVERITY_NOTIFY
+            note_attempt(Path(mdir).parent.parent, problem,
+                         lambda text: log is not None and log.record("backup", text, severity=SEVERITY_NOTIFY) is True)
+        except Exception as e:  # noqa: BLE001 — a notice never fails the backup itself
+            logger.warning("backup notice skipped: %s", e)
+
     async def _maybe_snapshot(self) -> str:
         """Take a verified store snapshot when the newest is older than
         `SNAPSHOT_EVERY_S` (`memory/snapshot.py`). ``GHOST_SNAPSHOTS=0``
@@ -447,6 +461,7 @@ class Dreamer:
             if _age < 0:
                 _age = await asyncio.to_thread(newest_snapshot_age, dest)
             if _age < self.SNAPSHOT_EVERY_S:
+                self._note_backup("")
                 return ""
         # §5AS r2 (S2-m1): a store that is empty where it is known to have held rows refuses the snapshot BEFORE
         # the copy (it was copied whole, verified and discarded on every idle pass), and is said once per
@@ -459,6 +474,7 @@ class Dreamer:
         _pre = await asyncio.to_thread(refusal_before_copy, home, dest)
         if _pre:
             _text = "; ".join(_pre)
+            self._note_backup(_text)
             _key = re.sub(r"\d+", "", _text)            # §5AZ r2: the free space differs on every pass
             if (_SNAPSHOT_REFUSAL.get("text") != _key
                     or not 0 <= _t.time() - _SNAPSHOT_REFUSAL.get("at", 0.0) < self.SNAPSHOT_EVERY_S):
@@ -476,6 +492,7 @@ class Dreamer:
         except Exception:  # noqa: BLE001
             _hold = None
         res = await asyncio.to_thread(take_snapshot_isolated, home, dest, "auto", _hold)
+        self._note_backup("" if res.get("ok") else "; ".join(res.get("problems") or []) or "unknown")
         if not res.get("ok"):
             pretty_log("Store Snapshot", "FAILED — not published: "
                        + "; ".join(res.get("problems") or [])[:200], level="ERROR", icon=Icons.FAIL)
@@ -752,7 +769,10 @@ class Dreamer:
         graph = getattr(self.context, "graph_memory", None)
         if graph is None or not hasattr(graph, "propose_merge_candidates"):
             return 0
-        candidates = await asyncio.to_thread(graph.propose_merge_candidates)
+        from ..tools.memory import owner_mirror_predicates
+        _keep = owner_mirror_predicates(getattr(self.context, "profile_memory", None))
+        candidates = await asyncio.to_thread(graph.propose_merge_candidates, **(
+            {"keep_predicates": _keep} if _keep else {}))        # §5BA: the profile's own spellings stand
         if not candidates:
             return 0
         merges = [

@@ -555,8 +555,11 @@ def _storage(context, out: _Parts) -> None:
             if os.getenv("GHOST_SNAPSHOTS", "1").strip().lower() in ("0", "false", "no", "off"):
                 return "store backups switched off (GHOST_SNAPSHOTS)"
             from ..core.dream import Dreamer
-            from ..memory.snapshot import latest_snapshot
+            from ..memory.snapshot import failing_since, latest_snapshot
             last = latest_snapshot(home / "system" / "backups")
+            failing = failing_since(home)                        # §5BA
+            if failing.get("count", 0) >= 2:
+                out.problem(f"the last {failing['count']} backup attempts failed")
             if last is None:
                 out.problem("no store backup exists")
                 return "NO store backup found"

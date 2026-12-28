@@ -1701,6 +1701,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             body["_history_refresh"] = _history_refresh
 
     _persisted = False
+    _turn_id = ""                       # the id the agent gave a request that came without one
 
     async def _persist_session(assistant_text: str, prefix_len: int = 0) -> None:
         """Append this turn (new user messages + the reply) to the session.
@@ -1734,6 +1735,11 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                         r"(?:\s*Files written so far: [^\n]*\.)?",
                         str(assistant_text or "").strip()):
             assistant_text, prefix_len = "", 0
+        # §5BA: what was saved from the owner's file is named, also in a reply that broke off before its end
+        from ..utils.provenance import saved_from_file_line
+        _saved = saved_from_file_line(request_id or _turn_id)
+        if _saved and _saved.strip() not in str(assistant_text or ""):
+            assistant_text = str(assistant_text).rstrip() + _saved if str(assistant_text or "").strip() else _saved.strip()
         # queued messages the turn READ belong before its reply: [u1, q1, a]
         # (the route pops a client's value; only the agent writes this list)
         _turn_msgs = list(_new_msgs) + list(body.get("_queued_delivered") or [])
@@ -1813,9 +1819,10 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         """The turn. §5AU: a finished reply is stored from here, in the step that frees the
         turn lock, so the next request finds it whether or not this one's client reads.
         When only the checks after the answer broke, the answer is the reply, and says so."""
-        nonlocal _kept_answer
+        nonlocal _kept_answer, _turn_id
         try:
             _out = await _turn_or_its_answer()
+            _turn_id = str(_out[2] or "")
         except BaseException as e:
             _kept_answer = str(getattr(e, "ghost_kept", "") or "")
             if _my_write is not None:
@@ -4954,6 +4961,8 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         except (OSError, ValueError):
             raise HTTPException(status_code=400, detail="Invalid filename")
     if not _member_upload and not _probe_upload:
+        from ..utils.provenance import note_owner_upload      # §5BA: what is in it is the owner's own
+        await asyncio.to_thread(note_owner_upload, Path(agent.context.sandbox_dir), file_path)
         await asyncio.to_thread(_record_upload_change, agent, file_path, _replaced, _kept)
     if _member_upload:
         try:

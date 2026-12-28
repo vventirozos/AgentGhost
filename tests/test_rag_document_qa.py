@@ -328,10 +328,10 @@ def test_sidecar_different_model_is_a_mismatch(tmp_path):
     assert reason and "all-MiniLM-L6-v2" in reason
 
 
-def test_legacy_store_without_a_sidecar_is_a_mismatch(tmp_path):
-    reason = _embedder_sidecar_mismatch(
-        tmp_path / "absent.json", EMBED_MODEL_NAME, 160)
-    assert reason and "no embedder fingerprint" in reason
+def test_a_store_without_a_sidecar_starts_and_is_said(tmp_path, caplog):
+    """§5BA: fails where a restored store or an old backup, which carries no record, stops the agent's start."""
+    assert _embedder_sidecar_mismatch(tmp_path / "absent.json", EMBED_MODEL_NAME, 160) is None
+    assert "no record of the model" in caplog.text
 
 
 def test_fresh_empty_store_without_a_sidecar_is_fine(tmp_path):

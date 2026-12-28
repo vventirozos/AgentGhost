@@ -5664,6 +5664,14 @@ def _attachment_filename(img_data: bytes, header: str = "") -> str:
     return f"vision_{hashlib.sha256(img_data).hexdigest()[:12]}.{ext}"
 
 
+def _foreign_row(content) -> bool:
+    """§5BA: a chat message another person wrote (the bot labels it): its pictures are not the owner's."""
+    from ..utils.logging import FOREIGN_MESSAGE_LABELS
+    parts = content if isinstance(content, list) else [{"type": "text", "text": content}]
+    return any(str(p.get("text") or "").lstrip().startswith(FOREIGN_MESSAGE_LABELS)
+               for p in parts if isinstance(p, dict) and p.get("type") == "text")
+
+
 def _user_attachment_names(messages: list, request_text: str = "") -> List[str]:
     """Attachment filenames of the images in THIS request's user message —
     the user message whose text parts are `request_text` (how handle_chat
@@ -27967,7 +27975,8 @@ class GhostAgent:
                         _note_prov(fname, _recorded_args, ok=not _outcome.is_failure,
                                    extra_tools=((fname,) if getattr(
                                        (self.available_tools or {}).get(fname), "_ghost_opaque", False)
-                                       else ()))
+                                       else ()),
+                                   reason_code=_outcome.reason_code)
                     except Exception:  # noqa: BLE001
                         pass
                     # 298833ef: local pages forgotten after a write, changes named
@@ -30471,6 +30480,10 @@ class GhostAgent:
                            "did not carry", icon=Icons.TOOL_SEARCH, level="INFO")
         except Exception as _sn_exc:  # noqa: BLE001 — never costs the reply
             logger.debug("sources line skipped: %s", _sn_exc)
+        from ..utils.provenance import saved_from_file_line        # §5BA r2: by the code, whatever the reply says
+        _saved_note = saved_from_file_line(req_id)
+        if _saved_note and _saved_note.strip() not in str(final_ai_content or ""):
+            final_ai_content = str(final_ai_content or "").rstrip() + _saved_note
 
         # --- SIGNIFICANT-TURN RECORD (costly-turn note + episode) ---
         if was_complex_task or execution_failure_count > 0:
@@ -35315,6 +35328,10 @@ class GhostAgent:
                                                         if requester_is_member():
                                                             # the member's own pasted image is a member file (R10)
                                                             self._note_member_files({filename})
+                                                        elif not _foreign_row(content_val):
+                                                            from ..utils import provenance as _prov_img   # §5BA
+                                                            if _prov_img.owner_acts():
+                                                                _prov_img.note_owner_file(img_data, tmp_path)
                                                         text_parts.append(f"[Image attached. SAVED LOCALLY to '{filename}'. The picture itself is not shown to you here: you MUST use the `vision_analysis` tool with target='{filename}' to see it!]")
                                                     else:
                                                         text_parts.append(f"[Image attached at URL: {img_url}. The picture itself is not shown to you here: you MUST use the `vision_analysis` tool with target='{img_url}' to see it!]")
@@ -38477,6 +38494,13 @@ class GhostAgent:
                     _stream_effective_content = _stream_effective_content + _cn_note_s
                 pretty_log("Verifier", "streamed claim note added — a link only this machine opens",
                            icon=Icons.WARN, level="WARNING")
+            from ..utils.provenance import saved_from_file_line        # §5BA r2, as finalize adds it
+            _saved_note_s = saved_from_file_line(req_id)
+            if _saved_note_s and _saved_note_s.strip() not in str(full_content or ""):
+                yield f"data: {json.dumps({'id': f'chatcmpl-{req_id}', 'object': 'chat.completion.chunk', 'created': created_time, 'model': stream_model, 'choices': [{'index': 0, 'delta': {'content': _saved_note_s}, 'finish_reason': None}]})}\n\n".encode('utf-8')
+                full_content = (full_content or "") + _saved_note_s
+                if locals().get("_stream_effective_content"):
+                    _stream_effective_content = _stream_effective_content + _saved_note_s
 
             # ⚠ THE [DONE] SENTINEL IS NOW RELEASED AT THE VERY END OF THIS
             # GENERATOR (see the release site at the bottom of stream_wrapper).

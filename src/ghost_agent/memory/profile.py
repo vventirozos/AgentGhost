@@ -381,6 +381,11 @@ def _number_revision(a: str, b: str) -> bool:
     return ma == mb and len(re.findall(r"[^\W\d_]{3,}", ma)) >= 2
 
 
+#: §5BA: the most characters of the profile that ride in every prompt; up to here it is rendered whole
+PROMPT_PROFILE_CHARS = 12_000
+#: the categories that are never shown in part
+_PROMPT_WHOLE = _OWNER_CATEGORIES | {"preferences", "relationships", "family"}
+
 #: §5AS (R1): the ``{{PROFILE}}`` block when the profile file could not be read
 PROFILE_UNREADABLE = ("(THE OWNER'S PROFILE COULD NOT BE READ this time: the file is unreadable or missing. This is a "
                       "read failure, not an empty profile: nothing about the owner is shown here, stored facts that "
@@ -1678,7 +1683,7 @@ class ProfileMemory:
         # §5AS (R1): an unreadable profile rendered the default ("## Root: - name: User") with no word of failure
         if self._degraded:
             return PROFILE_UNREADABLE
-        lines = []
+        sections = []              # (category, heading lines, [(line start, [rendered values])])
         hidden = []
         _od = set() if full else self.on_demand_fields()
         for key, val in data.items():
@@ -1691,39 +1696,88 @@ class ProfileMemory:
                 hidden += [f"{key}.{k}" for k in val if k not in _shown]
                 if not _shown:
                     continue
-                lines.append(f"## {label}:")
+                head = [f"## {label}:"]
                 if key == "investments":
                     # §4WM (memory review 2026-12-06, D7): the plan the owner stated on
                     # 11-08 was served as current for a month while the portfolio tool
                     # answered with the plan agreed since — three different splits in
                     # one day. What the owner said is kept; the live plan is the tool's.
-                    lines.append("(what the owner said, as dated — for the CURRENT plan and holdings "
-                                 "use the `portfolio` tool, which wins where they differ)")
-                for sub_k, sub_v in _shown.items():
-                    # Sub-values may now be lists (multi-value merge); flatten
-                    # them inline so the LLM sees "language: python, rust"
-                    # rather than a Python repr like "['python', 'rust']".
-                    if isinstance(sub_v, list):
-                        sub_v_str = ", ".join(self._render_item(sub_k, i)
-                                              for i in sub_v)
-                    else:
-                        sub_v_str = self._render_item(sub_k, sub_v)
-                    lines.append(f"- {sub_k}: {sub_v_str}")
+                    head.append("(what the owner said, as dated — for the CURRENT plan and holdings "
+                                "use the `portfolio` tool, which wins where they differ)")
+                # Sub-values may now be lists (multi-value merge); flatten
+                # them inline so the LLM sees "language: python, rust"
+                # rather than a Python repr like "['python', 'rust']".
+                sections.append((key, head, [
+                    (f"- {sub_k}: ", [self._render_item(sub_k, i)
+                                      for i in (sub_v if isinstance(sub_v, list) else [sub_v])])
+                    for sub_k, sub_v in _shown.items()]))
             elif isinstance(val, list):
-                lines.append(f"## {label}: "
-                             + ", ".join(self._render_item(key, i) for i in val))
+                sections.append((key, [], [(f"## {label}: ", [self._render_item(key, i) for i in val])]))
             else:
-                lines.append(f"{label}: {self._render_item(key, val)}")
+                sections.append((key, [], [(f"{label}: ", [self._render_item(key, val)])]))
+        note = ""
         if hidden:
             # §4WL: "on file" said outright — the model read the missing value as
             # "not stored" and told the owner so twice (live 2026-12-06)
-            lines.append("(on request only — ON FILE but not shown here: " + ", ".join(hidden)
-                         # §4WM: the query form is spelled out — the model's own "user home
-                         # address" style queries found nothing (1 of 9 forms worked)
-                         + ". `recall` them by field name (query `user <field name>`, e.g. `user address`) "
-                         "when the task or the owner's question needs them — never answer "
-                         "that one is not stored without a recall — and never put them in a web search)")
-        return "\n".join(lines)
+            note = ("(on request only — ON FILE but not shown here: " + ", ".join(hidden)
+                    # §4WM: the query form is spelled out — the model's own "user home
+                    # address" style queries found nothing (1 of 9 forms worked)
+                    + ". `recall` them by field name (query `user <field name>`, e.g. `user address`) "
+                    "when the task or the owner's question needs them — never answer "
+                    "that one is not stored without a recall — and never put them in a web search)")
+
+        def _text(parts) -> str:
+            return "\n".join([ln for p in parts for ln in p] + ([note] if note else []))
+        whole = [head + [start + ", ".join(vals) for start, vals in fields] for _key, head, fields in sections]
+        text = _text(whole)
+        if full or only is not None or len(text) <= PROMPT_PROFILE_CHARS:
+            return text
+        return _text(self._within_budget(sections, whole, PROMPT_PROFILE_CHARS - len(note)))
+
+    @classmethod
+    def _within_budget(cls, sections, whole, budget: int) -> list:
+        """§5BA: the profile's sections as line lists, the oversized ones in part. The profile rides in every prompt;
+        one section had grown to 90 KB and nearly tripled the system prompt. The owner's identity, preferences and
+        relationships (`_PROMPT_WHOLE`) are never cut. The others share what is left: a section smaller than its
+        share stays whole. A cut section keeps its FIRST entries, and its share depends only on the sections that are
+        whole: a new entry behind the cut changes nothing in the prompt but the number, and that one is given in
+        hundreds — the prompt cache holds as long as the bytes do."""
+        sizes = [sum(len(ln) + 1 for ln in part) for part in whole]
+        free = [i for i, (key, _h, _f) in enumerate(sections) if str(key).strip().lower() not in _PROMPT_WHOLE]
+        left = max(budget - sum(n for i, n in enumerate(sizes) if i not in free), budget // 4)
+        out, cut = list(whole), sorted(free, key=lambda i: sizes[i])
+        while cut and sizes[cut[0]] <= left // len(cut):
+            left -= sizes[cut.pop(0)]
+        for i in cut:
+            out[i] = cls._first_entries(sections[i][0], sections[i][1], sections[i][2], left // len(cut))
+        return out
+
+    @staticmethod
+    def _first_entries(key: str, head: list, fields: list, room: int) -> list:
+        """The first entries of one section that fit in ``room`` characters, and the line that says what is missing."""
+        lines, total = list(head), sum(len(vals) for _s, vals in fields)
+        used, shown = sum(len(ln) + 1 for ln in head) + 420, 0          # 420: the closing line
+        for start, vals in fields:
+            take: list = []
+            used += len(start) + 1
+            for v in vals:
+                if used + len(v) + 2 > room:
+                    break
+                take.append(v)
+                used += len(v) + 2
+            if not take and vals and not shown and room - used > 80:
+                lines.append(start + vals[0][:room - used] + "… (cut)")      # one entry larger than the whole share
+            elif take or not vals:
+                lines.append(start + ", ".join(take) + (" … (list goes on)" if len(take) < len(vals) else ""))
+            shown += len(take)
+            if len(take) < len(vals):
+                break
+        more = total - shown
+        lines.append(f"({'more than ' + str((more - 1) // 100 * 100) if more > 100 else 'up to 100'} further entries of "
+                     f"`{key}` are ON FILE and not shown here, the section is too long for every prompt. `recall` finds "
+                     "them by field name (query `user <field name>`) or by a word of the entry; never answer that "
+                     "something is not stored without a recall)")
+        return lines
 
     @classmethod
     def _render_item(cls, key: str, item) -> str:

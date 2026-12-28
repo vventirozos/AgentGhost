@@ -702,11 +702,14 @@ async def tool_remember(text: str = None, memory_system=None, graph_memory=None,
     # The dispatcher guards insert_fact before reaching here.
     if not text:
         return "SYSTEM ERROR: The 'text' parameter is MANDATORY. You must specify it."
-    from ..utils.provenance import refuse_unless_user_said      # §4MB
+    from ..utils.provenance import refuse_unless_user_said, uploads_read      # §4MB
+    await uploads_read(for_save=True)                                           # §5BA: whose the file is may not be known yet
     # §4WM r1 (F9): no exemption after a recall — it let a recall-only request rewrite fields
     _ref = refuse_unless_user_said("the memory", text)
     if _ref is not None:
         return _ref
+    from ..utils.provenance import note_saved_from_file, only_adds, replace_refusal
+    _from_file = only_adds(text)                                   # §5BA r2
     # Anchor BEFORE the dedup hash and before any store sees it: "remember
     # that Kosmas is 4 months old" is the single most direct route a
     # decaying snapshot takes into memory. Anchoring here (rather than
@@ -754,6 +757,8 @@ async def tool_remember(text: str = None, memory_system=None, graph_memory=None,
                     _state = _stored_row_state(_meta)
                     if _state == "live":
                         return f"NOOP: Memory '{text[:60]}...' is already stored (id={mem_id[:8]}). No duplicate embedding written."
+                    if _from_file and _state == "superseded":      # an older value: a file does not bring it back
+                        return replace_refusal("the memory")
                     if _state == "superseded" and str(_meta.get("type") or ""):
                         _write_type = str(_meta.get("type"))
         except Exception:
@@ -823,6 +828,8 @@ async def tool_remember(text: str = None, memory_system=None, graph_memory=None,
 
                 spawn_bg(_extract_and_add_triplets(), name="graph-extract")
 
+            if _from_file:
+                note_saved_from_file("memory", _shown_memory(text, getattr(memory_bus, "profile", None)))
             return f"Memory stored: '{text}'"
         except Exception as e:
             return f"Error storing memory: {e}"
@@ -866,6 +873,8 @@ async def tool_remember(text: str = None, memory_system=None, graph_memory=None,
                         "failed (fact stored, graph not enriched): %s", e)
             spawn_bg(_extract_graph(), name="graph-extract-legacy")
 
+        if _from_file:
+            note_saved_from_file("memory", _shown_memory(text, None))
         return f"Memory stored: '{text}'"
     except Exception as e:
         return f"Error storing memory: {e}"
@@ -1924,7 +1933,8 @@ async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, langu
                     # agent's rule is Tor-only. The download tool now retries
                     # a refused site with a plain profile over Tor itself.
                     filename = _quoted or filename      # the name as given, not a cleaned form
-                    return (
+                    from ..utils.provenance import nothing_found
+                    return nothing_found(
                         f"Error: File '{filename}' not found in the sandbox. This action "
                         "never downloads — it reads a file that is ALREADY there. If the "
                         "file lives at a URL, fetch it first with "
@@ -1974,6 +1984,12 @@ async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, langu
             if await asyncio.to_thread(_TD.remove_expired, memory_system, _twin, None, sandbox_dir) is not True:
                 return _already_in_kb(_twin)
         run.names.add(filename)             # from here on the document is this run's to roll back
+        from ..utils import provenance as _prov      # §5BA: a document made from the owner's own upload
+        _own = await asyncio.to_thread(_prov.is_owner_file, file_path, sandbox_dir)
+        if not _own:                                 # it may be in an archive that is still being read
+            await _prov.uploads_read()
+            _own = await asyncio.to_thread(_prov.is_owner_file, file_path, sandbox_dir)
+        _prov.note_document_origin(filename, _own)
 
         # Hard caps for ingest. Without these a 1 GB PDF or text file in
         # the sandbox would OOM the host while the model thinks it's just
@@ -2049,7 +2065,16 @@ async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, langu
                 return f"Ingest Error: {e}"
 
             if not stats.chunks:
-                return "Error: Extracted text is empty."
+                _scans = list(getattr(stats, "empty_pages", []) or [])
+                if not _scans:
+                    return "Error: Extracted text is empty."
+                # §5BA: a scan. The vision tool reads the pages as pictures, ten at most (`tools/vision.py`)
+                _n = int(stats.pages_total or len(_scans))
+                return (f"Error: Extracted text is empty. '{filename}' is a scan: its {_n} page(s) are pictures with no "
+                        f"text in them, so nothing was stored. To read it, call "
+                        f"vision_analysis(action='extract_text_pdf', target='{filename}')"
+                        + (f" — it reads the first 10 of the {_n} pages; for the rest, split the file into parts of "
+                           f"10 pages with execute and call it on each part." if _n > 10 else "."))
 
             # STRUCTURE, persisted (request e0f4a8bd): the TOC was computed
             # to build the breadcrumbs and then dropped, leaving no route to
@@ -2466,7 +2491,8 @@ def _unknown_document_error(filename, library, tail: str = "") -> str:
     else:
         what = (f" No document has a similar name ({len(library)} on file: "
                 f"knowledge_base(action='list_docs') lists them).")
-    return f"Error: '{filename}' is not in the knowledge base.{what}{tail}"
+    from ..utils.provenance import nothing_found                   # §5BA: no document was read
+    return nothing_found(f"Error: '{filename}' is not in the knowledge base.{what}{tail}")
 
 
 def _expired_refusal(memory_system, filename, sandbox_dir=None) -> str:
@@ -2600,8 +2626,9 @@ async def tool_query_document(filename: str = None, question: str = None,
         return f"Error: document query failed: {e}"
 
     if not hits:
-        return (f"No passages found in '{filename}' for that question. "
-                f"Try rephrasing with the document's own terminology.")
+        from ..utils.provenance import nothing_found
+        return nothing_found(f"No passages found in '{filename}' for that question. "
+                             f"Try rephrasing with the document's own terminology.")
 
     # The BEST raw vector distance decides whether this document contains an
     # answer at all. Never the rank key (see `search_document`) — it is
@@ -4177,6 +4204,7 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
         "several": "several similar matches — none clearly the one; use one only if its text answers the question",
     }.get(_mode, "")
 
+    _nothing = False           # §5BA: nothing stored is in this result (it is not content that was read)
     if _ungraded and not valid_chunks:
         # §4NG review: keyword hits in past conversations (and, KB review 10-30,
         # the owner's graph facts) are not graded by the vector relevance —
@@ -4245,12 +4273,14 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
                 "or refine this recall with more specific wording."
             )
     elif _not_stored:
+        _nothing = True
         # §4WM (C7): the profile WAS read — a retry prompt here sent the model
         # round again for a fact that has no field
         out = ("SYSTEM OBSERVATION: Zero high-confidence memories found for this query. " + _not_stored
                + " Say that it is not stored instead of repeating the recall. Ingested documents are not "
                "searched here: use knowledge_base(action='query', filename=…).")
     else:
+        _nothing = True
         out = (
             "SYSTEM OBSERVATION: Zero high-confidence memories found for this query. "
             "Before concluding the memory doesn't exist, try ONE more recall with "
@@ -4272,6 +4302,7 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
         _latest = await asyncio.to_thread(_latest_notes, memory_system,
                                           lambda t: t not in _shown_now and not _near_a_hidden_value(t, _idx))
         if _latest:
+            _nothing = False
             out = out.replace(" Say that it is not stored instead of repeating the recall.",
                               " When the notes at the end do not answer it either, say that it is not stored instead "
                               "of repeating the recall.")
@@ -4297,6 +4328,9 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
     elif _lib:
         out += (f"\n\nDOCUMENTS: recall does not search the {len(_lib)} ingested document(s) — for what a "
                 "document says, use knowledge_base(action='query', filename=…).")
+    if _nothing:
+        from ..utils.provenance import nothing_found
+        return nothing_found(out)
     return out
 
 def _expand_gate(profile_memory):
@@ -6571,6 +6605,8 @@ def owner_mirror_predicates(profile_memory) -> set:
         if profile_memory is None or getattr(profile_memory, "_degraded", False) is True:
             return set()
         data = profile_memory.load() or {}
+        if not isinstance(data, dict):
+            return set()
     except Exception:  # noqa: BLE001
         return set()
     return {"HAS_" + mirror_name(cat, k).upper().replace(" ", "_")
@@ -6927,6 +6963,47 @@ def _hidden_unopened(prof, category, key) -> bool:
     return not (f"{cat}.{k}" in {str(o).lower() for o in opened} or addr_open)
 
 
+def _shown_memory(text: str, profile) -> str:
+    """A stored sentence for the reply's fixed line; one that holds an address of the owner is not quoted."""
+    try:
+        if any(str(v).strip().lower() in text.lower() for v in profile.address_values() if str(v).strip()):
+            return "a sentence with a private value (not shown)"
+    except Exception:  # noqa: BLE001 — no profile at hand
+        pass
+    return text
+
+
+async def _profile_add_from_file(category, key, value, prof, graph_memory, memory_system, memory_bus):
+    """§5BA r2: the profile write of a request that read the owner's file and whose message does not state the value:
+    `ProfileMemory.add_only` (nothing stored is replaced, removed or re-dated), and the reply names what was added."""
+    from ..memory.profile import ProfileMemory as _PM
+    from ..utils.provenance import note_saved_from_file, replace_refusal
+    if prof is None or not hasattr(prof, "add_only"):
+        return "Error: Profile memory not loaded."
+    if value == "":
+        return replace_refusal("the profile change")
+    res = await asyncio.to_thread(prof.add_only, category, key, _anchor_temporal(value))
+    written = list(getattr(res, "written", ()) or ())
+    if str(res).lower().startswith("error"):
+        return ToolOutcome.failed(str(res), reason_code="profile_write_refused")
+    if not written:
+        if str(res).startswith("unchanged") and not _hidden_unopened(prof, category, key):
+            return f"NOOP: Profile already has {category}.{key} = {value}. No change applied."
+        return replace_refusal("the profile change")
+    cat, k = _PM.canonicalize(category, key)
+    pretty_log("Profile Update", f"{cat}.{k} added from the owner's file", icon=Icons.USER_ID)
+    for v in written:
+        note_saved_from_file("profile", f"{cat}.{k} (a private value, not shown)" if prof.is_on_demand(cat, k, value=v)
+                             else f"{cat}.{k} = {v}")
+    lag = await sync_owner_mirrors(cat, k, prof,
+                                   graph_memory if graph_memory is not None else getattr(memory_bus, "graph", None),
+                                   memory_system if memory_system is not None else getattr(memory_bus, "vector", None))
+    if lag:
+        return ToolOutcome.partial(f"PARTIAL: Profile updated, but the {', '.join(lag)} mirror lagged.",
+                                   reason_code="profile_graph_lag")
+    return "SUCCESS: Profile updated. The reply names this to the user in a line of its own."
+
+
 async def tool_update_profile(category: str = None, key: str = None, value: str = None, profile_memory=None, memory_system=None, graph_memory=None, memory_bus=None, **kwargs):
     """Persist a profile field. Bus-aware path emits an `update_profile`
     event so the bus handles every downstream commit (vector smart-update +
@@ -6980,7 +7057,8 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
         if _twin is not None:
             return (f"NOOP: Profile already has this address, under {_twin[0]}.{_twin[1]}. No change applied — "
                     f"`{key}` was not added as a second field.")
-    from ..utils.provenance import refuse_unless_user_said      # §4MB
+    from ..utils.provenance import refuse_unless_user_said, uploads_read      # §4MB
+    await uploads_read(for_save=True)                                           # §5BA: whose the file is may not be known yet
     # §4WM r1 (F9): the recall exemption is REMOVED. What failed: after a recall alone, a value
     # held by ANOTHER field could be written to any field — `root.name` became the husband's
     # name, the hidden address was overwritten, the hidden description landed in `root.bio`.
@@ -7000,6 +7078,10 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
         return "Error: 'value' is empty. To delete a stored fact, pass value=\"\" explicitly. Nothing was changed."
     if not isinstance(value, str):
         value = str(value)
+
+    from ..utils.provenance import only_adds
+    if only_adds(value):                                           # §5BA r2
+        return await _profile_add_from_file(category, key, value, _prof0, graph_memory, memory_system, memory_bus)
 
     if value == "":
         # DELETE path: an empty/omitted value removes the key — mirroring
