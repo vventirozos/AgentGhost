@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -454,21 +455,58 @@ async def test_a_follow_up_that_ends_during_the_shutdown_is_told_once(tmp_path, 
 async def test_a_result_that_was_told_is_stamped_even_when_the_cut_comes_between(tmp_path, monkeypatch):
     """World: the cut lands after the page and before the stamp: the next start does the whole follow-up again."""
     monkeypatch.setattr(M, "_WAKE_END_GRACE_S", 0.1)
-    ctx, sup, wakes = world(tmp_path)
-    landed(sup, A)
-    stamp, at_stamp = sup.mark_woken, threading.Event()
+    # one worker thread, busy when the turn ends: the stamp has to queue
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
 
-    def slow(jid):
-        at_stamp.set()
-        time.sleep(0.6)
-        stamp(jid)
-    sup.mark_woken = slow
+    async def turn(rid):
+        asyncio.get_running_loop().run_in_executor(None, time.sleep, 0.8)
+        return "The build passed."
+    ctx, sup, wakes = world(tmp_path, turn)
+    landed(sup, A)
     async with sweeping(ctx):
-        await until(at_stamp.is_set)
+        await until(lambda: pages(ctx))
         M._ask_reaper_to_stop(ctx)
         await M._cut_wake_at_shutdown(ctx)
         await until(lambda: not sup.pending_wakes())
     assert len(pages(ctx)) == 1
+
+
+async def test_the_shutdown_ends_the_follow_up_before_the_model_client_closes(monkeypatch):
+    """World: the real lifespan closes the client first; the turn under it comes back with an abort text."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from helpers import scratch_dir
+    order, up = [], asyncio.Event()
+
+    async def wake():
+        up.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            order.append("follow-up ended")
+
+    async def loop(context, wakes):
+        wakes[:] = [asyncio.ensure_future(wake())]
+        await context._reaper_stop.wait()
+    monkeypatch.setattr(M, "_reap_sandbox_jobs_loop", loop)
+    monkeypatch.setattr(M, "_WAKE_END_GRACE_S", 0.2)
+    app = MagicMock()
+    app.state.args = MagicMock(no_memory=True, worker_nodes_parsed=[], visual_nodes_parsed=[], coding_nodes_parsed=[],
+                               critic_nodes_parsed=[], image_gen_nodes_parsed=[], upstream_url="http://mock")
+    app.state.context = MagicMock(tor_proxy=None, sandbox_manager=None, memory_dir=os.path.join(scratch_dir("home"), "memory"))
+    agent = MagicMock()
+    agent.biological_watchdog = AsyncMock(side_effect=lambda: asyncio.sleep(0))
+    client = MagicMock()
+    client.close = AsyncMock(side_effect=lambda: order.append("client closed"))
+    with patch("ghost_agent.main.LLMClient", return_value=client), \
+            patch("ghost_agent.main.importlib.util.find_spec", return_value=True), \
+            patch("ghost_agent.main.register_lazy_sandbox"), \
+            patch("ghost_agent.main.DockerSandbox", side_effect=RuntimeError("no container service here")), \
+            patch("ghost_agent.main.ProfileMemory"), patch("ghost_agent.main.GraphMemory"), \
+            patch("ghost_agent.main.GhostAgent", return_value=agent):
+        async with M.lifespan(app):
+            await asyncio.wait_for(up.wait(), 10)
+    assert order == ["follow-up ended", "client closed"]
 
 
 async def test_a_scheduled_task_gives_way_to_a_follow_up(tmp_path):
@@ -706,12 +744,15 @@ def test_a_cut_command_that_had_ended_is_never_signalled(tmp_path, ended):
 
 
 @pytest.mark.parametrize("case", ["ends later", "number reused", "a day old"])
-def test_a_number_that_looks_like_a_live_agent_does_not_keep_a_cut_command_for_ever(tmp_path, case):
+def test_a_number_that_looks_like_a_live_agent_does_not_keep_a_cut_command_for_ever(tmp_path, monkeypatch, case):
     """World: the dead agent's process number belongs to another program (or a second agent) at boot; the run was left
     and no sweep asked again."""
     other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
         now = time.time()
+        if case == "a day old":                               # when that program began cannot be read
+            import psutil
+            monkeypatch.setattr(psutil, "Process", lambda pid: (_ for _ in ()).throw(psutil.AccessDenied(pid)))
         sup, sent = _noted(tmp_path, other.pid, {"ends later": now, "number reused": now - 3600,
                                                  "a day old": now - 90000}[case])
         if case == "ends later":
