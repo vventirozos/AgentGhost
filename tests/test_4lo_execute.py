@@ -155,13 +155,6 @@ STDOUT/STDERR:
 Accuracy: 0.91"""
 
 
-def test_the_latest_run_is_not_a_conflict_but_a_stale_one_is():
-    from ghost_agent.core.claim_binding import find_conflicting_line, audit_numbers
-    assert find_conflicting_line(_RUNS, "Accuracy: 0.91", "accuracy is now 0.91") is None
-    assert find_conflicting_line(_RUNS, "Accuracy: 0.87", "accuracy is 0.87") == "Accuracy: 0.91"
-    assert all(f.status != "conflicted" for f in audit_numbers("The accuracy is now 0.91.", _RUNS))
-
-
 # ── heredoc bodies are data ──
 
 def test_an_apostrophe_in_a_heredoc_body_is_not_a_quoting_error():
@@ -258,14 +251,6 @@ async def test_a_quiet_find_or_a_sigpiped_stage_before_grep_is_not_a_crash(tmp_p
     assert ("no matches" in res) is expect_no_match
 
 
-def test_a_later_file_read_is_not_part_of_the_run_above_it():
-    from ghost_agent.core.claim_binding import find_conflicting_line
-    ev = ("[execute] --- COMMAND RESULT ---\nEXIT CODE: 0\nSTDOUT/STDERR:\nAccuracy: 0.87\n"
-          "[execute] --- COMMAND RESULT ---\nEXIT CODE: 0\nSTDOUT/STDERR:\ndone\n"
-          "[file_system] --- results.txt CONTENTS ---\nAccuracy: 0.91")
-    assert find_conflicting_line(ev, "Accuracy: 0.91", "accuracy is 0.91") == "Accuracy: 0.87"
-
-
 # (§4XC: the in-sandbox Tor integrity check — preload / binary digest — went with
 # the in-sandbox Tor: Tor runs in the network sidecar's own read-only image, which
 # the sandbox's root cannot write. tests/test_4xc_sidecar.py pins that container.)
@@ -336,13 +321,6 @@ def test_a_successful_job_tail_never_shows_the_status_marker():
     assert "found 3" in landed["result"] and _PIPESTATUS_MARK not in landed["result"]
 
 
-def test_back_to_back_runs_are_two_sources_not_a_rerun():
-    from ghost_agent.core.claim_binding import find_conflicting_line
-    ab = ("[execute] --- COMMAND RESULT ---\nEXIT CODE: 0\nSTDOUT/STDERR:\nAccuracy: 0.87\n"
-          "[execute] --- COMMAND RESULT ---\nEXIT CODE: 0\nSTDOUT/STDERR:\nAccuracy: 0.91")
-    assert find_conflicting_line(ab, "Accuracy: 0.91", "model B scored 0.91") == "Accuracy: 0.87"
-
-
 def test_a_tool_result_carries_its_duration_through_a_copy():
     import copy, pickle
     from ghost_agent.tools.outcome import ToolOutcome
@@ -378,14 +356,6 @@ async def test_the_dispatch_loop_stamps_each_calls_duration():
 
 
 # ── §4LQ review round ──
-
-def test_a_fix_made_with_execute_still_supersedes_the_earlier_run():
-    from ghost_agent.core.claim_binding import find_conflicting_line
-    ev = ("[execute] --- COMMAND RESULT ---\nEXIT CODE: 0\nSTDOUT/STDERR:\nAccuracy: 0.87\n"
-          "[execute] --- COMMAND RESULT ---\nEXIT CODE: 0\nSTDOUT/STDERR:\n\n"
-          "[execute] --- COMMAND RESULT ---\nEXIT CODE: 0\nSTDOUT/STDERR:\nAccuracy: 0.91")
-    assert find_conflicting_line(ev, "Accuracy: 0.91", "accuracy is now 0.91") is None
-
 
 def test_an_apostrophe_in_a_comment_does_not_swallow_the_pipeline():
     from ghost_agent.tools.execute import _has_early_closing_reader, _grep_tail_after_pipe

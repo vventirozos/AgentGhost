@@ -207,7 +207,6 @@ def _tc(cid, name, args):
 
 def _scripted_agent(monkeypatch, scripted):
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     ctx = make_context()
     agent = GhostAgent(ctx)

@@ -111,36 +111,6 @@ class TestTheUnattendedPathReadsTheStatus:
         assert _acquired_skill_result_class(
             ToolOutcome.ok("--- EXECUTION RESULT ---\nEXIT CODE: 0")) == "ok"
 
-    def test_the_verifier_high_stakes_gate_reads_the_status(self):
-        """`_turn_had_tool_failure` gates the verifier's CONFIRM escalation.
-        It did `str(tool.get("content"))`, throwing away the status of a
-        `ToolOutcome` it was handed — the same defect
-        `_reconstruct_tool_calls` was fixed for, in the same file, over the
-        same `tools_run_this_turn` list. Measured: 15 turns, 8% of the true
-        high-stakes population, where the escalation should fire and did
-        not."""
-        from ghost_agent.core.agent import _turn_had_tool_failure
-        from ghost_agent.tools.outcome import ToolOutcome
-
-        refusal = ToolOutcome.rejected(
-            "SYSTEM INSTRUCTION: REPLACE REJECTED — the file was NOT modified.")
-        assert _turn_had_tool_failure(
-            [{"role": "tool", "content": refusal}]) is True
-        # a SYSTEM BLOCK has no marker in the sniffer at all
-        assert _turn_had_tool_failure([{"role": "tool", "content":
-            ToolOutcome.rejected("SYSTEM BLOCK — pre-flight guard: …")}]) is True
-        # ADD-only: the sniffer's own evidence survives an ok status
-        assert _turn_had_tool_failure([{"role": "tool", "content":
-            ToolOutcome.ok("xxd: not found\nEXIT CODE: 127")}]) is True
-        # UNRESOLVED is not a verdict
-        assert _turn_had_tool_failure([{"role": "tool", "content":
-            ToolOutcome.unresolved("EXIT CODE: 0 (STILL RUNNING)")}]) is False
-        # and a plain success is still a success
-        assert _turn_had_tool_failure(
-            [{"role": "tool", "content": "SUCCESS: stored"}]) is False
-
-
-
     def test_the_shared_sniffer_reads_the_status_too(self):
         """One place closes the remaining callers — `tool_failure_flags`,
         the browser-navigate gate and the eval harness all route through
@@ -201,15 +171,14 @@ class TestTheUnattendedPathReadsTheStatus:
         assert pkg.is_dir(), pkg
 
         hint = ("fail", "error", "_ok", "success", "reject", "classif",
-                "_class", "verdict", "unresolved", "informational",
-                "high_stakes")
+                "_class", "verdict", "unresolved", "informational")
         result_args = {"out", "output", "result", "result_str", "res", "body",
                        "content", "tc", "evidence", "tool_result"}
         # These do not answer "did a TOOL CALL fail" at all: they parse an
         # LLM verdict, or build a grouping key from an error that has
         # already been classified.
         not_about_tool_results = {
-            "_parse_verdict", "_verdict_score_probe", "_error_key",
+            "_parse_verdict", "_error_key",
             "_syntax_fail_reason", "_replace_failure_kind",
             "_log_verify_outcome", "_normalize_tool_error", "parse_plan_verdict",
             # §4RD: reads the container shell's stdout of a service launch,

@@ -396,8 +396,6 @@ SRC = Path(inspect.getfile(M)).resolve().parents[1]
 #: Chat posts that need no shaping, and why.
 UNSHAPED_OK = {
     "core/llm.py": "its node pools post `content=body_bytes`, built through `_for_node` (the enumeration above)",
-    "eval/verify_bench.py": "an offline benchmark posting the verifier's requests to the judge it is pointed at, "
-                            "as written — a judge on another model is benched in the agent's words (a known limit)",
 }
 
 

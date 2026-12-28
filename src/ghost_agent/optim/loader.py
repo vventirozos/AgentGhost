@@ -30,8 +30,7 @@ logger = logging.getLogger("GhostAgent")
 # pair with numbered, IMMUTABLE generations, because "reload when quiescent"
 # is not implementable here: self-play/dream/bench/replay agents read this
 # module through `BackgroundOnlyLLM` with both foreground counters at zero,
-# the async verifier reads templates after its request ended, and one
-# request can re-resolve tool defs mid-flight (`invalidate_tool_defs`). A
+# and one request can re-resolve tool defs mid-flight (`invalidate_tool_defs`). A
 # swap gated on quiescence reproduces round 16's "last call wins" through
 # TIME: a ring stamp overwritten mid-request, a trajectory recording era B
 # for turns planned under era A.
@@ -45,7 +44,7 @@ logger = logging.getLogger("GhostAgent")
 # req_id — later turns' planner calls, the registry's withheld-side
 # `artifact_text` sums, a post-`create_skill` re-resolve — serves from the
 # pinned epoch. In-flight requests keep the old world; new requests get the
-# new one; nobody waits. Req-id-less readers (async verifier, reflection,
+# new one; nobody waits. Req-id-less readers (reflection,
 # boot warmup) read the current epoch at call time: they stamp nothing, so
 # era integrity is not at stake.
 #

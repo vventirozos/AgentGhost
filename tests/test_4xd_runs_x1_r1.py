@@ -277,7 +277,6 @@ RUN_SITES = {
     ("core/agent.py", "_call_mutated_world"): "args: start/stop/restart vs reads (acted on only with changed_the_world)",
     ("core/agent.py", "_EDIT_CHURN_VERIFY_TOOLS"): "guard:GhostAgent._dispatch_and_process_tool_batch",
     ("core/agent.py", "evidence_digest"): "guard",
-    ("core/agent.py", "_EXTERNAL_EVIDENCE_TOOLS"): "content: the verifier's source pool (a RUN NOTE is a true answer)",
     ("core/agent.py", "_starts_new_work"): "args",
     ("core/agent.py", "_RUN_TOOLS"): "name: something ran after the last write, whatever came of it (§5AV)",
     ("core/agent.py", "_open_promoted_jobs"): "args: a `run collect` of a promoted job closes it for the promise alert (§4XO)",
@@ -292,7 +291,6 @@ RUN_SITES = {
     ("core/agent.py", "_dropped_mutation_note"): "name: a dropped (never run) call's wording",
     ("core/agent.py", "GhostAgent._dispatch_and_process_tool_batch"): "guard",
     ("core/agent.py", "GhostAgent.handle_chat"): "words: action verbs in the owner's ask",
-    ("core/claim_binding.py", "SOURCE_EXCLUDED_TOOLS"): "name: excluded as a source",
     ("core/step_preview.py", "_READERS"): "content: §4XY the dashboard tile shows the answer's own first/last lines "
                                           "(a run that ran nothing shows its note); nothing is decided from it",
     ("core/code_claims.py", "segment_kind"): "shell words",

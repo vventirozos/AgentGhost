@@ -93,7 +93,8 @@ def test_every_opt_in_states_its_reason():
     # §4NM: the three ontology-purity opt-ins left with optim/tool_ontology.py → 6
     # §4SZ: 8 and 9 above left with the replay loop and the regression suite → 4
     # §4UG: scripts/character_probe.py reads its OWN probes back by request id (what each heard, its tool calls) → 5
-    assert found == 5, f"{found} opt-ins — a new one is a decision, record it here"
+    # §5AV: the escalation audit left with the judge → 4
+    assert found == 4, f"{found} opt-ins — a new one is a decision, record it here"
 
 
 # --- the perfection protocol ----------------------------------------------

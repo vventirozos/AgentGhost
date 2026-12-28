@@ -12,8 +12,7 @@ from functools import partial
 from typing import List, Dict, Any, Optional
 from ..utils.egress_guard import async_client as _egress_async_client   # §4XC: hook sees every request (uvloop-proof)
 import httpx
-from ..utils.logging import (Icons, pretty_log, request_id_context,
-                             verify_purpose_context)
+from ..utils.logging import Icons, pretty_log, request_id_context
 from ..utils.helpers import get_utc_timestamp, env_positive
 from ..utils.aio import wait_for as _wait_for_cancel_safe
 
@@ -3378,10 +3377,7 @@ class LLMClient:
                     if _quiet:
                         logger.debug("keepalive → worker node %s", node.get("model"))
                     else:
-                        _vp = verify_purpose_context.get()
                         _wl = task_label or 'background task'
-                        if _vp:
-                            _wl = f"{_wl} ({_vp})"
                         # Same rule as the critic line below: a background
                         # worker dispatch (failure-dimension tagging, REM,
                         # self-play) is plumbing nobody reads — 211 of 4000
@@ -3493,7 +3489,6 @@ class LLMClient:
 
                     tried_nodes.append(node)
 
-                    _vp = verify_purpose_context.get()
                     # ⚠ LEVEL DEPENDS ON WHO IS ASKING (2026-08-09 log audit).
                     # This line announces an INTENT, and it fired 1648 times
                     # in a 4000-line window — 41% of the operator's log —
@@ -3524,10 +3519,8 @@ class LLMClient:
                                      task_label, node["model"])
                     else:
                         # §4MU: name the purpose — a correction judge read as
-                        # verifier traffic (the caller's task_label when no
-                        # verify purpose is set)
-                        _what = (f"verification ({_vp})" if _vp
-                                 else (task_label if task_label not in ("", "critic") else "verification"))
+                        # verifier traffic
+                        _what = task_label if task_label not in ("", "critic") else "verification"
                         pretty_log("Critic Compute", f"Routing {_what} to Critic Node ({node['model']})", level="DEBUG" if _bg else "INFO", icon=Icons.VERIFIER_LAB,
                                    durable_only=True)   # §4NV: ~2 per turn, no result in it
                     try:

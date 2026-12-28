@@ -173,16 +173,14 @@ def test_reply_shape_refutation_names_the_narration_arm():
 
 
 async def test_a_narration_only_tool_turn_is_refuted_without_consulting_the_judge():
-    """Pre-fix: the judge ran, the cheap REFUTE was escalated and
-    OVERTURNED to CONFIRMED 0.85. Now the judge is never called."""
+    """The reply makes no claim: it is refuted with no model asked."""
     ctx = make_context()
     judge_called = []
 
     async def _verify(*a, **k):
         judge_called.append(1)
         raise AssertionError("the judge must not be consulted on a narration-only reply")
-    ctx.verifier = SimpleNamespace(llm_client=object(), verify_claim=_verify,
-                                   verify_code_output=_verify)
+    ctx.verifier = SimpleNamespace(llm_client=object(), verify_visual=_verify)
     agent = GhostAgent(ctx)
     rows = [{"role": "tool", "tool_call_id": "c1", "name": "browser",
              "content": ToolOutcome.ok(
@@ -224,7 +222,6 @@ def _tc(cid, name, args):
 
 def _agent(monkeypatch, scripted):
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     ctx = make_context()
     agent = GhostAgent(ctx)
@@ -326,7 +323,6 @@ async def test_the_fallback_discards_the_narration_even_when_the_smoother_is_off
     so the only thing removing the accumulated beats is the fallback's own
     discard."""
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     ctx = make_context()
     agent = GhostAgent(ctx)
@@ -369,8 +365,7 @@ async def test_the_fallback_is_refuted_without_the_judge_and_is_not_repaired(mon
 
     async def _verify(*a, **k):
         raise AssertionError("the judge must not be consulted on the fallback")
-    ctx.verifier = SimpleNamespace(llm_client=object(), verify_claim=_verify,
-                                   verify_code_output=_verify)
+    ctx.verifier = SimpleNamespace(llm_client=object(), verify_visual=_verify)
     agent = GhostAgent(ctx)
     agent.available_tools = {
         "web_search": AsyncMock(return_value=SEARCH_RESULT),
@@ -400,7 +395,6 @@ async def test_a_write_dropped_on_a_forced_final_miss_is_still_declared_not_appl
                                                   "old_text": "a", "replace_with": "b"})]),
              rsc.FALLBACK_HEADS["no_answer"])):
         monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-        monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")
         monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
         ctx = make_context()
         agent = GhostAgent(ctx)
@@ -428,7 +422,6 @@ async def test_no_retry_on_the_last_budget_turn_the_fallback_ships_directly(monk
     ships the narration this branch replaces — so the last turn goes
     straight to the fallback."""
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     ctx = make_context()
     agent = GhostAgent(ctx)

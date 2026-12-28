@@ -17,11 +17,9 @@ rather than vague ("bad quality").
 """
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock
 
 from ghost_agent.core.planning import TaskTree, TaskStatus, DependencyType
 from ghost_agent.core.agent import classify_thinking_budget
-from ghost_agent.core.verifier import Verifier, VerifyVerdict
 
 
 # ──────────────────────────────────────────────────────────── PLANNING
@@ -104,42 +102,3 @@ class TestThinkingBudgetEvals:
 
 # ────────────────────────────────────────────── VERIFIER + COMPLETION
 
-
-@pytest.fixture
-def stubbed_llm():
-    client = MagicMock()
-    client.chat_completion = AsyncMock()
-    client.route = AsyncMock(return_value=None)
-    return client
-
-
-class TestVerifierEvals:
-    """Rubric: when the tool output contradicts the claimed answer, the
-    verifier returns REFUTED; the gate would annotate the response."""
-
-    async def test_refuted_claim_with_error_evidence(self, stubbed_llm):
-        stubbed_llm.chat_completion.return_value = {
-            "choices": [{"message": {"content":
-                '{"verdict": "REFUTED", "confidence": 0.88, "reasoning": "evidence is a traceback, not a value", "issues": ["FileNotFoundError shown"]}'
-            }}]
-        }
-        v = Verifier(llm_client=stubbed_llm)
-        result = await v.verify_claim(
-            claim="I counted 42 rows in /tmp/data.csv.",
-            evidence="FileNotFoundError: [Errno 2] No such file: '/tmp/data.csv'",
-        )
-        assert result.verdict == VerifyVerdict.REFUTED
-        assert result.confidence >= 0.7  # passes the gate's threshold
-
-    async def test_confirmed_claim_does_not_annotate(self, stubbed_llm):
-        stubbed_llm.chat_completion.return_value = {
-            "choices": [{"message": {"content":
-                '{"verdict": "CONFIRMED", "confidence": 0.95, "reasoning": "matches output", "issues": []}'
-            }}]
-        }
-        v = Verifier(llm_client=stubbed_llm)
-        result = await v.verify_claim(
-            claim="The file has 42 rows.",
-            evidence="$ wc -l /tmp/data.csv\n42 /tmp/data.csv",
-        )
-        assert result.verdict == VerifyVerdict.CONFIRMED

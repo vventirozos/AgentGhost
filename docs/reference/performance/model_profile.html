@@ -250,7 +250,6 @@
     <li>§4YP: a crash of Splash's engine mid-reply is seen (the stream's error frame) and the reply is kept as cut, but the two continuation attempts come within about two seconds, while Splash restarts its engine in about ten: the turn ends failed with what was written. The same holds for a llama-server that stops.</li>
     <li>The re-sync runs when a head warm-up runs. The first request after a model server restart can still be served on the old profile and budget, and with the re-warm loop switched off (<code>GHOST_MAIN_PREFIX_REWARM_S=0</code>) there is no re-sync after start.</li>
     <li>A node's first requests, before its capacity probe has read <code>/props</code>, are worded by its label only.</li>
-    <li><code>eval/verify_bench.py</code> posts the verifier's requests to the judge it is pointed at as written: a judge on another model is benched in the agent's words.</li>
     <li>The catch-all proxy route forwards an outside client's request body untouched.</li>
     <li>The server's timeouts are per read, not in total; at start a server that drips bytes can hold the boot.</li>
     <li>A model's family is read from its file only when the agent can read that file (the server on the same machine). A server on another machine running a model whose name fits nothing gets <code>generic</code>.</li>

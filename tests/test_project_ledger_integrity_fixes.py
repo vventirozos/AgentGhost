@@ -399,56 +399,6 @@ async def test_build_refuses_broken_overwrite_of_working_py():
 # ===================================================================== D5
 # Project-touching turns feed the LIVE ledger to the verifier.
 
-def test_project_ledger_evidence_block(context):
-    from ghost_agent.core.agent import _project_ledger_evidence
-    store = context.project_store
-    pid = store.create_project("Mini AI")
-    tid = store.add_task(pid, "Implement: core.py - The AI model core")
-    store.update_task(tid, status="FAILED",
-                      failure_reason=STALE_PARSE_REASON)
-    context.current_project_id = pid
-    tools = [{"name": "manage_projects", "content": "…"}]
-    block = _project_ledger_evidence(context, tools)
-    assert block.startswith("[project ledger (live) — task titles and statuses, NOT user constraints]")
-    assert "status=FAILED" in block
-    assert "does NOT parse" in block
-    # non-project turn → nothing
-    assert _project_ledger_evidence(
-        context, [{"name": "web_search", "content": "…"}]) == ""
-    # synthetic manage_projects entries don't count
-    assert _project_ledger_evidence(
-        context, [{"name": "manage_projects", "_synthetic": True}]) == ""
-
-
-def test_project_ledger_evidence_capped(context):
-    from ghost_agent.core.agent import _project_ledger_evidence
-    store = context.project_store
-    pid = store.create_project("Big")
-    for i in range(20):
-        store.add_task(pid, f"task number {i} with a long description " * 3)
-    context.current_project_id = pid
-    block = _project_ledger_evidence(
-        context, [{"name": "manage_projects", "content": "…"}])
-    assert len(block) <= 1000
-
-
-def test_project_ledger_evidence_resolves_explicit_project(context):
-    """The tool accepts project_id != current_project_id; the evidence must
-    cover the project the outputs actually mention, not just `current`."""
-    from ghost_agent.core.agent import _project_ledger_evidence
-    store = context.project_store
-    pid_b = store.create_project("Other Project")
-    store.add_task(pid_b, "Implement: thing.py")
-    context.current_project_id = None      # no switched project at all
-    block = _project_ledger_evidence(
-        context, [{"name": "manage_projects",
-                   "content": json.dumps({"advanced": [],
-                                          "project_id": pid_b,
-                                          "stop_reason": "project_done"})}])
-    assert pid_b in block
-    assert "Other Project" in block
-
-
 # ================================================== review-pass hardenings
 # (fresh-eyes review of these fixes found the holes below; each is pinned)
 

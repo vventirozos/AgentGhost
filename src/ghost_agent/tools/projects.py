@@ -7662,9 +7662,9 @@ async def tool_manage_projects(
                 # Action result FIRST (2026-07-25, req f59a793d): the fork
                 # provenance used to live only in the tail keys + a
                 # pretty_log line, so any head-truncation of this payload
-                # (the verifier's evidence packer caps items at a few
+                # (then the judge's evidence packer, a cap of a few
                 # hundred chars) dropped exactly the facts that prove what
-                # this call DID — the late verifier then refuted a correct
+                # this call DID — the judge (removed §5AV) refuted a correct
                 # "created v3 from v2" claim as unsubstantiated.
                 _b = {"result": (
                           f"Forked {base_title} v{new_version - 1} → "
@@ -8162,8 +8162,7 @@ async def tool_manage_projects(
                 # ⚠ NOT `_ok`. A failure-shaped stop DECLARES a success
                 # otherwise, and a declared ok now settles the corpus label —
                 # so 5 live rows reporting FAILED tasks were exempted from
-                # the sniffer while `_turn_had_tool_failure` still flagged
-                # them, a fresh three-reader split. PARTIAL is the honest
+                # the sniffer. PARTIAL is the honest
                 # status: the batch really did advance `count` tasks, and it
                 # really did stop on a failure.
                 from .outcome import ToolOutcome as _TO

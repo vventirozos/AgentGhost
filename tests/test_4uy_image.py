@@ -312,7 +312,6 @@ _WRITE = {"name": "file_system", "content": "SUCCESS: wrote 120 bytes to 'app.py
 
 
 async def test_an_image_only_turn_with_no_pure_refute_does_not_wait_with_the_judge_off(monkeypatch):
-    monkeypatch.delenv("GHOST_VERIFIER_JUDGE", raising=False)
     assert A._should_await_repair_verdict(15.0, _IMG_LT, False) is True, "the gate alone, as before"
     assert A._should_await_repair_verdict(15.0, _IMG_LT, False, tools_run=[dict(_IMG_LT)],
                                           pure_refutes=(None, None)) is False
@@ -326,15 +325,8 @@ async def test_an_image_only_turn_with_no_pure_refute_does_not_wait_with_the_jud
 
 
 async def test_a_turn_with_any_other_real_call_still_waits(monkeypatch):
-    monkeypatch.delenv("GHOST_VERIFIER_JUDGE", raising=False)
     assert A._should_await_repair_verdict(15.0, _IMG_LT, False, tools_run=[dict(_WRITE), dict(_IMG_LT)]) is True
     assert A._should_await_repair_verdict(15.0, _WRITE, False, tools_run=[dict(_WRITE)]) is True
-
-
-async def test_with_the_judge_on_an_image_turn_still_waits(monkeypatch):
-    """The judge can refute the reply's words, and that refute IS repaired in the turn."""
-    monkeypatch.setenv("GHOST_VERIFIER_JUDGE", "1")
-    assert A._should_await_repair_verdict(15.0, _IMG_LT, False, tools_run=[dict(_IMG_LT)]) is True
 
 
 async def test_an_image_turn_does_not_wait_for_the_verdict_end_to_end(monkeypatch, tmp_path):
@@ -344,7 +336,6 @@ async def test_an_image_turn_does_not_wait_for_the_verdict_end_to_end(monkeypatc
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
     monkeypatch.setenv("GHOST_MECHANICAL_REPAIR_BUDGET", "30")
-    monkeypatch.delenv("GHOST_VERIFIER_JUDGE", raising=False)
     (tmp_path / "gen_c615.png").write_bytes(PNG)
     ctx = make_context(sandbox_dir=str(tmp_path))
     ctx.args.no_verifier = False
@@ -400,7 +391,6 @@ async def test_an_image_turn_whose_reply_breaks_a_cap_still_waits_end_to_end(mon
     from tests.helpers import FakeBgTasks, make_context
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     monkeypatch.setenv("GHOST_MECHANICAL_REPAIR_BUDGET", "0.3")
-    monkeypatch.delenv("GHOST_VERIFIER_JUDGE", raising=False)
     (tmp_path / "gen_c615.png").write_bytes(PNG)
     ctx = make_context(sandbox_dir=str(tmp_path))
     ctx.args.no_verifier = False
@@ -442,7 +432,6 @@ async def test_a_wait_that_runs_out_says_so(monkeypatch, tmp_path):
     from tests.helpers import FakeBgTasks, make_context
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     monkeypatch.setenv("GHOST_MECHANICAL_REPAIR_BUDGET", "0.2")
-    monkeypatch.delenv("GHOST_VERIFIER_JUDGE", raising=False)
     ctx = make_context(sandbox_dir=str(tmp_path))
     ctx.args.no_verifier = False
     ctx.verifier = MagicMock()

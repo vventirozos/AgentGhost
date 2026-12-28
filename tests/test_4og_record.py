@@ -5,10 +5,10 @@ while the file had one; the §4OE build was recorded FAILED with 23/23 green).""
 from pathlib import Path
 
 from ghost_agent.core import agent as ag
-from ghost_agent.core.agent import delivered_ok_from_calls, _written_documents_for_audit
+from ghost_agent.core.agent import delivered_ok_from_calls
 from ghost_agent.distill.outcome_heuristics import classify_chat_outcome
 from ghost_agent.distill.schema import Trajectory, ToolCall, Outcome
-from tests.pin_ast import tree, U, calls, assigns, assigned_values, strings, first_line
+from tests.pin_ast import tree, U, calls, assigned_values
 
 
 def _traj(calls, final, extra=None):
@@ -67,31 +67,3 @@ def test_the_recorder_stamps_delivered_ok_from_the_calls():
     assert c and [U(a) for a in c[0].args] == ["tool_calls", "final_content"]
     assert "True" in assigned_values(t, "_extra['delivered_ok']")
 
-
-def test_document_deliverables_are_read_back_for_the_claim_lens(tmp_path):
-    """Fails where the claim lens packed tool RESULT text only ("SUCCESS:
-    Wrote 12552 chars") and judged the report on the reply's summary."""
-    (tmp_path / "report.md").write_text("# Report\n\nbody\n\n## Sources\n- https://a\n- https://b\n")
-    (tmp_path / "app.py").write_text("print(1)\n")
-    rows = [
-        {"name": "file_system", "args": {"operation": "write", "path": "report.md"},
-         "content": "SUCCESS: Wrote 60 chars to 'report.md'. Script-side path (from sandbox cwd): 'report.md'."},
-        {"name": "file_system", "args": {"operation": "write", "path": "app.py"},
-         "content": "SUCCESS: Wrote 9 chars to 'app.py'. Script-side path (from sandbox cwd): 'app.py'."},
-    ]
-    pack = _written_documents_for_audit(rows, tmp_path)
-    assert "file this turn wrote: report.md" in pack and "## Sources" in pack and "https://b" in pack
-    # §4OV: scripts and code are packed for the claim lens too — a reply describing the script it
-    # wrote ("polls every 30 s") was judged against an earlier read of the old one
-    assert "file this turn wrote: app.py" in pack
-    assert _written_documents_for_audit([], tmp_path) == ""
-    # the claim lens packs it INSIDE the evidence budget and prepends it (reader 2 M2), logs the
-    # digest after (m4), and carries no instruction inside the evidence (m5)
-    t = tree(ag.GhostAgent._compute_verifier_verdict)
-    assert calls(t, "_written_documents_for_audit")
-    assert "len(_docs_prefix)" in assigned_values(t, "_docs_len")
-    pack = [a for a in assigns(t, "claim_evidence") if U(a.value) == "_docs_prefix + claim_evidence"]
-    assert pack, "the pack is not prepended"
-    logs = calls(t, "_log_evidence_digest")
-    assert logs and min(first_line(c) for c in logs) > first_line(pack[0])
-    assert not any("judge the claim against the FILE" in x for x in strings(t))

@@ -82,12 +82,12 @@ def test_a_client_without_the_keywords_gets_none_of_them():
     assert kw == {"timeout": V._VERIFY_FALLBACK_TIMEOUT_S}
 
 
-async def test_the_escalation_call_carries_the_park():
+async def test_a_main_model_call_carries_the_park():
     stub = _Stub(1)
     v = V.Verifier(llm_client=stub)
     tok = V.deferred_verdict_context.set({"nova_busy": False, "internal": False})
     try:
-        out = await v._call_llm("judge this", force_main=True)
+        out = await v._call_llm("judge this")
     finally:
         V.deferred_verdict_context.reset(tok)
     assert out.get("verdict") == "CONFIRMED"
@@ -107,7 +107,7 @@ def _bare_client():
     return c
 
 
-async def test_end_to_end_the_escalation_waits_for_the_request_to_end(monkeypatch):
+async def test_end_to_end_a_main_model_call_waits_for_the_request_to_end(monkeypatch):
     c = _bare_client()
     c.foreground_requests = 1
     ran = []
@@ -125,7 +125,7 @@ async def test_end_to_end_the_escalation_waits_for_the_request_to_end(monkeypatc
     v = V.Verifier(llm_client=c)
     tok = V.deferred_verdict_context.set({"nova_busy": False, "internal": False})
     try:
-        task = asyncio.ensure_future(v._call_llm("judge this", force_main=True))
+        task = asyncio.ensure_future(v._call_llm("judge this"))
         for _ in range(50):
             await real(0)
         assert not ran and not task.done()            # parked behind the live request
@@ -141,14 +141,13 @@ async def test_a_park_that_runs_out_is_information_not_a_failure(caplog):
         async def chat_completion(self, payload, **kw):
             raise L.BackgroundDeferred("background call deferred: deferred-verdict")
     v = V.Verifier(llm_client=Deferring(1))
-    route = {}
     tok = V.deferred_verdict_context.set({"nova_busy": False, "internal": False})
     try:
         with caplog.at_level(logging.INFO):
-            out = await v._call_llm("judge this", force_main=True, route_out=route)
+            out = await v._call_llm("judge this")
     finally:
         V.deferred_verdict_context.reset(tok)
-    assert out == {} and route["route"] == "failed"
+    assert out == {}
     recs = [r for r in caplog.records if "Verifier" in r.getMessage()]
     assert recs and all(r.levelno == logging.INFO for r in recs)
     assert any("whole wait" in r.getMessage() for r in recs)
@@ -160,7 +159,7 @@ async def test_a_real_failure_still_warns(caplog):
             raise RuntimeError("upstream down")
     v = V.Verifier(llm_client=Broken(0))
     with caplog.at_level(logging.INFO):
-        assert await v._call_llm("judge this", force_main=True) == {}
+        assert await v._call_llm("judge this") == {}
     assert any(r.levelno == logging.WARNING and "upstream down" in r.getMessage() for r in caplog.records)
 
 
@@ -774,14 +773,13 @@ async def test_after_one_give_up_the_verdicts_later_main_calls_stop_at_once():
     mark = {"nova_busy": False, "internal": False}
     tok = V.deferred_verdict_context.set(mark)
     try:
-        r1, r2 = {}, {}
-        assert await v._call_llm("a", force_main=True, route_out=r1) == {}
-        assert await v._call_llm("b", force_main=True, route_out=r2) == {}
+        assert await v._call_llm("a") == {}
+        assert await v._call_llm("b") == {}
     finally:
         V.deferred_verdict_context.reset(tok)
-    assert calls == [1] and mark["main_busy"] is True and r2["route"] == "failed"
+    assert calls == [1] and mark["main_busy"] is True
     calls.clear()
-    assert await v._call_llm("c", force_main=True) == {}  # outside the verdict: nothing remembered
+    assert await v._call_llm("c") == {}  # outside the verdict: nothing remembered
     assert calls == [1]
 
 
@@ -851,33 +849,6 @@ async def test_a_refusal_for_a_held_lane_is_not_a_failure_and_keeps_last_total()
         await a.rewarm_main_prefix_loop(180, sleep=sleep, metrics=metrics)
     assert 180.0 not in slept                            # still on the 5 s polls
     assert calls["n"] == 1                               # no post-warm read: last_total untouched
-
-
-async def test_a_parked_main_call_stamps_its_cause(monkeypatch):
-    lines, rows = [], []
-    from ghost_agent.utils import logging as UL
-    monkeypatch.setattr(UL, "pretty_log", lambda t, m, **kw: lines.append((m, kw.get("level", "INFO"))))
-    monkeypatch.setattr(V, "record_escalation", lambda **kw: rows.append(kw), raising=False)
-
-    class Deferring(_Stub):
-        async def chat_completion(self, payload, **kw):
-            raise L.BackgroundDeferred("x")
-    v = V.Verifier(llm_client=Deferring(1))
-    mark = {"nova_busy": False, "internal": False, "main_busy": True}
-    tok = V.deferred_verdict_context.set(mark)
-    try:
-        assert await v._call_llm("judge", force_main=True) == {}
-    finally:
-        V.deferred_verdict_context.reset(tok)
-    assert v._last_main_call == {"finish_reason": "main_busy", "content_chars": 0}
-
-
-def test_the_refute_escalation_reads_main_busy_as_expected():
-    from ghost_agent.core.verifier import Verifier
-    t = P.tree(Verifier)
-    assert any(P.U(n.value) == "_ro_l.get('finish_reason') in ('main_busy', 'lane_busy')" for n in P.assigns(t, "_parked"))
-    lvl = [P.U(P.call_kw(c, "level")) for c in P.calls(t, "pretty_log")]
-    assert "'INFO' if _parked else 'WARNING'" in lvl
 
 
 async def test_a_permit_won_as_the_lane_wait_times_out_is_handed_back(monkeypatch):
@@ -987,10 +958,9 @@ async def test_a_lane_give_up_is_named_as_such(caplog):
     tok = V.deferred_verdict_context.set({"nova_busy": False})
     try:
         with caplog.at_level(logging.INFO):
-            assert await v._call_llm("judge", force_main=True) == {}
+            assert await v._call_llm("judge") == {}
     finally:
         V.deferred_verdict_context.reset(tok)
-    assert v._last_main_call["finish_reason"] == "lane_busy"
     assert any("behind another verdict" in r.getMessage() and r.levelno == logging.INFO for r in caplog.records)
     assert issubclass(L.LaneDeferred, L.BackgroundDeferred)
 

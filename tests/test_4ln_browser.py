@@ -46,14 +46,12 @@ async def _run(tmp_path, payload, **kw):
 ])
 async def test_a_page_about_errors_is_a_successful_read(tmp_path, title, text):
     from ghost_agent.distill.outcome_heuristics import _looks_like_tool_error
-    from ghost_agent.core.claim_binding import evidence_all_failed
     from ghost_agent.core.evidence_gate import assess_turn_evidence
     res = await _run(tmp_path, {"status": 200, "url": "https://docs.python.org/3/library/exceptions.html",
                                 "title": title, "text": text * 3, "length": len(text) * 3},
                      operation="extract_text", url="https://docs.python.org/3/library/exceptions.html")
     assert isinstance(res, ToolOutcome) and res.declared and not res.is_failure and not res.exit_code_failed
     assert not _looks_like_tool_error(str(res), "browser")                 # a stored row (text only)
-    assert not evidence_all_failed(f"[browser] {res}")
     a = assess_turn_evidence([{"name": "browser", "content": res}])
     assert a.substantive == 1
 
@@ -435,13 +433,6 @@ async def test_a_non_timeout_selector_error_is_left_to_the_action():
 
 # ── second fresh-eye review of the §4LN diff ──
 
-def test_a_partial_interact_with_a_good_read_is_evidence():
-    from ghost_agent.core.claim_binding import evidence_all_failed
-    body = ("--- BROWSER RESULT ---\nSTATUS: PARTIAL (1 of 2 actions failed)\nOP: interact\n"
-            "--- PER-ACTION RESULTS ---\n  [0] ERR click: x\n  [1] OK extract_text: len=40\n      TEXT: the price is 17.25 euro")
-    assert not evidence_all_failed(f"[browser] {body}")
-
-
 def test_a_textless_navigate_of_an_app_is_still_evidence():
     from ghost_agent.core.evidence_gate import assess_turn_evidence
     row = "--- BROWSER RESULT ---\nSTATUS: OK\nOP: navigate\nURL: file:///workspace/game/index.html\nHTTP_STATUS: None\nTITLE: Game"
@@ -558,16 +549,6 @@ STATUS: OK
 OP: interact
 FINAL_URL: file:///workspace/probe_4ln/counter.html
       TEXT: Count: 3"""
-
-
-def test_a_later_reading_of_the_same_page_supersedes_the_earlier_one():
-    from ghost_agent.core.claim_binding import find_conflicting_line
-    assert find_conflicting_line(_TWO_READS, "Count: 3", "the count shown is 3") is None
-
-
-def test_reporting_the_stale_reading_is_still_a_conflict():
-    from ghost_agent.core.claim_binding import find_conflicting_line
-    assert find_conflicting_line(_TWO_READS, "Count: 0", "the count shown is 0") == "TEXT: Count: 3"
 
 
 # ── §4NW: a click that missed its target says so (req 92dfdd7d) ──

@@ -1,14 +1,10 @@
-"""Log beautification (2026-08-05): console repeat-collapse + verify
-purpose tags.
+"""Log beautification (2026-08-05): console repeat-collapse.
 
-The two invariants that matter:
+The invariant that matters:
 
 * the collapse is CONSOLE-ONLY — the durable GhostStream mirror records
   every occurrence, because several instruments grep-COUNT mirror lines
-  (the escalation-overturn double-count lesson: one logger, complete);
-* the purpose tag rides a contextvar (`verify_purpose_context`) so the
-  llm-routing log sites, several layers below the caller, can say WHY a
-  verification call is happening.
+  (one logger, complete).
 """
 from __future__ import annotations
 
@@ -118,19 +114,3 @@ def test_origin_is_OPTIONAL_and_its_absence_is_the_old_shape(mirror):
     line = next(l for l in mirror.lines if "request started" in l)
     assert "origin=" not in line
 
-
-def test_verify_purpose_contextvar_set_and_reset():
-    assert glog.verify_purpose_context.get() == ""
-    with glog.verify_purpose("turn gate"):
-        assert glog.verify_purpose_context.get() == "turn gate"
-    assert glog.verify_purpose_context.get() == ""
-
-
-def test_purpose_reaches_routing_log_lines():
-    """Source fence: both llm.py routing sites read the contextvar, and
-    the caller that knows its purpose sets it. (The reflection plan-verify
-    caller in main.py went with the reflection producer, §4NM.)"""
-    llm = (REPO / "src" / "ghost_agent" / "core" / "llm.py").read_text()
-    assert llm.count("verify_purpose_context.get()") >= 2
-    agent = (REPO / "src" / "ghost_agent" / "core" / "agent.py").read_text()
-    assert agent.count('with verify_purpose("turn gate")') == 3

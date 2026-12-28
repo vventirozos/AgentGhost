@@ -94,7 +94,6 @@ def _agent_confirming_at(conf, sandbox):
         verifier=live_verifier(pixels(confidence=conf, reasoning="looks right")),
         args=SimpleNamespace(no_verifier=False),
     )
-    agent._active_constraint_note = lambda limit=5, **_kw: ""
     agent._scoped_sandbox_for = lambda pid=None: sandbox
     return agent
 

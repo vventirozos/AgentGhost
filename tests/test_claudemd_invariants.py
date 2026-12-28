@@ -13,7 +13,6 @@ sessions depend on — fix the code, not the test.
 from __future__ import annotations
 
 import importlib
-import inspect
 from pathlib import Path
 
 import pytest
@@ -274,17 +273,6 @@ class TestTrajectorySchemaInvariants:
 # ──────────────────────────────────────────────────────────────────────
 
 class TestVerifierAPI:
-    def test_verify_code_output_accepts_response_kwarg(self):
-        """CLAUDE.md: 'verify_code_output now takes the agent's user-
-        facing reply as a fourth slot.' Removing the response kwarg
-        regresses the wrong-question detection."""
-        from ghost_agent.core.verifier import Verifier
-        sig = inspect.signature(Verifier.verify_code_output)
-        assert "response" in sig.parameters, (
-            "verify_code_output must accept response kwarg "
-            "(see CLAUDE.md 'Verifier audits user-request alignment')"
-        )
-
     def test_verify_result_has_required_fields(self):
         from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
         # All three verdict values must exist

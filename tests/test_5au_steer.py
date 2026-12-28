@@ -62,8 +62,7 @@ class Model:
 
 
 async def drive(monkeypatch, tmp_path, sc, *, agent=None, rid="web-au1", messages=None, stream=False):
-    for k, v in {"GHOST_CRITIC_ASYNC": "1", "GHOST_CRITIC_REPAIR_BUDGET": "0", "GHOST_QUEUED_MESSAGES": "1",
-                 "GHOST_VERIFIER_JUDGE": "0"}.items():
+    for k, v in {"GHOST_CRITIC_ASYNC": "1", "GHOST_QUEUED_MESSAGES": "1"}.items():
         monkeypatch.setenv(k, v)
     if agent is None:
         agent, ctx, _ = _owner_agent(monkeypatch, tmp_path)

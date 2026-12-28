@@ -10,9 +10,7 @@ Once those moved to DEBUG (41% of the log, carrying no information) the
 subsystem went SILENT — 3 INFO verify lines since boot. The log swung from
 "1648 announcements, 6 outcomes" to almost nothing; neither is right.
 
-The bench measures 433 historical cases. This line is the only view of what
-the verifier decides on REAL traffic — and every field in it already existed
-on `VerifyResult` and reached no log.
+§5AV: `verify_visual` is the one entry point left.
 """
 
 import asyncio
@@ -55,7 +53,7 @@ def cap(monkeypatch):
     return spy
 
 
-def _verifier(result=None, boom=False, method="verify_claim"):
+def _verifier(result=None, boom=False):
     """Patch the UNDECORATED implementation, so the decorator under test is
     the thing exercised."""
     v = Verifier(llm_client=None)
@@ -64,23 +62,17 @@ def _verifier(result=None, boom=False, method="verify_claim"):
         if boom:
             raise RuntimeError("inner exploded")
         return result
-    inner = getattr(type(v), method).__wrapped__
     from ghost_agent.core.verifier import _logged_verify
-    kind = {"verify_claim": "claim", "verify_code_output": "code",
-            "verify_visual": "visual"}[method]
-    object.__setattr__(v, method, _logged_verify(kind)(impl).__get__(v, type(v)))
+    object.__setattr__(v, "verify_visual", _logged_verify("visual")(impl).__get__(v, type(v)))
     return v
 
 
-def _res(verdict=VerifyVerdict.REFUTED, conf=0.95, **flags):
-    r = VerifyResult(verdict=verdict, confidence=conf, reasoning="r", issues=[])
-    for k, val in flags.items():
-        setattr(r, k, val)
-    return r
+def _res(verdict=VerifyVerdict.REFUTED, conf=0.95):
+    return VerifyResult(verdict=verdict, confidence=conf, reasoning="r", issues=[])
 
 
 def _run(v):
-    return asyncio.run(v.verify_claim("claim", "evidence"))
+    return asyncio.run(v.verify_visual(symptom="s", claim="c", after_image="x"))
 
 
 # ── the outcome is recorded at all ──────────────────────────────────────────
@@ -97,23 +89,8 @@ def test_the_line_carries_confidence_and_elapsed(cap):
     assert "conf=0.88" in line and "s" in line
 
 
-@pytest.mark.parametrize("flag,label", [
-    ("objection_upheld", "objection upheld"),
-    ("objection_dismissed", "objection dismissed"),
-    ("truncation_guarded", "truncation guard"),
-    ("escalated_overturn", "escalation OVERTURNED"),
-    ("confirm_withheld", "confirm withheld"),
-    ("escalation_downgraded", "tier downgrade"),
-])
-def test_it_names_which_mechanism_settled_it(cap, flag, label):
-    """These are the rescue/damage counters the bench reports in aggregate.
-    Per-turn they were invisible."""
-    _run(_verifier(_res(**{flag: True})))
-    assert any(label in m for m in cap.lines())
-
-
 def test_a_skipped_verification_is_still_recorded(cap):
-    """`verify_claim` returning None is a real outcome — silence would read
+    """a check returning None is a real outcome — silence would read
     as 'the verifier never ran'."""
     _run(_verifier(None))
     assert any("SKIPPED" in m for m in cap.lines())
@@ -131,28 +108,8 @@ def test_exactly_one_outcome_line_per_verification(cap):
     assert len(outcomes) == 1, outcomes
 
 
-@pytest.mark.parametrize("method", ["verify_claim", "verify_code_output",
-                                    "verify_visual"])
-def test_EVERY_public_entry_point_is_covered(method):
-    """⚠ THE GAP THIS CLOSES. The first version wrapped `verify_claim` alone,
-    so `verify_code_output` and `verify_visual` kept logging nothing — the
-    feature LOOKED complete while covering one of three paths. Found by
-    watching the live log, not by these (green) tests."""
-    assert hasattr(getattr(Verifier, method), "__wrapped__"), (
-        f"{method} is not wrapped — its outcomes will never be logged")
-
-
-def test_a_code_verification_records_its_outcome(cap):
-    v = _verifier(_res(), method="verify_code_output")
-    asyncio.run(v.verify_code_output("c", "o", "i"))
-    assert any("REFUTED" in m for m in cap.lines())
-    assert any("code" in m.lower() for m in cap.lines())
-
-
-def test_a_visual_verification_records_its_outcome(cap):
-    v = _verifier(_res(), method="verify_visual")
-    asyncio.run(v.verify_visual(symptom="s", claim="c", after_image="x"))
-    assert any("REFUTED" in m for m in cap.lines())
+def test_the_public_entry_point_is_wrapped():
+    assert hasattr(Verifier.verify_visual, "__wrapped__"), "its outcomes will never be logged"
 
 
 # ── level follows who is asking ─────────────────────────────────────────────
@@ -194,24 +151,6 @@ def test_an_inner_exception_still_propagates():
         _run(_verifier(boom=True))
 
 
-def test_the_public_signature_is_unchanged():
-    """`verify_bench.verify_claim_accepts_high_stakes` introspects this to
-    decide whether the CONFIRM-escalation direction can fire at all — a
-    changed signature would silently make that direction structurally dead."""
-    import inspect
-    params = list(inspect.signature(Verifier.verify_claim).parameters)
-    # The POSITIONAL contract and the load-bearing keyword are what the
-    # bench introspects; keyword-only ADDITIONS are legitimate evolution
-    # (§4BQ added `deep`). Asserting an exact list froze the signature
-    # against additions it has no stake in, while a REMOVAL or reorder —
-    # what would actually make the escalation structurally dead — is
-    # still caught.
-    assert params[:4] == ["self", "claim", "evidence", "context"]
-    assert "high_stakes" in params and "trace" in params
-    from ghost_agent.eval.verify_bench import verify_claim_accepts_high_stakes
-    assert verify_claim_accepts_high_stakes(Verifier(llm_client=None)) is True
-
-
 # ── fresh-eye review finding: a CRASH is an outcome ─────────────────────────
 
 def test_a_crashed_verification_is_logged_and_still_raises(cap):
@@ -241,8 +180,8 @@ def test_cancellation_is_not_logged_as_a_verifier_failure(cap):
     async def cancelled(*a, **k):
         raise asyncio.CancelledError()
     from ghost_agent.core.verifier import _logged_verify
-    object.__setattr__(v, "verify_claim",
-                       _logged_verify("claim")(cancelled).__get__(v, type(v)))
+    object.__setattr__(v, "verify_visual",
+                       _logged_verify("visual")(cancelled).__get__(v, type(v)))
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(v.verify_claim("c", "e"))
+        asyncio.run(v.verify_visual(symptom="s", claim="c", after_image="x"))
     assert not [m for m in cap.lines() if "ERROR" in m]

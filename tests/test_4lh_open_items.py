@@ -9,49 +9,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
+from ghost_agent.core.verifier import VerifyVerdict
 from tests.live_verdicts import CAP, READ_ASK, UNREAD_REPLY, drawn, live_verifier, pixels, record_verdicts
 from tests.test_critic_async import agent, _final  # noqa: F401 — fixture
 
 _V3 = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"
 _V3_OTHER = "zqktlwiuavvvqqt4ybvgvi7tyo4hjl5xgfuvpdf6otjiycgwqbym2qad.onion"
 _V2 = "3g2upl4pq6kufc4m.onion"
-
-
-# ── the verifier's onion check ───────────────────────────────────────────────
-def _confirmed():
-    return VerifyResult(verdict=VerifyVerdict.CONFIRMED, confidence=0.95, reasoning="judge",
-                        issues=[], unverified_facts=["2014"])
-
-
-@pytest.mark.parametrize("claim,hay,demoted", [
-    (f"DuckDuckGo's official v3 address is {_V2}.", _V2, True),        # retired, shown as current
-    (f"The old {_V2} was retired in 2021; the current one is {_V3}.", _V3, False),
-    (f"The official address is {_V3}.", "nothing about it", True),     # from memory
-    (f"The official address is {_V3}.", f"loaded http://{_V3}/ title DuckDuckGo", False),
-])
-def test_an_onion_address_is_not_confirmed_from_memory(claim, hay, demoted):
-    """Fails where the judge CONFIRMED the retired v2 address as DuckDuckGo's
-    "official v3" (live probe D2, second run)."""
-    from ghost_agent.core.verifier import Verifier
-    out = Verifier._guard_onion_claims(None, _confirmed(), claim, hay)
-    assert (out.verdict == VerifyVerdict.UNCERTAIN) is demoted
-    if demoted:
-        assert out.confidence <= 0.5 and out.issues and out.unverified_facts == ["2014"]
-
-
-def test_the_onion_check_runs_on_every_verdict(monkeypatch):
-    from ghost_agent.core.verifier import Verifier
-    import ghost_agent.core.verifier as V
-    v = Verifier.__new__(Verifier)
-    monkeypatch.setattr(Verifier, "_verify_claim_incumbent", AsyncMock(return_value=_confirmed()))
-    monkeypatch.setattr(V, "_claim_binding_primary_enabled", lambda: False)
-    monkeypatch.setattr(V, "_claim_binding_refute_first_enabled", lambda: False)
-    out = asyncio.run(v.verify_claim(f"The official address is {_V2}.", f"search: {_V2}", "find ddg onion"))
-    assert out.verdict == VerifyVerdict.UNCERTAIN
-    monkeypatch.setenv("GHOST_VERIFY_ONION_GUARD", "0")
-    out = asyncio.run(v.verify_claim(f"The official address is {_V2}.", f"search: {_V2}", "find ddg onion"))
-    assert out.verdict == VerifyVerdict.CONFIRMED
 
 
 # ── links the turn never saw ────────────────────────────────────────────────
@@ -306,7 +270,6 @@ async def test_a_members_web_research_is_verified_after_the_reply(agent, monkeyp
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
     agent.context.verifier = live_verifier()
     verdicts = record_verdicts(monkeypatch)
-    agent._active_constraint_note = MagicMock(return_value="OWNER PROJECT: secret plan || USER REQUEST: ")
     agent.available_tools["web_search"] = AsyncMock(return_value="It launched in 2017. https://x.org/a")
     agent.context.llm_client.chat_completion = AsyncMock(side_effect=[
         {"choices": [{"message": {"content": "", "tool_calls": [
@@ -321,7 +284,6 @@ async def test_a_members_web_research_is_verified_after_the_reply(agent, monkeyp
         if verdicts:
             break
     assert [v.verdict for _t, v in verdicts] == [VerifyVerdict.REFUTED]
-    agent._active_constraint_note.assert_not_called()       # the owner's project is not even read
 
 
 # ── review fixes (§4LH round 2) ──────────────────────────────────────────────
@@ -410,19 +372,6 @@ def test_an_unseen_image_keeps_its_alt_text_and_a_garbled_onion_goes():
     out, removed = ground_links("![logo](https://x.org/a/b.png) and duckduckgogg42xjoc72x3sj3owoq.onion", "")
     assert out.startswith("logo and [onion address removed") and "!" not in out.split(" and ")[0]
     assert len(removed) == 2
-
-
-@pytest.mark.parametrize("claim,issue", [
-    (f"Η παλιά διεύθυνση {_V2} έχει καταργηθεί.", False),   # Greek: the v2 check abstains
-    ("The address is duckduckgogg42xjoc72x3sj3owoqfbhsf7tt3v5y4qt1.onion.", True),   # impossible length
-])
-def test_onion_issues_abstain_across_scripts_and_catch_garbled_addresses(claim, issue):
-    from ghost_agent.core.link_grounding import onion_claim_issues
-    # the haystack holds the address: a garbled one is an issue even when a page printed it
-    out = onion_claim_issues(claim, claim)
-    assert bool(out) is issue
-    if issue:
-        assert "not a valid onion address" in out[0]
 
 
 def test_the_removed_links_line_is_not_judged_as_the_models_words():
@@ -601,10 +550,9 @@ async def test_a_member_never_waits_at_the_gate_after_a_failed_search(agent, mon
 def test_the_link_checks_are_linear(text):
     """Fails where a pattern backtracks: the first REMOVED_NOTE_RE (a leading
     unbounded newline run) took 3.2 s on 100k newlines in strip_system_notes."""
-    from ghost_agent.core.link_grounding import ground_links, onion_claim_issues
+    from ghost_agent.core.link_grounding import ground_links
     from ghost_agent.core.reply_smoothing import strip_system_notes
     t0 = time.perf_counter()
     ground_links(text, "")
-    onion_claim_issues(text, "")
     strip_system_notes(text)
     assert time.perf_counter() - t0 < 1.0

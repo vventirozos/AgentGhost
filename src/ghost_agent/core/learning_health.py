@@ -9,8 +9,7 @@ defensive so a missing/corrupt file degrades to "n/a", not a crash).
 
 What it reports today: the episode store, which registered background jobs
 fired (mechanism and subsystem liveness), what the loops produced that anyone
-used (loop yield), prompt-optimisation artifacts, verifier escalations and the
-tool-call framing-leak watch. The lesson playbook's block went with the lesson
+used (loop yield), prompt-optimisation artifacts and the tool-call framing-leak watch. The lesson playbook's block went with the lesson
 store (§4TD, 2026-11-06; §4PJ had removed the competence profile and the
 confidence calibration): an old ``skills_playbook.json`` is not read.
 
@@ -143,70 +142,6 @@ def _optim_activation(optim_dir: Path) -> Dict[str, Any]:
         out["activation"] = activation_stats()
     except Exception:
         pass
-    return out
-
-
-# §5AV: no longer a report row — the LLM judge that wrote this ledger is off, so
-# the row showed a frozen rate as a current watch. Goes with the judge.
-def _escalation_health(ledger_path: Path) -> Dict[str, Any]:
-    """Verifier escalation outcomes from the durable ledger.
-
-    This is the §4F false-positive-rate watch metric. It spent weeks being
-    "recorded" into `VerifyResult.to_dict()`, which has no production caller,
-    so the only way to read it was hand-run log archaeology — and a naive grep
-    over-counts by 9 points because the OVERTURNED line is a WARNING mirrored
-    to a second logger while "verdict stands" is INFO. The ledger writes both
-    outcomes at the point escalation RESOLVES, which is what makes a rate
-    computable at all.
-
-    Reported per (route, kind) — claim-refute and code-refute are different
-    populations and averaging them hides both (measured 2026-08-04 from the
-    LOG, pre-ledger: claim refutes overturned 84%, all 7 code refutes upheld
-    on replay — note a ``code/*`` arm appears HERE only once a code refute
-    escalates after the ledger shipped 2026-08-04; its absence from the file
-    is not evidence it never fires). ``unavailable`` stays in the
-    denominator: the call was spent.
-    """
-    out: Dict[str, Any] = {"present": False, "arms": {}, "total": 0}
-    rows = _load_jsonl(ledger_path, limit=5000)
-    if not rows:
-        # Distinguish "no ledger yet" from "ledger with nothing in it" — the
-        # file is created on the FIRST escalation after a restart, so absence
-        # right after a deploy is expected, not a broken instrument.
-        out["reason"] = ("no ledger file" if not Path(ledger_path).exists()
-                         else "ledger empty")
-        return out
-    out["present"] = True
-    out["total"] = len(rows)
-    # §4M (Lens D F6b): the counters were undated — the ledger begins
-    # 2026-08-04 and pre-ledger history (log-only) is invisible, so an
-    # undated "100% overturned" invited trending against a population the
-    # file does not contain.
-    out["first_ts"] = min((str(r.get("ts") or "") for r in rows), default="")
-    out["last_ts"] = max((str(r.get("ts") or "") for r in rows), default="")
-    for rec in rows:
-        arm = f"{rec.get('route') or '?'}/{rec.get('kind') or '?'}"
-        slot = out["arms"].setdefault(
-            arm, {"overturned": 0, "upheld": 0, "withheld": 0,
-                  "unavailable": 0, "downgraded": 0,
-                  "replaced_uncertain": 0, "truncation_guard": 0,
-                  "mechanically_upheld": 0, "mechanically_dismissed": 0,
-                  "claim_binding": 0,          # §4IN/§4IP: the binder's validated verdict shipped over the incumbent's
-                  "n": 0})
-        outcome = str(rec.get("outcome") or "").strip()
-        if outcome in slot:
-            slot[outcome] += 1
-        else:
-            # ⚠ Vocabulary drift must be VISIBLE (§4L Lens-C MINOR-3):
-            # the outcome vocabulary grew 5 new strings in one month,
-            # and an unknown string used to bump only `n` — buckets
-            # quietly stopped summing to n.
-            slot["other"] = slot.get("other", 0) + 1
-        slot["n"] += 1
-    for arm, slot in out["arms"].items():
-        decided = slot["overturned"] + slot["upheld"]
-        slot["overturn_rate"] = (round(slot["overturned"] / decided, 3)
-                                 if decided else None)
     return out
 
 

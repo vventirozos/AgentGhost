@@ -53,7 +53,7 @@ def build_leaf_context(context, *, leaf_id: str, project_id: Optional[str] = Non
     from .isolation import mark_simulated
     iso = copy.copy(context)
     # §4TD: FIRST and unconditionally — the simulation guards (no selfhood
-    # capture, no operator notification, no objection pass …) read this flag.
+    # capture, no operator notification …) read this flag.
     # It was the read-only lesson-store wrapper, installed inside the `try`
     # below, where a failed wrap left the leaf looking like the live context.
     mark_simulated(iso)

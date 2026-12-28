@@ -633,10 +633,10 @@ def test_members_and_leaves_are_not_given_it():
 
 
 def test_loop_sets_know_it_is_program_output_and_work():
-    from ghost_agent.core import agent as A, strikes as S, evidence_gate as G, claim_binding as CB, task_state as TS
+    from ghost_agent.core import agent as A, strikes as S, evidence_gate as G, task_state as TS
     assert "lab" not in S.PROGRAM_OUTPUT_TOOLS and S.is_readwrite_loop_exempt("lab")
-    for s in (A._EDIT_CHURN_VERIFY_TOOLS, A._EXTERNAL_EVIDENCE_TOOLS, A._WORK_TOOLS, A._BATCH_WALL_TOOLS,
-              A._MUTATING_TOOLS_FOR_DROP_NOTE, G.EVIDENCE_TOOLS, TS.EVIDENCE_TOOLS, CB.SOURCE_EXCLUDED_TOOLS):
+    for s in (A._EDIT_CHURN_VERIFY_TOOLS, A._WORK_TOOLS, A._BATCH_WALL_TOOLS,
+              A._MUTATING_TOOLS_FOR_DROP_NOTE, G.EVIDENCE_TOOLS, TS.EVIDENCE_TOOLS):
         assert "lab" in s
 
 

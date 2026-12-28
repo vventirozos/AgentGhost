@@ -130,20 +130,19 @@ def _agent_with(constraints, origins):
                           _project_work_cmds=[])
     a = SimpleNamespace(context=ctx)
     for name in ("_project_constraints_for", "_active_project_constraints",
-                 "_active_constraint_note", "_request_relevant_to_project",
+                 "_request_relevant_to_project",
                  "_active_project_title"):
         setattr(a, name, getattr(agent_mod.GhostAgent, name).__get__(a))
     return a
 
 
-def test_auto_origin_constraints_never_reach_the_verifier_or_the_prompt():
+def test_auto_origin_constraints_never_reach_the_prompt():
     """The fence. World where it fails: the reader ignores the stamps, so a
     constraint an autonomous turn wrote is replayed as user-mandated."""
     a = _agent_with(["Start with: What it means to BE ghost", "no pandas"],
                     {"Start with: What it means to BE ghost": "auto", "no pandas": "user"})
     assert a._project_constraints_for("p1") == ["no pandas"]
-    note = a._active_constraint_note(request_text="proceed")
-    assert "no pandas" in note and "BE ghost" not in note
+    assert a._active_project_constraints(request_text="proceed") == ["no pandas"]
 
 
 def test_legacy_unstamped_constraints_still_count_as_user():

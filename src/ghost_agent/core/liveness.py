@@ -385,19 +385,17 @@ PROBES: List[Probe] = [
     # against 43 genuine verdict lines. A monitor's first output being a false
     # page is how it gets muted on day one.
     # ⚠ `(?i)` IS LOAD-BEARING — review round 1, 2026-08-10. The pattern was
-    # case-SENSITIVE and missed **1025 lines**, almost all
-    # "Verifier escalation OVERTURNED a cheap-judge refute: … CONFIRMED".
+    # case-SENSITIVE and missed **1025 lines**.
     # Those are proof that verification RAN, so excluding them undercounts the
     # very thing the probe measures. Verified by cross-checking against a
     # deliberately broad net: the router and GEPA patterns skip only genuine
     # non-matches ("Semantic Toolkit Router", an agent *thinking about* a GEPA
     # report), but this one was skipping real evidence on capitalisation alone.
-    # §4OX: with the LLM judge off (§4OW) the mechanical arms are the verifier —
-    # their "mechanical checks …" and WEB-EXEC / FILE-ARTIFACT lines count as it running
+    # §4OX: the "mechanical checks …" and WEB-EXEC / FILE-ARTIFACT lines count as it running
     Probe("verifier.outcomes", EXPECT_ON_OUTPUT,
-          "system/ghost-agent.log — verifier verdict, escalation and mechanical-check lines",
+          "system/ghost-agent.log — verifier verdict and mechanical-check lines",
           _log_probe(r"(?i)verifier\b.*"
-                     r"(CONFIRMED|REFUTED|SKIPPED|UNCERTAIN|OVERTURNED|ERROR |mechanical checks found|"
+                     r"(CONFIRMED|REFUTED|SKIPPED|UNCERTAIN|ERROR |mechanical checks found|"
                      r"WEB-EXEC|FILE-ARTIFACT)",
                      window_h=24.0,
                      # The agent REASONING about the verifier is not the

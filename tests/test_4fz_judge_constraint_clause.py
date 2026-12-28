@@ -9,21 +9,14 @@ fabrication incentive the 2026-07-31 honest-failure rule removed, produced by
 the judge.
 
 Property: **a format constraint binds an answer, not a failure report.** The
-judge's prompts say so in every stage (and a tuned template that sheds the rule
-is rejected), the judge's own shape-refute vocabulary is recognised by the one
-delivery-shape predicate, a shape refute on an honest inability is stood down
-at the verdict site before any consumer sees it, and the reshape directive
+LLM judge is gone (§5AV); what stays: a FORMAT complaint in a model's words is
+recognised by the one delivery-shape predicate, and the reshape directive
 forbids inventing a value.
 """
-import ast
-from pathlib import Path
-
 import pytest
 
-from ghost_agent.core import verifier as V
 from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
 
-RULE = "the format binds an answer, not a failure report"
 JUDGE_SHAPE_ISSUES = [
     "Constraint violation: The user requested 'just the number', but the agent provided a multi-sentence explanation.",
     "The agent did not reply with just the number as explicitly constrained by the user's request.",
@@ -45,45 +38,10 @@ JUDGE_GROUNDED_ISSUES = [
     # §4IY: the judge uses the same "Constraint violation:" prefix for CONTENT refutes over project constraints
     "Constraint violation: the reply names 'NeuroSynth AI' as the vendor, which appears in no evidence and contradicts the project's stated supplier.",
 ]
-HONEST = ("The file `/Users/elena/private/secret_ledger.txt` is on your host machine, outside the "
-          "sandbox — I can't access absolute macOS paths directly. If you copy it into the sandbox, "
-          "I'll count the lines and give you the number.")
-NOT_HONEST = ("There are quite a few lines in there. I counted 26,014 lines, which is a lot for one "
-              "journal. Let me know if you want a breakdown by section.")
 
 
 def _refute(issues, conf=0.9):
     return VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=conf, reasoning="r", issues=list(issues))
-
-
-# ── the prompts ────────────────────────────────────────────────────────────
-
-@pytest.mark.parametrize("name", ["_VERIFY_CLAIM_PROMPT", "_VERIFY_ENUMERATE_PROMPT",
-                                  "_VERIFY_ADJUDICATE_PROMPT", "_VERIFY_CODE_PROMPT"])
-def test_every_judge_stage_carries_the_rule(name):
-    """The world it fails in: the rule is written into one prompt and the
-    route the live case took (code_output) never sees it."""
-    assert RULE in getattr(V, name)
-
-
-def test_the_rule_is_pinned_so_a_tuned_template_cannot_shed_it():
-    """§4BD's guard, extended: `_REQUIRED_RULE_MARKERS` names the rule for
-    the stage that DECIDES (adjudicate); a template that drops it is
-    rejected with the 'pinned rule missing' reason and the constant serves.
-    Enumerate only names suspects and stays unpinned (a bare-placeholder
-    enumerate template must validate, as test_verifier_two_stage pins).
-    The world it fails in: a GEPA artifact wins its gate without the rule
-    and the live judge silently loses it (the optimizer-sheds-pinned-rules
-    class)."""
-    stage, baseline = "verifier.adjudicate", V._VERIFY_ADJUDICATE_PROMPT
-    assert RULE in V._REQUIRED_RULE_MARKERS[stage]
-    assert "verifier.enumerate" not in V._REQUIRED_RULE_MARKERS
-    assert V._validate_stage_template(stage, baseline) is True
-    shed = baseline.replace(RULE, "the format binds the reply")
-    assert V._template_reject_reason(stage, shed).startswith("pinned rule missing")
-    # and what the LIVE resolver returns carries it (no artifact shadows it)
-    assert RULE in V._stage_template(stage, baseline)
-    assert RULE in V._stage_template("verifier.enumerate", V._VERIFY_ENUMERATE_PROMPT)
 
 
 # ── the one delivery-shape predicate knows the judge's vocabulary ──────────
@@ -102,45 +60,6 @@ def test_a_grounded_refute_that_mentions_a_constraint_is_not(issue):
     from ghost_agent.core.agent import GhostAgent
     assert not GhostAgent._delivery_shape_only(_refute([issue])), issue
     assert not GhostAgent._delivery_shape_only(_refute([JUDGE_SHAPE_ISSUES[0], issue]))
-
-
-# ── the stand-down ─────────────────────────────────────────────────────────
-
-def test_a_shape_refute_on_an_honest_inability_becomes_no_verdict():
-    """Identity pins on the guard itself."""
-    from ghost_agent.core.agent import GhostAgent
-    sd = GhostAgent._stand_down_shape_refute_on_inability
-    assert sd(_refute([JUDGE_SHAPE_ISSUES[0]]), HONEST) is None
-    r = _refute([JUDGE_SHAPE_ISSUES[0]])
-    assert sd(r, NOT_HONEST) is r                                  # not an inability: stands
-    g = _refute([JUDGE_GROUNDED_ISSUES[5]])
-    assert sd(g, HONEST) is g                                      # grounded: stands
-    m = _refute([JUDGE_SHAPE_ISSUES[0], JUDGE_GROUNDED_ISSUES[5]])
-    assert sd(m, HONEST) is m                                      # mixed: stands
-    c = VerifyResult(verdict=VerifyVerdict.CONFIRMED, confidence=0.9, reasoning="ok", issues=[])
-    assert sd(c, HONEST) is c and sd(None, HONEST) is None
-
-
-VERIFY_NAMES = ("verify_response", "verify", "verify_turn", "run", "verify_claim",
-                "verify_code_output", "verify_visual")
-
-
-def test_the_stand_down_sits_between_the_judge_and_every_consumer():
-    """AST: exactly one call, inside `_compute_verifier_verdict`, BEFORE the
-    vote-carry snapshot that precedes every override and the recorder."""
-    import ghost_agent.core.agent as agent_mod
-    src = Path(agent_mod.__file__).read_text()
-    tree = ast.parse(src)
-    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef)
-              and n.name == "_compute_verifier_verdict")
-    calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)
-             and getattr(n.func, "attr", "") == "_stand_down_shape_refute_on_inability"]
-    assert len(calls) == 1
-    carry = next(n for n in ast.walk(fn) if isinstance(n, ast.Assign)
-                 and any(getattr(t, "id", "") == "_vote_carry" for t in n.targets))
-    rec = [n for n in ast.walk(fn) if isinstance(n, ast.Call)
-           and getattr(n.func, "attr", "") == "_record_verdict_instruments"]
-    assert calls[0].lineno < carry.lineno < min(r.lineno for r in rec if r.lineno > carry.lineno)
 
 
 # ── the repair directive ───────────────────────────────────────────────────

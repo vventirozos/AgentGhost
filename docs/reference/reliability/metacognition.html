@@ -36,7 +36,6 @@
       <a href="audit_2026_05.html">Audit &amp; Hardening (2026-05)</a>
       <a href="checking_and_learning.html">Checking and learning</a>
       <a href="circuit_breaker.html">Circuit breaker</a>
-      <a href="claim_binding.html">Claim binding (core.claim_binding)</a>
       <a href="claude_trainer.html">Claude Trainer</a>
       <a href="evidence_gate.html">Evidence gate (core.evidence_gate)</a>
       <a href="failure_dimension.html">Failure dimensions (core.failure_dimension)</a>
@@ -45,7 +44,6 @@
       <a href="final_steers.html">Final-reply steers</a>
       <a href="logging.html">Logging &amp; Monitoring</a>
       <a class="current" href="metacognition.html">Metacognition Uplift</a>
-      <a href="objection.html">Objections (core.objection)</a>
       <a href="outcome.html">Turn outcome (tools.outcome)</a>
       <a href="strikes.html">Strikes (core.strikes)</a>
       <a href="system_tool.html">Health, weather and location (system tool) (tools.system)</a>
@@ -91,7 +89,7 @@
     Why: measured on the current epoch the score ranked outcomes at AUC 0.48
     (interval 0.30&ndash;0.67, i.e. chance) and lost to a constant as a probability,
     and its only live consumer sat behind the verifier's LLM judge, which the operator
-    turned off on 2026-10-14. The main turn loop no longer asks the model server for
+    turned off on 2026-10-14 (removed on 2026-12-28). The main turn loop no longer asks the model server for
     logprobs. The flags <code>--metacog-confidence-threshold</code>,
     <code>--metacog-disable-logprobs</code>, <code>--metacog-disable-arbiter</code> and
     <code>--metacog-arbiter-timeout-s</code> are gone; <code>--calib-refit-cooldown</code>

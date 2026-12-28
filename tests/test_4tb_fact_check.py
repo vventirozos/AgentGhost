@@ -276,12 +276,10 @@ def test_the_reports_neutraliser_quotes_this_tools_heads_in_page_text():
 
 
 def test_fact_check_is_still_outside_content_everywhere():
-    from ghost_agent.core.claim_binding import SOURCE_EXCLUDED_TOOLS
     from ghost_agent.core.isolation import REPLAY_FORBIDDEN_TOOLS
     from ghost_agent.utils import provenance as P
     assert "fact_check" in P.UNTRUSTED_SOURCE_TOOLS and P.is_untrusted_source("fact_check", {"query": "x"})
     assert "fact_check" in REPLAY_FORBIDDEN_TOOLS and "fact_check" in LG.RESEARCH_TOOLS
-    assert "fact_check" in SOURCE_EXCLUDED_TOOLS            # its verdict is the model's own words, not a source
 
 
 # ── one wall clock for the whole call ───────────────────────────────────────

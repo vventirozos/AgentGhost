@@ -82,9 +82,6 @@ MUT = [
                                     self._captured_project_id()).values())'''),
     ("W10 file-artifact-not-asked", AG, r'''            out["file-artifact"] = self._file_artifact_check(reply, tools_run, project_id)[1]''', r'''            out["file-artifact"] = None'''),
     ("W12 arm-error-skips", AG, r'''            out["file-artifact"] = True''', r'''            out["file-artifact"] = None'''),
-    ("W3 judge-on-skips", AG, r'''    if verifier_judge_enabled():
-        return False
-    if any(r is not None''', r'''    if any(r is not None'''),
     ("W4 synthetic-counts", AG, r'''    real = [t for t in (tools_run or []) if isinstance(t, dict) and not t.get("_synthetic")]''', r'''    real = [t for t in (tools_run or []) if isinstance(t, dict)]'''),
     ("W5 any-image", AG, r'''    return bool(real) and all(str(t.get("name") or "").strip() == "image_generation" for t in real)''', r'''    return bool(real) and any(str(t.get("name") or "").strip() == "image_generation" for t in real)'''),
     ("W6 silent-timeout", AG, r'''                                        pretty_log("Verifier Gate",       # §4UY image-2: say the wait ran out''', r'''                                        (lambda *a, **k: None)("Verifier Gate",       # §4UY image-2: say the wait ran out'''),

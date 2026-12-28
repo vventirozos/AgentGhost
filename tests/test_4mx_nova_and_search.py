@@ -80,13 +80,12 @@ def test_nova_only_busy_skips_the_deferred_verdict_without_the_worker_or_main():
             raise _saturated()
         return {"choices": [{"message": {"content": '{"verdict": "MAIN"}'}}]}
     v, llm = _verifier(chat)
-    route = {}
     tok = V.deferred_verdict_context.set(True)
     try:
-        out = asyncio.run(v._call_llm("judge", route_out=route))
+        out = asyncio.run(v._call_llm("judge"))
     finally:
         V.deferred_verdict_context.reset(tok)
-    assert out == {} and route == {"route": "failed"}
+    assert out == {}
     assert len(calls) == 1 and llm.route.await_count == 0
 
 

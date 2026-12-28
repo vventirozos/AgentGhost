@@ -7,9 +7,6 @@ scripts/optimize_verifier.py went with that script.)
 """
 from __future__ import annotations
 
-import json
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -32,79 +29,6 @@ def test_verifier_note_is_stripped_before_hedge_scan():
 
 
 # ── Lens C: instruments + loop closure ───────────────────────────────
-
-
-def test_recording_fingerprint_is_minted_over_the_scrubbed_form():
-    """C-MINOR-1: the fingerprint was minted BEFORE the nonce scrub, so
-    every scrubbed record permanently failed replay matching — the
-    drift instrument crying wolf on exactly the verify-prompt
-    population. Both sides now converge on the sentinel."""
-    from ghost_agent.core import llm_recording as lr
-    from ghost_agent.core.agent import _PACKER_NONCE
-
-    live = {"messages": [{"role": "user",
-                          "content": f"…[PACKER CUT#{_PACKER_NONCE}: "
-                                     f"400 of 5400 chars shown]"}]}
-    stored = {"messages": [{"role": "user",
-                            "content": "…[PACKER CUT#deadfeed: "
-                                       "400 of 5400 chars shown]"}]}
-    assert lr.payload_fingerprint(live) == lr.payload_fingerprint(stored)
-
-
-def test_recorded_line_fingerprint_verifies_against_stored_payload(
-        tmp_path, monkeypatch):
-    monkeypatch.setenv("GHOST_LLM_RECORD", "1")
-    from ghost_agent.core import llm_recording as lr
-    from ghost_agent.core.agent import _PACKER_NONCE, _slice_evidence_body
-    digest = _slice_evidence_body("x" * 4000, 400, "")
-    assert _PACKER_NONCE in digest
-    rec = lr.LLMRecorder(root=tmp_path)
-    assert rec.record("verify", {"messages": [
-        {"role": "user", "content": "EVIDENCE:\n" + digest}]},
-        {"content": "ok"})
-    line = json.loads(next(tmp_path.glob("*.jsonl")).read_text())
-    assert _PACKER_NONCE not in json.dumps(line)
-    assert line["fingerprint"] == lr.payload_fingerprint(line["payload"])
-
-
-def test_escalation_arm_slots_count_unknown_outcomes_as_other(
-        tmp_path, monkeypatch):
-    """C-MINOR-3: an outcome string outside the pre-declared buckets
-    bumped only `n`, so buckets quietly stopped summing to n as the
-    vocabulary grew (5 new strings in one month)."""
-    monkeypatch.setenv("GHOST_HOME", str(tmp_path))
-    (tmp_path / "memory").mkdir()
-    led = tmp_path / "verifier"
-    led.mkdir()
-    rows = [{"route": "claim", "kind": "refute", "outcome": o}
-            for o in ("overturned", "upheld", "some_future_outcome")]
-    (led / "escalations.jsonl").write_text(
-        "\n".join(json.dumps(r) for r in rows))
-    from ghost_agent.core import learning_health as lh
-    esc = lh._escalation_health(led / "escalations.jsonl")
-    slot = esc["arms"]["claim/refute"]
-    assert slot["other"] == 1
-    counted = sum(v for k, v in slot.items()
-                  if k not in ("n", "overturn_rate"))
-    assert counted == slot["n"]
-
-
-def test_escalation_audit_names_the_vocabulary_on_zero_matches(tmp_path):
-    """C-MINOR-3b: a typo'd/stale --outcome silently printed an empty
-    audit."""
-    led = tmp_path / "system" / "verifier"
-    led.mkdir(parents=True)
-    (led / "escalations.jsonl").write_text(json.dumps(
-        {"route": "claim", "kind": "refute", "outcome": "overturned"}))
-    (tmp_path / "system" / "trajectories").mkdir()
-    proc = subprocess.run(
-        [sys.executable, str(REPO / "scripts" / "escalation_audit.py"),
-         "--outcome", "no_such_outcome"],
-        env={"GHOST_HOME": str(tmp_path), "PATH": "/usr/bin:/bin",
-             "PYTHONPATH": str(REPO / "src")},
-        capture_output=True, text=True, timeout=60)
-    assert proc.returncode == 1
-    assert "Outcomes present in this ledger: overturned" in proc.stderr
 
 
 def test_rss_watchdog_execv_uses_this_modules_spelling():

@@ -753,8 +753,8 @@ def strip_system_notes(text: str) -> str:
     from .link_grounding import REMOVED_NOTE_RE
     if REMOVED_NOTE_RE.search(out):
         out = re.sub(r"\n{3,}", "\n\n", REMOVED_NOTE_RE.sub("", out)).rstrip()
-    # the unparsed-call note is ours too (review §4IY: the judge and the binder read it as the
-    # model's words — "artifact: machine noise")
+    # the unparsed-call note is ours too (review §4IY: it was read as the
+    # model's words)
     for _note in (UNPARSED_TOOL_CALL_NOTE, LEGACY_UNPARSED_TOOL_CALL_NOTE):
         if _note in out:
             out = out.replace("\n\n" + _note, "").replace(_note, "")

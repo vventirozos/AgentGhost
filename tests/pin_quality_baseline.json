@@ -68,7 +68,6 @@
     "test_distill_budget_sizing.py": 3,
     "test_egress_failclosed_4gi.py": 2,
     "test_env_timeout_constants.py": 1,
-    "test_escalation_discipline.py": 1,
     "test_execute_jupyter_wait_for_ready.py": 3,
     "test_execute_output_spill.py": 3,
     "test_execute_pipefail.py": 3,
@@ -111,7 +110,6 @@
     "test_llm_token_usage.py": 4,
     "test_log_audit_fixes_2026_07_29.py": 8,
     "test_log_audit_project_deadlocks.py": 3,
-    "test_log_beautify.py": 2,
     "test_log_eval_fixes_20260717.py": 4,
     "test_log_timing_visibility.py": 2,
     "test_logging_readability.py": 7,
@@ -129,7 +127,6 @@
     "test_node_fallback_timeout.py": 2,
     "test_notify_operator.py": 3,
     "test_notify_promise.py": 10,
-    "test_objection_artifact_gate.py": 1,
     "test_onion_dead_link_and_breaker.py": 3,
     "test_open_audit_fixes.py": 16,
     "test_parse_failure_recovery_fixes.py": 9,
@@ -190,12 +187,7 @@
     "test_validator_selftest.py": 2,
     "test_vector_memory_integrity_fixes.py": 5,
     "test_verdict_fact_recording.py": 1,
-    "test_verifier_escalation_ledger.py": 1,
-    "test_verifier_evidence_window.py": 2,
-    "test_verifier_gate_strictness.py": 4,
     "test_verifier_web_exec.py": 1,
-    "test_verify_depth_routing.py": 4,
-    "test_verify_self_consistency.py": 4,
     "test_web_icon_map_drift.py": 2,
     "test_webui_feedback_client.py": 5,
     "test_webui_splash_and_ios_keyboard.py": 4,
@@ -205,5 +197,5 @@
     "test_workspace_cleanup_deletion_guards.py": 1,
     "test_workspace_tidy.py": 3
   },
-  "total_textual": 774
+  "total_textual": 755
 }

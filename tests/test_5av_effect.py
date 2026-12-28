@@ -55,10 +55,8 @@ def other_language(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_judge(monkeypatch):
-    monkeypatch.setenv("GHOST_VERIFIER_JUDGE", "0")
+def _live_setting(monkeypatch):
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")
 
 
 def env(tmp, script):

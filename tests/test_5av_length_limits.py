@@ -14,9 +14,7 @@ SHORT = "An open source relational database."
 
 @pytest.fixture(autouse=True)
 def _live_settings(monkeypatch):
-    monkeypatch.setenv("GHOST_VERIFIER_JUDGE", "0")
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")
 
 
 def outcomes(tmp):

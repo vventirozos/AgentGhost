@@ -49,7 +49,7 @@ from ..tools.memory import note_request_start as _note_request_start, note_reque
 from .queued_messages import (added_line as _queued_added_line, current_ask as _queued_current_ask,
                               constraints_note as _queued_constraints_note,  # §4RZ step 2
                               begin_request as _queued_begin_request, end_request as _queued_end_request)
-from ..utils.logging import (Icons, ORIGIN_PROBE, pretty_log, request_id_context, request_origin_context, atomic_print, verify_purpose, reply_is_public, is_screen_turn, screen_turn_context,
+from ..utils.logging import (Icons, ORIGIN_PROBE, pretty_log, request_id_context, request_origin_context, atomic_print, reply_is_public, is_screen_turn, screen_turn_context,
                              requester_role_context, requester_is_member, parse_requester_role,
                              requester_member_context, requester_member_id, parse_requester_member)
 from ..utils import logging as _glog
@@ -65,7 +65,7 @@ from . import engine as _engine
 from .context_manager import first_unread          # §5AU (B-1)
 from .sessions import prompt_window, rows_to_drop   # §5AU (B-2)
 from .llm import outside_call_live as _outside_call_live
-from ..sandbox.docker import RUN_OUTPUT_VIEW_CHARS   # §4ZZ: the verifier reads as much of a run as the model saw
+
 from .isolation import is_simulated_context   # §4TD: THE marker of a simulated context (was skill_memory.is_read_only)
 from ..utils.constraints import extract_constraints, render_constraint_block, request_forbids_running
 # Live randomized arms + the risk governor that is measured by one of them.
@@ -894,32 +894,6 @@ _BOOKKEEPING_TOOL_NAMES = frozenset({
 })
 
 
-def _source_caveat_enabled() -> bool:
-    """§4IT: GHOST_VERIFY_SOURCE_CAVEAT=0 turns the user-facing caveat off."""
-    return os.getenv("GHOST_VERIFY_SOURCE_CAVEAT", "1").strip().lower() not in ("0", "false", "off", "no")
-
-
-SOURCE_CAVEAT_HEAD = "Not found in the sources I consulted: "
-
-
-def _source_caveat_line(v_result) -> str:
-    """The italic caveat line for a verdict carrying `unverified_facts`, or
-    "" — never for a REFUTED (its correction banner says more), never when
-    the flag is off, at most five items."""
-    if v_result is None or not _source_caveat_enabled():
-        return ""
-    facts = [str(f) for f in (getattr(v_result, "unverified_facts", None) or []) if str(f).strip()]
-    if not facts:
-        return ""
-    try:
-        from .verifier import VerifyVerdict
-        if getattr(v_result, "verdict", None) == VerifyVerdict.REFUTED:
-            return ""
-    except Exception:  # noqa: BLE001
-        pass
-    return "_" + SOURCE_CAVEAT_HEAD + ", ".join(facts[:5]) + "._"
-
-
 def verdict_is_consumable(v_result, last_tool) -> bool:
     """May this verdict drive the note / backfill / retraction?
 
@@ -1016,9 +990,8 @@ def _bookkeeping_call_failed(content) -> bool:
         # PARTIAL is excluded on purpose: `update_profile` returns it when
         # the canonical write LANDED and only a secondary index lagged.
         # Counting it a failure made a bookkeeping PARTIAL shadow the real
-        # action in `_find_substantive_tool_for_verifier`, which its own
-        # docstring says "silently disables the untested-write guard and
-        # demotes code-shaped audits to the weaker claim branch".
+        # action in `_find_substantive_tool_for_verifier`, which disables the
+        # untested-write guard.
         return True
     c = str(content or "").lstrip().lower()
     return c.startswith(("error", "system block", "system error", "rejected",
@@ -1026,34 +999,26 @@ def _bookkeeping_call_failed(content) -> bool:
                          "[error]", "traceback", "security error"))
 
 
-def _bookkeeping_informational(content, *, id_linkage: bool = False) -> bool:
+def _bookkeeping_informational(content) -> bool:
     """True when a BOOKKEEPING tool's output carries verifiable substance
     rather than a bare state-change confirmation.
 
-    ONE formula shared by the evidence packer (`_collect_verifier_evidence`)
-    and the run-gate (`_find_substantive_tool_for_verifier`) so the two can
-    never drift (§4BC 2026-08-12; the fit/scorer-one-formula rule). Substance:
+    The run-gate's formula (`_find_substantive_tool_for_verifier`, §4BC
+    2026-08-12). Substance:
 
     - error banners (``Error`` / ``SYSTEM BLOCK`` / ``REJECTED``) — an
       errored bookkeeping call is evidence, not bookkeeping (2026-07-25);
     - payload-shaped output (≥200 chars: listings, task tables, self-play
-      reports) — the 2026-07-25 packer bar, promoted to the run-gate by the
-      §4BC measurement: 271 of 340 bookkeeping-only `unknown` turns carried
+      reports) — §4BC measurement: 271 of 340 bookkeeping-only `unknown` turns carried
       exactly this evidence shape (174 of them manage_projects listings),
       and with the name-only run-gate none of them could ever be verified;
-    - ``id_linkage`` (packer ONLY): short confirmations carrying a 12-hex id
-      are linkage evidence once the verifier is already running (2026-07-25:
-      an under-length task_update result made the judge compare a task id
-      against the PROJECT id). Deliberately NOT a run-gate trigger — a bare
-      mutation confirmation is the 2026-04-19 guaranteed-REFUTED shape, so
-      it must not summon the judge on its own.
+
+    A bare short confirmation is not (2026-04-19: it guaranteed a REFUTED).
     """
     if _bookkeeping_call_failed(content):
         return True
     c = str(content or "").strip()
     if len(c) >= 200:
-        return True
-    if id_linkage and re.search(r"\b[0-9a-f]{12}\b", c):
         return True
     return False
 
@@ -1968,22 +1933,18 @@ def _reads_own_code(row) -> bool:
 IN_TURN_REPAIRABLE_ARMS = ("reply-shape", "turn-state", "file-artifact")
 NOT_ASKED_AT_THE_IMAGE_GATE = {
     "visual": "the pixel check: its refute is repaired after the reply (§4OX r1)",
-    "image-unseen": "the pixel check's no-look form: after the reply, as above",
     "memory-claim": "tool-free turns only — an image turn has a tool",
     "web-exec": "needs web artifacts written this turn — an image-only turn writes none",
 }
 
 
 def _only_unrepairable_checks_armed(tools_run, pure_refutes=()) -> bool:
-    """§4UY image-2: True when the in-turn verdict can repair nothing — the LLM
-    judge is off, every real call of the turn rendered an image (so the only
+    """§4UY image-2: True when the in-turn verdict can repair nothing — every real call of the turn rendered an image (so the only
     EVIDENCE arm is the pixel check, whose refute is never repaired inside the
     turn: §4OX r1, a re-render is minutes) AND the in-turn-repairable arms the
     gate already ran (`pure_refutes`: `IN_TURN_REPAIRABLE_ARMS` — "draw a cat …
     describe it in one sentence", a claimed file left empty) found nothing. Live 76e8b1d0
     waited for the pixel check before the reply all the same."""
-    if verifier_judge_enabled():
-        return False
     if any(r is not None for r in (pure_refutes or ())):
         return False
     real = [t for t in (tools_run or []) if isinstance(t, dict) and not t.get("_synthetic")]
@@ -1999,7 +1960,7 @@ def _should_await_repair_verdict(budget: float, lt, unverified: bool, *, tools_r
     to informational bookkeeping output made `_lt` non-None on listing
     turns ("show me all projects"), and the pre-existing await would have
     taxed exactly those — the most common turn shape — with up to
-    `GHOST_CRITIC_REPAIR_BUDGET` (default 65s since 2026-08-22) of user-visible latency for
+    `GHOST_MECHANICAL_REPAIR_BUDGET` seconds of user-visible latency for
     a repair that is low-value on a listing summary. Their verdict still
     lands through the deferred/late path (which is what feeds the outcome
     corpus); only the BLOCKING await is skipped.
@@ -2050,11 +2011,10 @@ def _find_substantive_tool_for_verifier(
       pre-§4BC selection, exactly (bookkeeping skipped unless it ERRORED or
       carries the autoadvance ``stop_reason`` payload). Consumers that ask
       "what did this turn last actually DO" — the unverified-mutation guard,
-      code-shape verdict routing, overflow recovery, the UI fallback — MUST
+      overflow recovery, the UI fallback — MUST
       use this view: under the evidence view a trailing task-table would
       shadow the file write / execute that precedes it, silently disabling
-      the req_C0 untested-write guard and demoting code-shaped audits to the
-      weaker claim branch (the round-2 review's two MAJORs).
+      the req_C0 untested-write guard (the round-2 review's MAJOR).
 
     Walks ``tools_run`` from the end and skips entries whose name is
     in ``_BOOKKEEPING_TOOL_NAMES`` — those produce state-change
@@ -2097,8 +2057,7 @@ def _find_substantive_tool_for_verifier(
             #   "by design" — the exact blind spot where self-report goes
             #   unchecked);
             # - payload-shaped output ≥200 chars (NEW): listings and
-            #   reports are the same evidence shape the packer has trusted
-            #   since 2026-07-25, but the name-only run-gate meant a
+            #   reports. With the name-only run-gate a
             #   bookkeeping-ONLY turn ("show me all projects") could never
             #   be verified at all — measured cost: 271 of the corpus's 340
             #   bookkeeping-only `unknown` turns, ~57% of all real-turn
@@ -2106,9 +2065,7 @@ def _find_substantive_tool_for_verifier(
             #   per A/B arm.
             # Bare short confirmations ("SUCCESS: Profile updated.") keep
             # skipping — the 2026-04-19 blast radius (a confirmation in the
-            # evidence slot guarantees a REFUTED). The packer-only
-            # id-linkage case stays out of the run-gate for the same
-            # reason. The ACTION view (include_informational_bookkeeping=
+            # evidence slot guarantees a REFUTED). The ACTION view (include_informational_bookkeeping=
             # False) keeps only the error carve-out here.
             if include_informational_bookkeeping:
                 if _bookkeeping_informational(_c):
@@ -2823,153 +2780,6 @@ def _declined_real_turn(context, traj) -> bool:
         return False
 
 
-def _turn_had_tool_failure(tools_run: Optional[list]) -> bool:
-    """True when ANY tool output this turn looks like a failure.
-
-    This is the HIGH-STAKES flag for the verifier's CONFIRM escalation
-    (verifier._escalate_confirm): when a tool failed, a CONFIRMED verdict is
-    the only thing keeping the turn out of a structural FAILED label
-    (`resolve_turn_outcome` rule 3 outranks rule 4 since the 2026-07-31
-    honest-failure decision), so that particular CONFIRMED is worth a
-    main-model second opinion.
-
-    Still ANY-failure and still worth escalating after the 2026-08-04 shape
-    rule (`resolve_turn_outcome` rule 2b): that rule only covers the subset
-    where EVERY call failed AND the reply never said so. The far larger
-    "some calls failed, the reply reads clean" population is exactly what
-    this escalation exists for, and the shape rule cannot reach it.
-
-    Uses the SAME sniffer the trajectory corpus uses to decide "this tool
-    call failed" (`outcome_heuristics.looks_like_tool_error`) rather than a
-    second local rule — a duplicated failure definition is how the corpus
-    and the operator line came to disagree before. Synthetic entries (parse
-    errors, blocked calls, malformed tool calls) are INCLUDED: they are real
-    strikes on `execution_failure_count`, which is the counter rule 4 reads.
-
-    Deliberately ANY-failure rather than "the last call failed": rule 4's own
-    trigger (`execution_failure_count > 0 and last_was_failure`) is a subset,
-    so this never misses a load-bearing case. Live cost on the corpus
-    (2026-08-04): 140 of 1488 turns (9.4%) have a failed tool call at all,
-    61 of which (4.1%) ended `outcome=passed` — that is the escalation's
-    firing rate, roughly 2 extra main-model calls a day.
-    """
-    if not tools_run:
-        return False
-    from ..distill.outcome_heuristics import looks_like_tool_error
-    from ..tools.outcome import OutcomeStatus
-    for tool in tools_run:
-        if not tool:
-            continue
-        content = tool.get("content", "") or ""
-        if _designed_stop_result(content):
-            continue      # §4MK: asking the user is not a failed call (it paid a main-model escalation)
-        # Read the STATUS when the content carries one. `str(...)` threw it
-        # away — the same defect `_reconstruct_tool_calls` was fixed for, in
-        # this same file, over this same `tools_run_this_turn` list. The
-        # sniffer cannot see a refusal (`SYSTEM INSTRUCTION: …`, `SYSTEM
-        # BLOCK: …`), so a turn whose only failures were refused mutations
-        # looked clean and the CONFIRM escalation never fired: measured, 15
-        # turns, 8% of the true high-stakes population.
-        #
-        # OR, never override — exactly as the corpus reconstruction does. An
-        # OK status must not suppress the sniffer's own evidence (a non-zero
-        # `EXIT CODE:` banner), and UNRESOLVED is not a verdict at all.
-        _st = getattr(content, "status", None)
-        if _st is not None and _st not in (OutcomeStatus.OK,
-                                           OutcomeStatus.UNRESOLVED):
-            return True
-        if looks_like_tool_error(str(content), tool.get("name") or ""):
-            return True
-    return False
-
-
-# Newest-heavy evidence budget splits for _collect_verifier_evidence,
-# indexed by (item count - 1). A single-tool turn keeps the FULL budget —
-# behaviourally identical to the old single-output evidence path. The
-# 4-way split exists for the claim-relevance path (an older evidence-
-# bearing output pulled in alongside the newest three).
-_EVIDENCE_BUDGET_WEIGHTS = ([1.0], [0.65, 0.35], [0.5, 0.3, 0.2],
-                            [0.4, 0.25, 0.2, 0.15],
-                            [0.32, 0.22, 0.18, 0.15, 0.13],
-                            [0.28, 0.2, 0.16, 0.14, 0.12, 0.1],
-                            # §4IT: two rows past the positional maximum, so the
-                            # claim pull has slots on the widest turns — §4HO's
-                            # sixth positional slot had filled the table and
-                            # switched the pull off exactly where it matters
-                            # (a 36-tool research turn: "6 items of 36", no pull)
-                            [0.25, 0.18, 0.15, 0.13, 0.11, 0.1, 0.08],
-                            [0.22, 0.17, 0.14, 0.12, 0.11, 0.09, 0.08, 0.07])
-#: How many items the claim pull may add past the positional picks, chosen
-#: greedily by MARGINAL coverage — the claim tokens no picked item carries,
-#: IDF-weighted — so the second pull brings the source of a different part
-#: of the answer, not a second copy of the first.
-_EVIDENCE_CLAIM_PULLS = 2
-
-# §4HO (2026-09-16, req 11a466ff) — the budget follows the turn. A fixed
-# 4,000 chars over three positional slots plus one pull gave a 21-tool
-# research turn five items at ~800 chars each — a deep_research whose head
-# is a SOURCE-FAILURES notice and a blocked fetch, three searches, the PDF
-# receipt — and never reached the search result that carried the number
-# the judge then refuted as "not in the evidence". Scale with the number
-# of substantive candidates (a floor per quoted item), more slots on wide
-# turns, and never let a page the site refused take a slot while a live
-# candidate remains. `verify_claim` caps at the same maximum.
-_EVIDENCE_BUDGET_MIN = 4000
-_EVIDENCE_BUDGET_MAX = 12000
-_EVIDENCE_BUDGET_PER_CANDIDATE = 600
-_EVIDENCE_ITEMS_MAX = 6
-_EVIDENCE_DEAD_HEAD_RE = re.compile(r"STATUS:\s*BLOCKED\b")
-
-
-def _evidence_is_dead(tool) -> bool:
-    """A candidate whose head says the site refused the fetch (§4HH)."""
-    return bool(_EVIDENCE_DEAD_HEAD_RE.search(str((tool or {}).get("content", ""))[:240]))
-
-
-def _evidence_budget_for(tools_run) -> tuple:
-    """(budget_chars, max_items) for this turn's evidence digest."""
-    n = len(_evidence_candidates(tools_run))
-    budget = max(_EVIDENCE_BUDGET_MIN,
-                 min(_EVIDENCE_BUDGET_MAX, _EVIDENCE_BUDGET_PER_CANDIDATE * n))
-    items = 3 if n <= 6 else 4 if n <= 12 else 5 if n <= 20 else _EVIDENCE_ITEMS_MAX
-    return budget, items
-
-_EVIDENCE_LABEL_RE = re.compile(r"(?m)^\[([^\]\n]{1,80})\] ")
-
-
-def _log_evidence_digest(claim_evidence: str, tools_run, budget: int, max_items: int) -> str:
-    """§4HS: one INFO line saying what the judge was handed — items packed
-    out of how many candidates, chars against the budget. Returns the line
-    (empty when there was nothing to pack). Labels are counted only for
-    names that are actually candidates, so a body line that happens to
-    start with "[x] " is not an item."""
-    text = str(claim_evidence or "")
-    if not text.strip():
-        return ""
-    cands = _evidence_candidates(tools_run)
-    names = {str(t.get("name", "tool"))[:80] for t in cands}
-    n_items = sum(1 for m in _EVIDENCE_LABEL_RE.finditer(text) if m.group(1) in names)
-    # max_items bounds the POSITIONAL picks; the claim pull (§4GW/§4HC) may
-    # add one more, so the line names the rule rather than a false ceiling.
-    line = (f"evidence digest — {n_items} item(s) of {len(cands)} candidate(s), "
-            f"{len(text)} chars (budget {budget}, positional ≤{max_items} + claim pull)")
-    try:
-        from ..utils.logging import Icons, pretty_log
-        pretty_log("Verifier", line, icon=Icons.VERIFIER_LAB, durable_only=True)   # §4NV
-    except Exception:  # noqa: BLE001 — an instrument never breaks a verdict
-        pass
-    return line
-
-
-# §4HC — how far back the claim-relevance scan may look. Ten was the
-# whole window; a research turn runs 30+ tools and its sources sit early.
-_EVIDENCE_DEEP_WINDOW = 40
-
-# Token-set Jaccard above which two outputs are the SAME evidence twice.
-# Measured on the live turn: same-image OCR pairs 0.69 and 0.60, every
-# genuinely different pair below 0.30 — 0.5 sits in open water.
-_EVIDENCE_DUP_JACCARD = 0.5
-
 #: §4LH: batches whose text-alongside is narration, not an answer.
 _PRE_TOOL_LOOKUP_TOOLS = frozenset({
     "web_search", "darkweb_search", "deep_research", "darkweb_research", "browser",
@@ -3016,126 +2826,6 @@ def _member_research_turn(tools_run) -> bool:
     names = [str(t.get("name") or "") for t in (tools_run or [])
              if isinstance(t, dict) and not t.get("_synthetic")]
     return bool(names) and all(n in _MEMBER_RESEARCH_TOOLS for n in names)
-
-
-# Tools whose output comes from OUTSIDE the agent's own writes. Anything
-# else (file_system, report_pdf, workspace, manage_projects, …) may be the
-# deliverable echoing itself and ranks BELOW these for the claim pull —
-# still eligible, so a turn with no external tool behaves as before.
-_EXTERNAL_EVIDENCE_TOOLS = frozenset({
-    # §4LG: + darkweb_research and fact_check — their outputs ranked below
-    # the outside-world tools in the digest and could not be pulled in as
-    # support for the claim they were the source of
-    "darkweb_research", "fact_check",
-    "browser", "web_search", "darkweb_search", "deep_research", "execute",
-    "lab",      # §4SX B: program output from a lab machine
-    "run",      # §4SX D5: a run's logs / collected output are program output
-    "vision_analysis", "news_headlines", "query_document", "knowledge_base",
-    "portfolio",  # §4TI: the owner's holdings, computed by the service
-    "recall", "system_utility",       # (§4SX E: `database` / postgres_admin is gone — review 11-05)
-})
-
-
-_RECEIPT_HEAD_RE = re.compile(r"^\s*(?:SUCCESS:|POST-EDIT VIEW|Wrote |Written |Saved |Created |Applied |File (?:written|saved|created)|Deleted |Moved |Copied )", re.IGNORECASE)
-
-
-def _looks_like_receipt(tool) -> bool:
-    """The agent's own write receipt or the deliverable's echo — not a read
-    of a source. A `file_system` READ carries the file's text, not a receipt
-    head (review §4IY)."""
-    name = str((tool or {}).get("name", "")).lower().strip().replace("-", "_").replace(" ", "_")
-    body = str((tool or {}).get("content", ""))
-    if name in ("report_pdf", "workspace", "manage_projects", "workspace_track", "notify_operator"):
-        return True
-    return bool(_RECEIPT_HEAD_RE.match(body[:120]))
-
-
-def _evidence_is_external(tool) -> bool:
-    name = str((tool or {}).get("name", "")).lower().strip()
-    return name.replace("-", "_").replace(" ", "_") in _EXTERNAL_EVIDENCE_TOOLS
-
-
-#: How much of a result is read when the verifier's sources are chosen: one whole run as the model saw it, with its
-#: header, cut marker and pointer. At 24,000 a fact from the middle of a longer table never brought its table (§4ZZ).
-_EVIDENCE_SCORE_CHARS = RUN_OUTPUT_VIEW_CHARS + 4096
-
-
-def _claim_overlap_scorer(claim_tokens, candidates):
-    """Score a candidate by the claim tokens it shares, each weighted by
-    how RARE that token is across this turn's candidates (log N/df).
-
-    Raw overlap counts ranked every source alike on "revolut", "breach",
-    "government" — words in all 38 outputs of the live turn — so four
-    near-identical OCRs of one card out-scored the one browser extraction
-    that carried the claim's distinctive strings ("legalmail", "InfoCert",
-    "Milan") and the sentence refuting it. A judge needs the source the
-    claim's DISTINCTIVE content came from; rarity is what points at it.
-    Same lesson as the §4AP BM25 fallback: a match without IDF matches
-    everything. Returns ``(score_fn, raw_overlap_fn, near_duplicate_fn)``.
-    """
-    import math
-    toks = [(_claim_tokens(str(t.get("content", ""))[:_EVIDENCE_SCORE_CHARS])) for t in candidates]      # §4IY: two same-site pages share ~15k of nav
-    n = max(1, len(toks))
-    df = {}
-    for ts in toks:
-        for w in (claim_tokens & ts):
-            df[w] = df.get(w, 0) + 1
-    weight = {w: math.log((n + 1) / (df.get(w, 0) + 1)) + 0.05 for w in claim_tokens}
-    by_id = {id(t): ts for t, ts in zip(candidates, toks)}
-
-    def score(tool) -> float:
-        ts = by_id.get(id(tool))
-        if ts is None:
-            ts = _claim_tokens(str(tool.get("content", ""))[:_EVIDENCE_SCORE_CHARS])
-        return sum(weight.get(w, 0.0) for w in (claim_tokens & ts))
-    score.weight_of = lambda w: weight.get(w, 0.0)      # §4IT: the marginal pull sums per-token weights
-
-    def raw(tool) -> int:
-        ts = by_id.get(id(tool))
-        if ts is None:
-            ts = _claim_tokens(str(tool.get("content", ""))[:_EVIDENCE_SCORE_CHARS])
-        return len(claim_tokens & ts)
-
-    def near_duplicate(tool, others) -> bool:
-        """True when `tool` re-states an already-picked item. Two OCRs of
-        one image sat at Jaccard 0.69 / 0.60 in the live turn and every
-        genuinely different pair under 0.30 — a second copy of the same
-        evidence buys the judge nothing and costs a slot."""
-        ts = by_id.get(id(tool))
-        if ts is None:
-            ts = _claim_tokens(str(tool.get("content", ""))[:_EVIDENCE_SCORE_CHARS])
-        for o in others:
-            os_ = by_id.get(id(o))
-            if os_ is None:
-                os_ = _claim_tokens(str(o.get("content", ""))[:_EVIDENCE_SCORE_CHARS])
-            union = len(ts | os_)
-            if union and len(ts & os_) / union >= _EVIDENCE_DUP_JACCARD:
-                return True
-        return False
-
-    return score, raw, near_duplicate
-
-
-_EVIDENCE_CLAIM_STOPWORDS = frozenset({
-    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with",
-    "is", "are", "was", "were", "be", "been", "it", "its", "this", "that",
-    "i", "you", "your", "have", "has", "had", "now", "then", "will",
-    "can", "not", "no", "task", "project", "done", "complete", "completed",
-    "successfully", "verified", "user",
-    # Greek function words (§4IT): the tokenizer reads Unicode words now, and
-    # without these every Greek reply overlaps every Greek source on "και/του/της"
-    "και", "του", "της", "των", "τον", "την", "τους", "τις", "στο", "στη", "στην",
-    "στον", "στα", "στις", "στους", "για", "από", "με", "που", "είναι", "ήταν",
-    "έχει", "έχουν", "αυτό", "αυτή", "αυτά", "ένα", "μια", "μία", "δεν", "θα",
-    "να", "ως", "πως", "ότι", "όπως", "επίσης", "ενώ", "αλλά", "μετά", "πριν",
-    "κατά", "προς", "υπό", "ακόμη", "ακόμα", "πολύ", "εδώ", "εκεί", "μέσω",
-})
-
-#: A claim token: a Unicode word of three or more letters (Greek replies
-#: produced NO tokens under the old `[a-zA-Z_]` rule — the claim pull had
-#: nothing to match the source on, req probe-012ca9ec §4IT), or a bare
-#: year — the item that carries the claim's "2009" is the item to pull.
-_CLAIM_TOKEN_RE = re.compile(r"[^\W\d_]\w{2,}|(?<!\d)(?:1[89]|2[0-9])\d{2}(?!\d)")
 
 
 # The inverted-trim guard (2026-07-25) moved to core.reply_smoothing in
@@ -3279,21 +2969,6 @@ def _unmark_roles(text: str) -> str:
     are the ones this function's caller prepends."""
     return _ARC_ROLE_LINE.sub(lambda m: f"{m.group(1)}> {m.group(2)}{m.group(3)}", text)
 
-
-def _claim_tokens(text: str) -> set:
-    """Significant lowercase tokens of a claim, for evidence relevance:
-    Unicode words of 3+ letters and bare years, minus function words."""
-    return {
-        t for t in _CLAIM_TOKEN_RE.findall((text or "").lower())
-        if t not in _EVIDENCE_CLAIM_STOPWORDS
-    }
-
-
-# A URL this long is feed/tracking plumbing (UTM params, slug echoes), not
-# evidence — the claim under audit never cites it, and on RSS-shaped output
-# it can be ~70% of the payload. Trimmed to a stub so the host+path still
-# attribute the item while the chars go to verifiable content instead.
-_EVIDENCE_LONG_URL_RE = re.compile(r"https?://\S{72,}")
 
 # Appended to every auto-repair directive. The directive rides a user-role
 # message and the refuted draft is discarded, so the REAL user never saw
@@ -3936,698 +3611,7 @@ def _split_request_context(tool_header_block: str, think_guidance: str, persona:
     return header, out
 
 
-def _squeeze_evidence_noise(text: str) -> str:
-    """Collapse zero-entailment-value bulk (long tracking URLs) in a tool
-    output before it competes for the verifier's evidence budget."""
-    return _EVIDENCE_LONG_URL_RE.sub(lambda m: m.group(0)[:64] + "…", text)
-
-
-def _project_ledger_evidence(context, tools_run: Optional[list],
-                             cap: int = 1000, project_id=None) -> str:
-    """A LIVE project-ledger snapshot for the verifier's evidence, when the
-    turn touched ``manage_projects``.
-
-    The 2026-08-01 Mini AI turn ended with the agent relaying "the project
-    is done" while the store said project=FAILED with a FAILED task — and
-    the verifier CONFIRMED it at 95%, because its evidence held only the
-    turn's tool outputs (whose final autoadvance text itself claimed
-    completion). The ledger is the ground truth the claim is about; give
-    the judge the actual rows. Read at verify time (post-mutation), capped,
-    best-effort — returns "" whenever there is nothing project-shaped to
-    add."""
-    mp_contents: list = []
-    for t in tools_run or []:
-        if not t or t.get("_synthetic"):
-            continue
-        if str(t.get("name", "")).lower().strip() == "manage_projects":
-            mp_contents.append(str(t.get("content", "")))
-    if not mp_contents:
-        return ""
-    store = getattr(context, "project_store", None)
-    if store is None:
-        return ""
-    # The project(s) the turn ACTUALLY operated on: the switched-current
-    # project plus any project id the manage_projects outputs mention —
-    # the tool accepts an explicit project_id without changing
-    # current_project_id (the autoadvance path pins it deliberately), so
-    # snapshotting only `current` could judge claim B against ledger A.
-    pids: list = []
-    cur = project_id if project_id else getattr(context, "current_project_id", None)   # the turn's own id when captured (§4IY)
-    if cur:
-        pids.append(str(cur).lower())
-    try:
-        for c in mp_contents:
-            for tok in re.findall(r"\b[0-9a-f]{12}\b", c[:8000]):
-                if tok in pids:
-                    continue
-                if store.get_project(tok):
-                    pids.append(tok)
-                if len(pids) >= 2:
-                    break
-            if len(pids) >= 2:
-                break
-    except Exception:
-        pass
-    blocks = []
-    for pid in pids[:2]:
-        try:
-            proj = store.get_project(pid)
-            if not proj:
-                continue
-            tasks = store.list_tasks(pid)
-        except Exception:
-            continue
-        parts = [
-            f"project {pid} \"{(proj.get('title') or '')[:40]}\" "
-            f"status={proj.get('status')}"
-        ]
-        for t in tasks[:12]:
-            line = (f"task {str(t.get('id', ''))[:12]} {t.get('status')} "
-                    f"\"{(t.get('description') or '')[:60]}\"")
-            fr = " ".join((t.get("failure_reason") or "").split())
-            if fr and str(t.get("status", "")).upper() == "FAILED":
-                line += f" (failure: {fr[:120]})"
-            parts.append(line)
-        if len(tasks) > 12:
-            parts.append(f"(+{len(tasks) - 12} more tasks)")
-        blocks.append("; ".join(parts))
-    if not blocks:
-        return ""
-    # §4FD: task TITLES read like imperatives ("Execute ... starting with
-    # 'What it means to BE ghost'") and a judge took one for a constraint.
-    # Say what the block is, in the block.
-    return ("[project ledger (live) — task titles and statuses, NOT user "
-            "constraints] " + " || ".join(blocks))[:cap]
-
-
-#: §4HZ — how much of the session's EARLIER evidence the absence rule may
-#: consult (newest first). Chars, not items: a long session's tool outputs
-#: run to megabytes and only a bounded tail is worth scanning for an atom.
-_PRIOR_EVIDENCE_CHARS = 60_000
-
-
-#: §4IT: the turn's tool outputs, whole and uncut, joined for the caveat's
-#: "nowhere in the sources" test — the packed digest is a 12 KB selection, and
-#: a year the packer left out is not a year the sources lacked. Bounded so a
-#: pathological turn cannot hand the verifier megabytes.
-_RAW_SOURCES_CHARS = 600_000
-#: A body line that would read as a packer block label to `claim_binding.evidence_blocks`.
-_LABEL_SHAPED_LINE_RE = re.compile(r"(?m)^(\s*)(\[[a-z][\w .\-]{0,39}\] )")
-
-
-def _raw_turn_sources(tools_run_this_turn) -> str:
-    """Each output as a `[tool] body` block — the packer's own label shape
-    (`claim_binding.evidence_blocks` reads it back), so a consumer can tell
-    an external source from the agent's own write receipt or command echo
-    (§4IU self-review: the appeal splices only EXTERNAL lines)."""
-    parts = []
-    total = 0
-    # newest first under the cap (review §4IX: the cut used to drop the NEWEST
-    # outputs — the ones the final answer usually rests on), then chronological
-    for t in reversed(list(tools_run_this_turn or [])):
-        try:
-            if isinstance(t, dict) and t.get("_synthetic"):
-                continue                   # a parse-error / rejected-call row is the loop's, not a source (§4IY)
-            body = str(t.get("content", "") if isinstance(t, dict) else getattr(t, "content", "") or "")
-            name = str(t.get("name", "") if isinstance(t, dict) else getattr(t, "name", "") or "")
-        except Exception:  # noqa: BLE001
-            continue
-        if not body:
-            continue
-        # a body line shaped like a packer label ("[0] OK goto …", "[edit]") would split the block
-        # for every reader of `evidence_blocks` (§4IY): neutralise it
-        body = _LABEL_SHAPED_LINE_RE.sub(lambda m: m.group(1) + "· " + m.group(2), body)
-        label = re.sub(r"[^\w .\-]", "_", name)[:40] or "tool"
-        room = _RAW_SOURCES_CHARS - total - len(label) - 4          # "[label] " + the joining newline
-        if room <= 0:
-            break
-        parts.append(f"[{label}] {body[:room]}")
-        total += min(len(body), room) + len(label) + 4
-    parts.reverse()
-    return "\n".join(parts)
-
-
 _STEER_HEAD_RE = re.compile(r"^\s*(?:SYSTEM ALERT|AUTO-DIAGNOSTIC|SYSTEM ERROR|SYSTEM OBSERVATION|SYSTEM:|\[SYSTEM)", re.IGNORECASE)
-
-
-#: §4MK: how much of the user's request the judges see. 1,000 cut "is my
-#: migration plan correct?" (2,956 chars) before DB6 and the plan was refuted
-#: for "DB5, DB6 … not present in the evidence".
-JUDGE_REQUEST_CHARS = 4000
-#: §4MK: the earlier-turn block the judges see (tool outputs + system banners)
-EARLIER_EVIDENCE_JUDGE_CHARS = 3000
-_EARLIER_EVIDENCE_HEAD = ("[EARLIER IN THIS CONVERSATION — tool outputs and system notices from previous "
-                          "turns (NOT the assistant's own words). A fact found here was not invented.]")
-
-
-def _earlier_turn_judge_evidence(prior: str) -> str:
-    """§4MK CRIT: the judges never saw earlier turns, so a fact the agent
-    learned from an earlier tool output or a SYSTEM notice ("While you were
-    away — Chess Coach v4 → FAILED") was refuted as invented, the owner got a
-    false correction, and reflection wrote a "hallucinated" lesson. Only
-    what is not the agent's voice: earlier TOOL outputs, and the leading
-    system banner blocks of earlier replies — never the replies themselves
-    (§4KK: the agent's own words made invented figures "supported")."""
-    try:
-        from .autonomous_activity import _BANNER_HEADS, _BANNER_SEP
-    except Exception:  # noqa: BLE001
-        _BANNER_HEADS, _BANNER_SEP = ("**While you were away**",), "\n\n---\n\n"
-    out, total = [], 0
-    for blk in re.split(r"(\[assistant\][\s\S]*?\[/assistant\])", str(prior or "")):
-        if not blk.strip():
-            continue
-        if blk.startswith("[assistant]"):
-            body = blk[len("[assistant]"):-len("[/assistant]")].lstrip()
-            banners = []
-            for _ in range(4):
-                if body.startswith(_BANNER_HEADS) and _BANNER_SEP in body:
-                    head, body = body.split(_BANNER_SEP, 1)
-                    banners.append(head)
-                    body = body.lstrip()
-                else:
-                    break
-            blk = "\n".join(banners)
-            if not blk:
-                continue
-        piece = blk.strip()
-        out.append(piece)
-        total += len(piece)
-        if total >= EARLIER_EVIDENCE_JUDGE_CHARS:
-            break
-    text = "\n".join(out)[:EARLIER_EVIDENCE_JUDGE_CHARS]
-    return f"{_EARLIER_EVIDENCE_HEAD}\n{text}" if text.strip() else ""
-
-
-def _with_earlier_turn_evidence(evidence, messages, tools_run_this_turn, last_user_content: str = "") -> str:
-    try:
-        extra = _earlier_turn_judge_evidence(_prior_turn_evidence(messages, tools_run_this_turn, last_user_content))
-    except Exception:  # noqa: BLE001
-        extra = ""
-    return f"{evidence}\n\n{extra}" if extra else evidence
-
-
-def _prior_turn_evidence(messages, tools_run_this_turn, last_user_content: str = "") -> str:
-    """The session's evidence BEFORE this turn: earlier tool outputs and
-    earlier assistant replies, newest first, bounded by
-    `_PRIOR_EVIDENCE_CHARS`. This turn's own tool outputs are excluded (they
-    are the digest), so the objection rule can tell "absent from this turn"
-    from "absent from the session". Never fed to a judge — read only by
-    `objection.resolve_issue`'s absence proof (req 30419cf0: "~149 points",
-    computed one turn earlier, was upheld as invented)."""
-    try:
-        own = {str((t or {}).get("content", ""))[:400]
-               for t in (tools_run_this_turn or []) if isinstance(t, dict)}
-        parts: list = []
-        total = 0
-        # §4IU R2 (probe-b83968f4): "prior" is PRIOR TURNS. The list the loop
-        # hands over also carries THIS turn's assistant messages — the model's
-        # narration and `<thinking>` — and a year the model wrote there
-        # ("1848–1898") read as "carried over from the session", silencing the
-        # caveat for exactly the facts it invented. Everything after the last
-        # user message is this turn's own voice, not evidence.
-        msgs = list(messages or [])
-        user_idx = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "user"]
-        last_user = user_idx[-1] if user_idx else -1
-        # §4IX (fresh-eye review): the loop's own steers ride user-role messages
-        # (SYSTEM ALERT, the forced-final and announced-work directives, repair
-        # notes), so "the last user message" is often ours — this turn's
-        # narration then came back as prior evidence. The boundary is the
-        # message that carries the REAL request when the caller knows it.
-        def _text_of(c) -> str:
-            return c if isinstance(c, str) else " ".join(
-                x.get("text", "") for x in (c or []) if isinstance(x, dict) and x.get("type") == "text")
-        real = str(last_user_content or "").strip()[:200]
-        _matched = False
-        if real:
-            # EXACT head, not containment (review §4IY): the AUTO-DIAGNOSTIC and repair steers
-            # quote the request verbatim, and a short request is a substring of any directive
-            for i in reversed(user_idx):
-                if str(_text_of(msgs[i].get("content")) or "").strip()[:200] == real:
-                    last_user = i
-                    _matched = True
-                    break
-        if not _matched:
-            # no hint (an image-only request) or no row matched it (compaction
-            # rewrote it): the marked request row (§4RZ step 3), else the newest
-            # user message that is neither one of our steers nor one the user
-            # sent mid-turn (this turn's narration came back as prior evidence)
-            _marked = next((i for i in user_idx if msgs[i].get("_request")), None)
-            if _marked is not None:
-                last_user = _marked
-            else:
-                for i in reversed(user_idx):
-                    if not msgs[i].get("_queued") and \
-                            not _STEER_HEAD_RE.match(str(_text_of(msgs[i].get("content")) or "")):
-                        last_user = i
-                        break
-        for m in reversed(msgs[:last_user] if last_user >= 0 else msgs):
-            if not isinstance(m, dict) or m.get("role") not in ("tool", "assistant"):
-                continue
-            c = m.get("content")
-            if not isinstance(c, str) or not c.strip():
-                continue
-            if c[:400] in own:
-                continue
-            # §4IV: an earlier reply of OURS is labelled so the binder's echo
-            # rule can tell it from a tool output — it still proves a fact was
-            # carried over (no absence conviction), it vouches for nothing
-            parts.append(f"[assistant] {c}\n[/assistant]" if m.get("role") == "assistant" else c)
-            total += len(c)
-            if total >= _PRIOR_EVIDENCE_CHARS:
-                break
-        return "\n".join(parts)[:_PRIOR_EVIDENCE_CHARS]
-    except Exception:  # noqa: BLE001 — an instrument never breaks a verdict
-        return ""
-
-
-def _evidence_candidates(tools_run: Optional[list]) -> list:
-    """The substantive tool outputs of a turn, newest first, bounded by the
-    deep window — the packer's candidate set, shared with the budget rule
-    so both count the same things (§4HO)."""
-    candidates: list = []
-    for tool in reversed(tools_run or []):
-        if not tool:
-            continue
-        if tool.get("_synthetic"):
-            continue
-        name = str(tool.get("name", "")).lower().strip()
-        collapsed = name.replace("-", "_").replace(" ", "_")
-        if collapsed in _BOOKKEEPING_TOOL_NAMES:
-            # INFORMATIONAL bookkeeping output IS evidence (2026-07-25
-            # audit): the verifier refuted "Two lessons learned" and "All 9
-            # tasks complete" — both TRUE — because list_lessons/task_list
-            # outputs were excluded here, so the judge literally could not
-            # see the data behind the claim. Keep excluding the short
-            # state-change confirmations (the 2026-04-19 blast radius:
-            # `{"exited": …}` in the evidence slot guarantees a REFUTED),
-            # but pack substantial read output and error text. Since §4BC
-            # (2026-08-12) the run-gate shares this predicate — informational
-            # bookkeeping output also RUNS the verifier — with ONE remaining
-            # divergence, id_linkage: short confirmations CARRYING a 12-hex
-            # id are linkage evidence once the verifier is already running
-            # (2026-07-25: the verifier refuted a correct close because the
-            # task_update result naming task d8a307dd196f was under the
-            # length bar, so it "compared" the task id against the PROJECT
-            # id and called the mismatch an error), but a bare id
-            # confirmation must not summon the judge on its own.
-            _c = tool.get("content", "")
-            if not _bookkeeping_informational(_c, id_linkage=True):
-                continue
-        candidates.append(tool)  # newest-first
-        if len(candidates) >= _EVIDENCE_DEEP_WINDOW:  # bounded deep window for the claim scan
-            break
-    return candidates
-
-
-#: The refusal's own vocabulary never counts as overlap between a reply and a
-#: refused page — every refused page says "blocked"; only subject words do.
-_REFUSAL_VOCAB = frozenset({"blocked", "block", "blocks", "blocking", "refused", "refuse", "denied", "forbidden",
-                            "status", "fetch", "fetched", "site", "sites", "page", "pages", "website", "cloudflare",
-                            "captcha", "access", "error", "request", "server", "http", "returned"})
-_CLAIMS_REFUSAL_RE = re.compile(
-    r"cloudflare|captcha|paywall|bot[- ]protection|rate[- ]limited|access\s+(?:was\s+)?denied"
-    r"|\b(?:returned|got|gave|with|hit|failed\s+with)\s+(?:an?\s+)?(?:HTTP\s*)?(?:403|429)\b"
-    r"|\b(?:HTTP|status|error)\s*(?:code\s*)?(?:403|429)\b|\b(?:403|429)\s+(?:forbidden|errors?|responses?)\b"
-    r"|\b(?:site|page|server|request|fetch|website|domain)\w*\s+(?:was\s+|were\s+|is\s+|got\s+)?"
-    r"(?:blocked|blocking|blocks|refused|denied|forbidden)\b"
-    r"|\bblocked\s+(?:by|me|us|the\s+(?:request|fetch|page|crawler|agent))\b|\bblocks?\s+(?:automated|bots?|scrap\w*|crawl\w*)"
-    r"|μπλ[οό]κ\w*|απαγορε[υύ]\w*|απέρριψ\w*|αρνήθηκ\w*", re.IGNORECASE)
-
-
-def _collect_verifier_evidence(tools_run: Optional[list],
-                               max_items: int = 3,
-                               budget: int = 4000,
-                               claim_text: str = "") -> str:
-    """Build the EVIDENCE string for the verifier's ``verify_claim`` gate
-    from the last ``max_items`` substantive tool outputs — not just the
-    single most recent one — plus, when ``claim_text`` is given, the older
-    output that best SUPPORTS the claim (claim-conditioned selection,
-    2026-07-25): on the dark-theme turn the 🌙→☀️ observation lived in a
-    mid-turn click result, but a failed click + re-navigate + task close
-    pushed it outside the newest-3 window and the verifier refuted a true
-    claim as "evidence only shows the initial state". Positional windows
-    miss mid-turn evidence; the claim's own tokens say which older output
-    matters.
-
-    Why: the final answer of a multi-source research turn synthesises
-    MANY tool outputs, but the gate used to judge it against only the
-    LAST substantive output (4000 chars). Whichever tool happened to run
-    last decided the verdict: on the 2026-07-16 souvlaki turn (req
-    738c/73) the last fetch was a 403 while the answer came from two
-    EARLIER successful loads — the verifier truthfully reported "evidence
-    does not support the claim" about the sliver it was shown and REFUTED
-    a correct answer.
-
-    Selection mirrors ``_find_substantive_tool_for_verifier`` exactly
-    (synthetic and bookkeeping entries skipped), so "no evidence here"
-    keeps meaning the same thing to both. Output is chronological (the
-    judge reads the turn the way it happened), each item prefixed with
-    ``[tool_name]`` so the prompt can attribute failures to a single
-    tool, and budgets are newest-heavy (the final answer usually leans
-    most on the latest evidence) with unused slack redistributed to
-    still-truncated items — a tiny newest output must not starve a
-    large older one. Long tracking URLs are trimmed first; they carry
-    no entailment value. Total length is capped at ``budget``
-    INCLUDING labels/separators, so ``verify_claim``'s own ``[:4000]``
-    guard never truncates the newest item away. Returns ``""`` when no
-    substantive tool exists — callers fall back / skip exactly as the
-    single-tool path does.
-    """
-    candidates = _evidence_candidates(tools_run)
-    if not candidates:
-        return ""
-    # §4HO: positional slots go to LIVE candidates; a refused page (STATUS:
-    # BLOCKED) is quoted only when nothing else is there.
-    _live = [t for t in candidates if not _evidence_is_dead(t)]
-    _dead = [t for t in candidates if _evidence_is_dead(t)]
-    picked = (_live + _dead)[:max_items] if _live else candidates[:max_items]   # live first, a refused page only in a slot no live one wants (§4IY)
-    # §4HC: the positional picks keep the NEWEST item unconditionally (it
-    # is where a failure gets attributed), but a later positional slot
-    # holding a SELF-AUTHORED output ("SUCCESS: Applied 1 SEARCH block",
-    # a PDF confirmation) yields to the best not-yet-picked EXTERNAL output
-    # that overlaps the claim. Live, all three positional slots were the
-    # deliverable's own write receipts: they proved the file was written and
-    # nothing about whether what it said was true.
-    if claim_text and len(picked) > 1:
-        _ct0 = _claim_tokens(claim_text)
-        if _ct0:
-            _score0, _raw0, _dup0 = _claim_overlap_scorer(_ct0, candidates)
-            _ext_pool = sorted(
-                ((_score0(t), i, t) for i, t in enumerate(candidates)
-                 if _evidence_is_external(t) and t not in picked and _raw0(t) > 1
-                 and (not _live or not _evidence_is_dead(t))),        # §4IX: a refused page never takes a slot while a live one exists
-                key=lambda x: (-x[0], x[1]))
-            _ext_pool = [t for _, _, t in _ext_pool]
-            for slot in range(1, len(picked)):
-                if not _evidence_is_external(picked[slot]) and (
-                        _looks_like_receipt(picked[slot]) or (_ext_pool and _score0(_ext_pool[0]) > _score0(picked[slot]))):
-                    # §4IY: a `file_system` READ of config.py is a source too — only a write receipt
-                    # / echo yields its slot unconditionally; a read yields to an external item
-                    # that out-scores it on the claim
-                    while _ext_pool and _dup0(_ext_pool[0], picked):
-                        _ext_pool.pop(0)
-                    if _ext_pool:
-                        picked[slot] = _ext_pool.pop(0)
-    # Claim-conditioned pull: an OLDER output whose text overlaps the claim
-    # (≥2 significant tokens) is the evidence the claim leans on — add the
-    # best such item as a 4th slot rather than letting a failed retry or a
-    # bookkeeping-adjacent tail displace it.
-    claim_pulled = None
-    if claim_text and len(candidates) > max_items:
-        ct = _claim_tokens(claim_text)
-        if ct:
-            # §4HC: rank by (EXTERNAL origin, overlap), not overlap alone.
-            # Overlap alone systematically selects the agent's OWN writes:
-            # the tool that shares the most tokens with a report is the
-            # file_system op that wrote that report. Live (req c16679f1)
-            # the three newest items and the claim-pulled fourth were all
-            # the deliverable echoing itself, while the browser extraction
-            # — whose text read "That is Revolut receiving and answering.
-            # The sender is still unnamed." — scored 64 to the report's 89
-            # and sat eleven tools back, outside the old 10-deep window.
-            # The judge CONFIRMED at 0.95. An external source that
-            # overlaps the claim is evidence; the claim's own echo is not.
-            _score, _raw, _dup = _claim_overlap_scorer(ct, candidates)
-            # §4IT: up to `_EVIDENCE_CLAIM_PULLS` items, each the best by the
-            # claim tokens the ALREADY-PICKED items do not carry (the first
-            # pull is the plain overlap ranking; a second pull that re-covers
-            # the same tokens is worth nothing to the judge).
-            _tok_cache = {}
-            def _toks(t):
-                k = id(t)
-                if k not in _tok_cache:
-                    _tok_cache[k] = _claim_tokens(str(t.get("content", ""))[:_EVIDENCE_SCORE_CHARS])
-                return _tok_cache[k]
-            pulled = []
-            for _round in range(_EVIDENCE_CLAIM_PULLS):
-                if len(picked) >= len(_EVIDENCE_BUDGET_WEIGHTS):
-                    break
-                covered = set()
-                for t in picked:
-                    covered |= (ct & _toks(t))
-                remaining = ct - covered
-                best, best_key = None, (False, 0.0)
-                for tool in candidates:
-                    if tool in picked:
-                        continue
-                    if _raw(tool) <= 1 or _dup(tool, picked) or (_live and _evidence_is_dead(tool)):   # §4IX: never pull a dead page over live ones
-                        continue
-                    marginal = _toks(tool) & remaining
-                    if _round > 0 and (len(marginal) <= 1 or (not _evidence_is_external(tool) and _looks_like_receipt(tool))):
-                        continue                      # nothing new for the judge — or the claim's own echo (§4HC; a READ with new coverage still qualifies, §4IY)
-                    sc = _score(tool) if _round == 0 else sum(_score.weight_of(w) for w in marginal)
-                    key = (_evidence_is_external(tool), sc)
-                    if key > best_key:
-                        best, best_key = tool, key
-                if best is None:
-                    break
-                picked.append(best)
-                pulled.append(best)
-            claim_pulled = pulled[0] if pulled else None
-    # A reply about a site that refused it rests on the refused page: quote
-    # the most claim-relevant one as ONE extra item, never in place of live
-    # evidence (refute audit 2026-09-25, req d066a356 — "Cloudflare 403s"
-    # refuted after the digest dropped all four 403 results; review R16: the
-    # first cut reclassified every dead page as live).
-    if (claim_text and _CLAIMS_REFUSAL_RE.search(claim_text) and not any(_evidence_is_dead(t) for t in picked)
-            and len(picked) < len(_EVIDENCE_BUDGET_WEIGHTS)):
-        _dead_pages = [t for t in candidates if _evidence_is_dead(t)]
-        if _dead_pages:
-            # BOTH: the reply describes a refusal, and the refused page shares
-            # its words. Overlap alone quoted a refused page whose TITLE carried
-            # a success claim's tokens (§4IX); the regex alone missed most real
-            # refusals and fired on unrelated text (review R17)
-            _dct = _claim_tokens(claim_text) - _REFUSAL_VOCAB      # subject words only (review R18)
-            if _dct:
-                def _draw(t):
-                    return len(_dct & _claim_tokens(str(t.get("content", ""))[:4000]))
-                _best_dead = max(_dead_pages, key=lambda t: (_draw(t), -_dead_pages.index(t)))
-                if _draw(_best_dead) >= 1:          # one SUBJECT word (refusal vocabulary excluded)
-                    # its STATUS line only, labelled: a refused page's title or
-                    # snippet is never a source for the facts in it (review R18)
-                    _url = re.search(r"https?://[^\s)\]>\"']+", str(_best_dead.get("content", "")))
-                    picked.append({**_best_dead, "content": "[refused page — the site blocked this fetch; nothing here "
-                                                            "is a source for facts] STATUS: BLOCKED"
-                                                            + (f" {_url.group(0)[:200]}" if _url else "")})
-    if not picked:
-        return ""
-    picked.reverse()  # chronological: oldest → newest
-    weights = _EVIDENCE_BUDGET_WEIGHTS[len(picked) - 1]
-    labels = [f"[{str(t.get('name', 'tool'))[:80]}] " for t in picked]
-    bodies = [_squeeze_evidence_noise(str(t.get("content", "")))
-              for t in picked]
-    # Pass 1 — weighted caps. weights are newest-first; picked is
-    # oldest-first — walk them from opposite ends so the NEWEST output
-    # gets the biggest slice. Each cap covers its label and the joining
-    # separator, so the assembled string can never exceed `budget`.
-    caps = [max(1, int(budget * w) - len(lbl) - 2)
-            for lbl, w in zip(labels, reversed(weights))]
-    granted = [min(len(b), c) for b, c in zip(bodies, caps)]
-    # Pass 2 — redistribute slack. A weighted slice its item doesn't fill
-    # is dead budget under one-pass allocation: on the 2026-07-17
-    # naftemporiki turn (req 4dab5067) a 106-char weather report — the
-    # NEWEST tool — held 65% of the budget while the 4KB headlines feed
-    # was cut mid-item #4, and the verifier then REFUTED the answer's
-    # items #5–#10 as "not in the evidence". Unused chars go to
-    # still-truncated items, newest first.
-    spare = sum(c - g for c, g in zip(caps, granted))
-    # Claim-pulled slot drinks first (2026-07-25, req f59a793d false LATE
-    # REFUTED): that slot exists BECAUSE its content overlaps the claim, yet
-    # newest-first redistribution gave ~1.2KB of slack to a boilerplate
-    # server.js head while the fork-provenance keys at the TAIL of the
-    # claim-relevant briefing sat just past its 580-char cap — the judge
-    # then truthfully called the claim unsubstantiated. Newest-first still
-    # applies to whatever slack remains.
-    if claim_pulled is not None and spare > 0:
-        for i, t in enumerate(picked):
-            if t is claim_pulled:
-                need = len(bodies[i]) - granted[i]
-                if need > 0:
-                    take = min(need, spare)
-                    granted[i] += take
-                    spare -= take
-                break
-    for i in reversed(range(len(picked))):
-        if spare <= 0:
-            break
-        need = len(bodies[i]) - granted[i]
-        if need > 0:
-            take = min(need, spare)
-            granted[i] += take
-            spare -= take
-    parts = [lbl + _slice_evidence_body(b, g, claim_text)
-             for lbl, b, g in zip(labels, bodies, granted)]
-    return "\n\n".join(parts)
-
-
-# Marker appended to any tool body the packer had to cut. Two jobs, both
-# measured (2026-08-06, verify_bench degraded-evidence arm at 0.485-0.625
-# false-refute): the judge could not previously TELL that an output was
-# cut — `b[:g]` truncated SILENTLY — so "X is not in the evidence" was a
-# literally correct observation about a body whose supporting span the
-# packer had removed, and the rubric's "truncated evidence is UNCERTAIN at
-# most, never REFUTED" rule had nothing to trigger on. The marker is
-# machine-detectable (`evidence_was_truncated`) so the verifier can act on
-# it, and self-describing so the judge can reason about it.
-_EVIDENCE_TRUNCATION_MARK = "…[PACKER CUT"
-
-# Per-process nonce, and why it is REQUIRED (fresh-eye MAJOR, 2026-08-06):
-# a bare substring test is forgeable by the evidence itself, and this
-# agent reads its own source and greps its own log routinely — a probe
-# proved a plain `file_system` read of agent.py produced a digest that
-# "was truncated", silently disarming REFUTED on exactly the
-# self-modification turns. The nonce is minted at import and never
-# written to disk by the packer's own path, so echoed text (a source
-# read, an old trajectory, another process's log) cannot match it.
-# Fail-closed by construction: an unrecognised mark simply means the
-# guard does not fire and the refute stands.
-# ⚠ "Never written to disk" took a SECOND mechanism to make true
-# (2026-08-07 review): verify prompts embed the digest, and
-# GHOST_LLM_RECORD=1 stores prompts verbatim — so the LIVE nonce was
-# sitting in $GHOST_HOME/system/llm_recordings/, and a same-process
-# grep of that directory re-armed the guard (severity 0.95, refute
-# silently downgraded, zero calls). `llm_recording.record` now scrubs
-# the marker's "#<nonce>:" form before writing. Any new sink that
-# persists raw LLM payloads must do the same.
-_PACKER_NONCE = uuid.uuid4().hex[:8]
-_TRUNCATION_MARK_RE = re.compile(
-    re.escape(_EVIDENCE_TRUNCATION_MARK)
-    + r"#([0-9a-f]{8}): (\d+) of (\d+) chars shown")
-
-
-def evidence_was_truncated(evidence: str) -> bool:
-    """True when THIS PROCESS's packer cut at least one tool body out of
-    this digest — i.e. absence of a fact from it is not evidence of
-    fabrication. Nonce-checked; see `_PACKER_NONCE`."""
-    return evidence_truncation_severity(evidence) > 0.0
-
-
-def evidence_truncation_severity(evidence: str) -> float:
-    """FRACTION of the digest's SOURCE text this process's packer
-    removed (0.0 = nothing cut / not ours).
-
-    Severity, not a boolean, because "the fact is absent" means
-    different things at different cut depths: absent from a digest that
-    kept 95% of its source is decent evidence of fabrication, absent
-    from one that kept 20% is nearly no evidence at all. The consumer
-    (`verifier._guard_truncated_absence`) requires a SUBSTANTIAL cut
-    before excusing an absence complaint — measured need: even after
-    narrowing the absence regex, 21.6% of real refute issue-sets are
-    all-absence, and several are genuine fabrication catches
-    ("'Vasilis' is not mentioned in the evidence").
-
-    ⚠ GLOBAL missing fraction, not max-per-body (2026-08-07 review).
-    `max` over per-body fractions armed the guard on ORDINARY turns: an
-    even 3×1500-char research digest at budget 4000 measured 0.35
-    "severity" although ~87% of the source was visible, and one deeply
-    cut body excused absence complaints about the four INTACT bodies
-    beside it. sum(cut)/sum(source) is the honest "how much of what the
-    tools returned can we not see" number: the same 3×1500 turn scores
-    ~0.13 (below the floor), while a digest that really lost half its
-    source still arms the guard. Per-body attribution (matching the
-    cited atom to ITS body) would be stricter still, but the digest does
-    not delimit bodies reliably; the global fraction at least fails in
-    the ESCALATE direction, never the free-excuse one."""
-    text = str(evidence or "")
-    missing = 0
-    marker_chars = 0
-    for m in _TRUNCATION_MARK_RE.finditer(text):
-        if m.group(1) != _PACKER_NONCE:
-            continue
-        try:
-            shown, total = int(m.group(2)), int(m.group(3))
-        except (TypeError, ValueError):
-            continue
-        if total > shown >= 0:
-            missing += total - shown
-            marker_chars += len(m.group(0))
-    if missing <= 0:
-        return 0.0
-    kept = max(0, len(text) - marker_chars)
-    return missing / (kept + missing)
-
-
-def _slice_evidence_body(body: str, granted: int, claim_text: str) -> str:
-    """Cut ``body`` to ``granted`` chars — but keep the part the CLAIM
-    actually leans on, and say so.
-
-    Head-only truncation (`body[:granted]`) drops the claim's supporting
-    span whenever it sits past the cut, which is precisely how a true
-    claim gets refuted for "not in the evidence". When the claim's
-    significant tokens appear beyond the head, this keeps a head window
-    AND the best-overlapping later window, joined by an elision mark.
-    The marker is always inside the granted budget, so the assembled
-    digest can still never exceed the caller's cap."""
-    if granted >= len(body):
-        return body
-
-    # Deliberately TERSE (2026-08-06): the first version ran ~110 chars,
-    # which did not fit the granted budget on short bodies — so the cut
-    # went unmarked and the guard stayed dark on exactly the small-
-    # evidence cases (caught by the bench's own fault fixture). The
-    # rubric in the adjudicate + rebuttal prompts already explains what
-    # a cut means; the mark only has to be unforgeable and countable.
-    #
-    # ⚠ The mark is built LAST, from the count of source chars that
-    # actually survived (2026-08-07 review): the first version wrote
-    # "{granted} of {total}" while only granted−len(mark) chars survived
-    # (−len(gap) more on the claim-window path), so the self-describing
-    # marker the judge reads was not literally true and severity was
-    # understated by 1-2pp. `mark_budget` (the widest the mark can get)
-    # is reserved up front, which also closes the cap-violation band a
-    # `room = max(40, …)` floor used to open: output length is now
-    # ≤ granted for EVERY granted.
-    def _mk(kept: int) -> str:
-        return (f"\n{_EVIDENCE_TRUNCATION_MARK}#{_PACKER_NONCE}: {kept} of "
-                f"{len(body)} chars shown]")
-
-    mark_budget = len(_mk(len(body)))
-    # Budget invariant beats the marker: on tiny grants the mark alone
-    # would overshoot the caller's cap (measured +146 at granted=1).
-    # Drop the mark rather than break the cap — the guard then simply
-    # does not fire, which is the fail-closed direction.
-    if granted < mark_budget + 40:
-        return body[:max(0, granted)]
-    room = granted - mark_budget
-    ct = _claim_tokens(claim_text) if claim_text else set()
-    # the claim's figures ("£3.1bn", "29.46", "1,284") — the line that carries THE number the
-    # answer rests on must out-score a token-dense header (fresh-eye review §4IY)
-    cnums = set(re.findall(r"\d[\d,]*(?:\.\d+)?", claim_text or "")) - {"", "0"} if claim_text else set()
-    _GAP = "\n…[gap]…\n"
-    if (ct or cnums) and len(body) > room + 200:
-        head_room = max(40, int(room * 0.6))
-        # The separator is part of the budget — subtracting a token 1
-        # here overshot `granted` by its full width (caught by the
-        # bounded-length assertion in tests/test_escalation_discipline).
-        win_room = room - head_room - len(_GAP)
-        if win_room >= 80:
-            # Score fixed-width windows over the REMAINDER for claim
-            # overlap; keep the best one alongside the head.
-            best_i, best_score = None, 0
-            step = max(80, win_room // 2)
-            for i in range(head_room, len(body) - 1, step):
-                seg = body[i:i + win_room]
-                score = len(ct & _claim_tokens(seg)) + 3 * sum(1 for n in cnums if n in seg)
-                # LAST max wins, not first: with `>` the earliest
-                # max-scoring window won and could start early enough
-                # that the decisive literal fell off its end (measured
-                # non-monotonic: kept at granted 800 and 1000, lost at
-                # 900).
-                if score >= best_score and score > 0:
-                    best_i, best_score = i, score
-            if best_i is not None:
-                # ⚠ Count the chars that actually SURVIVE (round-2
-                # review): a tail window can be shorter than win_room
-                # (and the last-max-wins rule prefers late windows), so
-                # `head_room + win_room` overstated the marker's
-                # shown-count by up to a full window — which understated
-                # severity by up to ~14pp and could drop a genuinely
-                # ≥25%-cut digest below the floor, letting the absence
-                # rule uphold over "intact" evidence that was not.
-                seg = body[best_i:best_i + win_room]
-                return (body[:head_room] + _GAP + seg
-                        + _mk(head_room + len(seg)))
-    return body[:room] + _mk(room)
 
 
 # Mutation-verb markers in a file_system SUCCESS message. A file READ
@@ -4641,7 +3625,7 @@ _FILE_MUTATION_MARKERS = (
 )
 
 
-#: §5AU r3: the note under a reply others read — the judge's reason quotes the evidence
+#: §5AU r3: the note under a reply others read — a finding names files and pages
 VERIFIER_NOTE_PLAIN = "A check of this answer could not confirm all of it."
 
 
@@ -4862,23 +3846,10 @@ _STRUCK_BLOCK_CODES = frozenset({"tool_disabled", "tool_call_parse_error", "bad_
 #: it stays in DESIGNED_STOP_REASONS only to read rows already recorded.
 _DEAD_END_REFUSALS = frozenset({"not_owner_write", "forget_not_confirmed", "reset_not_confirmed"})
 
-def _user_text_kw(verifier, last_user_content) -> Dict[str, Any]:
-    """§4UN-dark r3: the user's whole message for ``verify_claim(user_text=…)`` (the onion guard's "typed by the
-    user" exemption; ``context`` is the judge's cut of the request) — only to a verifier that takes it."""
-    try:
-        import inspect
-        params = inspect.signature(verifier.verify_claim).parameters
-        if "user_text" in params or any(p.kind is p.VAR_KEYWORD for p in params.values()):
-            return {"user_text": str(last_user_content or "")}
-    except (TypeError, ValueError, AttributeError):
-        pass
-    return {}
-
-
 #: §4UL: the request-end DONE sweeps still running (held so none is collected mid-run)
 _DEFERRED_SWEEP_TASKS: set = set()
 
-#: §4UM-s: the reply each request showed the owner (smoothed, before the digest and correction banners
+#: §4UM-s: the reply each request showed the owner (smoothed, before the digest and rule banners
 #: go on its head), by request id — `_finalize_and_return` puts it here, handle_chat's finally takes it for
 #: the change-log summary. A streamed reply never lands here: its drain fills the summary itself.
 _CHANGE_LOG_REPLIES: Dict[str, str] = {}
@@ -6051,17 +5022,14 @@ _REMOVAL_MARK_FRESH_WINDOW_S = 900
 _PROJECT_ID_UNCAPTURED = object()
 
 #: `_no_verdict_reason` kinds that are the system working as designed.
-_NO_VERDICT_BENIGN = frozenset({"member", "deferred", "landed"})
+_NO_VERDICT_BENIGN = frozenset({"member", "deferred", "landed", "empty"})
 
 
 def _no_verdict_level(kind: str) -> str:
     """Log level of the finalize line for a `_no_verdict_reason` kind: a
-    member turn, a verdict still coming and one that landed are routine; a
-    verdict that was lost, came back empty or was skipped is a WARNING.
-    §4OX: with the LLM judge off, "empty" is the ordinary outcome (the
-    mechanical checks found nothing) — information."""
-    if kind == "empty" and not verifier_judge_enabled():
-        return "INFO"
+    member turn, a verdict still coming, one that landed and one that found
+    nothing (§4OX: the ordinary outcome of the checks) are routine; a verdict
+    that was lost or skipped is a WARNING."""
     return "INFO" if kind in _NO_VERDICT_BENIGN else "WARNING"
 
 # §4KS — the WEB-EXEC probe reads the outcome the browser tool DECLARES in
@@ -6877,312 +5845,6 @@ from .strikes import (  # noqa: E402
 )
 
 
-def _reconstruct_executed_code(
-    messages: Optional[list],
-    tool_msg: Optional[dict],
-) -> str:
-    """Walk `messages` backwards from the tool result to its matching
-    assistant tool-call and return the code/command that was actually
-    submitted to the tool.
-
-    Previously the verifier gate at `handle_chat` called
-    `verify_code_output(code=tool_name, ...)` — i.e. it passed the
-    literal string "execute" as the code to audit. With nothing to
-    reason about, the verifier hallucinated reasons the output didn't
-    match ("appears to be a directory listing", "missing expected
-    field", etc.) and REFUTED correct turns at high confidence. The
-    fix: recover the actual code from the tool-call arguments via the
-    `tool_call_id`, cap at 4000 chars, hand it to the verifier.
-
-    Returns "" when the code can't be reconstructed — caller then
-    falls back to `verify_claim` (no code slot, purely "does the
-    evidence support the claim?" shape).
-    """
-    if not tool_msg or not messages:
-        return ""
-    tool_id = tool_msg.get("tool_call_id")
-    if not tool_id:
-        return ""
-    for m in reversed(messages):
-        if not isinstance(m, dict) or m.get("role") != "assistant":
-            continue
-        for tc in (m.get("tool_calls") or []):
-            if not isinstance(tc, dict) or tc.get("id") != tool_id:
-                continue
-            fn = tc.get("function") or {}
-            args_raw = fn.get("arguments")
-            args: dict = {}
-            if isinstance(args_raw, str):
-                try:
-                    args = json.loads(args_raw)
-                except Exception:
-                    # Not valid JSON — surface the raw string so the
-                    # verifier has at least something to audit.
-                    return args_raw[:4000]
-            elif isinstance(args_raw, dict):
-                args = args_raw
-            # Common execute-tool arg shapes, in order of preference.
-            for key in ("content", "code", "script_content", "text", "command", "cmd"):
-                v = args.get(key)
-                if isinstance(v, str) and v.strip():
-                    return v[:4000]
-            return ""
-    return ""
-
-
-def _vision_evidence_block(vv, image_path) -> str:
-    """A DECISIVE vision verdict on the turn's generated image, as a labelled
-    claim-evidence block — or "" (no verdict, or below 0.7)."""
-    try:
-        if vv is None or float(vv.confidence or 0) < 0.7:
-            return ""
-        v = getattr(vv.verdict, "value", vv.verdict)
-        if v not in ("CONFIRMED", "REFUTED"):
-            return ""
-        name = os.path.basename(str(image_path or "")) or "the generated image"
-        # The VERDICT only: vision was asked to compare the pixels with the
-        # reply, so its reasoning restates the reply — figures and names the
-        # binder would then count as "supported" (the echo class). A refute's
-        # issues are kept: they can only weigh against the reply.
-        # verdict only, for both outcomes: a refute's issues restate the reply
-        # too (review R20) — and the scope is said, so it is never read as a
-        # verdict on the reply's OTHER facts (web figures, names)
-        # "MATCH / DO NOT MATCH", not the judge's own answer word (review R21)
-        match = "the pixels MATCH the reply's description of this image" if v == "CONFIRMED" \
-            else "the pixels DO NOT MATCH the reply's description of this image"
-        # confidence in WORDS: "(90%)" supported a reply's "90%" in the number
-        # audit (review R22)
-        strength = "clearly" if float(vv.confidence) >= 0.9 else "probably"
-        return (f"[vision_check] (an independent look at the pixels of {name}; it covers ONLY what "
-                f"that image shows, never the reply's other facts) {strength}: {match}")
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def _tool_call_summary(messages: Optional[list], tool_msg: Optional[dict]) -> str:
-    """One line naming what a tool call was asked to do: the command/code
-    when `_reconstruct_executed_code` recovers one, else the call's
-    arguments (a file_system op, a path). Empty when unknown."""
-    code = _reconstruct_executed_code(messages, tool_msg)
-    if code:
-        return code
-    tool_id = (tool_msg or {}).get("tool_call_id")
-    if not tool_id:
-        return ""
-    for m in reversed(messages or []):
-        if not isinstance(m, dict) or m.get("role") != "assistant":
-            continue
-        for tc in (m.get("tool_calls") or []):
-            if isinstance(tc, dict) and tc.get("id") == tool_id:
-                args = (tc.get("function") or {}).get("arguments")
-                return (args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False))[:600]
-    return ""
-
-
-_EXEC_STEP_RE = re.compile(r"execute|postgres|file_system|shell|python")
-
-
-def _turn_execution_transcript(messages: Optional[list], tools_run: Optional[list],
-                               *, code_budget: int = 3500, output_budget: int = 4000) -> tuple:
-    """(code_text, output_text) covering EVERY step the turn ran, in order,
-    for the code-output lens — or ("", "") when the turn ran one step (the
-    caller then keeps its single-command input, byte-identical).
-
-    Refute audit 2026-09-25: the lens was handed the LAST tool's command and
-    output only, so every create → measure → clean-up turn was judged on the
-    clean-up: "failed to execute `echo alpha`" (the first call printed
-    alpha), "never created or counted the file" (it did; the last call was
-    `rm`), "the macro was never called" (only the final script was shown).
-    6 of the route's 11 false refutes. Outputs are tail-weighted (the last
-    step keeps the most) and every step is labelled so the judge can
-    attribute a failure to one of them."""
-    # Execution and file steps only — the ones a code turn's answer rests on.
-    # An unrelated earlier page (a browser read, a search) stays out of this
-    # lens, as it always has (test_code_path_keeps_single_output_view).
-    steps = [t for t in (tools_run or []) if isinstance(t, dict) and not t.get("_synthetic")
-             and _EXEC_STEP_RE.search(str(t.get("name", "")).lower())]
-    if len(steps) < 2:
-        return "", ""
-    code_lines = []
-    n = len(steps)
-
-    _NOTE = "\n…[step output elided]…\n"
-
-    def _cut(body: str, cap: int) -> str:
-        if len(body) <= cap:
-            return body
-        keep = max(0, cap - len(_NOTE))           # the note counts toward the cap
-        return body[: keep // 3] + _NOTE + body[len(body) - (keep - keep // 3):]
-
-    for i, t in enumerate(steps, 1):
-        name = str(t.get("name", "tool"))[:60]
-        what = _tool_call_summary(messages, t).strip()
-        code_lines.append(f"# --- step {i}/{n}: {name} ---\n{what}" if what else f"# --- step {i}/{n}: {name} ---")
-    # The LAST step is never cut to make room (review R16: at 13+ steps the
-    # tail — where a failure lands — was cut away while the earlier "ok"
-    # steps stayed). It keeps half the budget; earlier steps share the rest,
-    # newest first, and whatever does not fit is named, not silently dropped.
-    last = steps[-1]
-    last_part = f"[step {n}/{n}: {str(last.get('name', 'tool'))[:60]}]\n" + _cut(str(last.get("content", "")), output_budget // 2)
-    room = output_budget - len(last_part) - 2
-    earlier = []
-    per = max(160, room // max(1, n - 1) - 40)
-    for i in range(n - 1, 0, -1):                      # newest earlier step first
-        t = steps[i - 1]
-        part = f"[step {i}/{n}: {str(t.get('name', 'tool'))[:60]}]\n" + _cut(str(t.get("content", "")), per)
-        if len(part) + 2 > room:
-            earlier.insert(0, f"…[steps 1–{i} elided: output budget]…")
-            break
-        earlier.insert(0, part)
-        room -= len(part) + 2
-    # hard cap, the elision notice included (review R17: the uncounted
-    # notice pushed the joined text past the cap and the consumer's [:4000]
-    # cut the LAST step's tail). Only earlier parts are ever dropped.
-    earlier = [e for e in earlier if not e.startswith("…[steps")]
-    dropped = n - 1 - len(earlier)
-
-    def _joined() -> str:
-        head = [f"…[steps 1–{dropped} elided: output budget]…"] if dropped else []
-        return "\n\n".join(head + earlier + [last_part])
-    while earlier and len(_joined()) > output_budget:
-        earlier.pop(0)
-        dropped += 1
-    out = _joined()
-    if len(out) > output_budget:                      # only the notice + the last step remain
-        out = out[len(out) - output_budget:]
-    code_text = "\n".join(code_lines)
-    if len(code_text) > code_budget:
-        _cnote = "\n…[earlier steps elided]…\n"
-        _ck = code_budget - len(_cnote)                 # the note counts toward the cap (review R19)
-        code_text = code_text[: _ck // 3] + _cnote + code_text[len(code_text) - (_ck - _ck // 3):]
-    return code_text, out
-
-
-# ── The artifact the turn actually produced (§4GW, 2026-09-14) ───────
-# req 0a017800 built `logslow.py` + a pytest file in the sandbox, ran both,
-# and reported. The turn gate judged it twice 31 s apart — CONFIRMED 1.00,
-# then REFUTED 0.90 "The agent did not provide the source code for
-# `logslow.py` or `test_logslow.py`" — and the late verdict overwrote the
-# turn as failed, scrubbed its lessons and queued a user-facing correction.
-#
-# The judge was right about what it could see. `_reconstruct_executed_code`
-# hands the CODE slot the LAST tool call's command line, so a turn that
-# WRITES three files and then runs one of them shows the auditor a single
-# shell line — `python3 logslow.py sample.log` — and asks it whether the
-# source was delivered. 7.9 kB of source, already on disk, already re-read
-# by the FILE-ARTIFACT check two hundred lines below, were not in its view.
-# A verdict that cannot distinguish "wrote the script" from "never wrote
-# it" is a coin flip, and this one landed on both faces inside one turn.
-# The slot is capped at 4000 downstream and the COMMAND shares it, so the
-# block's budget is whatever the command leaves — never a fixed number that
-# happens to fit the commands seen so far.
-_AUDIT_SLOT_CAP = 8000           # == verifier.CODE_SLOT_CHARS, pinned
-_AUDIT_COMMAND_FLOOR = 600       # the command is never squeezed below this
-_AUDIT_SOURCE_BUDGET = 7200      # ceiling on the block, even with room spare
-_AUDIT_SOURCE_MIN_SHARE = 700    # below this a file is noise, not evidence
-_AUDIT_SOURCE_MAX_FILES = 4
-_AUDIT_HEADER_RESERVE = 380      # a header + elision notice, worst case
-_AUDIT_PATH_DISPLAY = 60         # so a deep path cannot outgrow the reserve
-# Text the auditor can actually read. An image or a wheel contributes
-# nothing but noise to a question about source.
-_AUDIT_SOURCE_EXT_RE = re.compile(
-    r"\.(?:py|js|mjs|ts|tsx|jsx|sh|bash|zsh|sql|rb|go|rs|c|h|cc|cpp|java|"
-    r"php|pl|lua|r|jl|swift|kt|scala|md|markdown|txt|json|jsonl|ya?ml|"
-    r"toml|ini|cfg|conf|html?|css|csv|tsv|xml|tex|ipynb)$", re.IGNORECASE)
-
-
-# The block headers below are a TRUST SIGNAL in the audit prompt ("this
-# file exists on disk with this content"), and the file bodies they wrap are
-# model-authored. A file whose own text contains the header would forge
-# evidence about files nobody wrote, so the marker is neutralised inside
-# every body — the one place it can appear without having been earned.
-_AUDIT_MARKER_RE = re.compile(r"^# --- (?=file this turn wrote|command this "
-                              r"turn ran)", re.MULTILINE)
-
-
-def _audit_source_budget(code_text: str) -> int:
-    """Room left for the written-source block once the command has its own.
-
-    The command is what `_reconstruct_executed_code` exists to protect, so it
-    is served first; the block gets the remainder, capped."""
-    return max(0, min(_AUDIT_SOURCE_BUDGET,
-                      _AUDIT_SLOT_CAP - max(len(code_text or ""),
-                                            _AUDIT_COMMAND_FLOOR)))
-
-
-#: What a HEAD-ONLY cut cost, measured. The first pack cut each file at its
-#: head; on the very turn that motivated this the judge then refuted with
-#: "the test suite is missing the required test case for the missing-file
-#: scenario" — about a test file cut at 1100 chars whose
-#: `test_main_missing_file_returns_2` sits at char 2300. Saying "the rest
-#: was elided" in the header did NOT stop it: measured again with a fuller
-#: disclaimer and 1280 chars, the same complaint came back 2 times in 10.
-#: A head cut systematically hides the END of a file, and the end of a
-#: source file is where the later definitions live. `pack_claim` learned
-#: this on the claim side in 2026-08 and the fix is the same one: keep both
-#: ends and elide the middle, where a judge can spare it.
-_AUDIT_HEAD_FRACTION = 0.55
-_AUDIT_ELISION = ("\n[… {n} chars elided here by the audit packer, NOT the "
-                  "end of the file — it continues below …]\n")
-
-
-def _head_and_tail(body: str, take: int, missing: int = -1) -> str:
-    """`body` cut to `take` chars keeping BOTH ends, with the seam marked.
-
-    `missing` is how many chars of the FILE are not shown — which is not
-    `len(body) - take` once `body` is itself a bounded read of a large file.
-    Defaults to the old meaning for callers that hand over a whole file."""
-    if missing < 0:
-        missing = len(body) - take
-    if take >= len(body) and missing <= 0:
-        return body
-    marker = _AUDIT_ELISION.format(n=missing)
-    head_n = int(take * _AUDIT_HEAD_FRACTION)
-    tail_n = take - head_n - len(marker)
-    if tail_n <= 0:                      # no room for two ends: head only
-        return body[:take]
-    return body[:head_n] + marker + body[-tail_n:]
-
-
-def _read_bounded(path, limit: int):
-    """Return ``(text, size_on_disk)`` without reading more than ~2*limit.
-
-    ⚠ `read_text()` here was unbounded, on the VERDICT path, over a filename
-    the model chose. A turn that writes a 400 MB log and then runs anything
-    would have had that log read whole into the agent's memory to build a
-    prompt that shows at most 7 kB of it. Both ends are kept because the
-    excerpt is what the auditor sees and the end of a source file is where
-    the later definitions live."""
-    # §4XC r2: the file is opened O_NOFOLLOW|O_NONBLOCK at its RESOLVED path and the kernel's path for the
-    # fd must be that path (a folder swapped for a link between the resolve and the open is refused); a FIFO
-    # is refused, never waited on. Both ends are read from the same fd.
-    from ..utils.host_paths import _open_verified
-    fd, st = _open_verified(os.path.realpath(path))
-    try:
-        size = st.st_size
-        with os.fdopen(os.dup(fd), "rb") as fh:
-            if size <= 2 * limit:
-                raw = fh.read(2 * limit)
-            else:
-                head = fh.read(limit)
-                fh.seek(-limit, os.SEEK_END)
-                raw = head + fh.read(limit)
-    finally:
-        os.close(fd)
-    return raw.decode("utf-8", "replace"), size
-
-
-#: §4OG-2 (b): the DOCUMENT deliverables a claim-lens turn wrote — read back
-#: for the judge like code is for the code lens (a research report written
-#: as a file was REFUTED "lacks the Sources section" the file had, §4OF)
-# §4OV: scripts and code too — a reply that describes the script it wrote ("polls every
-# 30 s, starts postgresql@17-…") was judged against an EARLIER read of the old one
-_AUDIT_DOC_EXT_RE = re.compile(r"\.(?:md|markdown|txt|rst|html?|csv|tsv|json|ya?ml|tex"
-                               r"|sh|bash|zsh|py|js|mjs|ts|css|sql|conf|ini|toml|service)$", re.IGNORECASE)
-_AUDIT_DOC_BUDGET = 5000
-_AUDIT_DOC_MAX_FILES = 2
-
-
 _DELIVERED_MUTATIONS = ("write", "append", "edit", "replace")
 
 
@@ -7421,28 +6083,7 @@ def _persist_stream_stop_state(context, session_id, tools_snapshot, ask, role) -
     return ok
 
 
-#: §4OV: the override tags of the arms that ground a refute in something
-#: other than a judge's reading — a page that throws, a written file that is
-#: missing, a reply with no answer, a broken turn constraint, a memory claim
-#: against the stored profile, the pixels of an image.
-_GROUNDED_REFUTE_TAGS = frozenset({"web-exec", "file-artifact", "reply-shape", "turn-state",
-                                   "memory-claim", "visual"})
-
-
-def refute_is_grounded(v_result) -> bool:
-    """Whether a REFUTED verdict rests on a mechanical arm (its override
-    chain names one), not on a judge's reading alone."""
-    tags = str(getattr(v_result, "override", "") or "").lower().split("+")
-    return any(t.strip() in _GROUNDED_REFUTE_TAGS for t in tags)
-
-
-def verifier_judge_enabled() -> bool:
-    """§4OW: GHOST_VERIFIER_JUDGE=1 turns the LLM judge back on (off by
-    operator decision); the mechanical verifier arms run either way."""
-    return os.getenv("GHOST_VERIFIER_JUDGE", "0").strip().lower() in ("1", "true", "on", "yes")
-
-
-#: §4OX: the loop-exit wait for the mechanical verdict when the judge is off
+#: §4OX: the loop-exit wait for the mechanical verdict
 MECHANICAL_REPAIR_BUDGET_DEFAULT_S = 15.0
 MECHANICAL_REPAIR_BUDGET_MAX_S = 60.0
 
@@ -7477,152 +6118,7 @@ def _first_js_error(err_block: str) -> str:
 def _refute_is_image_only(v_result) -> bool:
     """§4OX: a refute whose only grounding is the pixel check of an image."""
     tags = [t.strip() for t in str(getattr(v_result, "override", "") or "").lower().split("+") if t.strip()]
-    return bool(tags) and set(tags) <= {"visual", "image-unseen"}
-
-
-def judge_refute_consequences_enabled() -> bool:
-    """GHOST_JUDGE_REFUTE_CONSEQUENCES=1 restores the pre-§4OV behaviour: a
-    judge-only refute marks the turn failed and runs every consequence."""
-    return os.getenv("GHOST_JUDGE_REFUTE_CONSEQUENCES", "0").strip().lower() in ("1", "true", "on", "yes")
-
-
-def _written_documents_for_audit(tools_run, host_dir, claim_text: str = "", budget: int = 0) -> str:
-    """The document files this turn wrote, read back off disk, labelled —
-    for the CLAIM lens's evidence ("" when none). §4OV: a file larger than
-    its share keeps its head AND the part the claim refers to (a 43k webOS
-    page was cut to its CSS, and "11 apps" was refuted as unseen)."""
-    # r1 M1: a budget from the caller caps the pack (half the evidence budget) —
-    # a pack larger than the evidence budget left the tool digest 28 chars
-    return _written_sources_for_audit(tools_run, host_dir,
-                                      budget=min(_AUDIT_DOC_BUDGET, budget) if budget > 0 else _AUDIT_DOC_BUDGET,
-                                      max_files=_AUDIT_DOC_MAX_FILES, ext_re=_AUDIT_DOC_EXT_RE,
-                                      claim_text=claim_text)
-
-
-#: §4OV: how much of a written file the claim-aware cut may search
-_AUDIT_CLAIM_READ = 300_000
-_CLAIM_WORD_RE = re.compile(r"[^\W\d_]{5,}")
-
-
-def _claim_names_text_past(body: str, start: int, claim_text: str) -> bool:
-    """Whether a significant word of the claim (5+ letters) stands in the
-    file past ``start`` — else the claim-aware cut has nothing to pull and
-    the head-and-tail view is the honest one (r1)."""
-    tail = body[start:].lower()
-    words = {w.lower() for w in _CLAIM_WORD_RE.findall(str(claim_text or ""))}
-    return any(w in tail for w in words)
-
-
-def _written_sources_for_audit(tools_run, host_dir,
-                               budget: int = _AUDIT_SOURCE_BUDGET,
-                               max_files: int = _AUDIT_SOURCE_MAX_FILES,
-                               ext_re=None, claim_text: str = "") -> str:
-    """The source this turn WROTE, labelled, for the code lens's CODE slot.
-
-    Reads the files back off disk rather than replaying the write-call
-    arguments: what the user can open is the deliverable, and a write whose
-    content never landed is exactly the failure the auditor should see.
-
-    `budget` is the whole block's ceiling, headers included, and is divided
-    between the files that fit — a file whose share would fall below
-    `_AUDIT_SOURCE_MIN_SHARE` is dropped rather than cut into noise, and a
-    file shorter than its share hands the remainder back. The caller sizes
-    the budget from what the COMMAND leaves (`_audit_source_budget`):
-    silently pushing the command out of the prompt would trade this blind
-    spot for the one `_reconstruct_executed_code` was written to fix.
-    Truncation is marked, never silent. Returns "" when the turn wrote
-    nothing readable; never raises.
-    """
-    if not tools_run or not host_dir:
-        return ""
-    try:
-        written = _files_mutated_this_turn(tools_run)
-    except Exception:  # noqa: BLE001
-        return ""
-    if not written:
-        return ""
-    try:
-        root = Path(str(host_dir)).resolve()
-    except Exception:  # noqa: BLE001
-        return ""
-    # Pass 1 — WHAT is there. Reading first is what makes the share honest:
-    # dividing the budget before knowing the sizes gives a 200-char README
-    # the same room as a 4 kB module, and the module pays for it.
-    files, seen = [], set()
-    for name in written:
-        if len(files) >= max_files:
-            break
-        rel = str(name).strip()
-        for pfx in _FS_PATH_PREFIXES:
-            if rel.startswith(pfx):
-                rel = rel[len(pfx):]
-                break
-        rel = rel.lstrip("/")
-        if not rel or not (ext_re or _AUDIT_SOURCE_EXT_RE).search(rel):
-            continue
-        key = _fs_norm(rel)
-        if key in seen:
-            continue
-        seen.add(key)
-        try:
-            target = (root / rel).resolve()
-            # Containment, for the same reason the artifact check scopes:
-            # a written path is model-supplied text and `..` resolves.
-            if not str(target).startswith(str(root) + os.sep):
-                continue
-            if not target.is_file():
-                continue
-            body, size = _read_bounded(target, _AUDIT_CLAIM_READ if claim_text else budget)
-        except Exception:  # noqa: BLE001
-            continue
-        if not body.strip():
-            continue
-        files.append((rel, body, size))
-    if not files:
-        return ""
-
-    # Pass 2 — WHO gets the room. The header counts against the budget too:
-    # four elision notices are a kilobyte, and a budget that ignores its own
-    # labels is how the command gets pushed out of a prompt that claims to
-    # have reserved room for it. Drop the last file rather than cut every
-    # file below the point where the pack stops being readable.
-    while files and ((budget - len(files) * _AUDIT_HEADER_RESERVE)
-                     // len(files)) < _AUDIT_SOURCE_MIN_SHARE:
-        files.pop()
-    if not files:
-        return ""
-    room = (budget - len(files) * _AUDIT_HEADER_RESERVE) // len(files)
-    # A file shorter than its share hands the remainder back: two files, one
-    # of 200 chars, must not leave the other cut at half the slot.
-    spare = sum(room - len(b) for _, b, _sz in files if len(b) < room)
-    over = sum(1 for _, b, _sz in files if len(b) >= room)
-    bonus = spare // over if over else 0
-
-    blocks = []
-    for rel, body, size in files:
-        take = min(len(body), room + (bonus if len(body) >= room else 0))
-        # `size` is the file; `body` may already be a bounded read of it. The
-        # auditor is told about the FILE, so the elided count is measured
-        # against the file — not against however much of it we hold.
-        _claim_cut = bool(claim_text) and take < len(body) and _claim_names_text_past(body, take // 2, claim_text)
-        shown = _AUDIT_MARKER_RE.sub(
-            "# -- ", _slice_evidence_body(body, take, claim_text) if _claim_cut
-            else _head_and_tail(body, take, missing=max(0, size - take)))
-        head = (f"# --- file this turn wrote: {rel[:_AUDIT_PATH_DISPLAY]} "
-                f"({size} chars on disk)")
-        # ⚠ `take` vs the FILE, not `len(shown)`: defanging a forged header
-        # SHORTENS the text, so a whole file carrying one would otherwise be
-        # announced as elided — a truncation notice on a complete file is the
-        # same class of lie as a silent cut, pointing the other way.
-        if take < size and _claim_cut:
-            head += (f"; about {len(shown)} of them appear below — the head and the part the "
-                     f"reply's claim refers to — the rest elided to fit this prompt")
-        elif take < size:
-            head += (f"; only {take} of them appear below, head and tail, "
-                     f"with the middle elided by the audit packer to fit "
-                     f"this prompt")
-        blocks.append(head + " ---\n" + shown)
-    return "\n\n".join(blocks)
+    return bool(tags) and set(tags) <= {"visual"}
 
 
 def classify_thinking_budget(query: str,
@@ -12000,8 +10496,7 @@ def _awaits_owner_go_ahead(row) -> bool:
 
 def _output_ends(text, limit: int) -> str:
     """§4UI: the first and last ``limit``/2 chars of a tool output (all of it
-    when shorter) — an error is usually at the end of a long output. (Not
-    ``_head_and_tail``: that name is the audit pack's file cut, above.)"""
+    when shorter) — an error is usually at the end of a long output."""
     t = str(text or "")
     if len(t) <= limit:
         return t
@@ -14975,7 +13470,7 @@ _conv_user_turns_ctx: "contextvars.ContextVar[Optional[int]]" = contextvars.Cont
 _owner_rule_note_ctx: "contextvars.ContextVar[str]" = contextvars.ContextVar(
     "owner_rule_note", default="")
 #: §4MZ: the rule command's OUTCOME line — prepended to the reply by the
-#: agent, beside a correction banner (the model, told to confirm, asked the
+#: agent (the model, told to confirm, asked the
 #: owner to confirm an adoption already done)
 _owner_rule_banner_ctx: "contextvars.ContextVar[str]" = contextvars.ContextVar(
     "owner_rule_banner", default="")
@@ -23243,15 +21738,8 @@ class GhostAgent:
     def _active_project_title(self, *, request_text: str, project_id=None) -> str:
         """The ACTIVE project's title — ONLY when ``request_text`` is about
         that project (the same §4FD relevance authority as the constraints).
-        §4IP R7: the verifier's request view carried the project's
-        constraints but never its NAME, so a reply that said which project it
-        was reporting on ("pending items from the **AI Self Awareness
-        Exploration** project") had that name in neither evidence nor
-        context, and the objection tier convicted it as an invention. The
-        binder counts a context entity as supported; the objection tier
-        treats it as provenance. Never raises. ``project_id`` — the id the
-        verdict captured at turn start (§4IY: the streamed drain read a
-        concurrent conversation's live id)."""
+        Never raises. ``project_id`` — the id captured at turn start (§4IY:
+        the streamed drain read a concurrent conversation's live id)."""
         pid = project_id if project_id else getattr(self.context, "current_project_id", None)
         if not pid:
             return ""
@@ -23270,34 +21758,6 @@ class GhostAgent:
         except Exception:  # noqa: BLE001
             return ""
 
-    def _active_constraint_note(self, limit: int = 5, *,
-                                request_text: str, project_id=None) -> str:
-        """Explicit user constraints stored on the active project — and its
-        title — rendered as a short prefix for the verifier's request view.
-        Empty string when no project is active or the request is not about
-        the project (§4FD scoping). Shape: ``ACTIVE PROJECT CONSTRAINTS
-        (user-mandated, MUST hold): a | b || ACTIVE PROJECT: <title> || USER
-        REQUEST: `` — the constraints clause only when there are any, the
-        title clause only when the record has one; `claim_binding.ask_of`
-        reads the request after the LAST ``|| USER REQUEST: ``."""
-        cons = self._active_project_constraints(limit, request_text=request_text, project_id=project_id)
-        title = self._active_project_title(request_text=request_text, project_id=project_id)
-        if not cons and not title:
-            return ""
-        parts = []
-        if cons:
-            parts.append("ACTIVE PROJECT CONSTRAINTS (user-mandated, MUST hold; a line about how to START or "
-                         "dispatch the work was for the turn that created the project — §4XO): " + " | ".join(cons))
-        if title:
-            parts.append(f"ACTIVE PROJECT: {title}")
-        note = " || ".join(parts)
-        # the verifier's context is cut at 1000 chars AFTER the request is appended: a long note
-        # pushed the "|| USER REQUEST: " marker past the cut and `ask_of` read the stored
-        # constraints as the current request (review §4IY) — the NOTE is what gets bounded
-        if len(note) > 600:
-            note = note[:597] + "…"
-        return note + " || USER REQUEST: "
-
     def _merge_project_constraints(self, request_constraints, user_text=""):
         """Merge stored project constraints into a request's constraint set.
 
@@ -23308,9 +21768,7 @@ class GhostAgent:
         message "proceed." — ``extract_constraints()`` sees only the CURRENT
         message, so the post-write steer never armed even though the binding
         clauses ("not a coded AI, YOU play") sat on the project record from
-        an earlier message. The verifier already replays stored constraints
-        via ``_active_constraint_note``, but that whole path is dead under
-        ``--no-verifier``; this merge makes the dynamic-state block and the
+        an earlier message. This merge makes the dynamic-state block and the
         post-write steer see them regardless.
 
         Two sources, both best-effort: the conversation-BOUND project, and
@@ -23350,15 +21808,10 @@ class GhostAgent:
 
     def _record_verdict_sidecar(self, trajectory_id: str, verdict: str,
                                 confidence: float, *,
-                                sc_n: Optional[int] = None,
-                                sc_agree: Optional[int] = None,
-                                sc_drawn: Optional[int] = None,
                                 route: str = "",
                                 override: str = "",
                                 skipped_removable=None,
-                                escalation: str = "",
-                                issues=None,
-                                binder_decided: bool = False) -> None:
+                                issues=None) -> None:
         """Append one verdict record beside the trajectory log.
 
         Deliberately NOT written into the trajectory's `extra`: the
@@ -23400,7 +21853,7 @@ class GhostAgent:
                     "confidence": confidence,
                     "at": get_utc_timestamp(),
                     # ⚠ WHICH override produced this verdict. The grounded
-                    # file/exec checks have been overriding the text judge
+                    # file/exec checks have been deciding verdicts
                     # since 2026-07-16 with NO durable trace: the sidecar
                     # kept verdict+confidence, the trajectory kept neither,
                     # and the only record was a pretty_log line in a file
@@ -23420,32 +21873,9 @@ class GhostAgent:
                     # verdict. A naive join would otherwise mix a REFUTED
                     # first attempt into the metric this exists to enable.
                     "seq": self._verdict_seq_next,
-                    # §4BR vote attribution. Omitted entirely on the
-                    # single-sample path so a control row stays byte-shaped
-                    # as before and "no vote" is distinguishable from
-                    # "a vote of one".
-                    **({} if sc_n is None else {
-                        "sc_n": sc_n, "sc_agree": sc_agree,
-                        "sc_drawn": sc_drawn}),
                     **({} if not route else {"route": route}),
-                    # §4HB: which judge produced this — a strong-adjudicated
-                    # verdict or a cheap one that failed to escalate. Without
-                    # it the sidecar cannot answer "did a cheap late refute
-                    # override a strong confirm", the exact question that
-                    # took log archaeology to ask. Additive key.
-                    **({} if not escalation else {"escalation": escalation}),
-                    # §4IP: the issue text is what makes a live REFUTED
-                    # replayable through `objection.resolve_refute` later —
-                    # 53 recorded refutes carried a verdict and no issue,
-                    # so the uphold-branch review had to run on bench pools.
+                    # §4IP: the issue text, so a recorded refute can be read later
                     **({} if not issues else {"issues": [str(i)[:240] for i in list(issues)[:3]]}),
-                    # §4IP: the verdict OBJECT is the binder's (validated
-                    # quotes), capped or not — distinct from `escalation`
-                    # since the high-stakes lift (review M1): a binder
-                    # CONFIRMED withheld on appeal files escalation=withheld
-                    # with binder_decided=True; the main model's own
-                    # CONFIRMED replacing it files escalation=upheld without.
-                    **({} if not binder_decided else {"binder_decided": True}),
                 }) + "\n")
         except Exception as e:  # noqa: BLE001 — never fail a turn
             # LOUD, not debug: this is the only durable record of the
@@ -23484,21 +21914,18 @@ class GhostAgent:
         retraction, backfill, trajectory) stay at the post-loop call site so
         they run once, on the truly-final (possibly repaired) answer.
 
-        ``req_id`` / ``trajectory_id`` are IDENTITY, not behaviour: they are
-        handed to the verifier so its escalation ledger
-        (`verifier.record_escalation`) can be joined back to this turn. They
-        are PARAMETERS rather than context reads on purpose — the streamed
-        delivery path calls this method from the SSE drain, after the turn
-        semaphore is released, where a context attribute belongs to whichever
-        request is running then (the `core/turn_facts.py` lesson). Empty
-        strings are fine; the ledger simply records no identity.
+        ``req_id`` / ``trajectory_id`` are IDENTITY, not behaviour: they key
+        the recorded verdict. They are PARAMETERS rather than context reads on
+        purpose — the streamed delivery path calls this method from the SSE
+        drain, after the turn semaphore is released, where a context attribute
+        belongs to whichever request is running then (the
+        `core/turn_facts.py` lesson).
         """
         # ⚠ Resolve the project binding ONCE, up front. `project_id` arrives
         # captured-at-spawn from the gated front door (race-free); a direct
         # caller that did not capture gets the global read here, at method
         # start — still one read, never a mid-method re-read that a
-        # concurrent conversation's reconcile can flip between the ledger
-        # parse and the on-disk re-read.
+        # concurrent conversation's reconcile can flip.
         if project_id is _PROJECT_ID_UNCAPTURED:
             project_id = getattr(self.context, "current_project_id", None)
         # §4QX (r1 M1, r2 M1): the look line the SYSTEM appended is not the
@@ -23530,8 +21957,7 @@ class GhostAgent:
         # A MEMBER's turn is not verified at all (R8, CRIT ×2): the verifier's
         # evidence arms read the OWNER's world — the visual arm resolves image
         # names across the whole sandbox, the memory-claim check quotes the
-        # owner's profile — and its issues reach the member verbatim (inline
-        # note, correction banner). One gate for the whole subsystem.
+        # owner's profile — and its issues reach the member (inline note). One gate for the whole subsystem.
         if requester_is_member() and not _member_research_turn(tools_run_this_turn):
             return None, last_tool
         # §4FN: the reply's SHAPE, before any evidence question. A raw tool
@@ -23548,8 +21974,8 @@ class GhostAgent:
         # cap wins / newest wins / two-part rule / pasted logs), so the rules
         # the REQUEST triggers (caps, JSON, exact phrase, number, reply
         # language, "a source you actually read") stand down for such a turn.
-        # The checks that do not read the request keep running (r5 M1: with
-        # the judge off they are the only text verdict) and get the request
+        # The checks that do not read the request keep running (r5 M1: they
+        # are the only text verdict) and get the request
         # with its additions: raw output asked for excuses a dump; a figure
         # the user wrote is masked in narration (§4JI echo rule), so a reply
         # that only repeats it reads as narration — as for the bare request.
@@ -23608,80 +22034,33 @@ class GhostAgent:
             return None, last_tool
         if _shape is not None and self._verdict_is_no_claim(_shape):
             # §4GH: the reply is working narration only — there is no claim
-            # for the judge to weigh, so it does not run, and the escalation
-            # that overturned request e57ad0cf's correct refute has nothing
-            # to overturn. Same merge and instruments as the tool-free exit
+            # to check, so the arms below do not run. Same merge and instruments as the tool-free exit
             # so the chain reads "reply-shape(+turn-state)" on both paths.
             _mech = self._merge_mechanical_refute(None, _shape, "reply-shape")
             _mech = self._merge_mechanical_refute(_mech, _state, "turn-state")
             pretty_log(
                 "Verifier",
                 "reply makes NO claim (working narration only, or the "
-                "forced-final fallback) — REFUTED mechanically, judge not "
-                "consulted",
+                "forced-final fallback) — REFUTED mechanically",
                 icon=Icons.VERIFIER_LAB, level="WARNING",
             )
             self._record_verdict_instruments(
                 _mech, req_id=req_id, trajectory_id=trajectory_id,
                 verify_route=str(getattr(_mech, "override", "") or "mechanical"))
             return _mech, last_tool
-        # Replay the active project's explicit user constraints into the
-        # verifier's view of the request. The current message is often just
-        # "proceed" — the binding clauses ("don't come up with some random
-        # AI") live on the project record from an EARLIER message, and the
-        # verifier prompt treats constraint satisfaction as its
-        # highest-priority check, so they must ride along here. Prepended,
-        # not appended: the call sites truncate context to 1000 chars and a
-        # tail-note would be the first thing cut.
-        # §4LH: a member's research turn is judged on its own request only —
-        # the active project is the OWNER's
-        constraint_note = "" if requester_is_member() else self._active_constraint_note(
-            request_text=last_user_content or "", project_id=project_id)
-        from .queued_messages import current_ask as _current_ask
-        # §4RZ step 2: the added messages survive the judge's request cut
-        request_view = constraint_note + _current_ask(
-            last_user_content or "", limit=max(0, JUDGE_REQUEST_CHARS - len(constraint_note)))
         v_result = None
-        tool_output = str(last_tool.get("content", ""))[:4000]
-        tool_name = str(last_tool.get("name", ""))[:80]
-        # Claim-shaped verdicts judge the answer against the last FEW
-        # substantive tool outputs, not just the final one — a synthesis
-        # answer's support is spread across the turn, and judging it
-        # against whichever tool ran last REFUTED correct answers on a
-        # trailing 403 (req 738c/73). Code-shaped verdicts keep the
-        # single-output view: they audit one specific run.
-        # claim_text: lets the packer pull the OLDER output the claim leans
-        # on (mid-turn observation displaced by a failed-retry tail —
-        # 2026-07-25 dark-theme refute).
-        # Project-touching turns carry the LIVE ledger as evidence — the
-        # judge must see the store's actual project/task statuses, not just
-        # the turn's own tool narration (which is the thing under audit).
-        # The packer budget shrinks by the block's size and the block rides
-        # the END of the evidence, inside verify_claim's own [:4000] cap.
-        # The judged claim is the MODEL-AUTHORED reply: finalize-appended
-        # system notes (⚠ Unverified / Plan check / risk summary /
-        # correction banner) are ours, and judging them produced the
+        # The checked claim is the MODEL-AUTHORED reply: finalize-appended
+        # system notes (⚠ Unverified / Plan check) are ours, and judging them produced the
         # 56221fad self-refute ("does not confirm the update" = our own
-        # INCOMPLETE disclaimer). verify_claim packs long claims
-        # head+tail itself (pack_claim), so no blunt [:2000] cuts here.
+        # INCOMPLETE disclaimer).
         from .reply_smoothing import strip_system_notes
         _claim_src = strip_system_notes(str(final_ai_content or ""))
-        ledger_block = _project_ledger_evidence(
-            self.context, tools_run_this_turn, project_id=project_id)
-        # A GENERATED image is judged by its pixels, first (2026-09-25, req
-        # slack-5e): the text judge cannot see an image, so it refuted every
-        # description of one ("the tool output does not confirm the action"),
-        # costing a strong-model escalation per image turn — and a wrong refute
-        # the escalation upheld was never lifted by the visual CONFIRMED that
-        # followed. The vision verdict joins the evidence (claim AND code
-        # lens) as an independent check and is reused by the visual arm below.
-        # Computed BEFORE packing so its room is reserved and the digest is
-        # the only thing cut — re-slicing afterwards pushed the project ledger
-        # out (review R22).
+        # A GENERATED image is judged by its pixels (2026-09-25, req slack-5e).
+        # This look is reused by the visual arm below, which looks again only
+        # when this one failed or found no file.
         _early_visual = None
         _early_visual_img = None
         _early_visual_done = False
-        _vblock = ""
         # never for a member (§4LH final review): every sandbox-reading arm
         # below — this look, the visual arm, WEB-EXEC and FILE-ARTIFACT —
         # resolves into the OWNER's sandbox
@@ -23695,218 +22074,10 @@ class GhostAgent:
                 _early_visual_done = _early_visual_img is not None   # it looked (even if vision returned nothing)
             except Exception as _ev_exc:  # noqa: BLE001 — the visual arm below retries and caps
                 logger.warning("early visual check failed (the visual arm retries): %s", _ev_exc)
-            _vblock = _vision_evidence_block(_early_visual, _early_visual_img)
-        _tail = "\n".join(b for b in (ledger_block, _vblock) if b)
-        # §4OW: the evidence pack exists for the LLM judge alone — with the
-        # judge off it is neither built nor logged
-        claim_evidence = ""
-        if verifier_judge_enabled():
-            _ev_budget, _ev_items = _evidence_budget_for(tools_run_this_turn)  # §4HO
-            try:                                                                    # §4OG-2 (b)
-                _docs_pack = _written_documents_for_audit(tools_run_this_turn, self._scoped_sandbox_for(project_id),
-                                                          claim_text=_claim_src, budget=_ev_budget // 2)
-            except Exception as _dp_exc:  # noqa: BLE001 — never fail a verdict over evidence gathering
-                logger.warning("written-document audit pack skipped: %s", _dp_exc)
-                _docs_pack = ""
-            _docs_prefix = ("WRITTEN FILES (read back from disk; the deliverable the user received):\n"
-                            + _docs_pack + "\n\n") if _docs_pack else ""
-            _docs_len = len(_docs_prefix)                                           # reader 2 M2: the pack pays, not the digest
-            claim_evidence = _collect_verifier_evidence(
-                tools_run_this_turn,
-                max_items=_ev_items,
-                budget=(_ev_budget - _docs_len - len(_tail) - 1) if _tail else (_ev_budget - _docs_len),
-                claim_text=_claim_src) or tool_output
-            if _tail:
-                _room = _ev_budget - _docs_len - len(_tail) - 1
-                # Through the marked slicer, not a bare `[:_room]`: this is
-                # the SAME silent-head-cut defect the packer just fixed,
-                # one line later (fresh-eye MINOR, 2026-08-06). The digest
-                # is normally already within budget, so this is a no-op —
-                # but when it is not, the cut is now marked and
-                # claim-relevance-aware like every other cut.
-                claim_evidence = (
-                    (_slice_evidence_body(claim_evidence, _room, _claim_src)
-                     + "\n" + _tail)
-                    if _room > 0 else _tail)
-            if _docs_prefix:
-                claim_evidence = _docs_prefix + claim_evidence                        # §4OG-2 (b): the file, as data
-            _log_evidence_digest(claim_evidence, tools_run_this_turn, _ev_budget, _ev_items)  # §4HS (after the pack: what the judge sees)
-        # HIGH-STAKES flag for the CONFIRM escalation. Computed HERE — the
-        # single place every verdict is produced (finalize gate, in-loop
-        # auto-repair, and the streamed late-verdict path all funnel through
-        # this method and share its cached result) — so the escalation can
-        # never be live on one delivery path and dark on another.
-        _high_stakes = _turn_had_tool_failure(tools_run_this_turn)
-
-        # ── §4BQ/§4EC: verification DEPTH ─────────────────────────────
-        # No trigger remains: the complexity router's went in §4BR and the
-        # low-confidence one (§4EC) went with the confidence score in §4PJ
-        # (it did not rank outcomes, AUC 0.48). The verifier keeps its
-        # majority-of-3 mode; nothing on this path asks for it.
-        _deep = False
-        # Which verification route this turn took. Only `claim` has a
-        # two-stage leg, so it is the only route the treatment can reach.
-        _verify_route = "claim"
-        # Ledger identity for the verifier's escalation records. Built here,
-        # next to _high_stakes, for the same reason: this is the ONE place
-        # every verdict is produced, so an escalation can never be joinable
-        # on one delivery path and anonymous on another.
-        #
-        # SIMULATION GATE: self-play/dream solver turns run the full turn
-        # loop on a shallow-copied context, so without this their escalations
-        # would land in the production ledger and bias the very false-positive
-        # rate it exists to measure (§4J: self-play was writing the production
-        # calibration corpus). Withholding the identity is what suppresses the
-        # row — `verifier.record_escalation` requires a live-turn req_id.
-        _is_sim = is_simulated_context(self.context)
-        _trace = None if _is_sim else {
-            "req_id": str(req_id or ""),
-            "trajectory_id": str(trajectory_id or ""),
-        }
-        # §4OW (operator, 2026-10-14): the LLM judge is OFF unless
-        # GHOST_VERIFIER_JUDGE=1 — verify_claim / verify_code_output and
-        # everything inside them (claim binder, main-model escalation, votes).
-        # Measured (§4OV): 9 of 17 real refutes false, nothing shown to the
-        # owner, 0 member corrections delivered, Nova slots and main-model
-        # escalations spent. The mechanical arms below still run on every turn.
-        if verifier_judge_enabled():
-            _multi_code, _multi_out = "", ""
-            if "execute" in tool_name.lower():         # (§4SX E: the postgres tool is gone — review 11-05)
-                code_text = _reconstruct_executed_code(messages, last_tool)
-                if code_text:
-                    # every step, not only the last (refute audit 2026-09-25)
-                    _multi_code, _multi_out = _turn_execution_transcript(
-                        messages, tools_run_this_turn,
-                        # the ledger block rides the same 4000-char OUTPUT slot (review R17)
-                        output_budget=max(800, 4000 - len(_tail) - 1) if _tail else 4000)
-                    if _multi_code:
-                        code_text = _multi_code
-                # §4GW: the command is what the turn RAN; the files are what it
-                # BUILT. The auditor is asked about both and used to see only
-                # the first. Augment, never replace — and only when a command
-                # was reconstructed, so the route choice below is untouched: a
-                # turn whose deliverable is a file but whose command could not
-                # be recovered still takes the claim lens it has always taken.
-                if code_text:
-                    try:
-                        _wrote = _written_sources_for_audit(
-                            tools_run_this_turn,
-                            self._scoped_sandbox_for(project_id),
-                            budget=_audit_source_budget(code_text))
-                    except Exception as _ws_exc:  # noqa: BLE001
-                        # Never fail a verdict over evidence gathering — but say
-                        # so: a silently thinner pack is how this defect looked
-                        # from the outside for its whole life.
-                        logger.warning("written-source audit pack skipped, the "
-                                       "code lens judges the command alone: %s",
-                                       _ws_exc)
-                        _wrote = ""
-                    if _wrote:
-                        code_text = (_wrote + "\n\n# --- command this turn ran "
-                                     "---\n" + code_text)
-                if code_text:
-                    # The code-shaped branch judges on `output` alone — without
-                    # this, a project turn ending in an execute (e.g. `python
-                    # demo.py` then "project complete") dropped the ledger
-                    # block entirely and reproduced the unchecked-completion
-                    # blind spot. Reserve tail room inside verify_code_output's
-                    # own output[:4000] cap so the ledger survives.
-                    _code_output = _multi_out or tool_output
-                    if _tail:
-                        # the ledger AND the vision verdict ride the OUTPUT slot: a
-                        # turn that generated an image then ran a command was judged
-                        # by the code lens with no word of the pixels (review R22)
-                        _lroom = 4000 - len(_tail) - 1
-                        _code_output = (((_multi_out or tool_output[:_lroom]) + "\n" + _tail)
-                                        if _lroom > 0 else _tail)
-                    with verify_purpose("turn gate"):
-                        # NO `deep=` here on purpose: this route has no
-                        # two-stage leg (one _call_llm, by design — see
-                        # verify_code_output's docstring), so there is no
-                        # adjudication to sample 3 times. Accepting the
-                        # parameter and ignoring it would be the
-                        # documented-but-unwired shape this codebase keeps
-                        # deleting. The route IS stamped below so the arm's
-                        # analysis can condition on it — a confident-hard turn
-                        # that took this route gets no treatment, and diluting
-                        # the arm with those silently would understate the
-                        # effect.
-                        v_result = await verifier.verify_code_output(
-                            code=code_text,
-                            output=_code_output,
-                            intent=request_view,
-                            response=_claim_src,
-                            high_stakes=_high_stakes,
-                            trace=_trace,
-                        )
-                        _verify_route = "code_output"
-                else:
-                    with verify_purpose("turn gate"):
-                        v_result = await verifier.verify_claim(
-                            claim=_claim_src,
-                            evidence=_with_earlier_turn_evidence(claim_evidence, messages, tools_run_this_turn, last_user_content),
-                            context=request_view[:JUDGE_REQUEST_CHARS],
-                            high_stakes=_high_stakes,
-                            deep=_deep,
-                            trace=_trace,
-                            prior_evidence=_prior_turn_evidence(
-                                messages, tools_run_this_turn, last_user_content),
-                            raw_sources=_raw_turn_sources(tools_run_this_turn),
-                            **_user_text_kw(verifier, last_user_content),   # §4UN-dark r3: uncut
-                        )
-            else:
-                with verify_purpose("turn gate"):
-                    v_result = await verifier.verify_claim(
-                        claim=_claim_src,
-                        evidence=_with_earlier_turn_evidence(claim_evidence, messages, tools_run_this_turn, last_user_content),
-                        context=request_view[:JUDGE_REQUEST_CHARS],
-                        high_stakes=_high_stakes,
-                        deep=_deep,
-                        trace=_trace,
-                        prior_evidence=_prior_turn_evidence(
-                            messages, tools_run_this_turn, last_user_content),
-                        raw_sources=_raw_turn_sources(tools_run_this_turn),
-                        **_user_text_kw(verifier, last_user_content),   # §4UN-dark r3: uncut
-                    )
-        else:
-            v_result = None
-            _verify_route = "mechanical"
-        # §4FZ: the judge's own SHAPE refute on an honest inability report
-        # is stood down — the same exemption the mechanical tier carries.
-        v_result = self._stand_down_shape_refute_on_inability(v_result, _claim_src)
-        # §4KJ tried two mechanical stand-downs here (an "inability" refute
-        # and a "fabricated count" refute). Four review rounds each found a
-        # new class of GROUNDED refutes they downgraded — a lexical proxy for
-        # "is this issue a contradiction?" (the [[lexical-proxy]] lesson). Both
-        # were deleted; the judge's own errors belong to the judge.
-        # §4BR: carry the vote counters ACROSS the ground-truth overrides.
-        #
-        # `verify_claim` already re-stamps them onto its own return value
-        # after its internal escalation ladder, and the comment there says
-        # "stamping here is immune to the sixth [replacement site]". That
-        # immunity stops at the function boundary — THREE more overrides
-        # below build or substitute a different VerifyResult (visual,
-        # WEB-EXEC, file-artifact), after which the sidecar reads the
-        # counters off the replacement, finds None, and omits the keys
-        # entirely. The row is then byte-identical to a control turn that
-        # never voted. Measured on the live log: ~3% of claim verdicts take
-        # one of these overrides.
-        #
-        # Same fix, one level up: snapshot before, re-stamp after.
-        _vote_carry = (
-            (getattr(v_result, "self_consistency_n", None),
-             getattr(v_result, "self_consistency_agree", None),
-             getattr(v_result, "self_consistency_drawn", None))
-            if v_result is not None else None)
         # Visual ground-truth override (unchanged from the inline gate).
         # An image the agent GENERATED this turn is visual evidence whether
-        # or not the ask used a visual word: four of six image turns on
-        # 2026-09-24 were CONFIRMED at 0.9-1.0 by a text judge that never saw
-        # the pixels, and the requester's next message was "Seriously?".
-        # The cap below sits OUTSIDE the try (R6: an exception before it
-        # skipped the cap exactly when vision broke).
+        # or not the ask used a visual word.
         _gen_imgs = _turn_generated_images(tools_run_this_turn)
-        _visual_seen = False
         try:
             # never for a member (review §4LH, CRIT): image names in a web
             # result resolved into the OWNER's sandbox, and the judged
@@ -23923,7 +22094,7 @@ class GhostAgent:
                     _after_img = _resolve_image_path(_gen_imgs[-1], _sbx) or _after_img
                 if _after_img:
                     if _gen_imgs and _early_visual_done:      # same resolver, same image
-                        _vv = _early_visual            # already looked at these pixels, before the text judge
+                        _vv = _early_visual            # already looked at these pixels
                     else:
                         _likeness = None
                         # only when the after-image IS the generated one — a
@@ -23944,16 +22115,10 @@ class GhostAgent:
                             sandbox_dir=_sbx,          # §4XC r2 D: images read pinned from it
                         )
                     if _vv is not None:
-                        _visual_seen = (_vv.confidence >= 0.7 and _vv.verdict in
-                                        (VerifyVerdict.CONFIRMED, VerifyVerdict.REFUTED))
-                        if _vv.confidence >= 0.7 and (
-                                _vv.verdict == VerifyVerdict.REFUTED or v_result is None):
+                        if _vv.confidence >= 0.7:
                             v_result = _vv
-                            # provenance for the sidecar: a visual refute used
-                            # to be reported as "(text judge)" (§4FN round 3 m5).
-                            # VISUAL is the FIRST arm — the text judge's result
-                            # carries no override — so there is no chain to
-                            # keep here; the arms after it chain onto "visual".
+                            # provenance for the sidecar (§4FN round 3 m5); the
+                            # FIRST arm: the arms after it chain onto "visual"
                             self._chain_override(v_result, "visual")
                         pretty_log(
                             "Verifier",
@@ -23981,10 +22146,6 @@ class GhostAgent:
                 f"VISUAL check error: {type(_vv_exc).__name__}: {_vv_exc}",
                 icon=Icons.WARN, level="WARNING",
             )
-        if _gen_imgs and not _visual_seen:
-            v_result = self._cap_unseen_image_confirm(v_result)
-            if getattr(v_result, "unseen_image_capped", False):
-                self._chain_override(v_result, "image-unseen")
         # §4FN reply-shape override: the finalize fallback / a pasted tool
         # result is not an answer. Applied HERE — before the ground-truth
         # overrides and the verdict recording below — so those merge into it
@@ -24122,15 +22283,13 @@ class GhostAgent:
         # of the web-exec check for NON-web deliverables. If the answer claims
         # a file was produced but it is missing/empty in the sandbox, that's
         # the #1 premature-completion lesson made grounded (a real file read,
-        # not the text verifier's plausibility). A REFUTED here is authoritative
+        # not plausibility). A REFUTED here is authoritative
         # and feeds the same auto-repair loop, so the agent gets a bounded
         # attempt to actually produce the deliverable.
         try:
-            # Same claim source as the judge (review catch 2026-08-01): on
-            # streamed turns final_ai_content carries the PREPENDED
-            # correction banner, whose text is the previous refute's issue
-            # list — parsing filenames out of it produced a false
-            # FILE-ARTIFACT refute for files this reply never claimed.
+            # The model-authored reply (review catch 2026-08-01): a line the
+            # system put on the reply's head may name files this reply
+            # never claimed.
             # never for a member (§4LH final review, CRIT): a file name in the
             # member's reply was looked up in the OWNER's sandbox, and "claimed
             # but empty" told the member that the owner's file exists
@@ -24289,17 +22448,6 @@ class GhostAgent:
                 f"interaction-cap check error: {type(_ic_exc).__name__}: {_ic_exc}",
                 icon=Icons.WARN, level="WARNING",
             )
-        # Re-stamp the vote across whichever override won above. Guarded on
-        # DRAWN (index 2): a vote whose samples all failed to parse still
-        # drew them, and must not read as a control turn.
-        if (v_result is not None and _vote_carry is not None
-                and _vote_carry[2]
-                and getattr(v_result, "self_consistency_drawn", None) is None):
-            try:
-                (v_result.self_consistency_n, v_result.self_consistency_agree,
-                 v_result.self_consistency_drawn) = _vote_carry
-            except Exception:  # noqa: BLE001 — attribution never fails a turn
-                pass
         # ── RECORD THE VERDICT (recording only, no behaviour change) ──
         # WHY: trajectory labels are derived from outcome / n_steps /
         # tool_calls, so every correctness comparison against them is
@@ -24326,7 +22474,7 @@ class GhostAgent:
         # same recorder.
         self._record_verdict_instruments(v_result, req_id=req_id,
                                          trajectory_id=trajectory_id,
-                                         verify_route=_verify_route)
+                                         verify_route="mechanical")
 
         return v_result, last_tool
 
@@ -24388,7 +22536,7 @@ class GhostAgent:
             return False
         issues = "; ".join(str(i) for i in v_result.issues[:3])
         pretty_log("Verifier", f"the rewritten answer still misses the asked form, kept as a measurement: "
-                   f"{issues[:300]}", icon=Icons.VERDICT_NOTE)
+                   f"{issues[:300]}", icon=Icons.VERDICT_NOTE, level="INFO")
         self._record_withheld_verdict(trajectory_id, "failed", issues)
         return True
 
@@ -24426,93 +22574,13 @@ class GhostAgent:
                         override=str(getattr(v_result, "override", "") or ""),
                         skipped_removable=list(getattr(
                             v_result, "skipped_removable", None) or []) or None,
-                        # §4BR: the vote counters ride the SIDECAR, for the
-                        # same reason the verdict does. They are the
-                        # instrument for the arm's mechanism gate ("if
-                        # a healthy arm records ~11% non-unanimous
-                        # votes, so too FEW of them means the judge does
-                        # not vary here and the arm retires"), and a gate
-                        # whose input lands after the
-                        # ledger write has nothing to read — which is
-                        # exactly what shipped: they were dynamic
-                        # attributes on VerifyResult, absent from the
-                        # dataclass, to_dict, the sidecar and turn-facts,
-                        # with no reader in the tree outside two tests.
-                        sc_n=getattr(v_result, "self_consistency_n", None),
-                        sc_agree=getattr(v_result, "self_consistency_agree",
-                                         None),
-                        sc_drawn=getattr(v_result, "self_consistency_drawn",
-                                         None),
-                        # §4BR R23: the route rides the sidecar too. It was
-                        # written ONLY to turn-facts — three lines above the
-                        # comment explaining that turn-facts records nothing
-                        # on either live delivery path — so after six days
-                        # of traffic the corpus held 154 router labels and
-                        # ZERO routes. Two separate comments claimed the
-                        # arm's analysis "can condition on it"; it could
-                        # not. ~10.8% of the arm's population takes the
-                        # code-output route, which has no two-stage leg and
-                        # therefore no treatment, and without this they are
-                        # indistinguishable from turns the treatment simply
-                        # failed to help.
                         route=str(verify_route),
-                        escalation=str(getattr(v_result, "escalation", "") or ""),
-                        issues=list(getattr(v_result, "issues", None) or []),
-                        binder_decided=bool(getattr(v_result, "binder_decided", False)))
-                    # §4HB: remember which trajectories a STRONG judge has
-                    # ruled on, so a later cheap verdict that could not be
-                    # escalated cannot erase that ruling by recency alone.
-                    self._note_strong_verdict(str(trajectory_id), v_result)
+                        issues=list(getattr(v_result, "issues", None) or []))
             elif self._was_sent_back(trajectory_id, refuted=True):
                 # §5AV e1: LAST row = the shipped answer's: the repaired one has no finding
                 self._record_verdict_sidecar(str(trajectory_id), "NO_FINDING", 0.0)
         except Exception as _vf_exc:   # recording must never fail a turn
             logger.debug("verdict recording skipped: %s", _vf_exc)
-
-    # §4HB — bounded memo: trajectory_id -> verdict value, only for verdicts
-    # a judge stronger than the cheap tier adjudicated (see
-    # verifier.ESCALATION_STRONG_ADJUDICATED). Same process, minutes apart:
-    # the turn gate writes it, the late pass reads it.
-    _STRONG_VERDICT_MEMO_MAX = 256
-
-    def _note_strong_verdict(self, trajectory_id: str, v_result) -> None:
-        if not trajectory_id or v_result is None:
-            return
-        try:
-            from .verifier import ESCALATION_STRONG_ADJUDICATED
-        except Exception:  # noqa: BLE001
-            return
-        _esc = str(getattr(v_result, "escalation", "") or "")
-        if _esc not in ESCALATION_STRONG_ADJUDICATED:
-            return
-        _verdict = getattr(v_result, "verdict", None)
-        _vs = str(getattr(_verdict, "value", _verdict) or "")
-        if not _vs:
-            return
-        if _esc == "claim_binding" and _vs != "REFUTED":
-            # §4IP R7 i2: "claim_binding" is strong for a REFUTED (validated
-            # quotes of a contradiction); a binder CONFIRMED is the absence of
-            # one and may carry unbound figures — memoising it would withhold
-            # a later cheap REFUTED from every consequence
-            return
-        memo = getattr(self, "_strong_verdict_memo", None)
-        if memo is None:
-            memo = {}
-            self._strong_verdict_memo = memo
-        # pop+reinsert = evict by recency, never mid-flight (the same bound
-        # discipline as the workspace nav counter).
-        memo.pop(trajectory_id, None)
-        memo[trajectory_id] = _vs
-        while len(memo) > self._STRONG_VERDICT_MEMO_MAX:
-            oldest = next(iter(memo))
-            if oldest == trajectory_id:
-                break
-            memo.pop(oldest, None)
-
-    def _strong_verdict_for(self, trajectory_id: str) -> str:
-        memo = getattr(self, "_strong_verdict_memo", None) or {}
-        return str(memo.get(str(trajectory_id or ""), "") or "")
-
 
     @staticmethod
     def _verify_file_artifacts(claimed, host_dir, soft=None, *,
@@ -24521,7 +22589,7 @@ class GhostAgent:
                                swept_removals=None, empty_ok=()):
         """Grounded check: re-read the claimed deliverable files under the
         sandbox host dir. Refute if any is MISSING or EMPTY — hard ground
-        truth the text verifier can't see. Returns a REFUTED VerifyResult or
+        truth. Returns a REFUTED VerifyResult or
         None (all present + non-empty, or nothing checkable).
 
         ``soft`` paths are checked for EMPTINESS ONLY, never absence. They
@@ -25063,13 +23131,9 @@ class GhostAgent:
         return req_messages
 
     def _critic_async_enabled(self) -> bool:
-        """When ``GHOST_CRITIC_ASYNC=1`` the verifier never sits on the
-        critical path: the in-loop repair-before-ship is skipped and the
-        verdict runs purely AFTER the response ships — it logs and (on a
-        high-confidence REFUTED) queues a correction surfaced at the top of the NEXT turn. Trades
-        before-ship repair of the rare wrong answer for not paying the
-        slow, off-host verdict latency on every turn.
-        """
+        """``GHOST_CRITIC_ASYNC=1``: the checks run beside the reply. It waits for them up to
+        ``GHOST_MECHANICAL_REPAIR_BUDGET`` seconds; a refute that lands in time gets one repair round, a later one is
+        recorded with the turn. ``0``: the reply waits for every verdict."""
         return os.getenv("GHOST_CRITIC_ASYNC", "0").strip().lower() not in ("0", "false", "no")
 
     def _critic_gate_timeout(self) -> float:
@@ -25102,97 +23166,12 @@ class GhostAgent:
         return 0.0 if getattr(llm, "critic_clients", None) else float("inf")
 
     def _critic_repair_await_budget(self) -> float:
-        """Seconds to wait at loop-exit for the async critic verdict so a
-        REFUTED answer can be REPAIRED IN-LOOP rather than shipping with only a
-        next-turn note (IMPROVEMENTS.md #18).
-
-        Only meaningful in async-critic mode, where the verdict runs on the
-        OFF-HOST second model — so this wait costs the MAIN inference slot
-        nothing. Code default 65s (below); ``GHOST_CRITIC_REPAIR_BUDGET``
-        overrides, 0 disables (pure defer, the pre-2026-07-07 async
-        behaviour). §4MK (2026-10-08): the launcher set 25 (65s held 27/83
-        owner turns and caught 2 refutes, both false); §4MO (same day,
-        operator): the launcher sets 0 — at 25 s, 0 of 14 owner verdicts
-        landed in time. A verdict still corrects at the next message.
-
-        ⚠ MEASURED AGAINST THE POPULATION IT EXISTS FOR (2026-08-22, 115
-        verdicts over 16 days of live log). This window's whole purpose is to
-        catch a REFUTED verdict in time to repair the answer before it ships
-        — and refutes are the SLOW half:
-
-            verdict      n    p50     p90    within 25s
-            CONFIRMED   77   26.2s   51.8s      44%
-            REFUTED     23   48.0s   63.8s      22%   <- the ones that matter
-            UNCERTAIN   15   28.3s   32.7s      27%
-            ALL        115   28.0s   56.6s      37%
-
-        So the budget catches 5 refutes in 23. It was sized against the
-        overall distribution, which is dominated by the faster CONFIRMs it
-        has no use for — the §4BR "gate calibrated on the wrong statistic"
-        shape, in the constant rather than in a threshold.
-
-        ⚠ RAISED 25s → 65s ON THAT EVIDENCE (operator decision, 2026-08-22).
-        65s covers the REFUTED p90 of 63.8s, so ~90% of refutes are now
-        caught in time to repair the reply instead of ~22%.
-
-        THE PRICE, stated plainly: the await BLOCKS the reply, so a turn
-        whose verdict is still pending at loop-exit can now wait up to 65s
-        instead of 25s, and that cost falls on slow CONFIRMs too, where
-        there is nothing to repair. It buys correctness-before-shipping with
-        latency. Bounded four ways:
-          * the wait ends the INSTANT the verdict lands — a deadline, not a
-            sleep, so a fast verdict costs nothing;
-          * `_should_await_repair_verdict` keeps bookkeeping-evidence turns
-            on the pure-defer path;
-          * the verdict runs on the OFF-HOST critic node, so the wait costs
-            the main inference slot nothing;
-          * a streamed FORCED FINAL never reaches it (its gate spawns the
-            verdict straight into `_attach_late_verdict_handler`). ⚠ §4MR: since §4MP every other
-            streamed turn ends through the in-loop exit, which DOES await
-            this budget — with a budget above 0 the web UI would pay it
-            again. At 0 (the launcher, §4MO) nobody does.
-
-        ⚠ CAVEAT ON THE TABLE ABOVE, since that last point cuts both ways:
-        the latencies were pooled over ALL verdicts in the log, streamed and
-        not. The repair window only ever governed the non-streamed subset,
-        and the log cannot be decomposed further. The DIRECTION is what the
-        decision rests on — refutes are ~2x slower than confirms — and that
-        is robust; the exact 22% is an estimate over a superset.
-
-        Reverting is one env var — ``GHOST_CRITIC_REPAIR_BUDGET=25`` — and
-        the fallback if the latency reads badly in practice: a late refute
-        still queues the next-turn correction banner, and since 2026-08-21 still reaches the corpus AND
-        the diary (§4CD), so the pre-2026-08-22 behaviour is a correction one
-        turn later, not a lost one."""
-        if not self._critic_async_enabled():
-            return 0.0
-        if not verifier_judge_enabled():
-            # §4OX (operator): with the LLM judge off the verdict is the
-            # mechanical arms' — seconds, not a minute — so it gets its own
-            # short window and a page that throws or a missing file is
-            # repaired before the reply ships. The wait ends the moment the
-            # verdict lands; GHOST_CRITIC_REPAIR_BUDGET stays the judge's.
-            return mechanical_repair_budget_s()
-        raw = os.getenv("GHOST_CRITIC_REPAIR_BUDGET")
-        if raw is not None and raw.strip() != "":
-            try:
-                return max(0.0, float(raw))
-            except ValueError:
-                pass
-        # 65s: the measured REFUTED p90 (63.8s), rounded up. See the table
-        # above — sizing this on the ALL-verdict distribution is what made
-        # the old 25s catch 5 refutes in 23.
-        #
-        # ⚠ IT MUST ALSO SIT ABOVE `verifier._VOTE_BUDGET_DEFAULT_S` (60s),
-        # which is the ceiling the verdict bounds ITSELF by. Below it, this
-        # window would expire while the verdict was still legitimately
-        # running and the wait would buy nothing — which is precisely how
-        # the verifier's own budget was first mis-chosen (it was 20s,
-        # "picked to sit under _critic_repair_await_budget (25s)", and that
-        # truncated ordinary votes into control while still recording them
-        # as votes). The two constants are a PAIR: raise the vote budget and
-        # this must follow, or the await starts cutting verdicts off again.
-        return 65.0
+        """Seconds a reply waits at loop-exit for its checks, so a refuted
+        answer is REPAIRED before it ships instead of after it
+        (IMPROVEMENTS.md #18): ``mechanical_repair_budget_s()``. The wait ends
+        the moment the verdict lands. Only in async-critic mode; the sync path
+        awaits the verdict inline."""
+        return mechanical_repair_budget_s() if self._critic_async_enabled() else 0.0
 
     async def _adaptive_bon_final(self, *, messages, final_ai_content,
                                   last_user_content, model):
@@ -25365,7 +23344,7 @@ class GhostAgent:
             # late" and a late WARNING followed it.
             return await _verdict_call
         task = _glog.spawn_task(_verdict_call)
-        if gate <= 0 and self._was_sent_back(trajectory_id) and not verifier_judge_enabled():
+        if gate <= 0 and self._was_sent_back(trajectory_id):
             # §5AV E-1: no second round, so the owner is told what is still wrong
             gate = min(mechanical_repair_budget_s(), SECOND_CHECK_WAIT_S)
 
@@ -25473,12 +23452,7 @@ class GhostAgent:
                     "no verdict — member turn: the verifier runs for a channel "
                     "member's web research only; nothing will land late")
         if key and self._late_verdict_running().get(key, 0) > 0:
-            if not verifier_judge_enabled():
-                return ("deferred",                              # §4OX: what actually runs
-                        "mechanical checks running after the reply; the LLM judge is off")
-            return ("deferred",
-                    "verdict deferred — verifying asynchronously after the "
-                    "reply (off the critical path)")
+            return ("deferred", "mechanical checks running after the reply")
         ended = self._late_verdict_ended().get(key) if key else None
         if ended == "landed":
             return ("landed",
@@ -25490,12 +23464,7 @@ class GhostAgent:
                     "producing one; nothing will land")
         if not self._critic_async_enabled():
             return ("skipped", "no verdict produced — gate skipped")
-        if not verifier_judge_enabled():
-            return ("empty", "mechanical checks found nothing to refute (the LLM judge is off)")
-        return ("empty",
-                "no verdict — computed in-loop and came back empty (trivial "
-                "chat, a stood-down shape refute, or a verifier error); "
-                "nothing is running late")
+        return ("empty", "mechanical checks found nothing to refute")
 
     def _late_verdict_running(self) -> dict:
         """``{trajectory_id: tasks still running}`` — a COUNT, because a turn
@@ -25565,7 +23534,7 @@ class GhostAgent:
                 # that the async verdict NEVER completed in production (the
                 # live log had 5 "verdict deferred" lines and 0 "LATE …"
                 # lines): every safety side effect downstream (the
-                # correction banner, the corpus backfill) was dead without a
+                # corpus backfill) was dead without a
                 # trace. A dying verdict task must be loud.
                 pretty_log(
                     "Verifier",
@@ -25907,18 +23876,12 @@ class GhostAgent:
         # reply's shape or grounding, never project work.
         r"|^(?:strict_json|exact|number_only|word_cap|line_cap|sentence_cap"
         r"|empty_evidence|reply_language):\s"
-        # §4IN: the claim-binding verifier's artifact finding ("artifact:
-        # machine noise in the reply: '<<<<'") is packaging, not work
+        # packaging, not work
         r"|^artifact:\s"
-        # §4FZ: the LLM judge's own vocabulary for a FORMAT refute — so a
-        # judge-found shape complaint is treated like a mechanical one
-        # (never a task, never a banner, the reshape directive, and the
-        # honest-inability stand-down). Grounded complaints that merely
-        # mention the word "constraint" in passing ("missed the explicit
-        # instruction to list the files") deliberately do not match.
-        # "Constraint violation: …" is a shape complaint only when what follows names a FORMAT — the
-        # judge uses the same prefix for content refutes over project constraints ("…names
-        # 'NeuroSynth AI' which appears in no evidence"; review §4IY), and those must stay content
+        # §4FZ: a FORMAT complaint in a model's own words (the pixel check's
+        # issues are free text) is treated like a mechanical one. Grounded
+        # complaints that merely mention the word "constraint" in passing do
+        # not match, nor a "Constraint violation: …" about CONTENT (§4IY).
         r"|\bconstraint violation\b(?=[^.\n]{0,80}\b(?:json|words?|lines?|sentences?|number|format|bullet|list|length|exactly|just the|only the|one[- ]line|one[- ]word"
         r"|(?:start|begin|open|end|close|finish) with|prefix|suffix)\b)"     # "did not start with '…'" is a format (§4FZ corpus text)
         r"|\bviolat\w*\s+(?:the\s+|an?\s+)?(?:explicit\s+|user'?s?\s+|stated\s+)*(?:format|output|formatting)?\s*constraint"
@@ -26088,7 +24051,7 @@ class GhostAgent:
                 level="INFO",
             )
             # One correction per turn: the label is now accurate, and a
-            # second verdict for the same trajectory (escalation backfill)
+            # second verdict for the same trajectory
             # must not re-announce it.
             try:
                 stash.pop(trajectory_id, None)
@@ -26101,7 +24064,7 @@ class GhostAgent:
     def _record_withheld_verdict(self, trajectory_id, outcome, reason="") -> None:
         """§4FN: a machine verdict the human-authority order WITHHELD from
         every consequence is kept as a MEASUREMENT (the machine/human pair
-        judges the judge). Called at all three withhold sites. Never raises."""
+        measures the checks). Never raises."""
         try:
             _coll = getattr(self.context, "trajectory_collector", None)
             _rec = getattr(_coll, "record_withheld_verdict", None)
@@ -26137,9 +24100,7 @@ class GhostAgent:
             # EVER-human, not latest-human (review R2 MAJOR-1). The writer
             # guard in `update_outcome` was moved to `has_human_label` and
             # THIS site — which gates the whole late-verdict consequence
-            # chain: follow-up task filing, the
-            # "correction to my previous answer" banner, the stream
-            # re-render — was left reading only the LATEST sidecar record.
+            # chain — was left reading only the LATEST sidecar record.
             # So an intermediate `user_correction` row protected the
             # outcome and NOT the consequences: measured, the lessons of a
             # human-approved turn were scrubbed and follow-ups filed, both
@@ -26150,10 +24111,8 @@ class GhostAgent:
             # (review R4 M2).
             #
             # The guard must FAIL CLOSED: when in doubt, treat the turn as
-            # human-labelled and withhold the machine verdict, because the
-            # consequences it gates — follow-up filing,
-            # the correction banner — are irrecoverable, while withholding
-            # merely defers. `is True` fails OPEN for any truthy non-bool:
+            # human-labelled and withhold the machine verdict: a wrong label
+            # over the user's own is the worse mistake. `is True` fails OPEN for any truthy non-bool:
             # the chain runs against a human-approved turn.
             #
             # What actually went wrong was a TEST DOUBLE: two suites wire a
@@ -26250,24 +24209,9 @@ class GhostAgent:
                     "skipped by design",
                     icon=Icons.VERIFIER_LAB,
                 )
-            elif not verifier_judge_enabled():
-                # §4OW: the LLM judge is off — no mechanical arm found anything,
-                # which is the ordinary outcome, not an anomaly
-                logger.debug("late verdict: no mechanical finding (the LLM judge is off)")
             else:
-                # Evidence existed AND a verifier is attached, yet no
-                # verdict came back — trivial-chat skip, a shape refute
-                # stood down on an honest inability (§4FZ, logged just
-                # above), or a genuinely dead verifier path. THIS is the
-                # case worth watching.
-                pretty_log(
-                    "Verifier",
-                    "LATE verdict was EMPTY despite verifiable evidence — "
-                    "trivial-chat skip, a shape refute stood down on an "
-                    "honest inability (see the line above), or a verifier "
-                    "error (investigate if frequent)",
-                    level="WARNING", icon=Icons.WARN,
-                )
+                # no check found anything: the ordinary outcome
+                logger.debug("late verdict: no mechanical finding")
             return
         try:
             from .verifier import VerifyVerdict
@@ -26292,7 +24236,7 @@ class GhostAgent:
                 icon=Icons.VERIFIER_LAB,
             )
             # §4FN: withheld from every CONSEQUENCE, kept as a MEASUREMENT —
-            # the machine/human pair is what judges the judge, and a fast
+            # the machine/human pair is what measures the checks, and a fast
             # human label used to erase it (84 of 121 labelled turns had no
             # machine verdict). Same confidence bar as the consequence chain.
             if v_result.confidence >= 0.7 and v_result.verdict in (
@@ -26301,55 +24245,6 @@ class GhostAgent:
                     trajectory_id,
                     "passed" if v_result.verdict == VerifyVerdict.CONFIRMED else "failed",
                     "; ".join(str(x) for x in (getattr(v_result, "issues", None) or []))[:500])
-            return
-        # §4HB — PRECEDENCE, not recency. A late REFUTE whose escalation came
-        # back "unavailable" is a CHEAP-tier opinion nobody stronger has
-        # checked. If a strong-adjudicated CONFIRMED already stands for this
-        # trajectory, that ruling wins: the cheap refute is kept as a
-        # MEASUREMENT (the machine/human pair still needs it) and withheld
-        # from every consequence — no outcome flip, no lesson scrub, no
-        # correction banner. Live: req 14af0b6b read the notification card
-        # and correctly reported it shows no sender; turn gate CONFIRMED
-        # 0.92, strong model upheld; sixty seconds later an unescalated
-        # cheap REFUTED 0.90 ("Sep 12" vs "11-12 September" — inside the
-        # range) flipped it to failed, scrubbed its lessons, and the
-        # reflector wrote a lesson asserting the agent had NOT said what it
-        # said. Two later reruns re-hunted the answered question.
-        # Scoped deliberately: no prior strong verdict → unchanged today.
-        if (v_result.verdict == VerifyVerdict.REFUTED
-                and str(getattr(v_result, "escalation", "") or "") == "unavailable"
-                and self._strong_verdict_for(trajectory_id) == VerifyVerdict.CONFIRMED.value):
-            pretty_log(
-                "Verifier",
-                f"late cheap REFUTED ({v_result.confidence:.0%}) for trajectory "
-                f"{str(trajectory_id)[:8]} WITHHELD — its escalation was "
-                f"unavailable and a strong-model CONFIRMED already stands; "
-                f"kept as a measurement only",
-                level="WARNING", icon=Icons.VERIFIER_LAB,
-            )
-            if v_result.confidence >= 0.7:
-                self._record_withheld_verdict(
-                    trajectory_id, "failed",
-                    "; ".join(str(x) for x in (getattr(v_result, "issues", None) or []))[:500])
-            return
-        # §4OV (operator, 2026-10-14): a refute that only a JUDGE produced — no
-        # mechanical arm (page load, written file, reply shape, turn state,
-        # memory claim, pixels) stands behind it — is a measurement, not a
-        # consequence. Measured on real traffic 10-07…10-14: 9 of 17 refutes
-        # false (the judge lacked evidence or misread); none of these may mark
-        # the turn failed, relabel its episode, file tasks or
-        # queue a correction until precision is re-measured.
-        if (v_result.verdict == VerifyVerdict.REFUTED and v_result.confidence >= 0.7
-                and not refute_is_grounded(v_result) and not judge_refute_consequences_enabled()):
-            _issues = "; ".join(str(x) for x in (getattr(v_result, "issues", None) or [])[:3]) \
-                or str(getattr(v_result, "reasoning", "") or "")
-            pretty_log(
-                "Verifier",
-                f"late verdict REFUTED ({v_result.confidence:.0%}) by the judge alone — kept as a "
-                f"measurement; the turn is not marked failed: {_issues[:300]}",
-                icon=Icons.VERDICT_NOTE, level="INFO",
-            )
-            self._record_withheld_verdict(trajectory_id, "failed", _issues)
             return
         if (v_result.verdict == VerifyVerdict.REFUTED and v_result.confidence >= 0.7
                 and self._shape_missed_twice(v_result, trajectory_id)):
@@ -29857,8 +27752,7 @@ class GhostAgent:
                     # truncated plain string, so the status died here and
                     # every downstream reader re-sniffed prose: measured, the
                     # loop called five live refusal shapes failures while the
-                    # trajectory corpus, the verifier's high-stakes
-                    # escalation and skills graduation called them successes
+                    # trajectory corpus and skills graduation called them successes
                     # — the 63-occurrence disagreement §4DO exists to close,
                     # surviving in the half the dispatch rewrite did not
                     # reach.
@@ -31817,7 +29711,7 @@ class GhostAgent:
                 final_ai_content, getattr(self.context, "sandbox_dir", None),
                 swept=_fresh_removal_marks(self.context))
             if _foreign_note:
-                # before the verifier gate: the judge reads it too
+                # before the verifier gate: the checks read it too
                 final_ai_content = (final_ai_content or "").rstrip() + _foreign_note
                 pretty_log("Image Provenance", "the reply showed an image this request did not generate",
                            level="WARNING", icon=Icons.WARN)
@@ -32211,7 +30105,6 @@ class GhostAgent:
         # autobiographical record (which is born `outcome="unknown"`
         # on the hot path). `(outcome, failure_reason)` or None.
         verifier_backfill: tuple | None = None
-        _caveat_verdict = None          # §4IT: the verdict whose `unverified_facts` the caveat line reads
         try:
             # Heartbeat: the verifier completion can run for a minute
             # on a cold prefill; without refreshing the activity
@@ -32279,7 +30172,6 @@ class GhostAgent:
                     req_id=req_id,
                 )
             from .verifier import VerifyVerdict
-            _caveat_verdict = v_result
             # Consumption guard mirrors the original gate exactly: only
             # annotate / backfill / retract when the verifier was
             # actually applicable (installed, a substantive tool ran,
@@ -32497,7 +30389,7 @@ class GhostAgent:
         # tool, their only writer. The flag is still accepted and ignored.)
 
         # §4UM-s: the change log's summary is this reply — smoothed (the narration written beside tool calls is
-        # gone), before the digests and the correction banner below go on its head. handle_chat's own
+        # gone), before the digests below go on its head. handle_chat's own
         # `final_ai_content` is the text BEFORE smoothing (req 56dff518 logged "Now let me upgrade the test hook…")
         if req_id:
             if len(_CHANGE_LOG_REPLIES) > 256:                 # never grows: one per request, taken at its end
@@ -32766,24 +30658,6 @@ class GhostAgent:
         _recorded_reply = final_ai_content or ""   # §4KW: what the row saw, for the outcome line
         final_ai_content = _head_insert(self._take_owner_rule_banner(),
                                         final_ai_content or "")
-        # §4IT: what the sources did not say — one italic line after the
-        # answer, from the verdict's `unverified_facts` (years, standards
-        # citations, clearly named people/organisations the whole session's
-        # evidence carries nowhere). Appended AFTER the verdict was stamped
-        # (the judged-text fingerprint above is of the answer, not of this
-        # appendix), never on a REFUTED (its banner says more), never when
-        # the flag is off. The streamed path delivers the same list on the
-        # next turn (`_record_late_verdict`).
-        try:
-            _cav_line = _source_caveat_line(_caveat_verdict)
-            if _cav_line and final_ai_content and _cav_line not in final_ai_content:
-                final_ai_content = final_ai_content.rstrip() + "\n\n" + _cav_line
-                pretty_log("Verifier",
-                           f"source caveat appended: {', '.join(list(getattr(_caveat_verdict, 'unverified_facts', []) or [])[:5])}",
-                           icon=Icons.VERIFIER_LAB)
-        except Exception as _cav_exc:  # noqa: BLE001 — a caveat never costs the reply
-            logger.debug("source caveat skipped: %s", _cav_exc)
-
         # Consolidated TURN OUTCOME — one grep-able summary per turn (§4KT:
         # ONE emitter, shared with the streamed drain; the line and its late
         # correction read the same label rule and the same ring).
@@ -35000,8 +32874,8 @@ class GhostAgent:
                             # inline await early-returned with no LLM
                             # call (last_tool was None); under the
                             # widened evidence gate a bookkeeping-only
-                            # listing turn would now pay a full
-                            # BLOCKING verify_claim here. Keep sync
+                            # listing turn would now wait on its checks
+                            # here. Keep sync
                             # mode at the old behavior — cache the old
                             # (None, None) result shape so the
                             # post-loop gate reuses it and stays on
@@ -35037,9 +32911,7 @@ class GhostAgent:
                             # No verdict, an unconvincing (<0.7)
                             # CONFIRMED — e.g. one capped because the
                             # WEB-EXEC probe couldn't run — OR an
-                            # UNCERTAIN (which escalation tier-routing
-                            # now mints routinely for gloss-downgraded
-                            # refutes, 2026-08-06) is not good enough
+                            # UNCERTAIN is not good enough
                             # to finalise on an untested write: force
                             # the "actually RUN it" re-entry,
                             # mirroring the async path's
@@ -35052,8 +32924,7 @@ class GhostAgent:
                                 and _never_run(_lt, _judge_text, last_user_content, tools_run_this_turn)
                             ) or bool(_claim_directive)
                         if _refuted and (_refute_is_image_only(_vr)
-                                         or (not verifier_judge_enabled()
-                                             and request_forbids_running(last_user_content)
+                                         or (request_forbids_running(last_user_content)
                                              and not GhostAgent._delivery_shape_only(_vr))):
                             # §4OX r1: an image refute repaired in-loop is a full re-render (minutes) inside the
                             # turn, and a request that says not to run it must not get a "run / test it" round
@@ -37671,12 +35542,9 @@ class GhostAgent:
                         stream_messages_snapshot = list(messages[-10:])
                         stream_tools_snapshot = list(tools_run_this_turn)
                         stream_model = model
-                        # Verifier-gate captures (2026-07-18). The verdict's
-                        # code-reconstruction walks tool_call ids across the
-                        # WHOLE message list, and the correction banner is
-                        # keyed by the conversation fingerprint of the FIRST
-                        # user message — messages[-10:] loses both on long
-                        # turns, and the live `messages` is deleted by the
+                        # Verifier-gate captures (2026-07-18). The conversation
+                        # fingerprint comes from the FIRST user message, which
+                        # messages[-10:] loses on long turns, and the live `messages` is deleted by the
                         # outer finally before the stream drains. Shallow
                         # copy + eager fingerprint, taken while it's alive.
                         stream_verify_messages = list(messages)
@@ -38417,12 +36285,11 @@ class GhostAgent:
             pass
 
     #: `VerifyResult.reasoning` of the §4GH narration-only shape refute — the
-    #: tool-turn path keys its "no claim → no judge" exit on it.
+    #: tool-turn path keys its "no claim" exit on it.
     _NARRATION_ONLY_REASONING = "reply-shape check (working narration only, no answer)"
     _NO_ANSWER_REASONING = "reply-shape check (forced-final fallback, no answer)"
-    #: Mechanical refutes of a reply that makes NO claim: no judge is
-    #: consulted for them (nothing to weigh, nothing for an escalation to
-    #: overturn) and the in-loop auto-repair does not fire on them (the
+    #: Mechanical refutes of a reply that makes NO claim: the arms below them
+    #: do not run and the in-loop auto-repair does not fire on them (the
     #: repair directive asks for the same answer in a better form — there
     #: is no answer; the forced-final retry/fallback already ran).
     _NO_CLAIM_REASONINGS = frozenset({_NARRATION_ONLY_REASONING, _NO_ANSWER_REASONING})
@@ -38573,8 +36440,7 @@ class GhostAgent:
         evidence; on tool turns it is applied as an OVERRIDE ahead of the
         ground-truth checks, not as an early return. Two shapes: the raw
         tool dump (§4FN) and, since §4GH, working narration only after
-        tools ran — a reply with no claim, which no judge (and no
-        escalation of a judge) gets to confirm."""
+        tools ran — a reply with no claim."""
         try:
             from .reply_shape_check import (refute_narration_only,
                                             refute_no_answer_fallback,
@@ -38690,39 +36556,6 @@ class GhostAgent:
         GhostAgent._chain_override(v_result, tag,
                                    str(getattr(v_result, "override", "") or ""))
         return v_result
-
-    @staticmethod
-    def _stand_down_shape_refute_on_inability(v_result, claim: str):
-        """§4FZ. A REFUTED whose every issue is a delivery-shape complaint
-        (the judge's "Constraint violation: the user requested 'just the
-        number'…" or a mechanical rule's) on a reply that plainly reports
-        the task could NOT be done is no verdict at all — `None`, the
-        placeholder — never a `failed` label and never a repair round. The
-        format binds an answer, not a failure report (the 2026-07-31
-        honest-failure rule); the live case was "reply with just the
-        number" for a file that did not exist, refuted by the judge, and
-        repaired into the answer "0". The prompt now says so too; this is
-        the guard for the day the judge ignores it. Anything with a
-        grounded issue is left alone."""
-        try:
-            from .verifier import VerifyVerdict
-            if (v_result is None
-                    or getattr(v_result, "verdict", None) != VerifyVerdict.REFUTED
-                    or not GhostAgent._delivery_shape_only(v_result)):
-                return v_result
-            from .turn_state_check import _honest_inability
-            if not _honest_inability(str(claim or "")):
-                return v_result
-            pretty_log(
-                "Verifier",
-                "shape refute on an honest inability report — stood down "
-                "(the format binds an answer, not a failure report): "
-                f"{'; '.join(str(i) for i in (v_result.issues or []))[:140]}",
-                icon=Icons.VERIFIER_LAB,
-            )
-            return None
-        except Exception:  # noqa: BLE001 — a guard must never break a verdict
-            return v_result
 
     _MEMBER_FILES_MAX = 500
     _TOOL_CONV_TTL_S = 3600.0
@@ -38988,32 +36821,6 @@ class GhostAgent:
         return before, None
 
     @staticmethod
-    def _cap_unseen_image_confirm(v_result):
-        """On a turn that GENERATED an image, a CONFIRMED that no pixel
-        check backs (the vision call failed or found no after-image) is a
-        text judge vouching for pixels it never saw — capped to UNCERTAIN
-        (≤ 0.6), reasoning says why. A REFUTED / UNCERTAIN / None passes."""
-        try:
-            from .verifier import VerifyVerdict
-            if v_result is None or getattr(v_result, "verdict", None) != VerifyVerdict.CONFIRMED:
-                return v_result
-            v_result.verdict = VerifyVerdict.UNCERTAIN
-            v_result.confidence = min(float(getattr(v_result, "confidence", 0.0) or 0.0), 0.6)
-            v_result.reasoning = ("image generated this turn but no pixel check ran — the "
-                                  "text judge cannot vouch for the image's content: "
-                                  + str(getattr(v_result, "reasoning", "") or ""))[:600]
-            v_result.unseen_image_capped = True
-            pretty_log(
-                "Verifier",
-                "CONFIRMED capped to UNCERTAIN — an image was generated this turn and no "
-                "visual check ran (vision unavailable or no after-image)",
-                icon=Icons.VERIFIER_LAB,
-            )
-            return v_result
-        except Exception:  # noqa: BLE001
-            return v_result
-
-    @staticmethod
     def _delivery_shape_only(v_result) -> bool:
         """True when EVERY issue on a refute is a delivery-shape complaint
         (raw dump, strict JSON, a word cap…) — the one predicate behind
@@ -39052,7 +36859,7 @@ class GhostAgent:
             from .memory_claim_check import refute_age_claims
             from .reply_smoothing import strip_system_notes
             # The MODEL's own words. Finalize appends system notes (⚠
-            # Unverified, correction banners) and judging those produced a
+            # Unverified) and judging those produced a
             # self-refute once already — the claim under audit is the reply
             # the model wrote, not the disclaimer we stapled to it.
             claim = strip_system_notes(final_ai_content or "")
@@ -39142,7 +36949,6 @@ class GhostAgent:
                     temperature=0.0,
                     max_tokens=ADJUDICATION_MAX_TOKENS,
                     json_only=True,
-                    one_line=False,          # §5AV: a fenced or pretty-printed ruling is a ruling
                 ),
                 timeout=_CORRECTION_JUDGE_TIMEOUT_S,
             )
@@ -39506,7 +37312,7 @@ class GhostAgent:
                 start_chunk = {
                     "id": f"chatcmpl-{req_id}", "object": "chat.completion.chunk", "created": created_time,
                     "model": stream_model, "choices": [{"index": 0, "delta": {"content": stream_prefix}, "finish_reason": None}],
-                    # §4KO R3: the prefix (prior text, a correction banner) is
+                    # §4KO R3: the prefix (prior text, a rule's outcome line) is
                     # not this generation's output — every surface that cuts
                     # a leaked reasoning prefix must start after it.
                     "ghost": {"stream_prefix": True},
@@ -40586,7 +38392,7 @@ class GhostAgent:
                     # §4QA r9: the cut call is open, so the scrub ate everything
                     # appended after it (retry, fallback, notes) — close it there
                     _treated_base = _qa_closed_at_cut(_treated_base, _qa_cut_prefix)
-                    # §4LK: the previous turn's correction banner opens the
+                    # §4LK: a rule's outcome line opens the
                     # stream but is not THIS answer — the record (trajectory,
                     # post-mortem lessons, episode, calibration) took it as
                     # the answer, and its wording read as an acknowledgement
@@ -41028,11 +38834,7 @@ class GhostAgent:
                             n_tools=len(stream_tools_snapshot or []))
                         pretty_log(
                             "Verifier",
-                            ("stream gate: mechanical checks running after the stream "
-                             "(the LLM judge is off)") if not verifier_judge_enabled() else
-                            "stream gate: verdict deferred — "
-                            "verifying asynchronously after "
-                            "the stream",
+                            "stream gate: mechanical checks running after the stream",
                             icon=Icons.VERIFIER_LAB, durable_only=True)
                 except Exception as _svx:
                     pretty_log(
@@ -42169,9 +39971,9 @@ class GhostAgent:
             # marker in the reply: 18 sims in the log printed "ok · recovered
             # 2 strike(s)" over "[ATTEMPT_ABORTED_THINKING_LOOP] …" (§4KW).
             # Both are what `classify_chat_outcome` reads first, without a row.
-            # `marker_text`: the reply AS RECORDED — on finalize the previous
-            # turn's correction banner is prepended after the record, and a
-            # banner that quoted a marker must not fail this turn (§4KW open
+            # `marker_text`: the reply AS RECORDED — on finalize a
+            # system line may be put on its head after the record, and a
+            # line that quoted a marker must not fail this turn (§4KW open
             # item; the corpus row reads the text without it).
             _as_recorded = final_content if marker_text is None else marker_text
             shape_failed = (bool(shape_failed) or bool(loop_breaker_for(self.context, req_id))

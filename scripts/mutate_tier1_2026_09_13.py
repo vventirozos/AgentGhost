@@ -43,7 +43,7 @@ TESTS = [
     "tests/test_human_feedback.py", "tests/test_probe_origin_never_teaches.py",
     "tests/test_unacknowledged_failure_gate.py", "tests/test_finalize_stream_pins.py",
     "tests/test_futility_breaker_trio.py", "tests/test_4cu_rubric_shadow.py",
-    "tests/test_verifier_evidence_window.py", "tests/test_context_compaction.py",
+    "tests/test_context_compaction.py",
 ]
 
 # (label, file, old, new)

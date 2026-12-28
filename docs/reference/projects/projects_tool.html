@@ -693,8 +693,7 @@
   <p>Companion fixes: the coding executor's Python append/overwrite guards
   (<a href="../coding/coding_executor.html">coding_executor</a>), the advancer's
   <code>project_failed</code> stop reason (<a href="project_advancer.html">project_advancer</a>),
-  <code>failure_reason</code> cleared on DONE (<a href="planning.html">planning</a>), and the
-  verifier's live project-ledger evidence (<a href="../reliability/verifier.html">verifier</a>).
+  <code>failure_reason</code> cleared on DONE (<a href="planning.html">planning</a>).
   Tests: <code>tests/test_project_ledger_integrity_fixes.py</code>.</p>
 
   <h2>Constraint lifecycle — DONE retires, restating re-arms (2026-08-01, req 56221fad)</h2>
@@ -703,13 +702,13 @@
   request bound to the project for four days after that work closed: new files got the phrase
   jammed above their titles, ordinary chat replies drew verifier refutes for not opening with it,
   and each refute filed follow-up tasks that reopened the project — a self-feeding loop the
-  operator found as a queue of six "Verifier follow-up" tasks.</p>
+  operator found as a queue of six "Verifier follow-up" tasks. (The verifier files no tasks since 2026-12-28.)</p>
   <ul>
     <li><b>Project DONE retires all constraints</b> — <code>store.update_project</code>'s DONE
     transition moves <code>metadata.constraints</code> into
     <code>metadata.constraints_retired</code> (deduped, capped at 20, event
     <code>constraints_retired</code> logged). Constraints bind work in flight, not the afterlife.</li>
-    <li><b>Reopens do not resurrect.</b> A verifier-refute follow-up (<code>add_task</code> on a
+    <li><b>Reopens do not resurrect.</b> A new task (<code>add_task</code> on a
     DONE project) reopens the project but the retired constraints stay retired.</li>
     <li><b>The user restating one re-arms it</b> — the duplicate-create merge path already treats
     re-issued constraints as corrections; it now also removes a matching entry from
@@ -726,7 +725,7 @@
 
   <h2 id="constraint-origins">Constraint provenance (§4FD, 2026-09-07)</h2>
   <p>Every constraint written onto a project record is stamped with the population that wrote it: <code>metadata["constraint_origins"]</code> maps constraint text → <code>"user"</code> (the current turn is a real user request) or <code>"auto"</code> (a scheduled/job/sub-agent turn, or any simulated population — decided by <code>_constraint_origin(context)</code> from <code>turn_origin</code> plus the internal-request prefixes). <code>_stamp_constraint_origins</code> is the one writer of that key; it runs at the create and correction capture sites, and version/clone copy the map along with the inherited constraints. An AST enumeration in <code>tests/test_4fd_provenance.py</code> fails if a metadata write site ships unstamped.</p>
-  <p>Readers that treat constraints as <em>user-mandated</em> — the verifier's request view and the prompt-side merge, via <code>GhostAgent._project_constraints_for</code> — drop stamped <code>"auto"</code> rows. Legacy rows carry no stamp and stay (they predate any non-user writer of the field). Task-level constraints and the coding-leaf constraint gate are unaffected: a project's own builds honour its constraints whatever their origin.</p>
+  <p>Readers that treat constraints as <em>user-mandated</em> — the prompt-side merge, via <code>GhostAgent._project_constraints_for</code> — drop stamped <code>"auto"</code> rows. Legacy rows carry no stamp and stay (they predate any non-user writer of the field). Task-level constraints and the coding-leaf constraint gate are unaffected: a project's own builds honour its constraints whatever their origin.</p>
 
     <h2 id="gaps-4ui">Plan, dedup, create and constraint changes (§4UI, 2026-11-12)</h2>
   <ul>
@@ -749,7 +748,7 @@
       </ul>
     </li>
     <li><strong>No unasked forks.</strong> Every "fork a new version" steer now says to fork only when the user asked for a change (<code>FORK_ONLY_IF_ASKED</code>). A probe had forked the released Chess Coach v3, and the idle advancer then built the fork.</li>
-    <li><strong>The idle advancer builds only what was asked.</strong> A task the verifier filed on its own ("Verifier follow-up: …") is skipped unless the owner runs the advance (<code>owner_requested=True</code> from the tool and the API). It had edited two shipped apps to "resolve" such complaints.</li>
+    <li><strong>The idle advancer builds only what was asked.</strong> A task the verifier had filed on its own ("Verifier follow-up: …"; it files none since 2026-12-28) is skipped unless the owner runs the advance (<code>owner_requested=True</code> from the tool and the API). It had edited two shipped apps to "resolve" such complaints.</li>
     <li><strong>Refusals say so.</strong> A <code>task_update</code> where nothing landed (unknown ids, the visual gate, the live re-check, a constraint violation) is a declared rejection, not <code>ok</code> with <code>updated: []</code>.</li>
     <li><strong><code>status</code> answers about the project named</strong> (by id or title) without switching. 58% of such calls had answered "free_chat".</li>
     <li><strong><code>exit</code></strong> with nothing active no longer deletes the binding another conversation owns.</li>
@@ -883,7 +882,7 @@
   <code>agent._is_task_turn</code>) the merged block is headed <code>TASK_TURN_RULES_HEADER</code> and the post-write
   constraint check says <code>TASK_TURN_RULES_INTRO</code> instead of "this request carries EXPLICIT USER
   CONSTRAINTS": a line about how to START or dispatch the work was for the turn that created the project. The briefing's
-  EXPLICIT USER CONSTRAINTS section and the verifier's ACTIVE PROJECT CONSTRAINTS note carry the same caveat. Real rules
+  EXPLICIT USER CONSTRAINTS section carries the same caveat. Real rules
   ("don't use numpy") are unchanged.</p>
   <h2 id="task-turn-close-4xo">After a task turn closes its task (§4XO, 2026-12-13)</h2>
   <p>A task turn's briefing no longer shows NEXT TASK once the turn has closed its task. It says "report what you did

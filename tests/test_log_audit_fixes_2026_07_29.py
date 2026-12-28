@@ -219,19 +219,3 @@ class TestQuotedMarkerMention:
 # ──────────────────────────────────────────────────────────────────────
 # 9. Trivial tool-routing floor
 # ──────────────────────────────────────────────────────────────────────
-
-
-# ──────────────────────────────────────────────────────────────────────
-# 11. Cheap-judge subjective-gloss rule
-# ──────────────────────────────────────────────────────────────────────
-
-class TestSubjectiveGlossRule:
-    def test_present_in_single_prompt_rubric(self):
-        from ghost_agent.core.verifier import _VERIFY_CLAIM_PROMPT
-        assert "SUBJECTIVE characterizations" in _VERIFY_CLAIM_PROMPT
-        assert "warm and clear" in _VERIFY_CLAIM_PROMPT
-
-    def test_present_in_adjudication_rubric(self):
-        from ghost_agent.core.verifier import _VERIFY_ADJUDICATE_PROMPT
-        assert "SUBJECTIVE characterizations" in _VERIFY_ADJUDICATE_PROMPT
-        assert "FALSE ALARMS" in _VERIFY_ADJUDICATE_PROMPT

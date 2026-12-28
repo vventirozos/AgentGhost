@@ -430,16 +430,6 @@ async def test_m2_a_garbled_given_address_is_never_echoed_whole(monkeypatch):
     assert f"{bad[:8]}….onion" in text
 
 
-async def test_m2_the_verifier_still_blocks_a_garbled_given_address(monkeypatch):
-    from ghost_agent.core.link_grounding import onion_claim_issues
-    bad = _garbled()
-    text, out, _, _ = await _research(monkeypatch, [], lambda u: PAGE, urls=[f"http://{bad}.onion/x", _v("g1")],
-                                      query=None)
-    notes = []
-    issues = onion_claim_issues(f"The leak was posted at http://{bad}.onion/x yesterday.", text, notes=notes)
-    assert issues, notes
-
-
 async def test_m2_a_valid_given_url_that_fails_is_named(monkeypatch):
     good = _v("g1")
     text, _, _, _ = await _research(monkeypatch, [], lambda u: FetchError(f"Error: received status 404 from {u}"),

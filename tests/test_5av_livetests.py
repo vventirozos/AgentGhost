@@ -7,17 +7,10 @@ import logging
 
 import pytest
 
-from ghost_agent.core.agent import verifier_judge_enabled
 from ghost_agent.core.learning_health import collect_learning_health, render_learning_health
 from ghost_agent.core.verifier import Verifier, VerifyVerdict as VV
 from tests.live_verdicts import drawn
 from tests.test_4vt_correction_judge import WRONG, _agent, _chat
-
-
-def test_the_suite_runs_with_the_live_setting():
-    """World where it fails: conftest switches the LLM judge on again, and the
-    verdict tests exercise a path production does not run."""
-    assert verifier_judge_enabled() is False
 
 
 # ── the learning report ──

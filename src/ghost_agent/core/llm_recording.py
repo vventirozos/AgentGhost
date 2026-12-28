@@ -60,40 +60,15 @@ def _recordings_dir() -> Optional[Path]:
     return Path(home) / "system" / "llm_recordings"
 
 
-def _scrub_live_nonce(text: str) -> str:
-    """Replace the CURRENT process's packer-nonce marker form with the
-    dead sentinel — on any string headed for a fingerprint or for disk.
-
-    ⚠ Fingerprint-before-scrub was a measured defect (§4L Lens-C
-    MINOR-1): the stored line was scrubbed but its fingerprint was
-    minted over the LIVE nonce, so every scrubbed record permanently
-    failed replay matching — the drift instrument crying wolf on
-    exactly the verify-prompt population. Both sides now converge on
-    the sentinel: record() scrubs before fingerprinting, and the replay
-    matcher scrubs the incoming payload with ITS process's nonce, so a
-    replayed run whose fresh nonce differs still matches.
-    """
-    try:
-        from .agent import _PACKER_NONCE
-        token = f"#{_PACKER_NONCE}:"
-        if token in text:
-            return text.replace(token, "#deadfeed:")
-    except Exception:
-        pass
-    return text
-
-
 def payload_fingerprint(payload: Dict[str, Any]) -> str:
     """Stable hash of the conversational content — messages only, so
-    sampling-param tweaks between record and replay don't break matching.
-    Nonce-scrubbed (see `_scrub_live_nonce`) so record and replay agree."""
+    sampling-param tweaks between record and replay don't break matching."""
     try:
         blob = json.dumps(payload.get("messages", []),
                           sort_keys=True, ensure_ascii=False, default=str)
     except Exception:
         blob = str(payload.get("messages"))
-    return hashlib.sha256(_scrub_live_nonce(blob).encode(
-        "utf-8", "replace")).hexdigest()[:16]
+    return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 # Data-URI image bodies below this size are kept verbatim (tiny stubs are
@@ -319,27 +294,6 @@ class LLMRecorder:
             day = datetime.datetime.utcnow().date().isoformat()
             path = root / f"{day}.jsonl"
             line = json.dumps(rec, ensure_ascii=False, default=str)
-            # ⚠ Kill the packer nonce before it touches disk (2026-08-07
-            # review). Verify prompts embed the evidence digest, whose
-            # truncation marker carries the LIVE per-process nonce — the
-            # one secret the truncation guard's anti-forgery check rests
-            # on. Recorded verbatim, a same-process read of this very
-            # day-file (the agent greps its own recordings routinely)
-            # produced a digest with a VALID marker: severity 0.95,
-            # REFUTED silently downgraded, zero model calls — the exact
-            # attack the nonce exists to stop, re-opened one directory
-            # over. Replaying a dead nonce is harmless (the guard simply
-            # does not fire), so the scrub costs replay nothing.
-            # Surgical: only the marker-shaped "#<nonce>:" form — a bare
-            # hex replace could corrupt a stored fingerprint that happens
-            # to contain the same 8 hex chars.
-            try:
-                from .agent import _PACKER_NONCE
-                token = f"#{_PACKER_NONCE}:"
-                if token in line:
-                    line = line.replace(token, "#deadfeed:")
-            except Exception:
-                pass
             with self._lock:
                 root.mkdir(parents=True, exist_ok=True)
                 _new_day = not path.exists()
@@ -493,18 +447,15 @@ class ReplayLLMClient:
                               **_kw) -> Dict[str, Any]:
         rec = self._next("chat_completion", payload)
         resp = rec.get("response") or {}
-        # ⚠ REPLAY THE SERVED LEG TOO. Two consumers now branch on
-        # `served_leg(result)` — the verifier's §4BR degradation guard and
-        # `constraint_gate`'s screen-then-confirm — and a replayed dict
+        # ⚠ REPLAY THE SERVED LEG TOO. `constraint_gate`'s
+        # screen-then-confirm branches on `served_leg(result)`, and a replayed dict
         # carrying no `_ghost_leg` reports `{"", "", ""}`. That silently
-        # drives BOTH the wrong way under replay: the gate's
+        # drives it the wrong way under replay: the gate's
         # `screened_off_main` reads False (the independent confirm pass is
-        # skipped and a screen veto blocks directly) and the verifier reads
-        # "critic" for a main-served verdict. The recording carries the leg
+        # skipped and a screen veto blocks directly). The recording carries the leg
         # when the producer stamped it; prefer that, and fall back to the
-        # recorded meta so older fixtures still drive the consumers sanely
-        # (LLM review R3 lens B, B6). `eval/verify_bench.py` already does
-        # this correctly.
+        # recorded meta so older fixtures still drive the consumer sanely
+        # (LLM review R3 lens B, B6).
         if isinstance(resp, dict) and "_ghost_leg" not in resp:
             meta = rec.get("meta") or {}
             served = str(meta.get("served_by") or "")

@@ -329,8 +329,8 @@ def parse_args():
     parser.add_argument("--visual-nodes", default=None, help="Comma-separated list of url|model nodes for vision models")
     parser.add_argument("--coding-nodes", default=None, help="Comma-separated list of url|model nodes for code generation")
     parser.add_argument("--image-gen-nodes", default=None, help="Comma-separated list of url|model nodes for image generation")
-    parser.add_argument("--critic-nodes", default=None, help="Comma-separated list of url|model nodes for the self-evaluation verifier (e.g. a spare off-host box running a small judge model). When set, verifier LLM calls run on this pool instead of competing with the foreground model, and the post-response gate becomes non-blocking — the response ships without waiting on the (slower) critic, which still queues the next-turn correction when it lands. Tune the optional inline wait with GHOST_CRITIC_GATE_TIMEOUT (seconds; 0 = pure async, the default when this is set).")
-    parser.add_argument("--no-verifier", action="store_true", help="Disable the post-response self-verification (critic) entirely — no verdict is computed, nothing is scrubbed/backfilled. This is an ABLATION off-switch: the late (async) verifier costs a full extra LLM call per substantive turn, and its in-session value is zero by construction (the reply already shipped); its only claimed payoff is cross-session (the next-turn correction). Use `--no-verifier` as an ablation arm to measure whether it pays for itself. NOT recommended for production unless the ablation says so.")
+    parser.add_argument("--critic-nodes", default=None, help="Comma-separated list of url|model nodes for short judged calls (e.g. a spare off-host box running a small model). When set, the user-correction judge asks this pool instead of the foreground model, and the checks of a finished turn never hold the reply longer than GHOST_MECHANICAL_REPAIR_BUDGET. Tune the wait after the reply is composed with GHOST_CRITIC_GATE_TIMEOUT (seconds; 0 = pure async, the default when this is set).")
+    parser.add_argument("--no-verifier", action="store_true", help="Disable the checks of a finished turn entirely (page load, written files, reply shape, turn state, memory claims, image pixels): no verdict is computed, no answer is sent back for repair, no outcome is backfilled. Only the pixel check calls a model. An ABLATION off-switch, NOT recommended for production.")
     parser.add_argument("--model", default=os.getenv("GHOST_MODEL", "qwen3.8-27b"))
     parser.add_argument("--daemon", "-d", action="store_true")
     parser.add_argument("--debug", action="store_true")
@@ -725,7 +725,7 @@ async def _handle_chat_foreground(context, body, request_id: str, project_id=Non
     from fastapi import BackgroundTasks
     from .api.routes import _mark_foreground
     from .utils.logging import (requester_role_context, reply_surface_context, client_deadline_context,
-                                verify_purpose_context, requester_member_context,
+                                requester_member_context,
                                 effort_override_context, screen_turn_context)
     # §4LD: an autonomous turn is the OWNER's, on no surface, with no client
     # deadline — never the context of whichever turn last added a scheduler
@@ -747,7 +747,6 @@ async def _handle_chat_foreground(context, body, request_id: str, project_id=Non
     _clean = [(v, v.set(x)) for v, x in ((requester_role_context, "owner"), (reply_surface_context, ""),
                                          (requester_member_context, ""),            # §4QG
                                          (client_deadline_context, unattended_turn_deadline_s(request_id)),
-                                         (verify_purpose_context, ""),
                                          (_EVENT_PROJECT_OVERRIDE, None),
                                          (reply_tap_context, None),
                                          (screen_turn_context, False),               # §4YN
@@ -2226,20 +2225,17 @@ async def lifespan(app):
     # holds a reference to the LLM so it can run claim/output checks.
     try:
         context.verifier = Verifier(llm_client=context.llm_client)
-        from .core.agent import verifier_judge_enabled, mechanical_repair_budget_s
-        if verifier_judge_enabled():
-            pretty_log("Verifier", "Self-evaluation gate initialized (LLM judge on)", icon=Icons.VERIFIER_LAB)
-        else:
-            # §4OX: say what actually runs (operator: "change the logs to represent the current state")
-            _mb = mechanical_repair_budget_s()
-            _async = os.getenv("GHOST_CRITIC_ASYNC", "0").strip().lower() not in ("0", "false", "no")
-            pretty_log("Verifier",
-                       "mechanical checks on (page load, written files, reply shape, turn state, "
-                       "memory claims, image pixels"
-                       + (f"; the reply waits up to {_mb:g}s so a refute is repaired before it ships"
-                          if _async and _mb > 0 else "")
-                       + "); the LLM judge is off",
-                       icon=Icons.VERIFIER_LAB)
+        from .core.agent import mechanical_repair_budget_s
+        # §4OX: say what actually runs (operator: "change the logs to represent the current state")
+        _mb = mechanical_repair_budget_s()
+        _async = os.getenv("GHOST_CRITIC_ASYNC", "0").strip().lower() not in ("0", "false", "no")
+        pretty_log("Verifier",
+                   "mechanical checks on (page load, written files, reply shape, turn state, "
+                   "memory claims, image pixels"
+                   + (f"; the reply waits up to {_mb:g}s so a refute is repaired before it ships"
+                      if _async and _mb > 0 else "")
+                   + ")",
+                   icon=Icons.VERIFIER_LAB)
     except Exception as e:
         pretty_log("Verifier Failed", str(e), level="WARNING", icon=Icons.WARN)
 

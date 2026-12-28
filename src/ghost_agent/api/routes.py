@@ -608,7 +608,7 @@ def _sse_delta_text(chunk) -> str:
 
 def _sse_is_stream_prefix(chunk) -> bool:
     """§4KO R3: the agent marks the frame that replays the stream prefix (prior
-    intermediate text, a correction banner) with ``ghost.stream_prefix`` — text
+    intermediate text, a rule's outcome line) with ``ghost.stream_prefix`` — text
     that is not this generation's, so no leaked-reasoning cut may touch it."""
     try:
         if isinstance(chunk, (bytes, bytearray)):
@@ -2107,7 +2107,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                     # text). Parse-failure of a chunk just contributes nothing.
                     _acc, _pre = [], []
                     # §4KO: a leaked reasoning prefix is not stored as history;
-                    # the stream prefix (a correction banner) is kept whole
+                    # the stream prefix (a rule's outcome line) is kept whole
                     from ..core.agent import strip_raw_orphan_reasoning
                     from ..core.sessions import utf16_len
                     _stream_ended = False

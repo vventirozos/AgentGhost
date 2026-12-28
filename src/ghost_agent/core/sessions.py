@@ -139,7 +139,7 @@ def _clean_messages(messages) -> List[dict]:
         for k in ("tool_calls", "tool_call_id", "name"):
             if k in m:
                 keep[k] = m[k]
-        # §4KP: where the stream prefix (prior text, a correction banner) ends
+        # §4KP: where the stream prefix (prior text, a rule's outcome line) ends
         # in a streamed reply — a CLIENT key: re-renders cut leaked reasoning
         # only after it. Never sent to the model (`model_messages`).
         _pl = m.get(PREFIX_LEN_KEY)

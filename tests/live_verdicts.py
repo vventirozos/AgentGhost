@@ -1,8 +1,6 @@
 """Verdicts fed to a test the way the LIVE code makes them (§5AV).
 
-The LLM judge is off in production (§4OW), so `verify_claim` and
-`verify_code_output` decide nothing: a test that feeds its verdict through
-them exercises a path that does not run. What decides live:
+What decides live:
 
 * the request's own mechanical limits — ask with `CAP`, answer with more
   words than it allows (REFUTED, turn-state) or fewer (no verdict);
@@ -34,12 +32,9 @@ PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
 
 def live_verifier(visual=None):
     """An attached verifier: `visual` is what the pixel check returns (or
-    raises). The two judge entries are there to be counted, never to decide."""
+    raises)."""
     v = MagicMock()
     v.llm_client = MagicMock()
-    boom = AssertionError("the LLM judge was asked although it is off")
-    v.verify_claim = AsyncMock(side_effect=boom)
-    v.verify_code_output = AsyncMock(side_effect=boom)
     v.verify_visual = (AsyncMock(side_effect=visual) if isinstance(visual, BaseException)
                        else AsyncMock(return_value=visual))
     return v

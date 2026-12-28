@@ -108,11 +108,10 @@ async def test_a_failed_critic_check_still_asks_the_vision_pool_in_turn(tmp_path
 
 # ── §4QW: a borderline judge — the claim is the description only, a REFUTED is asked twice ──
 
-def test_the_pixel_judge_is_handed_the_description_without_the_markdown_line_or_the_footer():
+def test_the_pixel_judge_is_handed_the_description_without_the_markdown_line():
     from ghost_agent.core.verifier import _claim_for_pixels
     claim = ("![generated image](/api/download/gen_7d530550.png)\n\n"
-             "A cartoon illustration of a grey kitten next to a ringed planet.\n\n"
-             "---\n**Verifier note:** The cat is not in space.")
+             "A cartoon illustration of a grey kitten next to a ringed planet.")
     assert _claim_for_pixels(claim) == "A cartoon illustration of a grey kitten next to a ringed planet."
     assert _claim_for_pixels("") == "" and _claim_for_pixels(None) == ""
 

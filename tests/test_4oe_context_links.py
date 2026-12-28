@@ -89,7 +89,7 @@ async def test_the_live_reply_path_repairs_a_composed_download_link(monkeypatch,
     from ghost_agent.core.agent import GhostAgent
     from tests.helpers import FakeBgTasks, make_context
     from tests.test_4ji_request_echo_narration import _resp, _tc
-    monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1"); monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0"); monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
+    monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1"); monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     ctx = make_context(); ctx.sandbox_dir = tmp_path; agent = GhostAgent(ctx)
     (tmp_path / "probe").mkdir(); (tmp_path / "probe" / "report.md").write_text("# r\n")
     agent.available_tools = {"file_system": AsyncMock(return_value="SUCCESS: Wrote 40 chars to 'probe/report.md'. Script-side path (from sandbox cwd): 'probe/report.md'.")}

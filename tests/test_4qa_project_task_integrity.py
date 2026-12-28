@@ -723,7 +723,7 @@ async def test_the_one_task_stop_reaches_the_non_stream_reply_through_handle_cha
     from tests.test_4ji_request_echo_narration import _resp, _tc
     from ghost_agent.core.agent import GhostAgent
     from ghost_agent.tools.projects import tool_manage_projects_for_model
-    for k, v in (("GHOST_CRITIC_ASYNC", "1"), ("GHOST_CRITIC_REPAIR_BUDGET", "0"), ("GHOST_EVIDENCE_GATE", "0")):
+    for k, v in (("GHOST_CRITIC_ASYNC", "1"), ("GHOST_EVIDENCE_GATE", "0")):
         monkeypatch.setenv(k, v)
     store = ProjectStore(tmp_path / "m5", sandbox_root=tmp_path / "sb5")
     pid = store.create_project("Recursion", goal="notes")
@@ -996,7 +996,7 @@ async def test_a_dropped_write_after_a_closed_task_keeps_its_note(tmp_path, monk
     from tests.test_4ji_request_echo_narration import _resp, _tc
     from ghost_agent.core.agent import GhostAgent
     from ghost_agent.tools.projects import tool_manage_projects_for_model
-    for k, v in (("GHOST_CRITIC_ASYNC", "1"), ("GHOST_CRITIC_REPAIR_BUDGET", "0"), ("GHOST_EVIDENCE_GATE", "0")):
+    for k, v in (("GHOST_CRITIC_ASYNC", "1"), ("GHOST_EVIDENCE_GATE", "0")):
         monkeypatch.setenv(k, v)
     store = ProjectStore(tmp_path / "m8", sandbox_root=tmp_path / "sb8")
     pid = store.create_project("Recursion", goal="notes")
@@ -1183,7 +1183,7 @@ async def _closed_then(tmp_path, monkeypatch, first_text, later):
     from tests.test_4ji_request_echo_narration import _resp, _tc
     from ghost_agent.core.agent import GhostAgent
     from ghost_agent.tools.projects import tool_manage_projects_for_model
-    for k, v in (("GHOST_CRITIC_ASYNC", "1"), ("GHOST_CRITIC_REPAIR_BUDGET", "0"), ("GHOST_EVIDENCE_GATE", "0")):
+    for k, v in (("GHOST_CRITIC_ASYNC", "1"), ("GHOST_EVIDENCE_GATE", "0")):
         monkeypatch.setenv(k, v)
     store = ProjectStore(tmp_path / "m5", sandbox_root=tmp_path / "sb5")
     pid = store.create_project("Recursion", goal="notes")

@@ -262,7 +262,6 @@ _RAW_ASYNC_CLIENT_ALLOWED = {
     "tools/vision.py": 0,           # migrated (§4XC leftovers)
     "tools/labs.py": 0,             # migrated (§4XC reconcile)
     "tools/file_system.py": 0,      # migrated (§4XC leftovers)
-    "eval/verify_bench.py": 2,       # offline bench harness, not the live agent
     "eval/behavioral.py": 1,         # offline eval harness
 }
 

@@ -27,14 +27,12 @@ replies narrate and the operator accepts them) — see journal §4FN.
 What IS here since §4GH (2026-09-13): the reply that is NOTHING BUT
 narration after tools ran (`reply_smoothing.narration_only`) — request
 e57ad0cf shipped five stacked "Let me now dig into…" paragraphs and no
-finding, the cheap judge refuted it, and the escalation to the main model
-overturned that to CONFIRMED 0.85. A reply with no claim has nothing to
-escalate about; it is refuted here, mechanically, before any judge. Measured
+finding. A reply with no claim is refuted here, mechanically. Measured
 the same way: 0 of 115 human-approved and 0 of 601 verifier-passed replies
 match. Gated on at least one real tool (a tool-free "You're welcome! Let me
 know…" is an answer) and not on image turns (the image is the answer).
 
-Arithmetic, not a judge: no model call, nothing to be argued out of.
+Arithmetic: no model call.
 """
 from __future__ import annotations
 

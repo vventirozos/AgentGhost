@@ -28,16 +28,13 @@ The fix (`_bounded_fallback_kwargs`):
   them, so duck-typed clients (older stubs, wrappers) keep working and
   a TypeError can never eat the verdict.
 
-The verdict payload itself is untouched: parsing and semantics are the
-same, and `tests/test_verifier_two_stage.py::
-test_classic_path_keeps_original_payload` continues to pin that.
+The payload itself is untouched (last test).
 """
 
 import json
 
 from ghost_agent.core.verifier import (
     Verifier,
-    VerifyVerdict,
     _VERIFY_FALLBACK_TIMEOUT_S,
     _VERIFY_WORKER_TIMEOUT_S,
     _bounded_fallback_kwargs,
@@ -120,22 +117,11 @@ def test_fallback_timeout_env_garbage_falls_back_to_default(monkeypatch):
 async def test_fallback_call_passes_bounded_timeout():
     stub = _FallbackStub(foreground_requests=1)
     v = Verifier(llm_client=stub)
-    result = await v.verify_claim("the sky is blue", "sky: blue", "")
-    assert result is not None
-    assert result.verdict == VerifyVerdict.CONFIRMED
+    result = await v._call_llm("is it so?")
+    assert result["verdict"] == "CONFIRMED"
     # Every call this stub saw was the direct main-model fallback
     # (no critic pool, no route attr) — each must be bounded.
     assert stub.calls, "fallback was never reached"
-    for _payload, kwargs in stub.calls:
-        assert kwargs.get("timeout") == _VERIFY_FALLBACK_TIMEOUT_S
-
-
-async def test_fallback_call_never_unbounded_via_code_output_path():
-    stub = _FallbackStub(foreground_requests=1)
-    v = Verifier(llm_client=stub)
-    result = await v.verify_code_output(
-        code="print(6)", output="6", intent="print six", response="6")
-    assert result is not None
     for _payload, kwargs in stub.calls:
         assert kwargs.get("timeout") == _VERIFY_FALLBACK_TIMEOUT_S
 
@@ -150,8 +136,8 @@ async def test_background_context_marks_call_background():
     inflating foreground_tasks."""
     stub = _FallbackStub(foreground_requests=0)
     v = Verifier(llm_client=stub)
-    result = await v.verify_claim("c", "e", "x")
-    assert result is not None
+    result = await v._call_llm("is it so?")
+    assert result
     assert stub.calls
     for _payload, kwargs in stub.calls:
         assert kwargs.get("is_background") is True
@@ -165,8 +151,8 @@ async def test_live_user_request_stays_foreground():
     stay foreground and rely on the bounded timeout."""
     stub = _FallbackStub(foreground_requests=1)
     v = Verifier(llm_client=stub)
-    result = await v.verify_claim("c", "e", "x")
-    assert result is not None
+    result = await v._call_llm("is it so?")
+    assert result
     for _payload, kwargs in stub.calls:
         assert "is_background" not in kwargs
 
@@ -176,8 +162,8 @@ async def test_unknown_foreground_state_stays_foreground():
     assume a user request may be live; never self-park."""
     stub = _FallbackStub()  # attribute absent
     v = Verifier(llm_client=stub)
-    result = await v.verify_claim("c", "e", "x")
-    assert result is not None
+    result = await v._call_llm("is it so?")
+    assert result
     for _payload, kwargs in stub.calls:
         assert "is_background" not in kwargs
 
@@ -213,9 +199,8 @@ async def test_positional_only_stub_still_verifies():
     working: the guards are skipped rather than TypeError-ing the call
     into a silently skipped verdict."""
     v = Verifier(llm_client=_LegacyPositionalStub())
-    result = await v.verify_claim("2+2=4", "math")
-    assert result is not None
-    assert result.verdict == VerifyVerdict.CONFIRMED
+    result = await v._call_llm("is it so?")
+    assert result["verdict"] == "CONFIRMED"
 
 
 def test_bounded_kwargs_positional_only_signature_yields_nothing():
@@ -257,14 +242,12 @@ def test_real_llmclient_signature_accepts_both_guards():
 # ---------- payload untouched (parsing/semantics unchanged) ----------
 
 
-async def test_fallback_payload_content_not_mutated(monkeypatch):
-    """The bound lives in the call kwargs, not the payload: the classic
-    single-prompt payload must keep its thinking-sized budget and carry
-    no /no_think suffix (also pinned by test_verifier_two_stage.py)."""
-    monkeypatch.setenv("GHOST_VERIFY_TWO_STAGE", "0")
+async def test_fallback_payload_content_not_mutated():
+    """The bound lives in the call kwargs, not the payload: the
+    payload keeps its thinking-sized budget and carries no /no_think suffix."""
     stub = _FallbackStub(foreground_requests=1)
     v = Verifier(llm_client=stub)
-    await v.verify_claim("c", "e", "x")
+    await v._call_llm("is it so?")
     payload, kwargs = stub.calls[0]
     assert payload["max_tokens"] == 2048
     assert "stop" not in payload

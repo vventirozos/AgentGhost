@@ -1866,8 +1866,7 @@ async def test_only_the_request_rules_stand_down_once_something_was_delivered(mo
 
     async def judge(*a, **k):
         return None
-    for name in ("verify_response", "verify", "verify_turn", "run", "verify_claim",
-                 "verify_code_output", "verify_visual"):
+    for name in ("verify_response", "verify", "verify_turn", "run", "verify_visual"):
         setattr(verifier, name, judge)
     agent.context.verifier = verifier
     agent._is_strict_trivial_chat = lambda lc: False
@@ -1928,19 +1927,6 @@ def test_the_unread_source_rule_stands_down_but_the_no_answer_fallback_does_not(
     text = FALLBACK_HEADS["no_answer_loop"] + " last evidence: x"
     v = agent._reply_shape_refutation(text, ask, [], request_rules=False)
     assert v is not None and v.reasoning == agent._NO_ANSWER_REASONING
-
-
-def test_claim_binding_class_checks_stand_down_the_request_rules():
-    from ghost_agent.core.claim_binding import class_checks
-    ctx = "|| USER REQUEST: answer in one sentence"
-    reply = "Rust is a language. It is fast. It is safe."
-    assert any(f.kind == "constraint" for f in class_checks(reply, "", ctx))
-    tok = qm.begin_request()
-    try:
-        qm.note_delivered("actually, explain in detail")
-        assert not any(f.kind == "constraint" for f in class_checks(reply, "", ctx))
-    finally:
-        qm.end_request(tok)
 
 
 def test_the_shield_summary_bounds_the_additions():
@@ -2027,27 +2013,6 @@ def test_a_preview_and_a_request_start_compare_on_one_clock(monkeypatch):
 
 # ── step 2 review r6 ────────────────────────────────────────────────────
 
-def test_the_topic_check_reads_the_users_words_not_the_frame():
-    """review s2-r6 M1: the header gave the topic check the subject words
-    'added' and 'work' — a short request with an "ok" added withheld every
-    on-topic reply (and a reply saying "work" escaped a real drift)."""
-    from ghost_agent.core.claim_binding import class_checks
-    tok = qm.begin_request()
-    try:
-        qm.note_delivered("ok")
-        ctx = "|| USER REQUEST: " + qm.current_ask("go on", limit=4000)
-        assert "added while the work ran" in ctx
-        assert not any(f.kind == "topic" for f in class_checks("Done: the report is written to out.md.", "", ctx))
-        assert qm.without_frame(ctx) == "|| USER REQUEST: go on\nok"
-        for i in range(5):
-            qm.note_delivered(f"note {i} " + "q" * 900)
-        framed = qm.current_ask("go on", added_max=2000)
-        assert "earlier not shown" in framed and "earlier" not in qm.without_frame(framed)
-    finally:
-        qm.end_request(tok)
-    assert qm.without_frame("plain request - with a dash") == "plain request - with a dash"
-
-
 async def test_the_picture_is_judged_against_the_additions_too(mock_context, tmp_path, monkeypatch):
     """review s2-r6 M2: "draw a blue car" + mid-turn "make it RED" — the
     vision judge was asked about the blue car."""
@@ -2121,7 +2086,7 @@ async def test_the_visual_arm_is_asked_about_the_additions_too(mock_context, tmp
 
     async def judge(*a, **k):
         return None
-    for name in ("verify_response", "verify", "verify_turn", "run", "verify_claim", "verify_code_output"):
+    for name in ("verify_response", "verify", "verify_turn", "run"):
         setattr(verifier, name, judge)
     seen = []
 
@@ -2216,19 +2181,6 @@ async def test_a_long_request_keeps_its_additions_inside_the_vision_cut(mock_con
         qm.end_request(tok)
     assert "make the car blue" in seen["symptom"][:A._VISUAL_SYMPTOM_CHARS]
     assert A._VISUAL_SYMPTOM_CHARS == 1000
-
-
-def test_without_frame_takes_the_last_header_and_only_after_a_delivery():
-    own = "explain this:" + qm.ADDED_HEAD + "- x"
-    assert qm.without_frame(own) == own                               # nothing delivered: untouched
-    tok = qm.begin_request()
-    try:
-        qm.note_delivered("real addition")
-        framed = qm.current_ask(own, added_max=2000)
-        assert qm.without_frame(framed).endswith("\nreal addition")
-        assert "while the work ran" not in qm.without_frame(framed).split(own)[-1]
-    finally:
-        qm.end_request(tok)
 
 
 def test_no_scrap_of_an_older_line_is_kept():
@@ -2379,15 +2331,13 @@ def _turn(marked=True, state_row=False):
 
 
 def test_with_a_loop_row_after_it_every_reader_finds_the_marked_request(tmp_path):
-    from ghost_agent.core.agent import GhostAgent, _last_assistant_text, _prior_turn_evidence
+    from ghost_agent.core.agent import GhostAgent, _last_assistant_text
     from ghost_agent.core.link_grounding import haystack_from
     from ghost_agent.distill.collector import TrajectoryCollector
     rows = _turn(True, state_row=True)
     assert qm.request_row_index(rows) == 3
     assert GhostAgent._this_turn_step_count(rows) == 2
     assert "invented.example" not in haystack_from(rows)
-    ev = _prior_turn_evidence(rows, [], "")
-    assert "invented.example" not in ev and "Want the long version?" in ev
     assert _last_assistant_text(rows, "no exact row") == "Want the long version?"
     col = TrajectoryCollector(root=tmp_path, session_id="s3m")
     agent = GhostAgent.__new__(GhostAgent)
@@ -2430,22 +2380,6 @@ def test_link_grounding_unchanged_without_queued_rows():
     rows = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a https://seen.example"},
             {"role": "user", "content": "follow up"}, {"role": "assistant", "content": "reply"}]
     assert "seen.example" in haystack_from(rows) and "reply" not in haystack_from(rows)
-
-
-@pytest.mark.parametrize("marked", [True, False])
-def test_prior_evidence_without_a_hint_stops_at_the_request(marked):
-    from ghost_agent.core.agent import _prior_turn_evidence
-    ev = _prior_turn_evidence(_turn(marked), [], "")
-    assert "invented.example" not in ev and "Want the long version?" in ev
-
-
-def test_prior_evidence_with_an_unmatched_hint_uses_the_mark():
-    """compaction rewrote the request row: the hint matches nothing; the
-    newest user row was the queued one — this turn's narration came back as
-    prior evidence."""
-    from ghost_agent.core.agent import _prior_turn_evidence
-    ev = _prior_turn_evidence(_turn(True), [], "a request text compaction rewrote")
-    assert "invented.example" not in ev and "Want the long version?" in ev
 
 
 @pytest.mark.parametrize("marked", [True, False])

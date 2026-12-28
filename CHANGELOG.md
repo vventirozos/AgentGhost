@@ -15,7 +15,8 @@ Entries before 2026-12-08 were written afterwards from that journal.
 - **"Never run" on code that did run.** This warning now follows what a command really used, so it shows up far less on code that was tested. It still appears when Ghost says "tested" and nothing was run.
 - **Your limits count everywhere.** "Answer in at most five words" now also holds for simple questions: a longer answer is written once more. If the reply appears bit by bit, you may see the long one for a moment.
 - **Links.** Useful links that were cut before (your own machine, maps, pages below one Ghost had read) stay in the answer.
-- **No criticism inside the answer.** Late objections go to the record and no longer become project tasks. (§5AV)
+- **No criticism inside the answer.** Late objections go to the record and no longer become project tasks.
+- **The old second opinion is gone.** Since October a second model no longer judged every answer, because it was wrong more often than right. Its code is removed now; nothing you see changes. (§5AV)
 
 ## 2026-12-28 — The way a request runs, reviewed: your question is kept however it ends, steps run in order, and giving up comes with a report
 

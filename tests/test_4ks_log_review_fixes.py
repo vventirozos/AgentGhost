@@ -905,7 +905,7 @@ def test_deferred_is_said_in_exactly_one_place():
     owners = set()
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Constant) and isinstance(node.value, str)
-                and "verifying asynchronously" in node.value):
+                and "mechanical checks running after the" in node.value):
             continue
         # the INNERMOST function holding the constant
         holder = max((f for f in funcs if f.lineno <= node.lineno <= f.end_lineno),
@@ -1828,14 +1828,10 @@ async def test_the_stream_gate_does_not_defer_a_member_verdict(monkeypatch):
     assert member._compute_verifier_verdict.call_count == 0
 
 
-@pytest.mark.parametrize("budget", [None, "0"])
-async def test_a_member_verdict_is_never_computed_in_a_spawned_task(
-        tmp_path, monkeypatch, budget):
-    """R3 review: at the DEFAULT repair budget a member's tool turn goes
+async def test_a_member_verdict_is_never_computed_in_a_spawned_task(tmp_path, monkeypatch):
+    """R3 review: with a repair window a member's tool turn goes
     through the in-loop repair site, which spawned a verdict task for it."""
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    if budget is not None:
-        monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", budget)
     tasks = []
 
     async def verdict(*a, **kw):

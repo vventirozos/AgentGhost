@@ -1,41 +1,10 @@
-"""A mechanical refutation survives a judge — and an ESCALATION — that says
-CONFIRMED (§4GJ, 2026-09-13).
-
-Measured, not assumed. The judge readout owed since §4FN was run on
-2026-09-13 over 6 weeks of live data:
-
-    escalations            201 rows (2026-08-04 → 09-13)
-    cheap REFUTE overturned by the main model   84
-      …of which a human later labelled the turn 15
-        human said PASSED (the overturn was RIGHT) 12
-        human said FAILED (the overturn was WRONG)  3
-
-So the high overturn rate is not, by itself, label corruption: where there is
-ground truth the escalation is right four times in five, and the weak link is
-the cheap judge (the `ppi-judge-too-weak` memory). Of the three WRONG
-overturns, two are shapes a mechanical tier now catches — a finalize-fallback
-dump (§4FN, req f41e4c6c) and a narration-only non-answer (§4GH, req
-e57ad0cf) — and the third is a genuine quality disagreement over a long
-synthesis, which no arithmetic rule should try to settle.
-
-What protects those two is an ORDERING that nothing asserted: the judge (and
-its escalation) runs first, and `_merge_mechanical_refute` is applied to the
-result afterwards, REPLACING any verdict that is not already a refute. The
-guarantee is therefore "a mechanical refute cannot be argued away", and it is
-true by construction today — which is exactly the kind of invariant that a
-later reordering silently breaks. These pins state it.
-
-The world each pin fails in: any tree where the mechanical merge runs before
-the judge, or where an escalated CONFIRMED is allowed to stand over a
-mechanical REFUTED.
-"""
-import ast
-import inspect
+"""A mechanical refutation survives a CONFIRMED (§4GJ, 2026-09-13): the merge
+replaces any verdict that is not already a refute. The world each test fails
+in: a CONFIRMED is allowed to stand over a mechanical REFUTED."""
 from unittest.mock import AsyncMock
 
 import pytest
 
-from ghost_agent.core import agent as agent_mod
 from ghost_agent.core.agent import GhostAgent
 from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
 from ghost_agent.tools.outcome import ToolOutcome
@@ -57,9 +26,8 @@ EVIDENCE_ROW = {
 
 
 def _agent_whose_picture_confirms(tmp_path):
-    """The only CONFIRMED the live agent can hold (§5AV: the LLM judge is
-    off): the pixels of the image the turn drew match the reply. The judge
-    versions of these two worlds are in tests/test_judge_only.py."""
+    """The only CONFIRMED the live agent can hold: the pixels
+    of the image the turn drew match the reply."""
     ctx = make_context()
     ctx.verifier = live_verifier(pixels(confidence=0.95))
     agent = GhostAgent(ctx)
@@ -110,32 +78,6 @@ async def test_a_no_claim_reply_is_refuted_as_no_claim(tmp_path):
     # nothing after it is asked: no page is loaded, no issue is added to it, and it starts no repair round
     agent._execute_web_artifact.assert_not_awaited()
     assert GhostAgent._verdict_is_no_claim(v)
-
-
-def test_the_merge_is_applied_after_the_judge_not_before():
-    """The ORDERING the guarantee rests on, read from the AST rather than
-    from a comment: inside `_compute_verifier_verdict`, every
-    `_merge_mechanical_refute` call must come after every judge call
-    (`verify_claim` / `verify_code_output`). A reordering that puts the
-    merge first would let the judge's CONFIRMED overwrite it."""
-    tree = ast.parse(inspect.getsource(agent_mod))
-    fn = next(n for n in ast.walk(tree)
-              if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-              and n.name == "_compute_verifier_verdict")
-    judge_lines, merge_lines = [], []
-    for node in ast.walk(fn):
-        if not isinstance(node, ast.Call):
-            continue
-        attr = getattr(node.func, "attr", "")
-        if attr in ("verify_claim", "verify_code_output"):
-            judge_lines.append(node.lineno)
-        elif attr == "_merge_mechanical_refute":
-            merge_lines.append(node.lineno)
-    assert judge_lines, "no judge call found — re-point this pin"
-    assert merge_lines, "no mechanical merge found — re-point this pin"
-    # The no-claim early exit (§4GH) merges BEFORE the judge textually but
-    # RETURNS, so it never reaches one; the tool-turn merge is the last word.
-    assert max(merge_lines) > max(judge_lines), (merge_lines, judge_lines)
 
 
 def test_the_merge_replaces_a_non_refute_verdict():

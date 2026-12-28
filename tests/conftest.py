@@ -72,15 +72,6 @@ for _live_var, _live_default in (
         # POSTs one must not become the operator's face.
         ("GHOST_UI_PREFS_FILE",
          os.path.join(_LIVE_ISOLATION_DIR, "ui_prefs.json")),
-        # §4IM: the claim-binding verifier runs beside the incumbent on every
-        # verify_claim (refute-first) and, when that is off, as a shadow —
-        # one extra binder call the hundreds of call-counting verifier pins
-        # never queued. Off suite-wide; tests/test_claim_binding_verifier.py
-        # turns each mode on explicitly.
-        ("GHOST_CLAIM_BINDING_REFUTE_FIRST", "0"),
-        ("GHOST_CLAIM_BINDING_CONFIRM_FIRST", "0"),
-        ("GHOST_CLAIM_BINDING_NAME_WITHHOLD", "0"),
-        ("GHOST_CLAIM_BINDING_SHADOW", "0"),
         # §4OM: free-form graph writes are OFF in production (operator "A");
         # the writers' own logic stays pinned by the legacy tests, so the suite
         # turns them on — tests/test_4om_memory.py pins the production default.
@@ -88,13 +79,6 @@ for _live_var, _live_default in (
         # §4ON: auto lessons are retired from prompts in production (operator); the retrieval
         # logic stays pinned by the legacy tests — tests/test_4on_learning_loop.py pins the default.
         ("GHOST_AUTO_LESSONS", "1"),
-        # §4OV: a judge-only refute is a measurement in production (operator); the consequence
-        # chain stays pinned by the legacy tests — tests/test_4ov_refutes.py pins the default.
-        ("GHOST_JUDGE_REFUTE_CONSEQUENCES", "1"),
-        # §4OW/§5AV: the LLM judge is OFF in production and here. A verdict in a test comes from
-        # an arm that runs live (tests/live_verdicts.py); the files that exist only for the judge
-        # switch it on themselves (tests/test_judge_only.py names them) and go with it.
-        ("GHOST_VERIFIER_JUDGE", "0"),
         # §4SL: both launchers export GHOST_STT_URL (whisper on nova); a suite run
         # from a shell carrying it would send every Gemma-path pin to the real
         # server. tests/test_4sl_whisper_stt.py sets the whisper backend itself.

@@ -168,9 +168,7 @@ MOVES = {
     "core/context_manager.html": "reference/performance/context_manager.html",
     # reliability
     "core/verifier.html": "reference/reliability/verifier.html",
-    "core/claim_binding.html": "reference/reliability/claim_binding.html",
     "core/evidence_gate.html": "reference/reliability/evidence_gate.html",
-    "core/objection.html": "reference/reliability/objection.html",
     "core/strikes.html": "reference/reliability/strikes.html",
     "core/failure_dimension.html": "reference/reliability/failure_dimension.html",
     "core/feedback.html": "reference/reliability/feedback.html",

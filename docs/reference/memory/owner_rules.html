@@ -357,7 +357,7 @@ learn this rule: &lt;the rule&gt;</code></pre>
     <tbody>
       <tr><td>The automatic-lesson store (the "playbook", <code>memory/skills.py</code>)</td><td><strong>Removed on 2026-11-06 (§4TD).</strong> The lessons Ghost once wrote for itself had been out of every prompt since 2026-10-13 (§4ON): on 10 real requests, 3 samples each, graded blind, they changed nothing measurable and made replies about 45 % slower. Its old data is purged at deploy (<code>scripts/lesson_purge_4td.py</code>). <a href="../index.html">What it was</a>.</td></tr>
       <tr><td>The <code>learn_skill</code> and <code>list_lessons</code> tools</td><td><strong>Removed on 2026-11-06 (§4TD)</strong> with the store (<code>learn_skill</code>: 0 calls in 30 days). A call to either name is an unknown tool. To make an instruction stick, use "learn this rule: …".</td></tr>
-      <tr><td>The lesson sections of the learning report (<code>introspect action='learning'</code>)</td><td><strong>Removed on 2026-11-06 (§4TD).</strong> The report keeps what is not about lessons: episodes, which background jobs fired, what the loops produced, verifier escalations.</td></tr>
+      <tr><td>The lesson sections of the learning report (<code>introspect action='learning'</code>)</td><td><strong>Removed on 2026-11-06 (§4TD).</strong> The report keeps what is not about lessons: episodes, which background jobs fired, what the loops produced.</td></tr>
     </tbody>
   </table>
   </div>
@@ -376,7 +376,7 @@ learn this rule: &lt;the rule&gt;</code></pre>
   <p>Details for maintainers: <a href="../index.html">composed_skills (removed)</a>.</p>
 
   <h2 id="off">What was removed earlier</h2>
-  <p>These used to run on their own. Each was measured on real turns in October 2026, found not to help, switched off on 2026-10-10 (§4NC/§4ND) and deleted from the code on 2026-10-11 (§4NM). There is no switch that brings any of them back, except the last row, the verifier's LLM judge, which is switched off rather than deleted.</p>
+  <p>These used to run on their own. Each was measured on real turns in October 2026, found not to help, switched off on 2026-10-10 (§4NC/§4ND) and deleted from the code on 2026-10-11 (§4NM). There is no switch that brings any of them back. The last row, the verifier's LLM judge, was switched off on 2026-10-14 and deleted on 2026-12-28.</p>
   <div class="scroll">
   <table>
     <thead><tr><th>What</th><th>What it did</th><th>Why it went</th></tr></thead>
@@ -389,7 +389,7 @@ learn this rule: &lt;the rule&gt;</code></pre>
       <tr><td>Self-run experiments, prompt tuning</td><td>A/B arms on live traffic with a PPI estimator; GEPA prompt and tool-description tuning with a daily live judge and a self-launching optimizer.</td><td>The experiments had too little traffic to ever reach a verdict (the arm machinery itself, and <code>introspect</code>'s <code>experiments</code> action, were removed in a second pass the same day, §4NN); no tuned prompt was ever shown to help on live traffic.</td></tr>
       <tr><td>Scaffold evolution, bench banks</td><td>Self-proposed code changes behind a fence, scored on imported graded tasks.</td><td>The banks were saturated (≥90%) and nothing ever shipped.</td></tr>
       <tr><td>Announced-work check, the wake-up prefix, the derived-mood job, the verifier's corrections to you</td><td>A worker-model check that a reply only announced work; self-state in every prompt; a mood derived from it while idle (the mood derived after each of your turns stayed until 2026-11-06, when a mood that moves with events and decays replaced it); a switch to show you the verifier's refusals.</td><td>0 hits in 328 checks; tokens that steered answers; 2 of the last 3 shown corrections were false. Verdicts are still recorded with the turn.</td></tr>
-      <tr><td>The LLM judge of the verifier (§4OW, 2026-10-14)</td><td>A second model (Nova, with escalation to the main model) read each answer against the turn's evidence and refused unsupported ones.</td><td>Wrong on 9 of 17 refusals in a week of real traffic, and shown to no one. The mechanical checks stay on. <code>GHOST_VERIFIER_JUDGE=1</code> turns the judge back on.</td></tr>
+      <tr><td>The LLM judge of the verifier</td><td>A second model (Nova, with escalation to the main model) read each answer against the turn's evidence and refused unsupported ones.</td><td>Wrong on 9 of 17 refusals in a week of real traffic, and shown to no one. The mechanical checks stay.</td></tr>
     </tbody>
   </table>
   </div>

@@ -195,11 +195,8 @@ def test_late_low_confidence_no_backfill(agent, monkeypatch):
 async def test_async_mode_repairs_refuted_in_loop(agent, monkeypatch):
     """IMPROVEMENTS.md #18: with a repair budget, async mode now AWAITS the
     verdict at loop-exit and REPAIRS a REFUTED answer in-loop instead
-    of shipping it with only a next-turn note. The launcher's
-    GHOST_CRITIC_REPAIR_BUDGET=0 does not switch this off (§4OX: it bounds
-    the judge's wait, and the judge is off)."""
+    of shipping it with only a next-turn note."""
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")
     monkeypatch.setenv("GHOST_MECHANICAL_REPAIR_BUDGET", "10")  # explicit, fast
     agent.available_tools["execute"] = AsyncMock(return_value="OUTPUT: 7")
     agent.context.verifier = live_verifier()

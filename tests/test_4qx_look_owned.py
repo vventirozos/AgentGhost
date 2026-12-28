@@ -204,13 +204,7 @@ async def _verdict_claims(tmp_path, reply, rows):
     agent.context.current_project_id = None
     agent.context.project_store = None
     agent.context.trajectory_collector = None
-    seen = {"text": []}
     v = MagicMock(); v.llm_client = MagicMock()
-
-    async def judge(claim, evidence, context="", **k):
-        seen["text"].append(claim)
-        return VerifyResult(verdict=VV.CONFIRMED, confidence=0.9, reasoning="ok", issues=[])
-    v.verify_claim = judge
     v.verify_visual = AsyncMock(return_value=VerifyResult(verdict=VV.CONFIRMED, confidence=1.0, reasoning="ok", issues=[]))
     agent.context.verifier = v
     agent._is_strict_trivial_chat = lambda lc: False
@@ -220,8 +214,7 @@ async def _verdict_claims(tmp_path, reply, rows):
     await agent._compute_verifier_verdict(tools_run_this_turn=tools, messages=msgs, final_ai_content=reply,
                                           last_user_content="a cat in space", lc="a cat in space",
                                           req_id="t1", trajectory_id="t1")
-    visual = [str(c.kwargs.get("claim", "")) for c in v.verify_visual.await_args_list]
-    return visual + seen["text"]
+    return [str(c.kwargs.get("claim", "")) for c in v.verify_visual.await_args_list]
 
 
 async def test_the_verdict_does_not_judge_the_line_the_system_appended(tmp_path):

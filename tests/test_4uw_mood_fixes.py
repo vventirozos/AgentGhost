@@ -596,7 +596,7 @@ async def test_the_turn_that_closes_a_task_reports_it_with_its_pride_and_the_nex
     from tests.test_4ji_request_echo_narration import _resp, _tc
     from ghost_agent.memory.projects import ProjectStore
     from ghost_agent.tools.projects import tool_manage_projects_for_model
-    for k, v in (("GHOST_CRITIC_ASYNC", "1"), ("GHOST_CRITIC_REPAIR_BUDGET", "0"), ("GHOST_EVIDENCE_GATE", "0")):
+    for k, v in (("GHOST_CRITIC_ASYNC", "1"), ("GHOST_EVIDENCE_GATE", "0")):
         monkeypatch.setenv(k, v)
     store = ProjectStore(tmp_path / "m", sandbox_root=tmp_path / "sb")
     pid = store.create_project("Bruno tracker", goal="vet visits")
@@ -730,7 +730,7 @@ async def test_the_arriving_message_reaches_the_mood_through_the_real_request(tm
     from unittest.mock import AsyncMock
     from tests.helpers import make_context, FakeBgTasks
     from tests.test_4ji_request_echo_narration import _resp
-    for k, v in (("GHOST_CRITIC_ASYNC", "1"), ("GHOST_CRITIC_REPAIR_BUDGET", "0"), ("GHOST_EVIDENCE_GATE", "0")):
+    for k, v in (("GHOST_CRITIC_ASYNC", "1"), ("GHOST_EVIDENCE_GATE", "0")):
         monkeypatch.setenv(k, v)
     ctx = make_context()
     ctx.self_model = SelfModel(root=tmp_path / "self")

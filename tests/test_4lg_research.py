@@ -1,5 +1,4 @@
-"""§4LG (2026-10-04): web + dark-web research — what a refute may rest on,
-whether a correction reaches the owner, what the tools say they read, and the
+"""§4LG (2026-10-04): web + dark-web research — whether a correction reaches the owner, what the tools say they read, and the
 fetches that kept failing. Each test names the world it fails in."""
 import asyncio
 import json
@@ -8,62 +7,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
 from tests.test_critic_async import agent  # noqa: F401 — the fixture
 from ghost_agent.utils.logging import ORIGIN_PROBE
-
-
-# ── a refute must rest on the evidence, not the judge's memory ───────────────
-_CLAIM = "The final boss of Shadow of the Erdtree is Promised Consort Radahn."
-_EV = "[web_search] Promised Consort Radahn is the final boss of the Shadow of the Erdtree DLC."
-
-
-@pytest.mark.parametrize("issue,claim,evidence,memory", [
-    ("The actual final boss is Messiah, not Promised Consort Radahn.", _CLAIM, _EV, True),
-    ("Released in 1991, not 1990.", "Python was released in 1990.", "Python first appeared", True),
-    ("The claim names Lexar Professional, which is not in the evidence.",
-     "Buy the Lexar Professional card.", "SanDisk Extreme 1TB", False),            # unsupported: stands
-    ("Latest stable is 3.14.6, not 3.13.4.", "The latest 3.13 patch is 3.13.4.",
-     "Python 3.14.6 released; 3.13.8 security fix", False),                        # counter-fact IS evidence
-    ("The evidence says 2017; the claim says 2016.", "It launched in 2016.", "it launched in 2017", False),
-    # a sentence's first word is not a counter-fact ("Unsupported" is the audit's word)
-    ("Unsupported: the claim's price of 49 euros.", "It costs 49 euros.", "price list unavailable", False),
-])
-def test_a_refute_from_memory_is_recognised(issue, claim, evidence, memory):
-    """Fails where "the actual final boss is Messiah" refuted a correct
-    answer and the reflection wrote it as a lesson."""
-    from ghost_agent.core.verifier import _refute_rests_on_memory
-    assert _refute_rests_on_memory([issue], claim, evidence) is memory
-
-
-def test_a_memory_refute_is_downgraded_and_an_evidence_refute_stands(monkeypatch):
-    # §4LH final review: the guard is OFF by default (it fired once in the
-    # replay, wrongly); this pins what it does when switched on
-    monkeypatch.setenv("GHOST_VERIFY_MEMORY_REFUTE_GUARD", "1")
-    from ghost_agent.core.verifier import Verifier as ClaimVerifier
-    mem = VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.95, reasoning="judge",
-                       issues=["The actual final boss is Messiah, not Promised Consort Radahn."])
-    out = ClaimVerifier._guard_memory_refute(None, mem, _CLAIM, _EV)
-    assert out.verdict == VerifyVerdict.UNCERTAIN and out.confidence <= 0.5
-    ok = VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="judge",
-                      issues=["The evidence says 2017; the claim says 2016."])
-    assert ClaimVerifier._guard_memory_refute(None, ok, "It launched in 2016.", "launched in 2017") is ok
-
-
-def test_the_guard_runs_on_every_verdict(monkeypatch):
-    """Fails where the guard existed but verify_claim never applied it."""
-    monkeypatch.setenv("GHOST_VERIFY_MEMORY_REFUTE_GUARD", "1")
-    from ghost_agent.core.verifier import Verifier as ClaimVerifier
-    v = ClaimVerifier.__new__(ClaimVerifier)
-    mem = VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.95, reasoning="judge",
-                       issues=["The actual final boss is Messiah, not Promised Consort Radahn."])
-    monkeypatch.setattr(ClaimVerifier, "_verify_claim_incumbent", AsyncMock(return_value=mem))
-    monkeypatch.setenv("GHOST_VERIFY_CLAIM_BINDING", "0")
-    import ghost_agent.core.verifier as V
-    monkeypatch.setattr(V, "_claim_binding_primary_enabled", lambda: False)
-    monkeypatch.setattr(V, "_claim_binding_refute_first_enabled", lambda: False)
-    out = asyncio.run(v.verify_claim(_CLAIM, _EV, "who is the final boss?"))
-    assert out.verdict == VerifyVerdict.UNCERTAIN
 
 
 # ── a late correction reaches the owner ──────────────────────────────────────
@@ -197,14 +142,6 @@ async def test_a_clean_load_clears_a_sites_strikes(monkeypatch, tmp_path):
     assert "flaky.example" not in H._HOST_FAILS
 
 
-@pytest.mark.parametrize("tool", ["darkweb_research", "fact_check", "web_search"])
-def test_research_tools_count_as_external_evidence(tool):
-    """Fails where darkweb_research and fact_check ranked below the outside-
-    world tools in the verifier's digest."""
-    from ghost_agent.core.agent import _evidence_is_external
-    assert _evidence_is_external({"name": tool, "content": "x"})
-
-
 @pytest.mark.asyncio
 async def test_a_blocked_page_is_a_strike_too(monkeypatch, tmp_path):
     """Fails where a 403 / bot-challenge page (reported BLOCKED, not as a
@@ -273,16 +210,6 @@ async def test_the_first_tor_failure_on_an_onion_says_it_is_not_tor(tmp_path):
                               sandbox_dir=tmp_path, sandbox_manager=clear)
     assert "does NOT mean Tor is broken" not in out2   # a clearnet SOCKS error is OUR side
 
-
-
-def test_the_memory_refute_guard_is_off_by_default(monkeypatch):
-    """§4LH final review: replayed over the recorded refutes it fired once, on
-    a right refute ("stork, not pelican"), and missed its own motivating case."""
-    monkeypatch.delenv("GHOST_VERIFY_MEMORY_REFUTE_GUARD", raising=False)
-    from ghost_agent.core.verifier import Verifier as ClaimVerifier
-    mem = VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.95, reasoning="judge",
-                       issues=["The actual final boss is Messiah, not Promised Consort Radahn."])
-    assert ClaimVerifier._guard_memory_refute(None, mem, _CLAIM, _EV) is mem
 
 
 @pytest.mark.parametrize("url,cause,strikes", [

@@ -102,7 +102,7 @@ async def test_a_timed_request_whose_model_always_calls_tools_ends_at_its_deadli
     import json
     from unittest.mock import AsyncMock
     from tests.helpers import FakeBgTasks, make_context
-    for k, v in (("GHOST_CRITIC_ASYNC", "1"), ("GHOST_CRITIC_REPAIR_BUDGET", "0"), ("GHOST_EVIDENCE_GATE", "0")):
+    for k, v in (("GHOST_CRITIC_ASYNC", "1"), ("GHOST_EVIDENCE_GATE", "0")):
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(L, "request_deadline_s", lambda r="": 3600.0)
     monkeypatch.setattr(L, "request_elapsed_s", lambda r: 3580.0)

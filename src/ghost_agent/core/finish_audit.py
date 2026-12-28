@@ -1,7 +1,7 @@
 """Reply finishing audit (12-10 review of the reply finishing pipeline).
 
 After the model writes its reply, many steps rewrite it before the user reads it: prompt-bleed truncation, markup
-scrubs, label strips, paragraph dedupe, link scrubs, quote markers, the start-with hoist. About a dozen of them
+scrubs, label strips, link scrubs, quote markers, the start-with hoist. About a dozen of them
 removed text without a trace — the raw model text is stored nowhere — so a step that ate a sentence ("it refused
 —.") was invisible until someone read the reply. This module records, per finished turn, each step that SHRANK
 the reply: its name, the non-space characters it removed, and a short excerpt of what went. One census row per

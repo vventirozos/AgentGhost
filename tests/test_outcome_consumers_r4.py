@@ -364,23 +364,6 @@ class TestTheUnsweptConsumers:
         assert _bookkeeping_call_failed(
             ToolOutcome.unresolved("still running")) is False
 
-    def test_the_bench_instrument_has_not_desynced(self):
-        """`derive_high_stakes` replicates a production predicate that is
-        now status-aware; a packed digest carries only text. 61 of 82
-        refusals and 15 turns (7.7% of the production high-stakes
-        population) were invisible to the instrument that calibrates the
-        CONFIRM escalation."""
-        from ghost_agent.eval.verify_bench import derive_high_stakes
-
-        assert derive_high_stakes(
-            "[file_system] SYSTEM INSTRUCTION: you forgot 'replace_with'")
-        assert derive_high_stakes(
-            "[manage_services] SYSTEM BLOCK — pre-flight guard: this call")
-        assert derive_high_stakes(
-            "[execute] --- EXECUTION RESULT ---\nEXIT CODE: 1")
-        assert not derive_high_stakes(
-            "[recall] SYSTEM: Found 10 highly relevant memories.")
-
     def test_a_failed_autoadvance_does_not_declare_success(self):
         """`_ok(_adv_payload)` declared OK on a failure-shaped stop — and a
         declared ok now settles the corpus label, so 5 live rows reporting

@@ -37,7 +37,6 @@
       <a href="audit_2026_05.html">Audit &amp; Hardening (2026-05)</a>
       <a class="current" href="checking_and_learning.html">Checking and learning</a>
       <a href="circuit_breaker.html">Circuit breaker</a>
-      <a href="claim_binding.html">Claim binding (core.claim_binding)</a>
       <a href="claude_trainer.html">Claude Trainer</a>
       <a href="evidence_gate.html">Evidence gate (core.evidence_gate)</a>
       <a href="failure_dimension.html">Failure dimensions (core.failure_dimension)</a>
@@ -46,7 +45,6 @@
       <a href="final_steers.html">Final-reply steers</a>
       <a href="logging.html">Logging &amp; Monitoring</a>
       <a href="metacognition.html">Metacognition Uplift</a>
-      <a href="objection.html">Objections (core.objection)</a>
       <a href="outcome.html">Turn outcome (tools.outcome)</a>
       <a href="strikes.html">Strikes (core.strikes)</a>
       <a href="system_tool.html">Health, weather and location (system tool) (tools.system)</a>
@@ -101,7 +99,7 @@
   </div>
 
   <div class="note">
-    <strong>The second-model judge is off (§4OW, 2026-10-14).</strong> Until then a second model also read each answer against the evidence, with the main model re-examining its refusals. Measured on a week of real traffic it was wrong on 9 of 17 refusals, so it was switched off; <code>GHOST_VERIFIER_JUDGE=1</code> turns it back on. The confidence score that came with it was deleted on 2026-10-16 (§4PJ): it ranked answers no better than a coin flip. Corrections shown to you at the top of the next reply were stopped on 2026-10-10 (§4NF), because 2 of the last 3 shown were false.
+    <strong>There is no second-model judge any more.</strong> Until 2026-10-14 a second model also read each answer against the evidence, with the main model re-examining its refusals. Measured on a week of real traffic it was wrong on 9 of 17 refusals, so it was switched off on 2026-10-14 (§4OW) and removed on 2026-12-28. The confidence score that came with it was deleted on 2026-10-16 (§4PJ): it ranked answers no better than a coin flip. Corrections shown to you at the top of the next reply were stopped on 2026-10-10 (§4NF), because 2 of the last 3 shown were false.
   </div>
 
   <h3>When you correct it yourself</h3>
@@ -236,11 +234,11 @@ idle 1..10s   …and round again, forever</code></pre>
   </table>
   </div>
 
-  <p>The failure replay and the regression runs no longer exist, so there is nothing to switch off (the old <code>--no-self-play</code> flag went earlier; <code>GHOST_SELFPLAY_COOLDOWN_S</code> and <code>GHOST_REACTION_JUDGE</code> went with the slot on 2026-11-05). The other direction — switches that are <strong>off</strong> unless you set them to <code>1</code>: <code>GHOST_VERIFIER_JUDGE</code> (the second-model judge, above). (<code>GHOST_AUTO_LESSONS</code> went with the lesson store on 2026-11-06, see <a href="../memory/owner_rules.html#retired">Owner rules</a>.)</p>
+  <p>The failure replay and the regression runs no longer exist, so there is nothing to switch off (the old <code>--no-self-play</code> flag went earlier; <code>GHOST_SELFPLAY_COOLDOWN_S</code> and <code>GHOST_REACTION_JUDGE</code> went with the slot on 2026-11-05). (<code>GHOST_AUTO_LESSONS</code> went with the lesson store on 2026-11-06, see <a href="../memory/owner_rules.html#retired">Owner rules</a>.)</p>
   <p>The switches that used to sit beside these — <code>GHOST_HYDRATION_JUDGE</code>, <code>GHOST_CODING_PRACTICE</code>, <code>GHOST_PRODUCER_LESSONS</code>, <code>GHOST_AUTO_SKILLS</code>, <code>GHOST_SKILL_PRUNE</code>, <code>GHOST_ROUTER</code>, <code>GHOST_FORESIGHT</code>, <code>GHOST_RISK_GOVERNOR</code>, <code>GHOST_GEPA_AUTONOMY</code>, <code>GHOST_BUS_VECTOR_TIER</code>, <code>GHOST_BUS_GRAPH_TIER</code>, <code>GHOST_BUS_EPISODIC_TIER</code>, <code>GHOST_BUS_SESSION_TIER</code>, <code>GHOST_DREAM_REPLAY</code>, <code>GHOST_EVOLVE</code>, <code>GHOST_COMPETENCE_PROMPT</code>, <code>GHOST_CONF_COMPETENCE</code>, <code>GHOST_VERIFIER_SHOW_OWNER</code> — are gone with the code they switched (2026-10-11, §4NM). Why each went is on <a href="../memory/owner_rules.html#off">the Owner rules page</a>.</p>
 
   <div class="note">
-    <strong>Why <code>--no-verifier</code> exists.</strong> A check that finishes after the answer was sent can't change what you already read — its payoff is the short repair window and the verdict recorded with the turn. With the judge off the checks are mostly cheap program checks; the image look is the one that costs a model call. The flag exists so you can measure the difference rather than assume it.
+    <strong>Why <code>--no-verifier</code> exists.</strong> A check that finishes after the answer was sent can't change what you already read — its payoff is the short repair window and the verdict recorded with the turn. The checks are mostly cheap program checks; the image look is the one that costs a model call. The flag exists so you can measure the difference rather than assume it.
   </div>
 
   <div class="pager">

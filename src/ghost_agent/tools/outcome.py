@@ -18,7 +18,7 @@ decisions. Measured consequences, all live:
 * 15 turns where a shell command that exited non-zero was reported to the
   model as SUCCEEDED, under the one banner that claims to be AUTHORITATIVE.
 * 219 calls where the turn loop booked a success and the trajectory corpus
-  booked a failure — so the corpus, skill graduation, the verifier escalation
+  booked a failure — so the corpus, skill graduation
   and foresight seeding all disagreed with the loop that produced the row.
 
 Five rounds of review had responded by adding prefixes, and each addition

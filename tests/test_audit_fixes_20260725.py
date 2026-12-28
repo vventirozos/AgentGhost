@@ -2,9 +2,8 @@
 
 Covers: (1) validator precision — piping into an interpreter as DATA is
 allowed, as CODE is blocked; (2) the orphaned-symbol guard (Router.init
-regression class); (3) bookkeeping errors are verifier-visible; (4) the
-evidence packer includes informational bookkeeping output (false-refute
-fix); (5) FinalizeState.turn_budget_exhausted default; (6) node-list
+regression class); (3) bookkeeping errors are verifier-visible;
+(4) FinalizeState.turn_budget_exhausted default; (5) node-list
 parse warnings for doomed address forms.
 """
 
@@ -20,7 +19,6 @@ from ghost_agent.tools.validators import validate_shell
 from ghost_agent.tools.file_system import _orphaned_symbol_warning
 from ghost_agent.core.agent import (
     FinalizeState, _find_substantive_tool_for_verifier,
-    _collect_verifier_evidence,
 )
 from ghost_agent.main import _parse_node_list
 
@@ -81,31 +79,6 @@ def test_bookkeeping_error_is_substantive():
 def test_bookkeeping_confirmation_still_skipped():
     tools = [{"name": "manage_projects", "content": '{"status": "ok"}'}]
     assert _find_substantive_tool_for_verifier(tools) is None
-
-
-def test_evidence_packer_includes_informational_bookkeeping():
-    """The false-refute class: task_list/list_lessons output IS the
-    evidence for the claims the verifier refuted as unevidenced."""
-    long_tasklist = '{"tasks": [' + ", ".join(
-        f'{{"id": "t{i}", "status": "DONE", "description": "task {i}"}}'
-        for i in range(9)) + "]}"
-    tools = [
-        {"name": "manage_projects", "content": long_tasklist},
-        {"name": "execute", "content": "OUTPUT: ok\nEXIT CODE: 0"},
-    ]
-    ev = _collect_verifier_evidence(tools)
-    assert "[manage_projects]" in ev
-    assert '"status": "DONE"' in ev
-
-
-def test_evidence_packer_still_excludes_short_confirmations():
-    tools = [
-        {"name": "manage_tasks", "content": '{"exited": "ok"}'},
-        {"name": "execute", "content": "OUTPUT: ok\nEXIT CODE: 0"},
-    ]
-    ev = _collect_verifier_evidence(tools)
-    assert "manage_tasks" not in ev
-    assert "[execute]" in ev
 
 
 # ------------------------------------------------- budget-exhausted flag

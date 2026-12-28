@@ -37,7 +37,6 @@
       <a href="../reference/reliability/audit_2026_05.html">Audit &amp; Hardening (2026-05)</a>
       <a href="../reference/reliability/checking_and_learning.html">Checking and learning</a>
       <a href="../reference/reliability/circuit_breaker.html">Circuit breaker</a>
-      <a href="../reference/reliability/claim_binding.html">Claim binding (core.claim_binding)</a>
       <a href="../reference/reliability/claude_trainer.html">Claude Trainer</a>
       <a href="../reference/reliability/evidence_gate.html">Evidence gate (core.evidence_gate)</a>
       <a href="../reference/reliability/failure_dimension.html">Failure dimensions (core.failure_dimension)</a>
@@ -46,7 +45,6 @@
       <a href="../reference/reliability/final_steers.html">Final-reply steers</a>
       <a href="../reference/reliability/logging.html">Logging &amp; Monitoring</a>
       <a href="../reference/reliability/metacognition.html">Metacognition Uplift</a>
-      <a href="../reference/reliability/objection.html">Objections (core.objection)</a>
       <a href="../reference/reliability/outcome.html">Turn outcome (tools.outcome)</a>
       <a href="../reference/reliability/strikes.html">Strikes (core.strikes)</a>
       <a href="../reference/reliability/system_tool.html">Health, weather and location (system tool) (tools.system)</a>
@@ -95,7 +93,7 @@
   <h2 id="how">How it works</h2>
   <ol class="flow">
     <li><h4>Strikes during the turn</h4><p>A strike ledger keeps a signature of each failing action. The same failure twice is a loop; the same action with no progress is futile; repeated edits to one file without a passing run draw an edit-churn warning (advice since §4UI, 2026-11-12, not a forced stop). A program that fails with new output is not a strike. Text files are treated more gently than code.</p></li>
-    <li><h4>Checks before the reply</h4><p>The verifier runs mechanical checks on what was delivered: page load, written files, reply shape, turn state, memory claims and image pixels. In production the reply waits up to 15 seconds for these checks (<code>GHOST_MECHANICAL_REPAIR_BUDGET</code>), so a refuted draft can be repaired before it ships. The LLM judge and its claim binder (which compared each figure in the draft with the evidence lines) are off (<code>GHOST_VERIFIER_JUDGE</code>, default 0, §4OW).</p></li>
+    <li><h4>Checks before the reply</h4><p>The verifier runs mechanical checks on what was delivered: page load, written files, reply shape, turn state, memory claims and image pixels. In production the reply waits up to 15 seconds for these checks (<code>GHOST_MECHANICAL_REPAIR_BUDGET</code>), so a refuted draft can be repaired before it ships. No second model judges whether a fact in the reply is true; the one that did was removed on 2026-12-28.</p></li>
     <li><h4>Breakers around the helpers</h4><p>Each helper node has a circuit breaker. After repeated faults it opens, and calls go to the main model until the node recovers.</p></li>
     <li><h4>Egress that fails closed</h4><p>In the sandbox, firewall rules send every connection through Tor and reject everything else. The rules go in before Tor has started, so until Tor is up nothing leaves. The model, even as root in the container, cannot remove them.</p></li>
     <li><h4>Record and count</h4><p>Each owner turn is stored with its tool results and verdicts. The failure census joins these with your thumbs and corrections to show which failure classes really happen now. A turn that ends on a refusal by design (a request that may not do this, or "that file does not exist") is booked "refused", apart from ok and failed; a reply that claims success when every call was refused is still booked failed.</p></li>
@@ -122,7 +120,6 @@
     <li><a href="../reference/reliability/audit_2026_05.html">Audit &amp; Hardening (2026-05)</a></li>
     <li><a href="../reference/reliability/checking_and_learning.html">Checking and learning</a></li>
     <li><a href="../reference/reliability/circuit_breaker.html">Circuit breaker</a></li>
-    <li><a href="../reference/reliability/claim_binding.html">Claim binding (core.claim_binding)</a></li>
     <li><a href="../reference/reliability/claude_trainer.html">Claude Trainer</a></li>
     <li><a href="../reference/reliability/evidence_gate.html">Evidence gate (core.evidence_gate)</a></li>
     <li><a href="../reference/reliability/failure_dimension.html">Failure dimensions (core.failure_dimension)</a></li>
@@ -131,7 +128,6 @@
     <li><a href="../reference/reliability/final_steers.html">Final-reply steers</a></li>
     <li><a href="../reference/reliability/logging.html">Logging &amp; Monitoring</a></li>
     <li><a href="../reference/reliability/metacognition.html">Metacognition Uplift</a></li>
-    <li><a href="../reference/reliability/objection.html">Objections (core.objection)</a></li>
     <li><a href="../reference/reliability/outcome.html">Turn outcome (tools.outcome)</a></li>
     <li><a href="../reference/reliability/strikes.html">Strikes (core.strikes)</a></li>
     <li><a href="../reference/reliability/system_tool.html">Health, weather and location (system tool) (tools.system)</a></li>

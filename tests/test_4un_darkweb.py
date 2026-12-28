@@ -103,13 +103,6 @@ async def test_the_research_summary_cannot_put_an_invented_address_into_tool_out
     assert LG._ONION_MARK in text
 
 
-async def test_the_reply_guard_names_a_checksum_failure():
-    bad = _garble(A) + ".onion"
-    issues = LG.onion_claim_issues(f"The leak site is {bad}.", f"tool said {A}.onion")   # garbled in the reply
-    assert issues and "checksum" in issues[0]
-    assert LG.onion_claim_issues(f"The leak site is {A}.onion.", f"tool said {A}.onion") == []
-
-
 # ───────────────────────────── 2. no-hits ─────────────────────────────
 
 async def test_an_engine_that_answered_no_match_is_asked_once_and_never_charged():
@@ -384,13 +377,6 @@ async def test_r1_minor6_7_engine_links_neither_blank_snippets_nor_hide_a_wrappe
     assert f"http://{B}.onion/y" in rows
 
 
-async def test_r1_minor8_a_bad_checksum_address_the_user_typed_is_not_an_issue():
-    bad = _garble(A) + ".onion"
-    claim = f"{bad} fails its checksum, so it is mistyped."
-    assert LG.onion_claim_issues(claim, f"user: is {bad} real?", user_text=f"is {bad} real?") == []
-    assert "onion_v3_valid" in LG.__dict__ and dw.onion_v3_valid is LG.onion_v3_valid
-
-
 async def test_r1_minor9_paren_port_and_subdomain_urls_survive_the_parse():
     html = (f"<pre>http://{A}.onion/wiki/Foo_(bar). http://{B}.onion:8080/p?x=1, "
             f"http://www.{C}.onion/forum)</pre>")
@@ -468,18 +454,6 @@ async def test_r2_minor2_an_off_topic_ad_seen_twice_ranks_below_an_off_topic_pag
     hit = {"url": f"http://{B}.onion/", "on_topic": True, "indexes": {"torch"}, "host_indexes": 1}
     order = sorted([(0, ad), (1, page), (2, hit)], key=lambda ir: dw._rank_key(ir[1], ir[0]))
     assert [r["url"] for _, r in order] == [hit["url"], page["url"], ad["url"]]
-
-
-async def test_r2_minor3_only_the_user_s_words_exempt_a_bad_checksum_address():
-    bad = _garble(A) + ".onion"
-    claim = f"The mirror is {bad}."
-    notes: list = []
-    assert LG.onion_claim_issues(claim, f"page text: {bad}", notes=notes) == []
-    assert notes and "checksum fails" in notes[0]                     # tool-seen: a note, not silence
-    notes.clear()
-    assert LG.onion_claim_issues(claim, f"user: {bad}", user_text=f"is {bad} real?", notes=notes) == []
-    assert notes == []                                                # the user's own words: quoted
-    assert "checksum" in LG.onion_claim_issues(claim, "nothing")[0]   # unseen: an issue
 
 
 async def test_r2_minor4_www_and_bare_onion_are_one_site_and_a_port_is_another_url():

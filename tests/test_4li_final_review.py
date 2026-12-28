@@ -57,13 +57,6 @@ async def test_a_members_research_verdict_never_reads_the_owners_files(agent, mo
     assert len(verdicts) == 1 and not spy.called
 
 
-def test_fact_check_is_not_a_source_for_the_claim():
-    """Fails where fact_check — the main model's own verdict — vouched for
-    the claim's entities as if it were a page."""
-    from ghost_agent.core.claim_binding import _source_tool
-    assert not _source_tool("fact_check") and _source_tool("web_search")
-
-
 # ── the address never leaves ─────────────────────────────────────────────────
 @pytest.mark.parametrize("query", [
     "Οδός Καλεδονίας αριθμός 83", "Caledonias 83", "Kaledonias Nr. 83", "Kaledonias #83", "Kaledonias_83",

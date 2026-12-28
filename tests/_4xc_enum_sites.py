@@ -68,8 +68,6 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/autonomous_activity.py', 'save_offset', '.mkdir'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('core/claim_binding.py', '_dictionary', 'open'):
-        '/usr/share/dict/words (system file)',
     ('core/dream.py', 'Dreamer._purge_forget_archives', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/dream.py', 'Dreamer._purge_forget_archives', '.unlink'):
@@ -294,20 +292,6 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/staleness.py', 'read_digests', 'open'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('core/verifier.py', 'Verifier._guard_onion_claims', '.replace'):
-        'dataclasses.replace — not a file operation',
-    ('core/verifier.py', '_unchecked_refute', '.replace'):
-        'dataclasses.replace — not a file operation',
-    ('core/verifier.py', 'conceded_figures_disagree._split', '.replace'):
-        'dataclasses.replace — not a file operation',
-    ('core/verifier.py', 'record_claim_binding_shadow', '.mkdir'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('core/verifier.py', 'record_claim_binding_shadow', 'os.replace'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('core/verifier.py', 'record_escalation', '.mkdir'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('core/verifier.py', 'record_escalation', 'os.replace'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/workspace_cleanup.py', '_to_project_trash', '.mkdir'):
         'the HOST project trash (beside memory_dir); the source is opened pinned, unlinked pinned',
     ('core/workspace_cleanup.py', '_to_project_trash', 'open'):
@@ -381,28 +365,6 @@ SITES = {
     ('eval/runprogress.py', 'RunProgress._write', 'os.replace'):
         'evaluation harness: its own temp sandboxes and result files',
     ('eval/runprogress.py', 'read_progress', '.read_text'):
-        'evaluation harness: its own temp sandboxes and result files',
-    ('eval/verify_bench.py', 'ResponseCache.__init__', '.mkdir'):
-        'evaluation harness: its own temp sandboxes and result files',
-    ('eval/verify_bench.py', 'ResponseCache.dump_misses', '.mkdir'):
-        'evaluation harness: its own temp sandboxes and result files',
-    ('eval/verify_bench.py', 'ResponseCache.dump_misses', '.write_text'):
-        'evaluation harness: its own temp sandboxes and result files',
-    ('eval/verify_bench.py', 'ResponseCache.get', '.read_text'):
-        'evaluation harness: its own temp sandboxes and result files',
-    ('eval/verify_bench.py', 'ResponseCache.put', '.mkdir'):
-        'evaluation harness: its own temp sandboxes and result files',
-    ('eval/verify_bench.py', 'ResponseCache.put', '.write_text'):
-        'evaluation harness: its own temp sandboxes and result files',
-    ('eval/verify_bench.py', 'ResponseCache.put', 'os.replace'):
-        'evaluation harness: its own temp sandboxes and result files',
-    ('eval/verify_bench.py', '_production_verdicts', '.read_text'):
-        'evaluation harness: its own temp sandboxes and result files',
-    ('eval/verify_bench.py', 'extract_cases_from_recordings', '.read_text'):
-        'evaluation harness: its own temp sandboxes and result files',
-    ('eval/verify_bench.py', 'load_cases_jsonl', '.read_text'):
-        'evaluation harness: its own temp sandboxes and result files',
-    ('eval/verify_bench.py', 'semantic_code_digest', '.read_text'):
         'evaluation harness: its own temp sandboxes and result files',
     ('main.py', 'lifespan', '.mkdir'):
         'startup: the configured sandbox/memory ROOTS themselves and the run config (operator paths)',
@@ -1146,8 +1108,6 @@ SITES = {
         '§4XC r2 D listing: GHOST_HOME trajectory store — agent data, not the sandbox',
     ('eval/behavioral.py', 'EvalContext.trajectory_metrics', '.glob (listing)'):
         '§4XC r2 D listing: eval trajectory folder (GHOST_HOME) — not the sandbox',
-    ('eval/verify_bench.py', 'ResponseCache.entry_count', '.rglob (listing)'):
-        '§4XC r2 D listing: eval response cache (GHOST_HOME) — not the sandbox',
     ('memory/experience.py', 'load_labels', '.glob (listing)'):
         '§4XC r2 D listing: memory_dir labels — agent data, not the sandbox',
     ('memory/profile.py', 'ProfileMemory.load_raw', '.glob (listing)'):
@@ -1238,10 +1198,6 @@ SITES = {
         '§4XC E stat: GHOST_HOME session store',
     ('core/sessions.py', 'SessionStore._evict', '.stat (stat)'):
         '§4XC E stat: GHOST_HOME session store',
-    ('core/verifier.py', 'record_claim_binding_shadow', '.stat (stat)'):
-        '§4XC E stat: GHOST_HOME escalation/shadow logs — agent data',
-    ('core/verifier.py', 'record_escalation', '.stat (stat)'):
-        '§4XC E stat: GHOST_HOME escalation/shadow logs — agent data',
     ('distill/collector.py', 'TrajectoryCollector._load_corrections', '.stat (stat)'):
         '§4XC E stat: GHOST_HOME trajectory store',
     ('distill/collector.py', 'TrajectoryCollector.corpus_fingerprint', '.stat (stat)'):
@@ -1254,8 +1210,6 @@ SITES = {
         '§4XC E stat: eval data (GHOST_HOME)',
     ('eval/runprogress.py', 'read_progress', '.stat (stat)'):
         '§4XC E stat: eval run files (GHOST_HOME)',
-    ('eval/verify_bench.py', 'ResponseCache.get', '.stat (stat)'):
-        '§4XC E stat: eval response cache (GHOST_HOME)',
     ('memory/audio_ingest.py', 'extract_window_wav', '.stat (stat)'):
         "§4XC E stat: ffmpeg output in the agent's own temp dir / binaries on PATH — not the sandbox",
     ('memory/audio_ingest.py', 'resolve_binary', 'os.path.isfile (stat)'):

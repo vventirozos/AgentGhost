@@ -211,27 +211,24 @@ class TestBriefingRender:
         assert "EXPLICIT USER CONSTRAINTS" not in build_project_briefing(store, pid)
 
 
-# ---------------------------------------------------------------- agent note
+# ---------------------------------------------------------------- active constraints
 
-class TestActiveConstraintNote:
-    def test_note_from_active_project(self, store):
+class TestActiveConstraints:
+    def test_from_active_project(self, store):
         from ghost_agent.core.agent import GhostAgent
         agent = object.__new__(GhostAgent)
         pid = store.create_project(
             "Chess Game", metadata={"constraints": ["no random AI"]})
         agent.context = SimpleNamespace(project_store=store,
                                         current_project_id=pid)
-        # §4FD: the note is built for requests ABOUT the project ("proceed"
-        # is a continuation of the bound project); an off-topic request in
-        # the same conversation gets no note (test_4fd_constraint_scoping).
-        note = agent._active_constraint_note(request_text="proceed")
-        assert "no random AI" in note
-        assert note.endswith("USER REQUEST: ")
-        assert agent._active_constraint_note(request_text="how's the weather ?") == ""
+        # §4FD: only for requests ABOUT the project ("proceed" is a
+        # continuation of the bound project).
+        assert agent._active_project_constraints(request_text="proceed") == ["no random AI"]
+        assert agent._active_project_constraints(request_text="how's the weather ?") == []
 
     def test_empty_without_project(self):
         from ghost_agent.core.agent import GhostAgent
         agent = object.__new__(GhostAgent)
         agent.context = SimpleNamespace(project_store=None,
                                         current_project_id=None)
-        assert agent._active_constraint_note(request_text="proceed") == ""
+        assert agent._active_project_constraints(request_text="proceed") == []

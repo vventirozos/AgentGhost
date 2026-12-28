@@ -73,12 +73,13 @@ class TestTheDirectiveNamesTheRequest:
         assert "previous answer: claim X unsupported. Do NOT repeat" in d
 
     def test_the_standalone_suffix_is_separate_and_unchanged(self):
-        """The site appends `_REPAIR_STANDALONE_SUFFIX` after the builder
-        (pinned in test_verifier_evidence_window.py); the builder must not
-        pre-empt it or duplicate it."""
+        """The site appends `_REPAIR_STANDALONE_SUFFIX` after the builder;
+        the builder must not pre-empt it or duplicate it."""
         d = _render_refute_directive(CRIT, REQUEST)
         assert _REPAIR_STANDALONE_SUFFIX.strip() not in d
         assert "never saw the draft" in _REPAIR_STANDALONE_SUFFIX
+        low = _REPAIR_STANDALONE_SUFFIX.lower()
+        assert all(w in low for w in ("standalone", "do not acknowledge", "apologise", "verifier"))
 
 
 # ── the production site ─────────────────────────────────────────────────────

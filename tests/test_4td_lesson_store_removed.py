@@ -393,29 +393,6 @@ def test_site_turn_origin(sim, expected):
     assert turn_origin(SimpleNamespace(simulated=sim)) == expected
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("sim,identified", [(True, False), (False, True)])
-async def test_site_verifier_ledger_identity(monkeypatch, sim, identified):
-    """Guards: a simulated verdict must not land in the production escalation ledger."""
-    monkeypatch.setenv("GHOST_VERIFIER_JUDGE", "1")
-    seen = {}
-
-    class V:
-        llm_client = object()
-
-        async def verify_claim(self, claim, evidence, context="", *, high_stakes=False, trace=None, **_k):
-            seen["trace"] = trace
-            return None
-    agent = GhostAgent.__new__(GhostAgent)
-    agent.context = SimpleNamespace(verifier=V(), args=SimpleNamespace(no_verifier=False), simulated=sim)
-    agent._active_constraint_note = lambda limit=5, **_k: ""
-    await agent._compute_verifier_verdict(tools_run_this_turn=[{"name": "web_search", "content": "x"}], messages=[],
-                                          final_ai_content="answer", last_user_content="q", lc="q",
-                                          req_id="r1", trajectory_id="t1")
-    assert "trace" in seen
-    assert (seen["trace"] is not None) is identified
-
-
 def _exec_result():
     return "--- EXECUTION RESULT ---\nEXIT CODE: 0\nSTDOUT/STDERR:\nanswer 42\n"
 
@@ -595,7 +572,7 @@ def test_the_guards_read_the_flag_through_one_function():
     assert readers == [] and getattrs == []
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
              and n.func.id == "is_simulated_context"]
-    assert len(calls) == 8, "a guard was added or dropped: give it a site test above and change this count"
+    assert len(calls) == 7, "a guard was added or dropped: give it a site test above and change this count"
     assert not [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "is_read_only"]
 
 

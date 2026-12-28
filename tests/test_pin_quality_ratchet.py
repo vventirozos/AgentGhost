@@ -631,7 +631,7 @@ _GRANDFATHERED_BASELINE = \
 #: the JSON cannot move it — the same reason `ALLOWED_SLACK` and the
 #: grandfather digest live here. An honest re-write updates this constant in
 #: the same change; `--write` prints the new digest for exactly that.
-_COMMITTED_BASELINE_DIGEST = "a5a3a113f26916b39f5435c18f82b8837899a7ce292bc47ee2b540014c394ecb"
+_COMMITTED_BASELINE_DIGEST = "eedca86d294f4cd6995d05fec410fba5d25603284b700a001360f273de90d523"
 
 
 def baseline_digest(baseline: dict) -> str:

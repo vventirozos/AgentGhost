@@ -65,7 +65,6 @@ def test_the_continuation_prompt_carries_the_sources_for_text_deliverables():
 
 def _scripted(monkeypatch, scripted, tools):
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     ctx = make_context()
     # The helper's 8000-token window is 85 % full with the system prompt alone: the 31-search run was compacted and

@@ -45,7 +45,7 @@ def _agent(store, pid="7b62e5e533d1"):
     a = A()
     # bind the real methods
     for name in ("_project_constraints_for", "_active_project_constraints",
-                 "_active_constraint_note", "_request_relevant_to_project",
+                 "_request_relevant_to_project",
                  "_active_project_title"):
         setattr(a, name, getattr(agent_mod.GhostAgent, name).__get__(a))
     return a
@@ -86,24 +86,9 @@ def test_continuation_words_are_all_short_function_words_not_content():
     assert all(t.isalpha() for t in CONTINUATION_TOKENS)
 
 
-def test_verifier_note_is_empty_for_an_off_topic_request_and_present_for_project_work():
-    """The live defect, executed through the real accessors. World where it
-    fails: the note is built from the bound project regardless of the
-    request (pre-§4FD behaviour)."""
-    a = _agent(_Store())
-    assert a._active_constraint_note(request_text="how's the weather ?") == ""
-    note = a._active_constraint_note(request_text="proceed with task 5.")
-    assert note.startswith("ACTIVE PROJECT CONSTRAINTS")
-    assert "What it means to BE ghost" in note
-    # a command that names the project directory makes any request relevant
-    a.context._project_work_cmds = ["cd projects/7b62e5e533d1 && ls"]
-    assert "BE ghost" in a._active_constraint_note(request_text="how's the weather ?")
-
-
 def test_no_active_project_means_no_constraints_whatever_the_request():
     a = _agent(_Store(), pid=None)
     assert a._active_project_constraints(request_text="proceed") == []
-    assert a._active_constraint_note(request_text="proceed") == ""
 
 
 def test_relevance_failure_fails_open_never_closed(monkeypatch):
@@ -135,8 +120,7 @@ def test_request_mentioning_a_constraints_own_words_is_relevant():
 
 def test_every_reader_of_active_constraints_passes_the_request_text():
     """R1 enumeration: walk the whole agent module; every call to
-    `_active_project_constraints` / `_active_constraint_note` must pass
-    `request_text=`. World where it fails: a new call site reaches the
+    `_active_project_constraints` must pass `request_text=`. World where it fails: a new call site reaches the
     pool ungated (the keyword is required, so it would raise at runtime —
     this pin catches it at test time)."""
     src = inspect.getsource(agent_mod)
@@ -145,7 +129,7 @@ def test_every_reader_of_active_constraints_passes_the_request_text():
     sites = 0
     for n in ast.walk(tree):
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and \
-                n.func.attr in ("_active_project_constraints", "_active_constraint_note"):
+                n.func.attr == "_active_project_constraints":
             sites += 1
             kw = next((k for k in n.keywords if k.arg == "request_text"), None)
             # §4FH: the VALUE must be the live request text, not a literal —
@@ -155,7 +139,7 @@ def test_every_reader_of_active_constraints_passes_the_request_text():
             if kw is None or not any(src_name in val for src_name in
                                      ("last_user_content", "user_text", "request_text")):
                 offenders.append((n.lineno, val))
-    assert sites >= 3, "expected the verifier, the prompt merge and the start-with hoist"
+    assert sites >= 3, "expected the rules block, the prompt merge and the start-with hoist"
     assert offenders == [], offenders
 
 
@@ -209,50 +193,23 @@ def test_prefix_stemming_is_not_used_for_overlap():
     assert request_relevant_to_project(Creator(), "p1", "what are the benefits of creatine?") is False
 
 
-def test_project_ledger_evidence_says_it_is_not_a_constraint_list():
-    """World where it fails: the ledger block loses its label and a task
-    title phrased as an imperative reads as a constraint to the judge."""
-    class Store(_Store):
-        def get_project(self, pid):
-            return {"id": pid, "title": "T", "status": "ACTIVE"}
+# ── the project's TITLE goes through the same gate as its constraints ──
 
-        def list_tasks(self, pid):
-            return [{"id": "91f4fc71804f", "status": "DONE",
-                     "description": "Execute 4-layer recursive thought process starting with 'What it means to BE ghost'"}]
-
-    class Ctx:
-        project_store = Store()
-        current_project_id = "7b62e5e533d1"
-    block = agent_mod._project_ledger_evidence(Ctx(), [{"name": "manage_projects", "content": "ok 7b62e5e533d1"}])
-    assert block.startswith("[project ledger (live) — task titles and statuses, NOT user constraints]")
-    assert "recursive thought process" in block
-
-
-# ── §4IP R7: the project's TITLE rides the request view, through the same gate ──
-
-def test_verifier_note_carries_the_project_title_only_for_project_work():
-    """A reply that names the project it reports on had that name in neither
-    evidence nor context; the objection tier convicted it as an invention.
-    The title now rides the note, gated exactly like the constraints."""
-    from ghost_agent.core.claim_binding import ask_of
+def test_the_project_title_is_given_only_for_project_work():
+    """World where it fails: a weather question asked while a project is bound gets that project's title."""
     a = _agent(_Store())
-    note = a._active_constraint_note(request_text="proceed with task 5.")
-    assert note.startswith("ACTIVE PROJECT CONSTRAINTS")                 # constraints clause first, unchanged
-    assert "|| ACTIVE PROJECT: Recursive thought cascade || USER REQUEST: " in note
-    assert ask_of(note + "proceed with task 5.") == "proceed with task 5."  # the request reader is unaffected
-    assert a._active_constraint_note(request_text="how's the weather ?") == ""   # off-topic: no title either
     assert a._active_project_title(request_text="how's the weather ?") == ""
     assert a._active_project_title(request_text="proceed") == "Recursive thought cascade"
 
 
-def test_title_alone_renders_when_the_project_has_no_constraints():
-    class _Bare(_Store):
-        def get_project(self, pid):
-            return {"id": pid, "title": "  Chess   Game  ", "description": "", "metadata": {}}
-    a = _agent(_Bare())
-    assert a._active_constraint_note(request_text="proceed") == "ACTIVE PROJECT: Chess Game || USER REQUEST: "
-    a2 = _agent(_Bare(), pid=None)
-    assert a2._active_constraint_note(request_text="proceed") == ""
+def test_off_topic_requests_get_no_constraints_and_project_work_does():
+    """World where it fails: the constraints come from the bound project whatever the request (before §4FD)."""
+    a = _agent(_Store())
+    assert a._active_project_constraints(request_text="how's the weather ?") == []
+    assert a._active_project_constraints(request_text="proceed with task 5.") == ["Start with: What it means to BE ghost"]
+    # a command that names the project directory makes any request relevant
+    a.context._project_work_cmds = ["cd projects/7b62e5e533d1 && ls"]
+    assert a._active_project_constraints(request_text="how's the weather ?") == ["Start with: What it means to BE ghost"]
 
 
 def test_title_lookup_never_raises_and_fails_open_on_relevance(monkeypatch):

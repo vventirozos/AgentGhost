@@ -1,7 +1,5 @@
-"""§4OW (2026-10-14, operator "turn off the judge, keep the mechanical
-checks"): the LLM judge — verify_claim / verify_code_output and all inside
-them (claim binder, main-model escalation, votes) — is off by default; the
-mechanical arms still run. §4OV measured 9 of 17 real judge refutes false."""
+"""The mechanical checks (page load, written files) with no LLM judge: what they
+refute, how long a reply waits for them, and what the log says they do."""
 from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
@@ -10,19 +8,7 @@ import pytest
 
 from ghost_agent.core import agent as A
 from ghost_agent.core.agent import GhostAgent
-from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
-
-
-@pytest.fixture(autouse=True)
-def _judge_default(monkeypatch):
-    monkeypatch.delenv("GHOST_VERIFIER_JUDGE", raising=False)
-
-
-@pytest.mark.parametrize("raw,on", [(None, False), ("0", False), ("1", True), ("on", True), ("x", False)])
-def test_the_switch(monkeypatch, raw, on):
-    if raw is not None:
-        monkeypatch.setenv("GHOST_VERIFIER_JUDGE", raw)
-    assert A.verifier_judge_enabled() is on
+from ghost_agent.core.verifier import VerifyVerdict
 
 
 def _agent(tmp_path, web=None):
@@ -34,13 +20,16 @@ def _agent(tmp_path, web=None):
     agent._scoped_sandbox_for = lambda pid: tmp_path
     verifier = MagicMock()
     verifier.llm_client = MagicMock()
-    verifier.verify_claim = AsyncMock(return_value=VerifyResult(
-        verdict=VerifyVerdict.REFUTED, confidence=0.95, reasoning="judge"))
-    verifier.verify_code_output = AsyncMock(return_value=VerifyResult(
-        verdict=VerifyVerdict.REFUTED, confidence=0.95, reasoning="judge"))
+    verifier.llm_client.chat_completion = AsyncMock(return_value={"choices": [{"message": {"content": "{}"}}]})
+    verifier.llm_client.route = AsyncMock(return_value=None)
     agent.context.verifier = verifier
     agent._execute_web_artifact = AsyncMock(return_value=web)
     return agent, verifier
+
+
+def _no_model_call(verifier):
+    verifier.llm_client.chat_completion.assert_not_awaited()
+    verifier.llm_client.route.assert_not_awaited()
 
 
 TOOLS = [{"role": "tool", "name": "file_system", "content": "SUCCESS: Wrote 1000 chars to 'index.html'."}]
@@ -52,12 +41,11 @@ async def _run(agent, tools=TOOLS, reply="Done! The game is ready.", request="bu
         final_ai_content=reply, last_user_content=request, lc=request)
 
 
-async def test_no_judge_call_and_no_verdict_without_a_mechanical_finding(tmp_path):
+async def test_no_model_call_and_no_verdict_without_a_mechanical_finding(tmp_path):
     (tmp_path / "index.html").write_text("<html></html>")
     agent, verifier = _agent(tmp_path, web=("index.html", ""))
     v, _ = await _run(agent)
-    verifier.verify_claim.assert_not_awaited()
-    verifier.verify_code_output.assert_not_awaited()
+    _no_model_call(verifier)
     assert v is None
 
 
@@ -65,13 +53,13 @@ async def test_a_page_that_throws_is_still_refuted(tmp_path):
     (tmp_path / "index.html").write_text("<html></html>")
     agent, verifier = _agent(tmp_path, web=("index.html", "UNCAUGHT JS EXCEPTIONS (1)\n  • SyntaxError: x"))
     v, _ = await _run(agent)
-    verifier.verify_claim.assert_not_awaited()
+    _no_model_call(verifier)
     assert v is not None and v.verdict == VerifyVerdict.REFUTED and "SyntaxError" in v.reasoning
-    assert A.refute_is_grounded(v)
+    assert v.override == "web-exec"
     assert any("SyntaxError: x" in i for i in v.issues)          # r1: the repair round reads the error
 
 
-async def test_a_code_turn_skips_the_code_judge_too(tmp_path):
+async def test_a_code_turn_asks_no_model(tmp_path):
     agent, verifier = _agent(tmp_path)
     tools = [{"role": "tool", "name": "execute", "content": "EXIT CODE: 0\nhello"}]
     msgs = [{"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {
@@ -79,31 +67,11 @@ async def test_a_code_turn_skips_the_code_judge_too(tmp_path):
     v, _ = await agent._compute_verifier_verdict(
         tools_run_this_turn=tools, messages=msgs, final_ai_content="It printed hello.",
         last_user_content="run echo hello", lc="run echo hello")
-    verifier.verify_code_output.assert_not_awaited()
-    verifier.verify_claim.assert_not_awaited()
+    _no_model_call(verifier)
     assert v is None
 
 
-async def test_the_switch_brings_the_judge_back(tmp_path, monkeypatch):
-    monkeypatch.setenv("GHOST_VERIFIER_JUDGE", "1")
-    (tmp_path / "index.html").write_text("<html></html>")
-    agent, verifier = _agent(tmp_path, web=("index.html", ""))
-    v, _ = await _run(agent)
-    verifier.verify_claim.assert_awaited_once()
-    assert v is not None and v.reasoning == "judge"
-
-
-async def test_no_evidence_pack_is_built_for_a_judge_that_is_off(tmp_path, monkeypatch):
-    built = []
-    monkeypatch.setattr(A, "_collect_verifier_evidence", lambda *a, **k: built.append(1) or "x")
-    monkeypatch.setattr(A, "_written_documents_for_audit", lambda *a, **k: built.append(2) or "")
-    (tmp_path / "index.html").write_text("<html></html>")
-    agent, _ = _agent(tmp_path, web=("index.html", ""))
-    await _run(agent)
-    assert built == []
-
-
-def test_an_empty_late_verdict_is_quiet_with_the_judge_off(monkeypatch):
+def test_an_empty_late_verdict_is_quiet(monkeypatch):
     agent = GhostAgent.__new__(GhostAgent)
     agent.context = MagicMock()
     agent.context.verifier.llm_client = MagicMock()
@@ -111,29 +79,15 @@ def test_an_empty_late_verdict_is_quiet_with_the_judge_off(monkeypatch):
     monkeypatch.setattr(A, "pretty_log", lambda t, m, **k: lines.append((m, k.get("level", "INFO"))))
     agent._record_late_verdict(None, "tid", last_tool={"name": "file_system"})
     assert lines == []
-    monkeypatch.setenv("GHOST_VERIFIER_JUDGE", "1")
-    agent._record_late_verdict(None, "tid", last_tool={"name": "file_system"})
-    assert lines and lines[-1][1] == "WARNING"
 
 
 async def test_a_missing_written_file_is_still_refuted(tmp_path):
     agent, verifier = _agent(tmp_path, web=None)
     tools = [{"role": "tool", "name": "file_system", "content": "SUCCESS: Wrote 900 chars to 'report.md'."}]
     v, _ = await _run(agent, tools=tools, reply="The report is in report.md.", request="write a report to report.md")
-    verifier.verify_claim.assert_not_awaited()
+    _no_model_call(verifier)
     assert v is not None and v.verdict == VerifyVerdict.REFUTED
     assert "file-artifact" in str(getattr(v, "override", ""))
-
-
-# ── r1 review ──────────────────────────────────────────────────────────
-
-async def test_no_depth_routing_without_a_judge(tmp_path):
-    # §4PJ: the low-confidence depth trigger went with the confidence score,
-    # so no path asks for depth at all — judge on or off.
-    assert not hasattr(GhostAgent, "_verify_depth_for_turn")
-    from tests import pin_ast as P
-    t = P.tree(GhostAgent._compute_verifier_verdict)
-    assert P.assigned_values(t, "_deep") == ["False"]
 
 
 # ── §4OX: the mechanical repair window, and lines that say what runs ──
@@ -148,16 +102,13 @@ def test_the_mechanical_budget(monkeypatch, raw, want):
     assert A.mechanical_repair_budget_s() == want
 
 
-@pytest.mark.parametrize("judge,critic_budget,want", [(None, "0", 15.0), (None, "65", 15.0), ("1", "0", 0.0),
-                                                      ("1", "25", 25.0)])
-def test_the_repair_await_takes_the_mechanical_window_when_the_judge_is_off(monkeypatch, judge, critic_budget, want):
+def test_the_repair_await_takes_the_mechanical_window(monkeypatch):
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", critic_budget)
     monkeypatch.delenv("GHOST_MECHANICAL_REPAIR_BUDGET", raising=False)
-    if judge:
-        monkeypatch.setenv("GHOST_VERIFIER_JUDGE", judge)
     agent = GhostAgent.__new__(GhostAgent)
-    assert agent._critic_repair_await_budget() == want
+    assert agent._critic_repair_await_budget() == 15.0
+    monkeypatch.setenv("GHOST_MECHANICAL_REPAIR_BUDGET", "8")
+    assert agent._critic_repair_await_budget() == 8.0
 
 
 def test_no_async_no_await(monkeypatch):
@@ -170,16 +121,9 @@ def test_the_finalize_line_says_what_runs(monkeypatch):
     agent = GhostAgent.__new__(GhostAgent)
     agent._late_verdict_running_map = {"t1": 1}
     kind, text = agent._no_verdict_reason("t1")
-    assert kind == "deferred" and "mechanical checks running" in text and "LLM judge is off" in text
+    assert kind == "deferred" and "mechanical checks running" in text
     kind, text = agent._no_verdict_reason("t-none")
     assert kind == "empty" and "mechanical checks found nothing" in text
-
-
-def test_the_judge_on_keeps_the_old_wording(monkeypatch):
-    monkeypatch.setenv("GHOST_VERIFIER_JUDGE", "1")
-    agent = GhostAgent.__new__(GhostAgent)
-    agent._late_verdict_running_map = {"t1": 1}
-    assert "verifying asynchronously" in agent._no_verdict_reason("t1")[1]
 
 
 def test_liveness_counts_mechanical_lines(tmp_path):
@@ -201,15 +145,8 @@ def test_liveness_counts_mechanical_lines(tmp_path):
 def test_the_boot_banner_names_the_mechanical_checks():
     from ghost_agent import main as M
     from tests import pin_ast as P
-    t = P.tree(M)
-    import ast
-    ifs = [n for n in ast.walk(t) if isinstance(n, ast.If) and P.U(n.test) == "verifier_judge_enabled()"]
-    assert ifs, "the boot banner must branch on the judge switch"
-    off = " ".join(P.U(c.args[1]) for n in ifs for o in n.orelse for c in P.calls(o, "pretty_log") if len(c.args) > 1)
-    on = " ".join(P.U(c.args[1]) for n in ifs for b in n.body for c in P.calls(b, "pretty_log") if len(c.args) > 1)
-    assert "mechanical checks on" in off and "the LLM judge is off" in off
-    assert "mechanical" not in on
-
+    said = [P.U(c.args[1]) for c in P.calls(P.tree(M), "pretty_log") if len(c.args) > 1]
+    assert [x for x in said if "mechanical checks on" in x] and not [x for x in said if "LLM judge" in x]
 
 
 @pytest.mark.parametrize("block,want", [
@@ -219,7 +156,7 @@ def test_first_js_error(block, want):
     assert A._first_js_error(block) == want
 
 
-@pytest.mark.parametrize("override,only", [("visual", True), ("visual+image-unseen", True), ("", False),
+@pytest.mark.parametrize("override,only", [("visual", True), ("", False),
                                            ("visual+file-artifact", False), ("web-exec", False)])
 def test_image_only_refutes(override, only):
     from types import SimpleNamespace
@@ -235,11 +172,8 @@ def test_the_repair_branch_leaves_images_and_dont_run_requests_to_the_late_path(
 
 
 
-@pytest.mark.parametrize("judge,kind,level", [(None, "empty", "INFO"), ("1", "empty", "WARNING"),
-                                              (None, "lost", "WARNING"), (None, "deferred", "INFO")])
-def test_no_verdict_levels(monkeypatch, judge, kind, level):
-    if judge:
-        monkeypatch.setenv("GHOST_VERIFIER_JUDGE", judge)
+@pytest.mark.parametrize("kind,level", [("empty", "INFO"), ("lost", "WARNING"), ("deferred", "INFO")])
+def test_no_verdict_levels(kind, level):
     assert A._no_verdict_level(kind) == level
 
 
@@ -255,3 +189,29 @@ def test_no_verdict_levels(monkeypatch, judge, kind, level):
 def test_dont_run_phrasings(text, forbids):
     from ghost_agent.utils.constraints import request_forbids_running
     assert request_forbids_running(text) is forbids
+
+
+async def test_a_picture_that_checks_out_does_not_cover_a_missing_file(tmp_path):
+    """World where it fails: the pixels of the chart confirm at 0.95 and the
+    report the reply names, which is not on disk, passes with them."""
+    from tests.live_verdicts import drawn, live_verifier, pixels
+    agent, _ = _agent(tmp_path, web=None)
+    verifier = agent.context.verifier = live_verifier(pixels(confidence=0.95))
+    tools = [{"role": "tool", "name": "file_system", "content": "SUCCESS: Wrote 900 chars to 'report.md'."},
+             drawn(tmp_path)]
+    v, _ = await _run(agent, tools=tools, reply="Done, I wrote report.md with the findings.",
+                      request="build me the report")
+    verifier.verify_visual.assert_awaited_once()
+    assert v is not None and v.verdict == VerifyVerdict.REFUTED
+
+
+def test_the_override_report_still_reads_rows_of_the_removed_judge():
+    """World where it fails: rows written while the judge was on lose their tag."""
+    import importlib.util
+    from pathlib import Path
+    p = Path(__file__).resolve().parents[1] / "scripts" / "verdict_override_report.py"
+    spec = importlib.util.spec_from_file_location("vor", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.override_tags({"escalation": "withheld", "binder_decided": True}) == ["claim-binding"]
+    assert mod.override_tags({"escalation": "upheld"}) == ["(text judge)"]

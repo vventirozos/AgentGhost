@@ -107,7 +107,6 @@ def test_a_dropped_run_read_is_not_a_dropped_change():
 
 
 def test_the_sets_hold_run_by_meaning():
-    from ghost_agent.core.claim_binding import SOURCE_EXCLUDED_TOOLS
     from ghost_agent.core.evidence_gate import EVIDENCE_TOOLS
     from ghost_agent.core.isolation import REPLAY_FORBIDDEN_TOOLS
     from ghost_agent.core.strikes import READWRITE_LOOP_TOOLS
@@ -115,9 +114,9 @@ def test_the_sets_hold_run_by_meaning():
     from ghost_agent.memory.egress import CODE_TOOLS, OUTBOUND_TOOLS
     assert "run" in REPLAY_FORBIDDEN_TOOLS       # (the macro-step deny list went with the macro engine, §4TA)
     assert OUTBOUND_TOOLS["run"] == "url_literals" and "run" in CODE_TOOLS
-    assert "run" in SOURCE_EXCLUDED_TOOLS and "run" in EVIDENCE_TOOLS and "run" in TS_EVIDENCE
+    assert "run" in EVIDENCE_TOOLS and "run" in TS_EVIDENCE
     assert "run" in READWRITE_LOOP_TOOLS
-    for s in (AG._EDIT_CHURN_VERIFY_TOOLS, AG._EXTERNAL_EVIDENCE_TOOLS, AG._WORK_TOOLS, AG._BATCH_WALL_TOOLS,
+    for s in (AG._EDIT_CHURN_VERIFY_TOOLS, AG._WORK_TOOLS, AG._BATCH_WALL_TOOLS,
               AG._MUTATING_TOOLS_FOR_DROP_NOTE):
         assert "run" in s
 

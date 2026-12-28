@@ -314,7 +314,7 @@ class TrajectoryCollector:
                         # Distinct sentinel (R4): a caller must be able to
                         # tell "a human label won" from a plain write
                         # FAILURE — conflating them made a disk error
-                        # silently revoke a legitimate correction banner.
+                        # read as the user's own label.
                         # Falsy-ness is deliberately NOT preserved: the only
                         # yield_to_human caller branches on the sentinel.
                         return "withheld"

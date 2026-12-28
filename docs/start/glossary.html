@@ -109,16 +109,13 @@
 
   <dl class="kv terms">
     <dt>Verifier</dt>
-    <dd>The checks run on a finished turn. Since 2026-10-14 (§4OW) only the mechanical ones run: does a built page load, are claimed files on disk, is the reply an answer, does an image show what the reply says. The second-model <em>judge</em> that read the answer against the evidence is off (<code>GHOST_VERIFIER_JUDGE=1</code> turns it back on).</dd>
+    <dd>The checks run on a finished turn. Since 2026-10-14 (§4OW) only the mechanical ones run: does a built page load, are claimed files on disk, is the reply an answer, does an image show what the reply says. The second-model <em>judge</em> that read the answer against the evidence was switched off that day and removed on 2026-12-28.</dd>
 
     <dt>Verdict · confirmed / refuted</dt>
     <dd>The verifier's decision. "Refuted" means a check failed — today a mechanical one, such as a page that throws or a file that isn't there.</dd>
 
-    <dt>Escalation</dt>
-    <dd>Part of the LLM judge, so off with it: when the cheap judge refused an answer, the main model re-examined it and <em>its</em> verdict won, because the cheap judge refused more often than it should.</dd>
-
     <dt>Auto-repair</dt>
-    <dd>Ghost getting a bounded second attempt at an answer a check refused, with the failure in hand — rather than shipping something that just failed. With the judge off (§4OX) the reply waits up to 15 seconds for the mechanical checks, and a page that throws or a missing file gets one repair round before sending (<code>GHOST_MECHANICAL_REPAIR_BUDGET</code>). A failure found later is recorded, not shown to you (§4NF).</dd>
+    <dd>Ghost getting a bounded second attempt at an answer a check refused, with the failure in hand — rather than shipping something that just failed. The reply waits up to 15 seconds for the mechanical checks, and a page that throws or a missing file gets one repair round before sending (<code>GHOST_MECHANICAL_REPAIR_BUDGET</code>). A failure found later is recorded, not shown to you (§4NF).</dd>
 
     <dt>Loop breaker</dt>
     <dd>A guard that stops Ghost repeating the same successful-but-useless action forever — clicking the same button, taking the same screenshot, concluding nothing. Fires on the third identical repeat.</dd>
@@ -208,7 +205,7 @@
     <dd>A block of self-state in every prompt and an idle job that derived a mood while nobody was talking. The self-state is still written and is read on demand through <code>introspect</code>; the mood is shown there too — since 2026-11-06 it is no longer derived from verdicts but moves with events and decays (see <em>Mood</em>).</dd>
 
     <dt>Owner-facing verifier corrections</dt>
-    <dd>The switch (<code>GHOST_VERIFIER_SHOW_OWNER</code>) that showed you the late verifier's corrections, notices and source caveats. 2 of the last 3 shown corrections were false. Verdicts are still recorded; a channel member's correction still reaches the member.</dd>
+    <dd>The switch (<code>GHOST_VERIFIER_SHOW_OWNER</code>) that showed you the late verifier's corrections, notices and source caveats. 2 of the last 3 shown corrections were false. The queue behind them, the source caveats and the follow-up tasks were removed on 2026-12-28, for channel members too. Verdicts are still recorded.</dd>
 
     <dt>Vector, episode and session hydration tiers · vector match floor</dt>
     <dd>The fetchers that put fact-store hits, past episodes and past replies into every prompt, the topical graph fetch, their four <code>GHOST_BUS_*_TIER</code> switches and <code>GHOST_VECTOR_MATCH_FLOOR</code>. A prompt now gets your facts (when you ask about yourself); <code>recall</code> still searches every store.</dd>
@@ -217,10 +214,10 @@
     <dd>The per-domain success table in the prompt and as a term of the confidence blend (<code>GHOST_COMPETENCE_PROMPT</code>, <code>GHOST_CONF_COMPETENCE</code>). It counted error-free calls, not successful turns. The profile itself was removed later, with the confidence score (see below).</dd>
 
     <dt>Equal-mass bench cap · bench enrollment</dt>
-    <dd>The calibration cap on bench rows and experiment enrollment for bench solves. Old bench rows on disk are still read: the source rank <code>bench_validator</code> and the bench direction gate stay. (The offline judge bench library <code>eval/verify_bench.py</code> is kept — the verifier's tests drive it.)</dd>
+    <dd>The calibration cap on bench rows and experiment enrollment for bench solves. Old bench rows on disk are still read: the source rank <code>bench_validator</code> and the bench direction gate stay.</dd>
 
     <dt>Scripts for removed subsystems</dt>
-    <dd><code>objection_replay.py</code>, <code>label_noise_audit.py</code>, <code>measure_undecidable_turns.py</code>, <code>ablation_trackb4.py</code>, <code>lesson_generalize_legacy_4kw.py</code>.</dd>
+    <dd><code>objection_replay.py</code>, <code>label_noise_audit.py</code>, <code>measure_undecidable_turns.py</code>, <code>ablation_trackb4.py</code>, <code>lesson_generalize_legacy_4kw.py</code>; with the LLM judge (2026-12-28) also <code>claim_binding_ledger_report.py</code>, <code>escalation_audit.py</code>, <code>refute_replay.py</code> and <code>measure_code_lens_artifact.py</code>.</dd>
   </dl>
 
   <h2>Removed in October 2026, second batch (§4NN)</h2>
@@ -267,7 +264,7 @@
     <dd>A machine for background and small jobs, so they don't compete with your conversation for the main model.</dd>
 
     <dt>Critic node</dt>
-    <dd>The machine that ran the LLM judge. With the judge off (§4OW) it has no regular work: the image pixel check runs there only with <code>GHOST_VISUAL_CHECK_POOL=critic</code>, unset in production since 2026-11-07. In production it is the same helper box as the worker node.</dd>
+    <dd>The pool for the small text calls around the verifier (<code>--critic-nodes</code>): does a message correct the previous answer, does a reply agree with a picture's own look. The image pixel check runs there only with <code>GHOST_VISUAL_CHECK_POOL=critic</code>, unset in production since 2026-11-07. In production it is the same helper box as the worker node.</dd>
 
     <dt>Swarm (removed 2026-10-30, §4SI)</dt>
     <dd>Fanning one task out across several models in parallel. Removed for lack of hardware to run it on, not because the idea failed; there is no swarm pool or tool today.</dd>

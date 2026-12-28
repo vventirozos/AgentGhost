@@ -31,7 +31,6 @@ LONG = ("The leaves have three to five deep lobes and a rough surface, the small
 
 @pytest.fixture(autouse=True)
 def _live_setting(monkeypatch):
-    monkeypatch.setenv("GHOST_VERIFIER_JUDGE", "0")
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
     monkeypatch.delenv("GHOST_FORMAT_BOUND", raising=False)

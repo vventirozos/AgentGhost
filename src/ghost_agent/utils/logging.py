@@ -411,29 +411,7 @@ def is_probe_request_id(req_id) -> bool:
     """True iff ``req_id`` carries the diagnostic-probe prefix."""
     return str(req_id or "").startswith(PROBE_REQUEST_PREFIX)
 
-# WHY a verify call is being routed ("turn gate", "reflection plan-verify",
-# …). Read by the llm-routing log lines so a burst of otherwise-identical
-# "Routing verification …" entries says which subsystem is asking. A
-# contextvar (not an argument) because the log site sits several call
-# layers below the code that knows the purpose, and it must survive
-# awaits on the async path. Empty string = untagged, renders unchanged.
-verify_purpose_context = contextvars.ContextVar("verify_purpose", default="")
 
-
-from contextlib import contextmanager
-
-
-@contextmanager
-def verify_purpose(label: str):
-    """Tag verifier LLM calls made inside this block with ``label``."""
-    token = verify_purpose_context.set(str(label or ""))
-    try:
-        yield
-    finally:
-        try:
-            verify_purpose_context.reset(token)
-        except Exception:  # noqa: BLE001 — cross-context reset; never break a caller
-            pass
 LOG_TRUNCATE_LIMIT = 140   # §4NV: was 60 — the RESULT after the first words was always cut
 DEBUG_MODE = False
 VERBOSE_MODE = False  # When True, raw streamed thinking tokens are printed.

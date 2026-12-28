@@ -923,7 +923,6 @@ def test_a_stopped_page_load_is_not_a_passing_run_of_the_page():
 def test_a_stopped_retrieval_is_not_evidence():
     from ghost_agent.core.evidence_gate import assess_turn_evidence
     from ghost_agent.core.turn_state_check import refute_turn_state
-    from ghost_agent.core.claim_binding import evidence_all_failed
     reply = ("The capital of the fictional country Zorbania is Mertu, founded in 1432 by King Aldo, and it "
              "has a population of about 2.3 million people today according to the national census records "
              "published last year by the statistics office of Zorbania.")
@@ -935,7 +934,6 @@ def test_a_stopped_retrieval_is_not_evidence():
         a = assess_turn_evidence([row])
         assert a.substantive == 0, (tool, a)
         assert refute_turn_state(request="what is the capital of Zorbania", reply=reply, tools_run=[row]), tool
-    assert evidence_all_failed("[web_search] " + str(TS.interrupted_outcome("web_search", started=True, killed=False)))
 
 
 async def test_stopped_searches_are_not_counted_as_searches_or_observations(monkeypatch, tmp_path):

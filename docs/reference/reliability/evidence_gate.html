@@ -36,7 +36,6 @@
       <a href="audit_2026_05.html">Audit &amp; Hardening (2026-05)</a>
       <a href="checking_and_learning.html">Checking and learning</a>
       <a href="circuit_breaker.html">Circuit breaker</a>
-      <a href="claim_binding.html">Claim binding (core.claim_binding)</a>
       <a href="claude_trainer.html">Claude Trainer</a>
       <a class="current" href="evidence_gate.html">Evidence gate (core.evidence_gate)</a>
       <a href="failure_dimension.html">Failure dimensions (core.failure_dimension)</a>
@@ -45,7 +44,6 @@
       <a href="final_steers.html">Final-reply steers</a>
       <a href="logging.html">Logging &amp; Monitoring</a>
       <a href="metacognition.html">Metacognition Uplift</a>
-      <a href="objection.html">Objections (core.objection)</a>
       <a href="outcome.html">Turn outcome (tools.outcome)</a>
       <a href="strikes.html">Strikes (core.strikes)</a>
       <a href="system_tool.html">Health, weather and location (system tool) (tools.system)</a>
@@ -62,7 +60,7 @@
   <p class="ref-banner">Reference page &mdash; written for maintainers. New here? Start with <a href="../../index.html">the guide</a>, or check the <a href="../../start/glossary.html">glossary</a>.</p>
 
   <h1>core / evidence_gate.py — the evidence-sufficiency check</h1>
-  <p class="subtitle">One pure function reads the turn's tool results and answers "did any call this turn return substantive evidence?". When every evidence-bearing call came back empty, weak or errored, the turn is marked as having no evidence. Shipped 2026-09-07 (journal §4FD) as an EVIDENCE CHECK steer under the experiment arm <code>evidence_gate</code>; that arm was concluded to control (&sect;4LF), and on 2026-10-11 (&sect;4NN) the steer itself (<code>GhostAgent._evidence_gate_block</code>) was removed with the experiments registry. <strong>What remains</strong> is the pure function <code>assess_turn_evidence</code>, which the claim binder (<a href="claim_binding.html">core.claim_binding</a>), the turn-state check (<code>core/turn_state_check.py</code>) and the failure census (<code>core/failure_census.py</code>) use as the single definition of an "empty" result.</p>
+  <p class="subtitle">One pure function reads the turn's tool results and answers "did any call this turn return substantive evidence?". When every evidence-bearing call came back empty, weak or errored, the turn is marked as having no evidence. Shipped 2026-09-07 (journal §4FD) as an EVIDENCE CHECK steer under the experiment arm <code>evidence_gate</code>; that arm was concluded to control (&sect;4LF), and on 2026-10-11 (&sect;4NN) the steer itself (<code>GhostAgent._evidence_gate_block</code>) was removed with the experiments registry. <strong>What remains</strong> is the pure function <code>assess_turn_evidence</code>, which the turn-state check (<code>core/turn_state_check.py</code>) and the failure census (<code>core/failure_census.py</code>) use as the single definition of an "empty" result.</p>
 
   <h2>Why it exists</h2>
   <p>The largest real failure class in six weeks of live turns (~30 of 124 labelled failures, and most of the human 👎) was a confident answer produced after every retrieval came back empty or unrelated: <code>recall</code> returned rows about pg_stat when asked for a project codename and the agent invented a name; <code>browser extract_text</code> returned <code>LENGTH: 1</code> and the agent answered "around 4 hours"; web search returned nothing usable 54 times and the agent defined a Greek dessert anyway. arXiv 2606.21409 measures the mechanism — unreliable retrieval is worse than none (44.8 → 4.7 F1 on shuffled context) — and this model abstains readily when it is told the evidence is empty. Nothing told it.</p>

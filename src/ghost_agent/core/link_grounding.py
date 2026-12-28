@@ -8,7 +8,7 @@ to someone else's page, and a wrong onion can be a phishing clone.
 
 ``ground_links`` runs at finalize on a NON-STREAMED turn that called a
 research tool (a streamed reply has already gone out word by word; there the
-verifier's onion check is what remains). The in-loop judged text is not
+user sees them as written). The in-loop judged text is not
 grounded, so a removal costs one recomputed verdict. A clearnet URL with a path, or a v3 onion
 address, that appears in nothing the conversation saw is removed: a markdown
 link or image keeps its label, a bare URL keeps its domain, an onion address
@@ -16,12 +16,8 @@ is replaced by a marker. "Saw" = tool results, tool-call arguments, the
 user's and system text, and the agent's EARLIER answers — never the reply
 being checked. An onion of an impossible length (a garbled address) is
 removed too. Left alone: a bare domain (``python.org``), any clearnet URL
-inside code, and a v2 (16-character) onion — it cannot load anyway, and the
-verifier says why. One italic line says how many were removed.
+inside code, and a v2 (16-character) onion — it cannot load anyway. One italic line says how many were removed.
 ``GHOST_LINK_GROUNDING=0`` disables.
-
-``onion_claim_issues`` is the verifier's deterministic onion check. The judge
-confirmed a retired v2 address as "official v3" from memory (§4LG D2).
 """
 from __future__ import annotations
 
@@ -52,7 +48,7 @@ _ONION_MARK = "[onion address removed — it is in no page or result I read]"
 REMOVED_NOTE_PREFIX = "_Removed "
 #: Anchored on the literal, no leading ``\n*`` (a leading unbounded run was
 #: quadratic on a reply of newlines — the §4FY lesson, repeated here once).
-#: A whole LINE, wherever it sits — a source caveat appended after it (§4LH
+#: A whole LINE, wherever it sits — a line appended after it (§4LH
 #: final review) hid it from a tail-anchored match.
 REMOVED_NOTE_RE = re.compile(r"(?m)^_Removed \d+ links? that appears? in no page or search result I read this turn\._[ \t]*$\n?")
 
@@ -750,66 +746,4 @@ def ground_links(reply: str, hay: str) -> Tuple[str, List[str]]:
                 + (f"{n} link that appears" if n == 1 else f"{n} links that appear")
                 + " in no page or search result I read this turn._")
     return text, removed
-
-
-_V2_CONTEXT_RE = re.compile(r"\bv2\b|retired|deprecated|no longer|obsolete|legacy|old(?:er)? (?:v2 )?address",
-                            re.I)
-
-
-def _mostly_latin(text: str) -> bool:
-    letters = [c for c in text if c.isalpha()]
-    return not letters or sum(c.isascii() for c in letters) / len(letters) >= 0.6
-
-
-def onion_claim_issues(claim: str, haystack: str, *, user_text: str = "",
-                       notes: "List[str] | None" = None) -> List[str]:
-    """Deterministic onion issues in ``claim`` against what the turn saw:
-    an address of an impossible length, a v3 address no tool output holds,
-    and — in a Latin-script reply only (the context words are English) — a
-    v2 address presented as current.
-
-    §4UN-dark r2: a 56-character address whose checksum fails is NOT an issue when it is in ``user_text``
-    (the user's own words: the reply quotes it). One that only tool output held gets a non-blocking NOTE
-    (appended to ``notes`` and logged) — a page can carry a mistyped address, and the reply repeating it
-    should say so, but it was not invented. Unseen anywhere: an issue."""
-    issues: List[str] = []
-    if not claim:
-        return issues
-    hay = _norm(haystack)
-    user = _norm(user_text)
-    latin = _mostly_latin(claim)
-    seen = set()
-    for m in _ONION_RE.finditer(claim):
-        host = m.group(1).lower()
-        if host in seen:
-            continue
-        seen.add(host)
-        kind = _onion_kind(host)
-        if kind == "v2":
-            window = claim[max(0, m.start() - 160): m.end() + 160]
-            if latin and not _V2_CONTEXT_RE.search(window):
-                issues.append(f"{host} is a v2 onion address: Tor removed v2 onion services in October "
-                              f"2021, so it cannot be a current address.")
-        elif kind == "invalid":
-            if len(_label(host)) == 56 and _BASE32_RE.fullmatch(_label(host)):
-                _pat = rf"(?<![a-z0-9]){re.escape(host)}"
-                if user and re.search(_pat, user):
-                    continue                    # r2: the user typed it — the reply quotes it
-                if re.search(_pat, hay):
-                    _note = (f"{host} came from tool output but its built-in checksum fails: at least one "
-                             f"character is wrong, so it cannot load as written.")
-                    if notes is not None:
-                        notes.append(_note)
-                    import logging
-                    logging.getLogger(__name__).info("onion guard note: %s", _note)
-                    continue
-                issues.append(f"{host} is not a valid onion address: its built-in checksum fails, so at "
-                              f"least one character is wrong.")
-            else:
-                issues.append(f"{host} is not a valid onion address: a current (v3) address is 56 "
-                              f"characters of a-z and 2-7.")
-        elif not re.search(rf"(?<![a-z0-9]){re.escape(host)}", hay):
-            issues.append(f"The onion address {host} appears in no tool output this turn — an onion "
-                          f"address cannot be confirmed from memory.")
-    return issues
 

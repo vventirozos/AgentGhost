@@ -47,75 +47,39 @@ class TestVerifyResult:
 
 
 class TestVerifier:
-    async def test_verify_claim_confirmed(self, verifier, mock_llm_client):
+    async def test_the_answer_comes_back_parsed(self, verifier, mock_llm_client):
         mock_llm_client.chat_completion.return_value = {
-            "choices": [{"message": {"content": json.dumps({
-                "verdict": "CONFIRMED",
-                "confidence": 0.9,
-                "reasoning": "Claim matches evidence",
-                "issues": [],
-            })}}],
-        }
-        result = await verifier.verify_claim(
-            claim="The sky is blue",
-            evidence="Rayleigh scattering causes the sky to appear blue",
-        )
-        assert result.verdict == VerifyVerdict.CONFIRMED
-        assert result.confidence == 0.9
+            "choices": [{"message": {"content": json.dumps({"correct": True, "why": "the user says so"})}}]}
+        assert await verifier._call_llm("is it so?", json_only=True) == {"correct": True, "why": "the user says so"}
 
-    async def test_verify_claim_refuted(self, verifier, mock_llm_client):
+    async def test_no_llm_malformed_json_and_an_exception_are_no_answer(self, verifier, mock_llm_client):
+        assert await Verifier(llm_client=None)._call_llm("is it so?") == {}
         mock_llm_client.chat_completion.return_value = {
-            "choices": [{"message": {"content": json.dumps({
-                "verdict": "REFUTED",
-                "confidence": 0.85,
-                "reasoning": "Evidence contradicts claim",
-                "issues": ["Incorrect calculation"],
-            })}}],
-        }
-        result = await verifier.verify_claim(
-            claim="2 + 2 = 5",
-            evidence="Basic arithmetic shows 2 + 2 = 4",
-        )
-        assert result.verdict == VerifyVerdict.REFUTED
-        assert not result.passed()
-        assert "Incorrect calculation" in result.issues
-
-    async def test_verify_code_output(self, verifier, mock_llm_client):
-        mock_llm_client.chat_completion.return_value = {
-            "choices": [{"message": {"content": json.dumps({
-                "verdict": "CONFIRMED",
-                "confidence": 0.95,
-                "reasoning": "Output correctly answers the question",
-                "issues": [],
-            })}}],
-        }
-        result = await verifier.verify_code_output(
-            code="print(sum([1,2,3]))",
-            output="6",
-            intent="Calculate the sum of 1, 2, and 3",
-        )
-        assert result.passed()
-
-    async def test_verify_with_no_llm(self):
-        # Verifier with no LLM client cannot produce a real verdict.
-        # Must return None so callers can log "skipped" instead of
-        # emitting a misleading UNCERTAIN (0%) that is indistinguishable
-        # from a genuine low-confidence result.
-        v = Verifier(llm_client=None)
-        result = await v.verify_claim("test", "test")
-        assert result is None
-
-    async def test_verify_handles_malformed_json(self, verifier, mock_llm_client):
-        mock_llm_client.chat_completion.return_value = {
-            "choices": [{"message": {"content": "Not valid JSON at all"}}],
-        }
-        result = await verifier.verify_claim("test", "test")
-        assert result is None
-
-    async def test_verify_handles_llm_exception(self, verifier, mock_llm_client):
+            "choices": [{"message": {"content": "Not valid JSON at all"}}]}
+        assert await verifier._call_llm("is it so?") == {}
         mock_llm_client.chat_completion.side_effect = Exception("LLM down")
-        result = await verifier.verify_claim("test", "test")
-        assert result is None
+        assert await verifier._call_llm("is it so?") == {}
+
+    def test_a_model_verdict_becomes_a_result(self, verifier):
+        r = verifier._build_verify_result({"verdict": "REFUTED", "confidence": 0.85, "reasoning": "no",
+                                           "issues": ["Incorrect calculation"]})
+        assert r.verdict == VerifyVerdict.REFUTED and r.confidence == 0.85 and not r.passed()
+        assert r.issues == ["Incorrect calculation"]
+
+    def test_nan_and_infinity_confidence_never_mint_certainty(self, verifier):
+        """min(1.0, nan) is 1.0, so `"confidence": NaN` (json.loads accepts
+        it) minted a FULL-confidence verdict. NaN/±Inf mean "none stated"."""
+        for raw in ('{"verdict":"REFUTED","confidence": NaN}',
+                    '{"verdict":"CONFIRMED","confidence": Infinity}',
+                    '{"verdict":"REFUTED","confidence": -Infinity}'):
+            assert verifier._build_verify_result(json.loads(raw)).confidence == pytest.approx(0.5), raw
+
+    def test_issues_string_is_coerced_to_a_list(self, verifier):
+        """`"issues": "text"` was iterated as CHARACTERS (logs: 'n; o; t')."""
+        r = verifier._build_verify_result({"verdict": "REFUTED", "confidence": 0.9, "issues": "the figure is wrong"})
+        assert r.issues == ["the figure is wrong"]
+        r2 = verifier._build_verify_result({"verdict": "REFUTED", "confidence": 0.9, "issues": ["a", "", None, "b"]})
+        assert r2.issues == ["a", "b"]
 
     def test_parse_json_extracts_from_text(self):
         text = 'Some preamble\n{"verdict": "CONFIRMED", "confidence": 0.8}\nsome trailing'
@@ -129,7 +93,7 @@ class TestVerifier:
     def test_parse_json_never_returns_non_dict(self):
         # A judge replying with a bare array/string used to escape as-is;
         # callers do `.get(...)` on the result, so that AttributeError'd
-        # out of verify_claim and the whole pass was silently skipped.
+        # in the caller.
         assert Verifier._parse_json("[1, 2, 3]") == {}
         assert Verifier._parse_json('"just a string"') == {}
         assert Verifier._parse_json(json.dumps(["a", "b"])) == {}
@@ -153,3 +117,36 @@ class TestVerifier:
         res = verifier._build_verify_result({"verdict": None})
         assert res is not None
         assert res.verdict == VerifyVerdict.UNCERTAIN
+
+
+@pytest.mark.parametrize("reply, want", [
+    # World where it fails: a cut-off thinking block's own braces are read as the answer.
+    ('<think>maybe {"verdict": "REFUTED", "confidence": 0.9}', None),
+    # World where it fails: a note after the verdict replaces it.
+    ('{"verdict": "REFUTED", "confidence": 0.8}\nNote: {"verdict": "CONFIRMED"}', "REFUTED"),
+    # World where it fails: a draft before the final answer wins over it.
+    ('{"verdict": "CONFIRMED", "confidence": 0.6}\nFinal:\n{"verdict": "REFUTED", "confidence": 0.9}', "REFUTED"),
+    # World where it fails: an answer with an object inside it, after a line of prose, is lost.
+    ('Here it is: {"verdict": "REFUTED", "confidence": 0.9, "seen": {"a": {"b": 1}, "c": 2}}', "REFUTED"),
+])
+def test_the_verdict_is_read_out_of_an_untidy_reply(reply, want):
+    v = Verifier(llm_client=None)
+    got = v._build_verify_result(v._parse_json(reply))
+    assert (got.verdict.value if got else None) == want
+
+
+def test_a_placeholder_is_not_an_issue():
+    """World where it fails: the repair round is told to fix "None"."""
+    v = Verifier(llm_client=None)
+    got = v._build_verify_result({"verdict": "REFUTED", "confidence": 0.9,
+                                  "issues": ["None", "N/A", "No problems found.", "the sky is green"]})
+    assert got.issues == ["the sky is green"]
+
+
+@pytest.mark.parametrize("word, want", [
+    ("REFUTED.", "REFUTED"), (" confirmed ", "CONFIRMED"), ("REFUTE", "REFUTED"),
+    ("CONFIRMED (partially)", "CONFIRMED"), ("perhaps", "UNCERTAIN")])
+def test_the_verdict_word_is_read_in_the_forms_models_write(word, want):
+    """World where it fails: a full stop after REFUTED turns the refusal into "undecided"."""
+    got = Verifier(llm_client=None)._build_verify_result({"verdict": word, "confidence": 0.9})
+    assert got.verdict.value == want

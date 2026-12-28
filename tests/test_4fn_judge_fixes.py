@@ -276,8 +276,7 @@ async def test_verdict_computation_refutes_a_dump_before_asking_the_verifier(moc
         called["n"] += 1
         return VerifyResult(verdict=VerifyVerdict.CONFIRMED, confidence=0.9, reasoning="ok", issues=[])
     # whichever verifier entry the site awaits, count it
-    VERIFY_NAMES = ("verify_response", "verify", "verify_turn", "run", "verify_claim",
-                    "verify_code_output", "verify_visual")
+    VERIFY_NAMES = ("verify_response", "verify", "verify_turn", "run", "verify_visual")
     for name in VERIFY_NAMES:
         setattr(verifier, name, fake_verify)
     agent.context.verifier = verifier
@@ -481,11 +480,11 @@ def test_override_provenance_is_chained_by_one_helper():
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == "self._chain_override"]
     tags = {n.args[1].value for n in calls if len(n.args) > 1 and isinstance(n.args[1], ast.Constant)}
     # memory-claim (tool-free, round 4 M1), VISUAL (round 3 m5: a visual refute
-    # reported as "(text judge)"), web-exec, file-artifact merge + replace stamp
+    # reported without its arm), web-exec, file-artifact merge + replace stamp
     # directly; reply-shape and turn-state stamp through `_merge_mechanical_refute`
     # on BOTH paths (§4FY review: the tool-free path used to exit on the shape
     # alone), so they appear as that helper's constant tags, twice each
-    assert tags == {"memory-claim", "visual", "web-exec", "file-artifact", "image-unseen"}, tags
+    assert tags == {"memory-claim", "visual", "web-exec", "file-artifact"}, tags
     merges = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
               and ast.unparse(n.func) == "self._merge_mechanical_refute"]
     mtags = sorted(n.args[2].value for n in merges if len(n.args) > 2 and isinstance(n.args[2], ast.Constant))
@@ -749,7 +748,7 @@ async def test_a_visual_refute_carries_its_provenance(mock_context, tmp_path, mo
     verifier = MagicMock(); verifier.llm_client = MagicMock()
     async def fake_verify(*a, **k):
         return VerifyResult(verdict=VerifyVerdict.CONFIRMED, confidence=0.9, reasoning="ok", issues=[])
-    for name in ("verify_response", "verify", "verify_turn", "run", "verify_claim", "verify_code_output"):
+    for name in ("verify_response", "verify", "verify_turn", "run"):
         setattr(verifier, name, fake_verify)
     async def fake_visual(**k):
         return VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="the button is still red", issues=["the button is still red"])
@@ -789,7 +788,7 @@ async def test_a_web_exec_refute_keeps_the_reply_shape_stamp(mock_context, tmp_p
     verifier = MagicMock(); verifier.llm_client = MagicMock()
     async def fake_verify(*a, **k):
         return VerifyResult(verdict=VerifyVerdict.CONFIRMED, confidence=0.9, reasoning="ok", issues=[])
-    for name in ("verify_response", "verify", "verify_turn", "run", "verify_claim", "verify_code_output", "verify_visual"):
+    for name in ("verify_response", "verify", "verify_turn", "run", "verify_visual"):
         setattr(verifier, name, fake_verify)
     agent.context.verifier = verifier
     agent._is_strict_trivial_chat = lambda lc: False

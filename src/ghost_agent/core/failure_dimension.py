@@ -252,8 +252,7 @@ async def adjudicate_dimension(llm_client, record_text: str, heuristic: str) -> 
 
 
 # --- env toggles -------------------------------------------------------
-# Read per call (not at import) so a flag flips without a restart — the
-# _two_stage_enabled() idiom from core/verifier.py. Ship defaults: both
+# Read per call (not at import) so a flag flips without a restart. Ship defaults: both
 # features ON (they are fail-open, background, and bounded); kill
 # switches documented in PROJECT_JOURNAL.md §3.
 

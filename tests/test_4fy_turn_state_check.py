@@ -616,8 +616,7 @@ def test_the_checker_never_raises_and_is_linear():
 
 # ── at the REAL site ───────────────────────────────────────────────────────
 
-VERIFY_NAMES = ("verify_response", "verify", "verify_turn", "run", "verify_claim",
-                "verify_code_output", "verify_visual")
+VERIFY_NAMES = ("verify_response", "verify", "verify_turn", "run", "verify_visual")
 DUMP = ("Process finished successfully.\n\n### Final Output:\n```text\n"
         "--- EXECUTION RESULT ---\nEXIT CODE: 0\nSTDOUT/STDERR:\nok\n```")
 

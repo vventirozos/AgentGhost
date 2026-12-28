@@ -85,12 +85,11 @@ class TestVerifierUsesVerifyBudget:
                 })
 
         verifier = Verifier(llm_client=StubLLM())
-        result = await verifier.verify_claim(
-            claim="the sky is blue", evidence="sky: blue", context="")
+        result = await verifier._call_llm("is it so?")
         assert captured["task"] == "VERIFY"
         assert captured["timeout"] == _VERIFY_WORKER_TIMEOUT_S
         # The verdict must still parse through the widened path.
-        assert result is not None and result.confidence == 0.9
+        assert result["confidence"] == 0.9
 
     async def test_critic_pool_budget_untouched(self):
         """With a critic pool configured, the (already-generous) critic
@@ -111,8 +110,8 @@ class TestVerifierUsesVerifyBudget:
                 raise AssertionError("critic path must not fall to route()")
 
         verifier = Verifier(llm_client=StubLLM())
-        result = await verifier.verify_claim("c", "e")
-        assert result is not None
+        result = await verifier._call_llm("is it so?")
+        assert result
         assert captured.get("use_critic") is True
         # Critic budget is its own constant (120s default), not the
         # worker verify budget.

@@ -262,7 +262,7 @@ DETECTORS = {
     "moving_no_lookup": "no tool ran on a latest/current/live question",
     "claimed_check_no_tool": "no tool ran, and the reply says it checked/ran/pulled something",
     "mechanical_refute": "a CODE-only verifier arm refuted the reply (reply-shape, turn-state, memory-claim, "
-                         "file-artifact, web-exec); not the LLM judge, not the vision model",
+                         "file-artifact, web-exec); not the vision model",
     "tool_error_streak": "≥2 consecutive FAILED tool calls (§4PM: guard refusals — idempotency, egress, probe "
                          "blocks — and questions to the user are skipped, not failures)",
     "outcome_failed": "the MACHINE label is FAILED: the newest non-human correction (the late verifier — an LLM until "

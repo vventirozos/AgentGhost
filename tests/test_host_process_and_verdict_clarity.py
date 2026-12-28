@@ -68,7 +68,7 @@ class TestLateVerdictEmptyDifferentiation:
     def test_evidence_plus_verifier_but_no_verdict_is_ordinary(self):
         """§4OW: with the LLM judge off an empty late verdict means the
         mechanical checks found nothing, the outcome of most turns: no line
-        at all. (Judge on: a WARNING, tests/test_judge_only.py.) World where
+        at all. World where
         it fails: every clean turn prints "possibly dead verifier"."""
         agent = _agent(verifier=SimpleNamespace(llm_client=object()))
         with patch("ghost_agent.core.agent.pretty_log") as log:

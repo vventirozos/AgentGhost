@@ -27,42 +27,31 @@ and the full loop ran with tools.
 Fix: at the verifier gate, use ``not self._is_strict_trivial_chat(lc)``
 so only ACTUAL greetings ("hi", "thanks") skip verification.
 """
-from pathlib import Path
+from unittest.mock import MagicMock
+
 import pytest
 
 from ghost_agent.core.agent import GhostAgent
+from ghost_agent.core.verifier import VerifyVerdict
 
 
-# Source-pin guard. The actual end-to-end test would require booting
-# the verifier with a real LLM, which is out of scope. Pin the gate
-# expression so a future refactor can't reintroduce the loose flag.
-def test_verifier_gate_uses_strict_check_not_loose_flag():
-    src = Path("src/ghost_agent/core/agent.py").read_text()
-    # The verifier gate is uniquely identifiable by the
-    # `verifier is not None` predicate inside an `if (...)` block.
-    # That predicate doesn't appear elsewhere.
-    marker = "verifier is not None\n"
-    idx = src.find(marker)
-    assert idx != -1, "Verifier gate predicate not found"
-    # The gate condition spans from `if (` to `):`. Look back for the
-    # opening `if (` and forward for the closing `):`.
-    open_idx = src.rfind("if (", max(0, idx - 200), idx)
-    close_idx = src.find("):", idx)
-    assert open_idx != -1 and close_idx != -1, "Could not isolate gate block"
-    gate_block = src[open_idx:close_idx + 2]
+DUMP = "Process finished successfully.\n\n### Final Output:\n```text\nEXIT CODE: 0\n```"
 
-    assert "_is_strict_trivial_chat(lc)" in gate_block, (
-        "Verifier gate must use strict trivial-chat check (not loose "
-        f"is_trivial_greeting). Gate block:\n{gate_block}"
-    )
-    # The buggy form (loose flag without strict ALSO) must not appear.
-    if "is_trivial_greeting" in gate_block:
-        # If the loose flag is referenced at all in the gate, the
-        # strict check must be the actual decider.
-        assert "_is_strict_trivial_chat" in gate_block, (
-            "Verifier gate uses `is_trivial_greeting` without "
-            "`_is_strict_trivial_chat` — that's the bug we're fixing."
-        )
+
+@pytest.mark.parametrize("said, refuted", [("thanks but wrong", True), ("thanks", False)])
+async def test_the_gate_checks_a_correction_and_not_a_greeting(tmp_path, said, refuted):
+    """World where it fails: the gate asks the loose greeting flag, and the
+    answer to "thanks but wrong" is never checked."""
+    agent = GhostAgent.__new__(GhostAgent)
+    agent.context = MagicMock()
+    agent.context.args.no_verifier = False
+    agent.available_tools = {}
+    agent._scoped_sandbox_for = lambda pid: tmp_path
+    v, _ = await agent._compute_verifier_verdict(
+        tools_run_this_turn=[],
+        messages=[{"role": "user", "content": said}], final_ai_content=DUMP,
+        last_user_content=said, lc=said)
+    assert (v is not None and v.verdict == VerifyVerdict.REFUTED) is refuted, v
 
 
 # Behavioural test of the strict check itself: the prompts that

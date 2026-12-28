@@ -3323,8 +3323,8 @@ def _recall_row_kind(m_type) -> str:
 def _recall_source_line(m_type, meta, superseded: bool = False) -> str:
     """§4WM (review C6/C11): every row said "SOURCE: Unknown" and carried no
     date — a past REQUEST read as a memory, and two notes that disagreed
-    could not be told apart by age. The line keeps its `SOURCE:` grammar (the
-    claim binder cuts rows on it) and now says what the row IS and when."""
+    could not be told apart by age. The line keeps its `SOURCE:` grammar
+    and now says what the row IS and when."""
     t, d = str(m_type or "auto"), _row_date(meta)
     src = " ".join(str((meta or {}).get("source") or "").split())[:80]
     if t == "identity":

@@ -153,11 +153,6 @@ async def test_async_mode_never_blocks_on_inloop_verdict(agent, monkeypatch):
     monkeypatch.setenv("GHOST_CRITIC_GATE_TIMEOUT", "0")
     verifier = MagicMock()
     verifier.llm_client = MagicMock()
-    inloop_calls = AsyncMock(return_value=VerifyResult(
-        verdict=VerifyVerdict.CONFIRMED, confidence=0.9,
-        reasoning="", issues=[]))
-    verifier.verify_claim = inloop_calls
-    verifier.verify_code_output = inloop_calls
     verifier.verify_visual = AsyncMock(return_value=None)
     agent.context.verifier = verifier
     agent.available_tools["execute"] = AsyncMock(return_value="OUTPUT: 42")
@@ -192,3 +187,18 @@ async def test_sync_mode_unchanged_by_the_fix(agent, monkeypatch):
     assert len(calls) == 3
     assert "UNVERIFIED change" in "\n".join(calls[-1])
     assert "ran app.py" in result
+
+
+@pytest.mark.parametrize("verdict", [
+    VerifyResult(verdict=VerifyVerdict.UNCERTAIN, confidence=0.5, reasoning="r", issues=[]),
+    VerifyResult(verdict=VerifyVerdict.CONFIRMED, confidence=0.6, reasoning="r", issues=[]), None])
+async def test_a_weak_verdict_does_not_excuse_an_untested_write(agent, monkeypatch, verdict):
+    """World where it fails: sync mode takes an undecided check, or a CONFIRMED
+    capped because the page could not be loaded, as leave to end untested."""
+    monkeypatch.delenv("GHOST_CRITIC_ASYNC", raising=False)
+    agent.available_tools["file_system"] = AsyncMock(return_value="SUCCESS: wrote 120 bytes to app.py")
+    monkeypatch.setattr(agent, "_compute_verifier_verdict", AsyncMock(
+        return_value=(verdict, {"name": "file_system", "content": "SUCCESS: wrote 120 bytes to app.py"})))
+    _result, calls = await _drive(agent, "create app.py that prints 1", [
+        _tool_call(), _final("I wrote app.py. It works."), _final("I ran app.py; it works.")])
+    assert "UNVERIFIED change" in "\n".join(calls[-1])

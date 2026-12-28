@@ -356,7 +356,7 @@ async def test_the_loop_breaker_speaks_browser(monkeypatch):
     from unittest.mock import AsyncMock
     from tests.helpers import FakeBgTasks, make_context
     from tests.test_4ji_request_echo_narration import _resp, _tc
-    monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1"); monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")
+    monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     ctx = make_context(); agent = A.GhostAgent(ctx)
     err = "--- BROWSER RESULT ---\nSTATUS: ERROR OP: navigate\nERROR: runner exited 1: Error: page.evaluate: Execution context was destroyed"
@@ -413,7 +413,7 @@ async def test_the_brake_fires_at_the_dispatch_site(monkeypatch):
     from unittest.mock import AsyncMock
     from tests.helpers import FakeBgTasks, make_context
     from tests.test_4ji_request_echo_narration import _resp, _tc
-    monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1"); monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")
+    monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     ctx = make_context(); agent = A.GhostAgent(ctx)
     nf = "--- BROWSER RESULT ---\nSTATUS: BLOCKED (HTTP 404) OP: navigate\nURL: https://www.postgresql.org/about/v17/\nTITLE: Not Found\n"

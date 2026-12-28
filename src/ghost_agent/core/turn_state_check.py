@@ -38,9 +38,7 @@ empty result means "nothing to say", never "the reply is fine".
 
 ONLY THE CURRENT REQUEST. Stored project constraints are deliberately NOT
 read here: they were the §4FD constraint-bleed ("how's the weather?"
-refuted for not opening with a project's mandated phrase) and they already
-reach the LLM judge through `_active_constraint_note` under the relevance
-gate. A request-level constraint has one author, one turn, no bleed.
+refuted for not opening with a project's mandated phrase). A request-level constraint has one author, one turn, no bleed.
 
 A CONSTRAINT IS AN UNCONDITIONAL IMPERATIVE ABOUT THE REPLY. The first
 version read "valid JSON" anywhere as a constraint and refuted the Flask

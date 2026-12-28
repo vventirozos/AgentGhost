@@ -3,20 +3,14 @@
 The corpus measurement behind this: 57.3% of real user turns ended
 `outcome=unknown` (839/1464, corrections overlay applied); 340 of those were
 bookkeeping-only turns, and 271 of the 340 carried payload-shaped output
-(≥200 chars — listings, task tables, self-play reports) that the evidence
-packer has trusted since 2026-07-25 while the NAME-only run-gate still
-skipped the verifier entirely. "Show me all projects" could never be
-verified. The fix promotes the packer's informational bar into the run-gate
-via ONE shared predicate (`_bookkeeping_informational`) so the two can never
-drift again.
+(≥200 chars — listings, task tables, self-play reports) while the
+NAME-only run-gate still skipped the verifier entirely. "Show me all projects" could never be
+verified. The fix: one predicate (`_bookkeeping_informational`) decides it.
 
 What must NOT change (pinned here alongside the new behavior):
   - bare short state-change confirmations ("SUCCESS: Profile updated.")
     still skip — the 2026-04-19 blast radius (a confirmation in the
     evidence slot guarantees a false REFUTED);
-  - the packer-only id_linkage case (short confirmation carrying a 12-hex
-    id) does NOT trigger a run on its own — it is linkage evidence once the
-    verifier is already running, not a reason to summon the judge;
   - every consumer that asks "what did the turn last DO" (the unverified-
     mutation guard, code-shape routing, overflow recovery, UI fallback)
     reads the ACTION view — pre-§4BC selection exactly — so a trailing
@@ -56,12 +50,6 @@ class TestSharedPredicate:
 
     def test_bare_confirmation_is_not_informational(self):
         assert _bookkeeping_informational("SUCCESS: Profile updated.") is False
-
-    def test_id_linkage_only_with_flag(self):
-        conf = "Success: task d8a307dd196f marked DONE."
-        # Packer view: linkage evidence. Run-gate view: still a confirmation.
-        assert _bookkeeping_informational(conf, id_linkage=True) is True
-        assert _bookkeeping_informational(conf) is False
 
     def test_whitespace_stripped_before_checks(self):
         assert _bookkeeping_informational("   Error: indented") is True

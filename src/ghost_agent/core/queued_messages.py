@@ -223,25 +223,6 @@ def added_line() -> str:
 
 
 ADDED_HEAD = "\n\nThe user added while the work ran:\n"
-_EARLIER_NOTE_RE = re.compile(r"^- \(\d+ earlier not shown\)$", re.M)
-
-
-def without_frame(text: str) -> str:
-    """``current_ask``'s text without its own words (the header, the "N earlier
-    not shown" note, the "- " bullets): what the user wrote, for a reader that
-    takes the request's WORDS as its subject (s2-r6: the header gave the topic
-    check the subject words 'added' and 'work')."""
-    t = str(text or "")
-    # s2-r7: only a frame current_ask wrote (something delivered), and the
-    # LAST header — the user's own text may contain the same words
-    i = t.rfind(ADDED_HEAD) if delivered() else -1
-    if i < 0:
-        return t
-    rest = _EARLIER_NOTE_RE.sub("", t[i + len(ADDED_HEAD):])
-    return t[:i] + "\n" + "\n".join(ln[2:] if ln.startswith("- ") else ln
-                                    for ln in rest.split("\n") if ln.strip())
-
-
 def constraints_note() -> str:
     """The line under a block of constraints read from the request's FIRST
     message, once the user sent more ('' before): a later message may have
@@ -254,8 +235,8 @@ def constraints_note() -> str:
 
 
 def current_ask(first: str, limit: Optional[int] = None, added_max: Optional[int] = None) -> str:
-    """What was asked, for readers that judge or summarise against it (the
-    verifier, the tool-output summariser): the request, then each message the
+    """What was asked, for readers that check or summarise against it (the
+    pixel check, the tool-output summariser): the request, then each message the
     user sent while the turn ran. ``limit``: the whole fits it with the
     added messages kept — the request's text is what gets cut (a reader that
     cuts from the end lost the additions first)."""

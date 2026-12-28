@@ -1,82 +1,13 @@
-"""§4OI — the §4OH open items: the claim binder's false refute on a cut JSON
-digest, the download link in TASK STATE (in test_4og_dev_loop), untested build
+"""§4OI — the §4OH open items: the download link in TASK STATE (in test_4og_dev_loop), untested build
 claims (an inline-handler check; a file left unfinished in parts)."""
 import asyncio
-import json
 
-from ghost_agent.core import claim_binding as CB
 from ghost_agent.core.agent import unfinished_parts_note, delivered_ok_from_calls
 from ghost_agent.core import task_state as TS
 from ghost_agent.core.reply_smoothing import strip_system_notes
 from ghost_agent.distill.schema import ToolCall
 from ghost_agent.tools import file_system as FS
 from ghost_agent.tools.file_system import html_handler_note, tool_file_system
-
-
-PROJECTS = json.dumps({"projects": [
-    {"id": "9009ff89d8bb", "title": "Jiu Jitsu Calendar", "metadata": {"long": "x" * 900,
-     "release": {"directions": "Open http://127.0.0.1:8101 in your browser.",
-                 "services": [{"name": "jiu-jitsu-calendar", "port": 8101}]}}},
-    {"id": "48e0373aaab3", "title": "Chess Coach v3", "metadata": {"config": {"port": "8102"},
-     "release": {"services": [{"name": "chess-coach-v3", "port": 8102}]}}}]})
-
-
-def test_a_claim_figure_in_a_long_json_record_excuses_the_disagreement():
-    """Fails where the one-item digest cut the project list, the residual
-    judge bound "8101" to the other project's "port": 8102, and both excuses
-    missed it: the cut digest lacked 8101 and the raw fallback skipped the
-    one-line JSON (req 2cb9d0d6, REFUTED a correct project list)."""
-    claim, span = "- Running on: http://127.0.0.1:8101", '"port": 8102'
-    dq, ds = CB.extract_quantities(claim)[0], CB.extract_quantities(span)[0]
-    cut = PROJECTS[:400]
-    assert "8101" not in cut and len(PROJECTS.splitlines()[0]) > CB.MAX_ANCHOR_LINE_CHARS
-    assert CB._disagreement_holds(claim, span, dq, ds, cut) is True              # the defect: refuted
-    assert CB._disagreement_holds(claim, span, dq, ds, cut, raw=PROJECTS) is False
-    # a TRUE refute stays: an invented port no record carries
-    c2 = "- Running on: http://127.0.0.1:8109"
-    assert CB._disagreement_holds(c2, span, CB.extract_quantities(c2)[0], ds, cut, raw=PROJECTS) is True
-    # the blob as a whole still anchors nothing (review R15): only field lines are yielded
-    lines = list(CB._raw_lines(PROJECTS))
-    assert all(len(l) <= CB.MAX_ANCHOR_LINE_CHARS for l in lines if "port" in l)
-    assert any(l.endswith('"port": 8101') and "Jiu Jitsu Calendar" in l for l in lines) and PROJECTS not in lines
-    # a TRUE claim that names its record is still excused by that record's nested field
-    c3 = "Jiu Jitsu Calendar runs on port 8101"
-    assert CB._disagreement_holds(c3, span, CB.extract_quantities(c3)[0], ds, cut, raw=PROJECTS) is False
-    # a long line that is NOT JSON is passed through unchanged (still skipped by the length rule)
-    assert list(CB._raw_lines("x" * 700)) == ["x" * 700]
-
-
-def test_the_excuse_works_on_the_production_raw_shape_and_keeps_misattribution_refutes():
-    """r1 M1: production raw is `[tool] {json}` — the label made the JSON
-    unparsable and the fix inert. r1 M1b: a field line carries its record, so
-    a claim that NAMES a record is excused only by that record; prose fields
-    (the agent's own words) excuse nothing."""
-    from ghost_agent.core.agent import _raw_turn_sources
-    raw = _raw_turn_sources([{"name": "manage_projects", "content": PROJECTS}])
-    assert raw.startswith("[manage_projects] {")
-    claim, span = "- Running on: http://127.0.0.1:8101", '"port": 8102'
-    dq, ds = CB.extract_quantities(claim)[0], CB.extract_quantities(span)[0]
-    assert CB._disagreement_holds(claim, span, dq, ds, PROJECTS[:400], raw=raw) is False
-    # misattribution: the claim names Jiu Jitsu Calendar but quotes Chess Coach's port
-    c2 = "Jiu Jitsu Calendar is running on port 8102"
-    s2 = '"port": 8101'
-    assert CB._disagreement_holds(c2, s2, CB.extract_quantities(c2)[0], CB.extract_quantities(s2)[0],
-                                  PROJECTS[:400], raw=raw) is True
-    # an agent-written prose field does not excuse (work-log echo)
-    echo = json.dumps({"tasks": [{"title": "Server", "desc": "Server now listens on port 5000 after the rewrite today",
-                                  "pad": "y" * 900}], "service": {"name": "srv", "port": 8102}})
-    c3 = "The server listens on port 5000"
-    assert CB._disagreement_holds(c3, '"port": 8102', CB.extract_quantities(c3)[0], ds, "",
-                                  raw=_raw_turn_sources([{"name": "manage_projects", "content": echo}])) is True
-
-
-def test_the_residual_path_receives_the_raw_output():
-    import inspect
-    from ghost_agent.core import verifier as V
-    from tests.pin_ast import tree, calls, call_kw, U
-    t = tree(V)
-    res = [c for c in calls(t, "to_thread") if c.args and U(c.args[0]) == "cb.apply_residual"]
-    assert res and U(call_kw(res[0], "raw_sources")) == "raw_sources"
 
 
 # ── (iii) builds claimed working ─────────────────────────────────────────── #
@@ -201,59 +132,6 @@ def test_both_reply_paths_append_the_unfinished_parts_note():
 
 # ── reader round 2 ───────────────────────────────────────────────────────── #
 
-VERSIONED = json.dumps({"projects": [
-    {"id": "aa11", "title": "Jiu Jitsu Calendar", "pad": "x" * 900,
-     "service": {"name": "jiu-jitsu-calendar", "port": 8101}},
-    {"id": "bb22", "title": "Chess Coach v3", "service": {"name": "chess-coach-v3", "port": 8102}},
-    {"id": "cc33", "title": "Chess Coach v2", "service": {"name": "chess-coach-v2", "port": 8103}}]})
-
-
-def _holds(claim, span, evidence, raw):
-    return CB._disagreement_holds(claim, span, CB.extract_quantities(claim)[0],
-                                  CB.extract_quantities(span)[0], evidence, raw=raw)
-
-
-def test_partial_and_informal_record_names_pick_the_record_and_a_tie_excuses_nothing():
-    """r2 M1: the full-title substring rule left "Jiu Jitsu", "JJ Calendar",
-    "the calendar" unnamed, so ANY record's field excused a wrong port; both
-    names in one sentence excused a swap. The record sharing the most name
-    words is the one; a tie is undecidable and excuses nothing."""
-    from ghost_agent.core.agent import _raw_turn_sources
-    raw = _raw_turn_sources([{"name": "manage_projects", "content": VERSIONED}])
-    cut = VERSIONED[:300]
-    for c in ("Jiu Jitsu runs on port 8102", "JJ Calendar: http://127.0.0.1:8102",
-              "The calendar app runs on port 8102",
-              "Jiu Jitsu Calendar runs on 8102 and Chess Coach on 8101"):
-        assert _holds(c, '"port": 8101', cut, raw) is True, c
-    # "Chess Coach" names v2 and v3 equally: no field may excuse 8102 against v2's 8103
-    assert CB._named_record("Chess Coach runs on 8102", {"Chess Coach v3", "Chess Coach v2"}) == ("", True)
-    assert _holds("Chess Coach runs on port 8102", '"port": 8103', cut, raw) is True
-    # a TRUE named claim bound to ANOTHER record's port is still excused (the original defect class)
-    assert _holds("Jiu Jitsu runs on port 8101", '"port": 8102', cut, raw) is False
-    assert _holds("Chess Coach v3 runs on port 8102", '"port": 8101', cut, raw) is False
-    # a record's own nested object (its service) belongs to it — no self-tie
-    assert CB._named_record("Chess Coach v3 on 8102",
-                            {"Chess Coach v3", "Chess Coach v3 › chess-coach-v3"}) == ("Chess Coach v3", False)
-    assert CB._in_record("A › b", "A") and not CB._in_record("AB", "A")
-
-
-def test_the_first_check_on_an_uncut_json_line_judges_the_named_record_only():
-    """r2 M2: `figure_elsewhere` over the packed evidence saw the whole
-    project list as one line, so a swapped port always "stood elsewhere"
-    when the digest was NOT cut."""
-    q = CB.extract_quantities("Jiu Jitsu Calendar runs on 8102")[0]
-    assert CB.figure_elsewhere(q, VERSIONED, hedged=False) is not None                # no claim: legacy behaviour
-    assert CB.figure_elsewhere(q, VERSIONED, hedged=False, claim_quote="Jiu Jitsu Calendar runs on 8102") is None
-    ok = CB.extract_quantities("Jiu Jitsu Calendar runs on 8101")[0]
-    assert CB.figure_elsewhere(ok, VERSIONED, hedged=False, claim_quote="Jiu Jitsu Calendar runs on 8101")
-    assert CB.figure_elsewhere(CB.extract_quantities("Chess Coach on 8102")[0], VERSIONED, hedged=False,
-                               claim_quote="Chess Coach on 8102") is None             # tie
-    # both residual and bind paths pass the claim
-    from tests.pin_ast import tree, calls, call_kw, U
-    fe = [c for c in calls(tree(CB), "figure_elsewhere")]
-    assert len(fe) >= 2 and all(call_kw(c, "claim_quote") is not None for c in fe)
-
-
 def test_download_links_never_double_the_project_prefix():
     runs = [{"name": "file_system", "arguments": {"operation": "edit", "path": "projects/p1/app/index.html"},
              "content": "SUCCESS: edited"}]
@@ -286,55 +164,7 @@ def test_a_deleted_part_file_is_not_reported_unfinished(tmp_path):
         FS._IN_PROGRESS.pop(("req-4oi-gone", str(p)), None)
 
 
-def test_record_ids_and_bare_numbers_are_not_name_words():
-    """A record named only by its hex id must not be "named" by a claim that
-    happens to quote an id-shaped token; bare numbers are the figures."""
-    assert CB._name_words("9009ff89d8bb") == set()
-    assert CB._name_words("Chess Coach v3 8102") == {"chess", "coach", "v3"}
-    assert CB._named_record("project 9009ff89d8bb runs on 8102", {"9009ff89d8bb", "48e0373aaab3"}) == ("", False)
-
-
 # ── reader round 3 ───────────────────────────────────────────────────────── #
-
-def _proj(recs):
-    return json.dumps({"projects": [{"id": f"{i:012x}", "title": t, "pad": "x" * 300,
-                                     "service": {"name": sn, "port": p}} for i, (t, sn, p) in enumerate(recs)]})
-
-
-def test_generic_words_in_record_names_do_not_choose_the_record():
-    """r3 M1: "the", "app", "port", "game", "web" picked the wrong record or
-    tied two, so a TRUE claim bound to another record's port stayed refuted."""
-    from ghost_agent.core.agent import _raw_turn_sources
-    for recs, claim, span in [
-            ([("JJ Calendar", "jj", 8101), ("Port Scanner", "ps", 8105)], "- Running on port 8101", '"port": 8105'),
-            ([("JJ Calendar", "jj", 8101), ("Weather App", "w", 8103), ("Todo App", "t", 8104)],
-             "- App running at http://127.0.0.1:8101", '"port": 8103'),
-            ([("JJ Calendar", "jj", 8101), ("The Weather Station", "w", 8104)], "The calendar runs on port 8101", '"port": 8104'),
-            ([("Chess Coach v3", "c", 8102), ("Minecraft Voxel Game v2", "m", 8106)],
-             "The chess game runs on port 8102", '"port": 8106'),
-            ([("JJ Calendar", "web", 8101), ("Chess Coach", "web", 8102)], "- Web: http://127.0.0.1:8101", '"port": 8102')]:
-        j = _proj(recs)
-        raw = _raw_turn_sources([{"name": "manage_projects", "content": j}])
-        assert _holds(claim, span, j[:300], raw) is False, claim
-    assert not (CB._name_words("The Weather App server") & {"the", "app", "server"})
-
-
-def test_a_cut_json_line_in_the_digest_excuses_nothing_once_a_claim_is_known():
-    """r3 M2: a digest-cut project list no longer parses, so the r2 record
-    rule never applied and any port on the line excused a swapped one; the
-    owning record may itself be cut off. The uncut raw output decides."""
-    from ghost_agent.core.agent import _raw_turn_sources
-    raw = _raw_turn_sources([{"name": "manage_projects", "content": VERSIONED}])
-    ev = "[manage_projects] " + VERSIONED[:VERSIONED.index("Chess Coach v2")] + "…"
-    assert "8101" in ev and "8102" in ev
-    assert _holds("Chess Coach v3 runs on port 8101", '"port": 8102', ev, raw) is True       # swap refuted
-    assert _holds("Chess Coach v3 runs on port 8102", '"port": 8101', ev, raw) is False      # truth excused by raw
-    q = CB.extract_quantities("v3 on 8101")[0]
-    assert CB.figure_elsewhere(q, ev, hedged=False, claim_quote="Chess Coach v3 runs on port 8101") is None
-    assert CB.figure_elsewhere(q, ev, hedged=False) is not None                             # legacy, no claim
-    long_text = "plain words " * 80 + " 8101"
-    assert CB.figure_elsewhere(q, long_text, hedged=False, claim_quote="x on 8101") is not None   # not JSON: unchanged
-
 
 def test_a_project_subfolder_named_projects_still_gets_the_prefix():
     runs = [{"name": "file_system", "arguments": {"operation": "write", "path": "projects/views.py"},

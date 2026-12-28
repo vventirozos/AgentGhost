@@ -82,7 +82,6 @@ def test_the_fallback_digest_carries_every_evidence_head_not_the_last_one():
 def _scripted(monkeypatch, scripted, tmp_path):
     from ghost_agent.memory.scratchpad import Scratchpad
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     ctx = make_context()
     ctx.scratchpad = Scratchpad()

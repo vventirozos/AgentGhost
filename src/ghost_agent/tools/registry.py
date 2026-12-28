@@ -149,7 +149,7 @@ _SKILL_ROUTING_MIN_SKILLS = 25
 # --------------------------------------------------------------------------
 TOOL_DESC_SIGNATURE_PREFIX = "tool_description."
 
-# Offline-optimizer hook (verifier _TEMPLATE_OVERRIDES analogue). Never
+# Offline-optimizer hook. Never
 # populated on a live agent.
 _TOOL_DESC_OVERRIDES: Dict[str, str] = {}
 

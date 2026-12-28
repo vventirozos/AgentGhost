@@ -8,9 +8,10 @@ import unittest
 
 import pytest
 
-from ghost_agent.core import objection as _OBJ
+from ghost_agent.tools import system as _MOD      # any module with scalars and a dict of constants
 
-_BUDGET = _OBJ._ROUND_TOL
+_BUDGET = _MOD.FORECAST_DAYS
+_STEP = _MOD.HOURLY_STEP_H
 
 
 class TestWithAClassFixture:
@@ -26,13 +27,13 @@ class TestWithAClassFixture:
     def test_2_last_of_the_class_leaks(self):
         assert os.environ.get("GHOST_4KW_CLASS_FIXTURE") == "on"      # kept between tests of the class
         os.environ["GHOST_4KW_LAST_TEST_LEAK"] = "1"
-        _OBJ._ROUND_TOL = 999.0
+        _MOD.FORECAST_DAYS = 999.0
 
 
 def test_3_after_the_class_nothing_leaked():
     assert "GHOST_4KW_LAST_TEST_LEAK" not in os.environ
     assert "GHOST_4KW_CLASS_FIXTURE" not in os.environ                # the fixture's own teardown is kept
-    assert _OBJ._ROUND_TOL == _BUDGET
+    assert _MOD.FORECAST_DAYS == _BUDGET
 
 
 class TestAUnittestCase(unittest.TestCase):
@@ -40,48 +41,48 @@ class TestAUnittestCase(unittest.TestCase):
 
     def test_only_one_leaks(self):
         os.environ["GHOST_4KW_UNITTEST_LEAK"] = "1"
-        _OBJ._MAX_NUMS = 1
+        _MOD.HOURLY_STEP_H = 1
 
 
 def test_4_after_the_testcase_nothing_leaked():
     assert "GHOST_4KW_UNITTEST_LEAK" not in os.environ
-    assert _OBJ._MAX_NUMS == 25
+    assert _MOD.HOURLY_STEP_H == _STEP
 
 
 # ── contents of module-level containers (§4KW open item) ──────────────────
 # 44 containers carried one file's entries into the next (search result cache,
 # notify rate-limit timestamps, experiment-registry cache, optim epochs/pins).
 
-_UNIT_KEYS = set(_OBJ._UNIT_MAP)
+_KEYS = set(_MOD.WMO_CONDITIONS)
 
 
 def test_5_a_test_adds_to_a_module_dict():
-    _OBJ._UNIT_MAP["zz-4kw-probe"] = "x"
-    _OBJ._UNIT_MAP.pop(next(iter(_UNIT_KEYS)))
+    _MOD.WMO_CONDITIONS["zz-4kw-probe"] = "x"
+    _MOD.WMO_CONDITIONS.pop(next(iter(_KEYS)))
 
 
 def test_6_the_next_test_sees_the_original_contents_in_the_same_object():
-    assert set(_OBJ._UNIT_MAP) == _UNIT_KEYS                     # restored IN PLACE: same object
-    from ghost_agent.core import objection
-    assert objection._UNIT_MAP is _OBJ._UNIT_MAP
+    assert set(_MOD.WMO_CONDITIONS) == _KEYS                     # restored IN PLACE: same object
+    from ghost_agent.tools import system
+    assert system.WMO_CONDITIONS is _MOD.WMO_CONDITIONS
 
 
 class TestAClassFixtureFillsACache:
     @pytest.fixture(scope="class", autouse=True)
     def _fill(self):
-        _OBJ._UNIT_MAP["zz-4kw-class"] = "kept for the class"
+        _MOD.WMO_CONDITIONS["zz-4kw-class"] = "kept for the class"
         yield
-        _OBJ._UNIT_MAP.pop("zz-4kw-class", None)
+        _MOD.WMO_CONDITIONS.pop("zz-4kw-class", None)
 
     def test_7_first(self):
-        assert _OBJ._UNIT_MAP.get("zz-4kw-class") == "kept for the class"
+        assert _MOD.WMO_CONDITIONS.get("zz-4kw-class") == "kept for the class"
 
     def test_8_second_still_sees_it(self):
-        assert _OBJ._UNIT_MAP.get("zz-4kw-class") == "kept for the class"
+        assert _MOD.WMO_CONDITIONS.get("zz-4kw-class") == "kept for the class"
 
 
 def test_9_after_the_class_it_is_gone():
-    assert "zz-4kw-class" not in _OBJ._UNIT_MAP and set(_OBJ._UNIT_MAP) == _UNIT_KEYS
+    assert "zz-4kw-class" not in _MOD.WMO_CONDITIONS and set(_MOD.WMO_CONDITIONS) == _KEYS
 
 
 def test_every_live_state_exclusion_names_a_real_container():

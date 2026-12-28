@@ -60,12 +60,6 @@ MUT = [
     ("G1 turn_origin: simulated turn is the owner's", AG, '    if is_simulated_context(context):\n        return "sim"\n', ""),
     ("G2 turn_origin: flipped", AG, '    if is_simulated_context(context):\n        return "sim"\n',
      '    if not is_simulated_context(context):\n        return "sim"\n'),
-    ("G3 verifier verdict: simulated turn traced", AG,
-     "        _is_sim = is_simulated_context(self.context)\n        _trace = None if _is_sim else {",
-     "        _is_sim = False\n        _trace = None if _is_sim else {"),
-    ("G4 verifier verdict: live turn untraced", AG,
-     "        _is_sim = is_simulated_context(self.context)\n        _trace = None if _is_sim else {",
-     "        _is_sim = not is_simulated_context(self.context)\n        _trace = None if _is_sim else {"),
     ("G5 pending corrections: simulated writes the real file", AG, "                or is_simulated_context(ctx)):", "                or False):"),
     ("G6 pending corrections: live gets no file", AG, "                or is_simulated_context(ctx)):", "                or not is_simulated_context(ctx)):"),
     ("G7 solution short-circuit: guard dropped", AG, "                            _is_sim = is_simulated_context(self.context)",
@@ -212,7 +206,7 @@ MUT = [
     ("PG17 another writer is ignored", PG, """        acquire_writer_lock(memory_dir, "lesson_purge_4td")\n""", "        pass\n"),
 ]
 PINS = ["tests/test_4td_lesson_store_removed.py", "tests/test_4td_lesson_purge.py", "tests/test_4og_reply_state.py", "tests/test_isolation_replay.py", "tests/test_4tb_replan_removed.py",
-        "tests/test_verifier_escalation_ledger.py", "tests/test_4sy_health_internals.py", "tests/test_learning_health.py",
+        "tests/test_4sy_health_internals.py", "tests/test_learning_health.py",
         "tests/test_human_feedback.py", "tests/test_4tc_mood_hooks.py", "tests/test_notify_promise.py",
         "tests/test_vector_memory_integrity_fixes.py"]
 

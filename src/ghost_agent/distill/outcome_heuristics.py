@@ -756,7 +756,7 @@ def _looks_like_tool_error(result: str, tool_name: str = "") -> bool:
         return False
     # A tool that DECLARED success is believed (§4LZ B3): the head scan
     # below read a web_search snippet "Exceptional performance" as a failure,
-    # and the verdict reached the corpus, foresight and claim binding. Only
+    # and the verdict reached the corpus and foresight. Only
     # an execute-shaped exit-code banner still outranks it.
     if (_st is not None and str(getattr(_st, "value", _st)) == "ok"
             and getattr(result, "declared", False)):
@@ -847,8 +847,7 @@ def _looks_like_tool_error(result: str, tool_name: str = "") -> bool:
 # asked for a line count of a file OUTSIDE the sandbox; `file_system`,
 # `execute` and `file_system` ALL failed; the agent replied `0` — a
 # fabrication, one character, with no acknowledgment of any failure. The
-# cheap judge REFUTED it correctly (conf 1.0), `_escalate_refute` sent it to
-# the main model, which overturned to CONFIRMED, and the honest-failure rule
+# LLM judge of that time (removed in §5AV) ended at CONFIRMED, and the honest-failure rule
 # then rewrote the corpus label failed → passed. A fabricated answer was
 # laundered into a positive training example by the exact rule built to
 # protect honest ones.
@@ -875,7 +874,7 @@ def unacked_failure_gate_enabled() -> bool:
     grade.
 
     Read per call (not at import) so the flag can be flipped without a
-    restart — same idiom as ``verifier._escalate_refute_enabled``. Read in
+    restart. Read in
     exactly ONE place (this function is called from
     :func:`unacknowledged_total_failure`, which every site goes through) so
     the switch cannot be live on one path and dark on another.

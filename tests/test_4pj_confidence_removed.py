@@ -115,28 +115,6 @@ def test_no_liveness_probe_describes_a_removed_mechanism():
 
 # ── the verifier keeps its own logprob probe ─────────────────────────────
 
-async def test_the_verdict_score_probe_still_asks_for_logprobs():
-    """The probe's payload helper lived in the removed entropy module. Fails
-    where the inlined fields are dropped: the probe then reads only the one
-    emitted digit and never its distribution."""
-    from ghost_agent.core.verifier import Verifier
-    seen = {}
-
-    class _Client:
-        critic_clients = None
-
-        async def chat_completion(self, payload, **kw):
-            seen.update(payload)
-            return {"choices": [{"message": {"content": "7"},
-                                 "logprobs": {"content": []}}]}
-
-    v = Verifier(llm_client=_Client())
-    score = await v._verdict_score_probe("claim", "evidence", "context")
-    assert seen.get("logprobs") is True and seen.get("top_logprobs") == 10
-    assert "tools" not in seen and "n_probs" not in seen
-    assert score == pytest.approx(7 / 9.0)
-
-
 # ── owner feedback and the context ───────────────────────────────────────
 
 def test_a_thumb_never_touches_a_calibration_tracker(monkeypatch):

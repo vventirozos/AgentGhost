@@ -8,8 +8,6 @@
     "not-callable|src/ghost_agent/memory/projects.py|cb is not callable": 1,
     "unsubscriptable-object|src/ghost_agent/core/agent.py|Value '_noprogress_trip' is unsubscriptable": 1,
     "unsubscriptable-object|src/ghost_agent/core/agent.py|Value 'best' is unsubscriptable": 2,
-    "unsubscriptable-object|src/ghost_agent/core/objection.py|Value 'best' is unsubscriptable": 1,
-    "unsubscriptable-object|src/ghost_agent/core/verifier.py|Value '_vote' is unsubscriptable": 1,
     "unsubscriptable-object|src/ghost_agent/distill/collector.py|Value 'cached' is unsubscriptable": 2,
     "unused-import|src/ghost_agent/api/routes.py|Unused Depends imported from fastapi": 1,
     "unused-import|src/ghost_agent/core/agent.py|Unused NATIVE_TOOL_CALL_REPEAT imported from stream_guards": 1,

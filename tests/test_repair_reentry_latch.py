@@ -63,7 +63,6 @@ DONE_READBACK = json.dumps({"updated": [{"id": "t1", "status": "DONE",
 
 def _agent(monkeypatch, *, write_first: bool):
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")         # production mode
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")  # pure predicate, no await
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     ctx = make_context()
     agent = GhostAgent(ctx)

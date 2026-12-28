@@ -14,8 +14,8 @@ label up with zero new plumbing.
 Authority model: an explicit human label OUTRANKS machine verdicts, enforced
 at TWO layers (R1 review, 2026-08-13). In-process: the label stamps
 ``human_labeled`` on the cached trajectory and ``_human_label_locked`` makes
-the whole late-verdict consequence chain (backfill, stream re-render,
-follow-up filing, correction banner) yield. At the writer: the
+the whole late-verdict consequence chain (backfill, stream
+re-render) yield. At the writer: the
 late-verdict sidecar append passes ``yield_to_human=True`` and
 ``update_outcome`` refuses, inside its lock, to supersede a
 ``human_feedback:*`` record with a machine one — race-proof against the

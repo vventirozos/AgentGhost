@@ -66,7 +66,7 @@
     <li><code>selfhood_functional_test.py</code> — capture, tool-using turn, narrative, stress, unity (the section that drove the removed <code>self_state</code> tool is gone). Section G corrupts the live <code>state.json</code> and needs <code>--corrupt-live-state</code>.</li>
   </ul>
   <p>For the idle loops, <code>scripts/learning_health.py</code> (or <code>introspect action='learning'</code>) is the liveness screen: every registered phase, what its zero means, and a <code>✗ DEAD</code> only for a periodic loop whose heartbeat has not declined recently.</p>
-  <p>The <em>judgment</em> systems — the verifier, the claim binder, escalation — used to be scored against known truth by the night oracle benches (<code>night_bench_round.py</code>, <code>verify_bench*.py</code>, <code>if_bench.py</code>); those scripts and the bench banks were deleted on 2026-10-11 (§4NM). The owner's regression suite, which replaced them as the standing check from 2026-10-10, was removed on 2026-11-05 (§4SZ): it held no kept test. No standing automatic check of the judgment systems runs now; the failure census (<code>scripts/failure_census.py</code>) and its hand-graded sample are the measurement.</p>
+  <p>The <em>judgment</em> systems used to be scored against known truth by the night oracle benches (<code>night_bench_round.py</code>, <code>verify_bench*.py</code>, <code>if_bench.py</code>); those scripts and the bench banks were deleted on 2026-10-11 (§4NM). The owner's regression suite, which replaced them as the standing check from 2026-10-10, was removed on 2026-11-05 (§4SZ): it held no kept test. No standing automatic check of the judgment systems runs now; the failure census (<code>scripts/failure_census.py</code>) and its hand-graded sample are the measurement.</p>
 
   <h2>It won't start</h2>
 
@@ -154,7 +154,7 @@ docker info --format '{{.ServerVersion}}'</pre>
 
   <h3>It won't do something, and explains why instead</h3>
   <p>If the model declines rather than the tool failing, that's model alignment, not a bug. Ghost is developed against uncensored models; a standard aligned one will refuse operations that are routine for an agent on your own machine — wiping its sandbox, deleting files on request, searching Tor hidden services, handling security material.</p>
-  <p>Tell them apart in the log: a broken tool logs a failure with its own icon, while a refusal shows the model reasoning (💭) and then a normal <code>✅ turn outcome</code> with no tool line at all. The second one means nothing ran. The same applied to the verifier's LLM judge while it was on — an aligned judge can refuse a sound answer on subject matter alone, which surfaced as retries you couldn't otherwise explain.</p>
+  <p>Tell them apart in the log: a broken tool logs a failure with its own icon, while a refusal shows the model reasoning (💭) and then a normal <code>✅ turn outcome</code> with no tool line at all. The second one means nothing ran.</p>
 
   <h3>A tool that used to work now refuses to run</h3>
   <p>The pre-flight guard is doing its job. When the same tool fails the same way on the same target repeatedly, Ghost stops re-running it and hands the model the previous error instead. Fix the underlying cause and it'll clear.</p>
@@ -162,7 +162,7 @@ docker info --format '{{.ServerVersion}}'</pre>
   <h2>It's slow</h2>
 
   <h3>Every answer is slow</h3>
-  <p>Your model has one inference slot, and Ghost competes with itself for it: conversation compaction, background fact extraction and classification are all model calls. Moving them to a second machine with <code>--worker-nodes</code> is the highest-value change available — see <a href="configuration.html">Settings that matter</a>. (The self-check used to be the biggest of these calls; its LLM judge is off since §4OW, 2026-10-14, and the checks that remain are mechanical.)</p>
+  <p>Your model has one inference slot, and Ghost competes with itself for it: conversation compaction, background fact extraction and classification are all model calls. Moving them to a second machine with <code>--worker-nodes</code> is the highest-value change available — see <a href="configuration.html">Settings that matter</a>.</p>
 
   <h4>Finding out what a turn actually cost</h4>
   <p>Every turn now records its real token cost, summed across each model call it made — the tool rounds and any work sent to a worker node. It lands in the turn's trajectory record and on the reply itself:</p>
@@ -182,7 +182,7 @@ docker info --format '{{.ServerVersion}}'</pre>
   <h2>The answers are wrong</h2>
 
   <h3>It claims it did something it didn't</h3>
-  <p>The self-check catches only part of this, mechanically: a file the reply says it wrote that is not on disk, a page it built that throws on load, a reply that narrates instead of answering, a picture that does not show what the reply says. When the file, page or reply check fails within about 15 seconds (<code>GHOST_MECHANICAL_REPAIR_BUDGET</code>), the reply gets one repair round before it is sent; otherwise the failure is recorded with the turn, and you are generally not shown a correction. Other false claims are not checked: the LLM judge that read answers against the evidence is off since §4OW (2026-10-14). Correct it, or give it a 👎.</p>
+  <p>The self-check catches only part of this, mechanically: a file the reply says it wrote that is not on disk, a page it built that throws on load, a reply that narrates instead of answering, a picture that does not show what the reply says. When the file, page or reply check fails within about 15 seconds (<code>GHOST_MECHANICAL_REPAIR_BUDGET</code>), the reply gets one repair round before it is sent; otherwise the failure is recorded with the turn, and you are generally not shown a correction. Other false claims are not checked: no second model reads answers against the evidence (it was wrong too often and is removed). Correct it, or give it a 👎.</p>
   <p>If the mechanical checks seem not to run at all, confirm they are on: <code>--no-verifier</code> disables them.</p>
 
   <h3>It answers a different question than the one asked</h3>
@@ -228,7 +228,7 @@ docker info --format '{{.ServerVersion}}'</pre>
 
   <h3>What one request looks like</h3>
 
-  <p>A request is framed top and bottom, so you can always see where one ends and the next begins. This is a real turn from 2026-08-04 — asking for the weather, which makes the agent call a tool. Back then an LLM judge also checked the answer (the <code>verify</code> and <code>verifier</code> lines); that judge is off since §4OW (2026-10-14), so a turn like this one now ends at the reply:</p>
+  <p>A request is framed top and bottom, so you can always see where one ends and the next begins. This is a turn from 2026-08-04 — asking for the weather, which makes the agent call a tool — with the lines after the answer as they read today:</p>
 
   <pre>┌─ 11 1165839c  request started  19:35:16 ─────────────────────────────────
 │  11  🧩  +0.08s  prefill cache       sys h=9ab1b534 chars=16757 · stable-prefix h=013475b7…
@@ -242,10 +242,9 @@ docker info --format '{{.ServerVersion}}'</pre>
 │  11  💭  +12.2s  thinking            The result shows it's overcast, 12.5°C, wind 10.4 km/h,
                                        humidity 70%. I can provide this directly to the user.
 │  11  🧠  +12.2s  thought             reasoning: 68 tokens / 241 chars | content: 115 chars | 2.8s
-│  11  🔧  +12.2s  worker compute      verify → Worker Node (worker-1)
-│  11  🧪  +26.0s  verifier            CONFIRMED (100%) — All facts in the claim are directly…
-│  11  ✅  +26.0s  turn outcome        verified · tools: system_utility · 115…
-└─ 11  request finished  +26.0s ───────────────────────────────────────────</pre>
+│  11  🧪  +12.2s  verifier            mechanical checks found nothing to refute
+│  11  ✅  +12.2s  turn outcome        ok · tools: system_utility · 115 chars
+└─ 11  request finished  +12.2s ───────────────────────────────────────────</pre>
 
   <p>When the answer is streamed (a report turn), the moment it starts shows as
   <code>📤 answer streaming · handed to the client · the request is still running</code> inside the
@@ -269,7 +268,7 @@ docker info --format '{{.ServerVersion}}'</pre>
   </table>
   </div>
 
-  <p>In that turn the useful reading is the <strong>timing</strong>: 7.8 seconds of thinking before the tool call, the tool itself returning in 10 milliseconds, and then 14 seconds waiting on the verifier's judge (off today). If this felt slow, the model was the cost — not the weather lookup.</p>
+  <p>In that turn the useful reading is the <strong>timing</strong>: 7.8 seconds of thinking before the tool call, the tool itself returning in 10 milliseconds, and then 4 seconds for the answer. If this felt slow, the model was the cost — not the weather lookup.</p>
 
   <h3>The icons worth recognising</h3>
 
@@ -298,14 +297,11 @@ docker info --format '{{.ServerVersion}}'</pre>
 
   <h3>A warning, and why they're worth reading</h3>
 
-  <p>Warnings are deliberately rare, so when one appears it usually says something real. This one is from the same session, from the LLM judge that is off today (§4OW) — you will not see this exact line in production:</p>
+  <p>Warnings are deliberately rare, so when one appears it usually says something real. An example: the agent says it wrote a file, and the check finds no such file.</p>
 
-  <pre>│  48  🔶  +37.1s  agent               Verifier escalation OVERTURNED a cheap-judge refute:
-                                       main model says CONFIRMED. Original issues:
-                                       Memory usage is 90.7%, not 91%.
-│  48  🧪  +37.1s  verifier            CONFIRMED (95%) — All suspects are false alarms; claim…</pre>
+  <pre>│  48  🔶  +37.1s  verifier gate       REFUTED → auto-repair round 1/1: claimed-but-missing deliverable: report.md</pre>
 
-  <p>Read that as: the cheap judge rejected the answer for rounding 90.7% to 91%, the main model was asked to re-examine, and it overruled the rejection. Nothing was broken — but lines like this showed the cheap judge was too strict. Measured on real turns, 9 of 17 of its refutes were false, which is why it was switched off.</p>
+  <p>Read that as: the reply handed over <code>report.md</code>, and it is not on disk. The agent gets one more round to write the file before you see the answer. When the check lands too late for that, the turn is recorded as failed.</p>
 
   <h3>Grepping the durable file</h3>
 

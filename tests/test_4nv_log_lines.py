@@ -165,7 +165,7 @@ def test_late_verdict_lines_are_information_not_errors():
     assert verdict_icon("REFUTED") == Icons.VERDICT_NOTE != Icons.FAIL
     late = [c for c in calls(tree(ag), "pretty_log") if c.args and U(c.args[0]) in ("'Verifier'", "'Turn Outcome'")
             and call_kw(c, "icon") is not None and "VERDICT_NOTE" in U(call_kw(c, "icon"))]
-    assert len(late) >= 2
+    assert late
     assert all(U(call_kw(c, "level")) == "'INFO'" for c in late)
     assert not hasattr(ag, "_late_failure_level")
 
@@ -251,15 +251,6 @@ def test_a_manager_without_quiet_runs_the_command_once(monkeypatch):
     assert runs == ["true"]
 
 
-def test_the_evidence_digest_is_record_only(monkeypatch):
-    import ghost_agent.utils.logging as L
-    from ghost_agent.core.agent import _log_evidence_digest
-    calls, plog = _capture()
-    monkeypatch.setattr(L, "pretty_log", plog)
-    line = _log_evidence_digest("[execute] ok\n", [{"name": "execute", "content": "ok"}], 4000, 3)
-    assert line and calls and calls[0][1].get("durable_only") is True
-
-
 @pytest.mark.parametrize("who,level", [("probe-4nv-y", "INFO"), ("a1b2c3d4e5f60708", "INFO")])
 def test_the_late_turn_outcome_line_uses_the_level(who, level, monkeypatch):
     """§4OK (operator): a late correction is information for everyone — the
@@ -296,10 +287,8 @@ def _call_with(path, title, fragment):
 @pytest.mark.parametrize("path,title,fragment,expect", [
     # the owner's conversation text stays out of the watched stream
     ("core/agent.py", "Memory Journal", " | ", True),
-    ("core/agent.py", "Verifier", "stream gate: verdict deferred", True),
+    ("core/agent.py", "Verifier", "stream gate: mechanical checks running", True),
     ("core/llm.py", "Critic Compute", "Routing ", True),
-    # a shadow disagreement shows only when it CHANGED the verdict
-    ("core/verifier.py", "Claim Binding", "", "not _changed"),
     # the full test output is on record; the stream has the one-line cause
     ("tools/acquired_skills.py", "Skill Test Output", "", True),
     # verify round: routing and plumbing seen in the live stream
@@ -351,8 +340,6 @@ def test_lines_that_must_stay_visible_and_say_what_they_mean():
     # verify round: a WARNING wears 🔶, not the lab icon
     gate = _call_with("core/agent.py", "Verifier Gate", "auto-repair round")
     assert ast.unparse(gate["icon"]) == "Icons.WARN"
-    cb = _call_with("core/verifier.py", "Claim Binding", "")
-    assert ast.unparse(cb["icon"]) == "Icons.WARN if _changed else Icons.VERIFIER_LAB"
 
 
 def test_a_command_that_fails_inside_the_runner_is_not_run_again(monkeypatch):

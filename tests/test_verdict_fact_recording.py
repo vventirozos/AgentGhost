@@ -97,190 +97,34 @@ class TestTheWriterActuallyRuns:
         assert rows[0]["confidence"] == pytest.approx(0.83)
         assert rows[0]["at"]
 
-    def test_the_vote_counters_reach_DISK(self, tmp_path):
-        """§4BR R18 CRITICAL-2. The verify_depth arm's FIRST gate is "if
-        a healthy arm records ~11% non-unanimous votes, so too FEW of
-        them means the judge does not vary on this traffic and the arm
-        retires". Its inputs shipped as dynamic
-        attributes on VerifyResult — absent from the dataclass, to_dict,
-        this sidecar and turn-facts — so the gate had nothing to read. A
-        decision rule whose instrument does not exist is worse than no
-        rule, because it reads as measured."""
-        a = self._agent(tmp_path)
-        a._record_verdict_sidecar("traj-v", "REFUTED", 0.8,
-                                  sc_n=3, sc_agree=2, sc_drawn=3)
-        row = self._rows(tmp_path)[0]
-        assert row["sc_n"] == 3 and row["sc_agree"] == 2 and row["sc_drawn"] == 3
-
-    def test_vote_counters_survive_a_ground_truth_OVERRIDE(self, tmp_path):
-        """§4BR R22 MAJOR-1 — the fourth layer of the same defect.
-
-        `verify_claim` re-stamps the counters after its internal escalation
-        ladder, and its comment claims that makes it "immune to the sixth
-        replacement site". The immunity stops at the function boundary:
-        `_compute_verifier_verdict` substitutes a DIFFERENT VerifyResult
-        three more times after it returns — the visual, WEB-EXEC and
-        file-artifact ground-truth overrides — and the sidecar then reads
-        the counters off the replacement, finds None, and omits the keys.
-        The row becomes byte-identical to a control turn that never voted.
-        Measured on the live log: ~3% of claim verdicts take an override.
-
-        Simulated here at the seam that matters: a result carrying a vote,
-        replaced by a fresh object, then recorded.
-        """
-        from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
-        voted = VerifyResult(verdict=VerifyVerdict.CONFIRMED, confidence=0.8,
-                             reasoning="cheap", issues=[])
-        voted.self_consistency_n = 3
-        voted.self_consistency_agree = 2
-        voted.self_consistency_drawn = 3
-        carry = (voted.self_consistency_n, voted.self_consistency_agree,
-                 voted.self_consistency_drawn)
-
-        override = VerifyResult(verdict=VerifyVerdict.REFUTED,
-                                confidence=0.9,
-                                reasoning="FILE-ARTIFACT", issues=["missing"])
-        assert override.self_consistency_n is None      # the defect's source
-        if carry[2] and override.self_consistency_drawn is None:
-            (override.self_consistency_n, override.self_consistency_agree,
-             override.self_consistency_drawn) = carry
-
-        a = self._agent(tmp_path)
-        a._record_verdict_sidecar(
-            "traj-ovr", override.verdict.value, override.confidence,
-            sc_n=override.self_consistency_n,
-            sc_agree=override.self_consistency_agree,
-            sc_drawn=override.self_consistency_drawn)
-        row = self._rows(tmp_path)[0]
-        assert row["verdict"] == "REFUTED", "the override must still win"
-        assert row["sc_n"] == 3 and row["sc_drawn"] == 3, (
-            "the vote that produced the overridden verdict was lost")
-
-    def test_the_override_carry_is_WIRED_in_the_verdict_path(self):
-        """The execution test above proves the seam works; this proves the
-        production path actually contains it. Both halves are needed — the
-        three override sites are what the wire has to cross."""
-        import ast
-        from pathlib import Path
-        import ghost_agent.core.agent as m
-        src = Path(m.__file__).read_text()
-        tree = ast.parse(src)
-        fn = next(n for n in ast.walk(tree)
-                  if isinstance(n, ast.AsyncFunctionDef)
-                  and n.name == "_compute_verifier_verdict")
-        cap = [n for n in ast.walk(fn) if isinstance(n, ast.Assign)
-               and any(isinstance(t, ast.Name) and t.id == "_vote_carry"
-                       for t in n.targets)]
-        assert cap, "_vote_carry is not captured at all"
-        assigns = [n.lineno for n in cap]
-        # It must capture FROM v_result, not from constants: replacing the
-        # getattr calls with None preserves every structural property here
-        # while making the carry inert, and that mutation survived the
-        # first version of this test.
-        dumped = ast.dump(cap[0])
-        assert "v_result" in dumped, "the carry does not read v_result"
-        for attr in ("self_consistency_n", "self_consistency_agree",
-                     "self_consistency_drawn"):
-            assert attr in dumped, f"the carry does not capture {attr}"
-        restamp = [n.lineno for n in ast.walk(fn) if isinstance(n, ast.Assign)
-                   and any(getattr(t, "attr", "") == "self_consistency_drawn"
-                           for t in ast.walk(n) if isinstance(t, ast.Attribute))]
-        assert restamp, "_vote_carry is captured but never re-applied"
-        assert min(assigns) < max(restamp), "captured after it is applied"
-        # And the overrides must sit BETWEEN the two, or the carry is moot.
-        overrides = [n.lineno for n in ast.walk(fn) if isinstance(n, ast.Assign)
-                     for t in n.targets
-                     if isinstance(t, ast.Name) and t.id == "v_result"]
-        crossed = [ln for ln in overrides if min(assigns) < ln < max(restamp)]
-        assert len(crossed) >= 3, (
-            f"the carry spans {len(crossed)} v_result reassignments; the "
-            "visual, WEB-EXEC and file-artifact overrides must all be inside")
-
-    def test_a_single_sample_verdict_carries_NO_vote_keys(self, tmp_path):
-        """Control rows stay byte-shaped as before, so "no vote was taken"
-        stays distinguishable from "a vote of one" in the corpus."""
-        a = self._agent(tmp_path)
-        a._record_verdict_sidecar("traj-c", "CONFIRMED", 0.9)
-        row = self._rows(tmp_path)[0]
-        assert "sc_n" not in row and "sc_agree" not in row
-
     def test_the_verification_ROUTE_reaches_disk(self, tmp_path):
         """§4BR R23 finding 2. `verify_route` was written ONLY to turn-facts
         — three lines above the comment explaining that turn-facts records
         nothing on either live delivery path. Measured after six days: 154
         router labels in the corpus and ZERO routes, while two comments
-        claimed the arm's analysis could condition on it.
-
-        It matters because ~10.8% of the arm's population takes the
-        code-output route, which has no two-stage leg and therefore cannot
-        receive the treatment at all. Without the route those turns are
-        indistinguishable from turns the treatment simply failed to help,
-        and they dilute the effect toward zero."""
+        claimed the arm's analysis could condition on it."""
         a = self._agent(tmp_path)
         a._record_verdict_sidecar("traj-r", "CONFIRMED", 0.9,
-                                  route="code_output")
-        assert self._rows(tmp_path)[0]["route"] == "code_output"
+                                  route="mechanical")
+        assert self._rows(tmp_path)[0]["route"] == "mechanical"
 
-    def test_the_issues_reach_disk_clipped_and_are_forwarded(self, tmp_path):
-        """§4IP. 53 recorded REFUTED verdicts carried no issue text, so the
-        review of the incumbent's uphold branch could only replay bench
-        pools. The first three issues, clipped, ride the sidecar; a
-        binder-decided verdict says so."""
-        import ast
-        import inspect
-        from pathlib import Path
-        import ghost_agent.core.agent as m
+    def test_the_recorder_hands_the_verdicts_own_values_to_the_row(self, tmp_path):
+        """§4IP / §4BR R23: 53 recorded REFUTED verdicts carried no issue text
+        and no route. Driven through the recorder every verdict exit calls.
+        World where it fails: the recorder drops the issues, the route or the
+        override, or the row keeps them unclipped."""
+        from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
         a = self._agent(tmp_path)
-        a._record_verdict_sidecar("traj-i", "REFUTED", 0.9,
-                                  issues=["x" * 400, "second", "third", "fourth"], binder_decided=True)
-        row = self._rows(tmp_path)[0]
-        assert row["issues"] == ["x" * 240, "second", "third"] and row["binder_decided"] is True
-        a._record_verdict_sidecar("traj-j", "CONFIRMED", 0.9)
-        assert "issues" not in self._rows(tmp_path)[1] and "binder_decided" not in self._rows(tmp_path)[1]
-        tree = ast.parse(Path(m.__file__).read_text())
-        rec = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_record_verdict_instruments")
-        call = next(c for c in ast.walk(rec) if isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "_record_verdict_sidecar")
-        kw = {k.arg: k.value for k in call.keywords}
-        assert "issues" in kw and "binder_decided" in kw
-        # the values come from the VERDICT, not constants (review §4IP R7 instruments)
-        src = ast.unparse(kw["issues"]) + " " + ast.unparse(kw["binder_decided"])
-        assert "v_result" in ast.unparse(kw["issues"]) and "v_result" in ast.unparse(kw["binder_decided"]), src
-        assert "binder_decided" in ast.unparse(kw["binder_decided"]) and "issues" in ast.unparse(kw["issues"])
-
-    def test_the_route_is_FORWARDED_from_the_verdict_path(self):
-        """The other end of that wire — the half that was missing."""
-        import ast
-        import inspect
-        from pathlib import Path
-        import ghost_agent.core.agent as m
-        from ghost_agent.core.agent import GhostAgent
-        tree = ast.parse(Path(m.__file__).read_text())
-        rec = next(n for n in ast.walk(tree)
-                   if isinstance(n, ast.FunctionDef)
-                   and n.name == "_record_verdict_instruments")
-        call = next(c for c in ast.walk(rec) if isinstance(c, ast.Call)
-                    and getattr(c.func, "attr", "") == "_record_verdict_sidecar")
-        kw = {k.arg: k.value for k in call.keywords}
-        assert "route" in kw, "the route is not forwarded to the sidecar"
-        assert "verify_route" in ast.dump(kw["route"])
-        params = inspect.signature(GhostAgent._record_verdict_sidecar).parameters
-        assert "route" in params
-        # …and the verdict path hands the recorder ITS route at the choke
-        # point (§4FN round 4: the tool-free exits pass their own names)
-        fn = next(n for n in ast.walk(tree)
-                  if isinstance(n, ast.AsyncFunctionDef)
-                  and n.name == "_compute_verifier_verdict")
-        routes = []
-        for c in ast.walk(fn):
-            if isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "_record_verdict_instruments":
-                routes.append(ast.dump({k.arg: k.value for k in c.keywords}["verify_route"]))
-        assert any("_verify_route" in r for r in routes), routes
-        # the merged mechanical exit forwards its override CHAIN as the route
-        # ("reply-shape", "turn-state" or "reply-shape+turn-state", §4FY);
-        # memory-claim keeps its literal
-        # §4GH (2026-09-13): a SECOND override-chain exit — the tool-turn
-        # "narration only → no judge" refute — forwards its chain the same way
-        assert sum("'override'" in r for r in routes) == 2 and sum("'memory-claim'" in r for r in routes) == 1, routes
+        v = VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="r",
+                         issues=["x" * 400, "second", "third", "fourth"])
+        v.override = "reply-shape+turn-state"
+        a._record_verdict_instruments(v, req_id="", trajectory_id="traj-i", verify_route="mechanical")
+        a._record_verdict_instruments(VerifyResult(verdict=VerifyVerdict.CONFIRMED, confidence=0.9, reasoning="r", issues=[]),
+                                      req_id="", trajectory_id="traj-j", verify_route="mechanical")
+        row, ok = self._rows(tmp_path)
+        assert (row["verdict"], row["confidence"], row["route"]) == ("REFUTED", 0.9, "mechanical")
+        assert row["issues"] == ["x" * 240, "second", "third"] and row["override"] == "reply-shape+turn-state"
+        assert ok["trajectory_id"] == "traj-j" and "issues" not in ok
 
     def test_a_repaired_turn_keeps_BOTH_rows_with_seq_ordering(self, tmp_path):
         """An auto-repaired turn verifies twice. Both rows are real
@@ -323,16 +167,15 @@ class TestTheWriterActuallyRuns:
         """A CONFIRMED row is the verdict and a number — no reasoning text,
         no claim, no evidence; this file accumulates unattended for weeks.
         (Since §4IP a REFUTED row also carries up to three issue strings of
-        ≤240 chars, which quote the claim and evidence fragments they name —
-        the replay key for `objection.resolve_refute`; unredacted on disk is
+        ≤240 chars, which quote the fragments they name; unredacted on disk is
         the project's standing policy.)"""
         a = self._agent(tmp_path)
         a._record_verdict_sidecar("traj-z", "CONFIRMED", 0.5)
         assert set(self._rows(tmp_path)[0]) == {
             "trajectory_id", "verdict", "confidence", "at", "seq"}
-        a._record_verdict_sidecar("traj-z", "REFUTED", 0.9, issues=["x" * 500, "b", "c", "d"], binder_decided=True)
+        a._record_verdict_sidecar("traj-z", "REFUTED", 0.9, issues=["x" * 500, "b", "c", "d"])
         row = self._rows(tmp_path)[1]
-        assert set(row) == {"trajectory_id", "verdict", "confidence", "at", "seq", "issues", "binder_decided"}
+        assert set(row) == {"trajectory_id", "verdict", "confidence", "at", "seq", "issues"}
         assert [len(i) for i in row["issues"]] == [240, 1, 1]
 
 
@@ -352,7 +195,7 @@ class TestTheStampIsWiredAtTheChokePoint:
         """The sidecar call node inside `_compute_verifier_verdict`.
 
         By AST rather than by substring: the call grew keyword arguments
-        (§4BR vote counters) and wrapped onto several lines, which broke a
+        and wrapped onto several lines, which broke a
         pin that was only ever testing the formatting.
         """
         import ast
@@ -374,28 +217,6 @@ class TestTheStampIsWiredAtTheChokePoint:
         assert "verifier_verdict=_vs, verifier_confidence=_vc" in src
         call = self._sidecar_call()
         assert len(call.args) >= 3, "trajectory_id, verdict and confidence"
-
-    def test_the_vote_counters_are_FORWARDED_from_the_verdict(self):
-        """The other end of the wire. `TestTheWriterActuallyRuns` proves the
-        sidecar PERSISTS the counters when handed them; this proves the
-        verdict path HANDS them over. Renaming the kwarg here raises a
-        TypeError swallowed by the broad `except` — a warning in the log and
-        silently no counters on disk — and that mutation survived a suite
-        that tested only the writer."""
-        import ast
-        import inspect
-        from ghost_agent.core.agent import GhostAgent
-        call = self._sidecar_call()
-        kw = {k.arg: k.value for k in call.keywords}
-        for name, attr in (("sc_n", "self_consistency_n"),
-                           ("sc_agree", "self_consistency_agree"),
-                           ("sc_drawn", "self_consistency_drawn")):
-            assert name in kw, f"{name} is not forwarded to the sidecar"
-            src = ast.dump(kw[name])
-            assert attr in src, f"{name} must come from v_result.{attr}: {src}"
-        # …and the writer must actually accept them under those names.
-        params = inspect.signature(GhostAgent._record_verdict_sidecar).parameters
-        assert {"sc_n", "sc_agree", "sc_drawn"} <= set(params)
 
     def test_it_is_recorded_ONCE_at_the_shared_choke_point(self):
         """`_compute_verifier_verdict` is documented as running exactly

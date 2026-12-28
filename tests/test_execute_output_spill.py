@@ -10,7 +10,6 @@ run-log the model can read with file_system.
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import pytest
 
 from ghost_agent.utils.text_truncate import truncate_head_tail
 from ghost_agent.sandbox.docker import RUN_OUTPUT_SAVE_CHARS, RUN_OUTPUT_VIEW_CHARS, DockerSandbox
@@ -135,25 +134,6 @@ def test_a_short_run_comes_back_as_it_was_and_is_not_saved(tmp_path):
     text = "x" * RUN_OUTPUT_SAVE_CHARS
     assert _run(tmp_path, text) == text
     assert not (tmp_path / ".ghost_runs").exists()
-
-
-@pytest.mark.parametrize("pos", [0.1, 0.5, 0.95])
-def test_the_verifier_finds_a_fact_anywhere_in_a_full_view(tmp_path, pos):
-    """The sources for a claim are chosen by what they share with it. Only the first 24,000 characters were read, so
-    a fact from the middle of a 64 KB table did not bring the table to the judge."""
-    from ghost_agent.core import agent as A
-    fact = "13:07:00 bulk_update orders_archive holder=reporting blocked=8431"
-    rows = [f"12:{i // 10 % 60:02d}:{i % 10 * 6:02d} calls={100 + i % 7} idle={i % 5} " + "pad" * 18 for i in range(2000)]
-    rows[int(pos * 700)] = fact
-    shown = _run(tmp_path, "\n".join(rows[:800]))
-    assert len(shown) > 50_000 and fact in shown
-    head = "--- EXECUTION RESULT ---\nEXIT CODE: 0\nSTDOUT/STDERR:\n"
-    turn = [{"name": "execute", "content": head + shown}] + [
-        {"name": "execute", "content": head + f"file{i} header columns step{i} " + f"w{i} " * 200} for i in range(8)]
-    budget, items = A._evidence_budget_for(turn)
-    got = A._collect_verifier_evidence(turn, budget=budget, max_items=items, claim_text=
-                                       "At 13:07:00 a bulk_update on orders_archive by reporting blocked 8431 sessions.")
-    assert "8431" in got
 
 
 def test_redacting_one_unbroken_line_of_a_full_view_is_quick():
