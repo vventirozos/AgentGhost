@@ -784,7 +784,9 @@ def _resolve_background(context, background: Optional[bool]) -> bool:
 async def _llm_complete(context, prompt: str, *, max_tokens: int,
                         temperature: float = 0.3, timeout: float = 120,
                         is_background: bool = False) -> str:
-    """One no-think utility completion. Returns '' on any failure.
+    """One no-think utility completion. Returns '' on any failure — but a
+    background call put off for the owner's request raises (§5AZ: read as '' it
+    wrote a brief with no summary and closed the task on it).
 
     The upstream is a reasoning model (``--deep-reason``); a utility call
     that leaves thinking ON burns the entire token budget inside ``<think>``
@@ -804,9 +806,9 @@ async def _llm_complete(context, prompt: str, *, max_tokens: int,
     35B slot); runs inline on the user's own turn pass False (background
     would park them behind their own request — see ``_idle_invocation``).
     Since this is a plain main call, ``off_main_only`` does not apply and
-    the park never raises — any failure still degrades to '' → the
-    heuristic summary.
+    any other failure still degrades to '' → the heuristic summary.
     """
+    from .llm import BackgroundDeferred
     llm = getattr(context, "llm_client", None)
     if llm is None:
         return ""
@@ -827,6 +829,8 @@ async def _llm_complete(context, prompt: str, *, max_tokens: int,
            # head — a side call, so the conversation is saved first
            side_main=not is_background, task_label="research-summary")
         return _message_text(r)
+    except BackgroundDeferred:
+        raise
     except Exception as e:
         logger.debug("research LLM call failed: %s", e)
         return ""
@@ -837,10 +841,13 @@ async def _summarize(context, topic: str, proj: Dict[str, Any],
                      llm_summarizer: Optional[Callable[..., Awaitable[str]]],
                      *, background: bool = False) -> str:
     if llm_summarizer is not None:
+        from .llm import BackgroundDeferred
         try:
             out = (await llm_summarizer(topic, search_output) or "").strip()
             if out:
                 return out
+        except BackgroundDeferred:
+            raise
         except Exception:
             logger.debug("custom research summarizer failed", exc_info=True)
     if search_output and getattr(context, "llm_client", None) is not None:
@@ -875,8 +882,8 @@ async def _persist(context, project_id: str, topic: str, search_output: str, *,
 
     Shared by :func:`research_topic` (which fetches first) and
     :func:`persist_research_from_output` (which reuses the advancer's
-    output). Never raises — returns a ResearchResult with ``ok=False`` on a
-    hard failure. ``background=None`` auto-detects the invocation context
+    output). Returns a ResearchResult with ``ok=False`` on a hard failure;
+    raises only a deferral (`_llm_complete`). ``background=None`` auto-detects the invocation context
     (see :func:`_idle_invocation`): idle/autoadvance runs mark their LLM
     calls ``is_background`` so they yield the main slot to a live user
     turn; runs inline on a user's own turn stay foreground.
@@ -1022,11 +1029,14 @@ async def research_topic(context, project_id: str, topic: str, *,
     background = _resolve_background(context, background)
     topic = topic.strip()
     runner = _resolve_runner(context, tool_runner)
+    from .llm import BackgroundDeferred
     chunks: List[str] = []
     if runner is not None:
         for q in (queries or [topic])[:2]:
             try:
                 out = await runner("web_search", {"query": str(q)[:200]})
+            except BackgroundDeferred:
+                raise
             except Exception as e:
                 logger.warning("research search failed: %s", e)
                 continue

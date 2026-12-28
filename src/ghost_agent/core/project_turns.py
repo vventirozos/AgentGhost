@@ -1240,6 +1240,8 @@ class _TurnWatch:
                  classification: str = "", description: str = "", store=None, kind: str = "", root=None,
                  context=None):
         self.kept_refused = ""
+        #: §5AZ: a tool's own model call was put off for the owner's request (`BackgroundDeferred`)
+        self.deferred = False
         #: §4XO run 8: the open screen problem — (what the check saw, `last_write` when it was seen) — and what a
         #: later CLEAN look "cleared" with no project write in between (a moved camera, not a fix); see `note_look`
         self.screen_problem: Optional[tuple] = None
@@ -1960,6 +1962,7 @@ def look_note(watch: "_TurnWatch") -> str:
 
 def _wrap_tools(tools: Dict[str, Any], watch: _TurnWatch) -> Dict[str, Any]:
     import functools
+    from .llm import BackgroundDeferred
     out = dict(tools or {})
     for name, fn in list(out.items()):
         if getattr(fn, "_ghost_task_turn_wrapped", False) or not callable(fn):
@@ -1975,7 +1978,11 @@ def _wrap_tools(tools: Dict[str, Any], watch: _TurnWatch) -> Dict[str, Any]:
                         watch.refused_actions.append(act)
                         return _ref
                 _t_call = time.time()                    # §4XE r2 M2: the call's edits happen from here
-                res = await _fn(**kwargs)
+                try:
+                    res = await _fn(**kwargs)
+                except BackgroundDeferred:
+                    watch.deferred = True                 # §5AZ: the turn ends as put off if its task stays open
+                    raise
                 if _name == "vision_analysis":
                     try:
                         if _looked_ok(res):
@@ -2260,6 +2267,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
                                    wait=("owner_turn", _kind or "unverified_build", _why))
                 store.log_event(project_id, hid, "autoadvance_needs_user",
                                 {"description": desc, "reason": _why, "hold": _kind, "files": files})
+                _set_here[hid] = True
                 for rel in files:               # kept with the hold: the owner's run re-checks, not rebuilds
                     try:
                         store.register_file_artifact(hid, rel, description=(h.get("result") or "")[:180])
@@ -2306,6 +2314,57 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
             except Exception:  # noqa: BLE001
                 logger.warning("task turn: subtask %s not released", cid, exc_info=True)
 
+    #: §5AZ: tasks whose end status the CODE set for this turn (a hold, an unclosed turn, no lab after three waits) →
+    #: True when its owner event is already written (`_settle_holds`, `kept_lab`: they carry the hold's own fields)
+    _set_here: Dict[str, bool] = {}
+
+    def _turn_set_it(i: str, status: str) -> bool:
+        from .task_wait import fold_status
+        return i in watch.turn_set and fold_status(watch.turn_set[i]) == fold_status(status)
+
+    def _tell_owner() -> None:
+        """§5AZ: what an unattended turn did reaches the owner once per task, with the task's text and its cause: a
+        `project_events` row the "While you were away" digest reads, and one push for what failed or waits for the
+        owner. Every end goes through here — the turn's own DONE / FAILED / WAITING, a hold, an unclosed turn; it used
+        to be each branch's own business, and most said nothing. Read from the task's row, never from the reply. The
+        owner's and a probe's turn tell nobody. Never raises."""
+        from .request_scope import ORIGIN_UNATTENDED
+        if origin != ORIGIN_UNATTENDED:
+            return
+        try:
+            from .project_advancer import push_outcomes
+            from .task_wait import is_hold, is_waiting_on_owner
+            mine, push = _canon(tid), []
+            own_done = str((store.get_task(tid) or {}).get("status") or "").upper() == "DONE"
+            for i in dict.fromkeys([mine, *_set_here, *watch.turn_set]):
+                row = store.get_task(i)
+                if not row:
+                    continue
+                st = str(row.get("status") or "").upper()
+                by_turn = i in _set_here or _turn_set_it(i, st) or (
+                    i == mine and st in _OWN_CLOSE and any(v in _OWN_CLOSE for v in watch.turn_set.values()))
+                if not by_turn or (i != mine and own_done and st == "DONE"):
+                    continue                    # someone else's status, or a subtask of a task told as done
+                desc = str(row.get("description") or "")
+                if st == "DONE":
+                    store.log_event(project_id, i, "autoadvance_step", {"description": desc, "via": "task_turn"})
+                elif st == "FAILED":
+                    why = str(row.get("failure_reason") or row.get("result_summary") or "")[:500]
+                    store.log_event(project_id, i, "autoadvance_failed",
+                                    {"description": desc, "reason": why, "via": "task_turn"})
+                    push.append(("failed", desc, why))
+                elif is_waiting_on_owner(row) or is_hold(row) or st == "BLOCKED":
+                    # (a BLOCKED the turn wrote itself is lifted by nobody but the owner; the cascade's own, over a
+                    # failed subtask, is not `by_turn`: the subtask is told)
+                    why = str(row.get("wait_why") or row.get("result_summary") or "")[:500]
+                    if not _set_here.get(i):
+                        store.log_event(project_id, i, "autoadvance_needs_user",
+                                        {"description": desc, "reason": why, "via": "task_turn"})
+                    push.append(("needs_user", desc, why))
+            push_outcomes(context, project_id, push)
+        except Exception:  # noqa: BLE001
+            logger.warning("task turn: its outcome was not told for %s", tid, exc_info=True)
+
     def _flush_idle() -> None:
         """Round 4 (belt and braces for M2): idle autopilot's turn has no request around it — its deferred DONE
         sweeps (and the project-done hook) run now, under the turn's root request. Idempotent."""
@@ -2332,6 +2391,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         if rounds_of(store, project_id, tid) >= MAX_ROUNDS:
             _why = f"{code}: no lab after {MAX_ROUNDS} waits for the labs host — {said[:160]}"
             plan.update_status(tid, TaskStatus.NEEDS_USER, result=_why, wait=("owner", code, _why))
+            _set_here[_canon(tid)] = False
             store.log_event(project_id, tid, "autoadvance_lab_wait_gave_up", {"code": code, "via": "task_turn"})
             clear_rounds(store, project_id, tid)          # the owner's retry gets its waits again
             _work_log_step(store, project_id, nxt, outcome="held", note=_why[:300])
@@ -2420,7 +2480,9 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
             _desc.add(_k)
             _stack.extend(getattr(plan.tree.nodes.get(_k), "children", None) or [])
         rolled_up = bool(status in _OWN_CLOSE and any(_canon(k) in own_close for k in _desc))
-        if status in _CLOSED and not (_canon(tid) in own_close or rolled_up):
+        #: §5AZ: the turn set this very status itself (WAITING too: it was booked as someone else's)
+        turn_did = _turn_set_it(_canon(tid), status)
+        if status in _CLOSED and not (_canon(tid) in own_close or rolled_up or turn_did):
             # round 4 m6: the turn never set this (directly, or by closing its subtasks: the roll-up) — the owner
             # (or a reaper) did, during the turn
             _event(status.lower(), {"by": "other"})
@@ -2473,6 +2535,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
                                wait=("owner_turn", "kept_lab", _why))
             store.log_event(project_id, tid, "autoadvance_needs_user",
                             {"description": nxt.description, "reason": _why, "hold": "kept_lab"})
+            _set_here[_canon(tid)] = True
             _work_log_step(store, project_id, nxt, outcome="held", note="ran as an agent turn; " + _why)
             _event("held", {"hold": "kept_lab"})
             return AdvanceResult(True, tid, "needs_user", _why)
@@ -2494,12 +2557,13 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         if status == "IN_PROGRESS":
             _why = f"the task's turn ended without closing it: {head or '(no reply)'}"
             plan.update_status(tid, TaskStatus.FAILED, failure_reason=_why[:500])
-            store.log_event(project_id, tid, "autoadvance_failed", {"reason": _why[:500], "via": "task_turn"})
+            _set_here[_canon(tid)] = False
             _work_log_step(store, project_id, nxt, outcome="failed", note=_why[:300])
             _event("unclosed")
             return AdvanceResult(True, tid, classification, _why[:400])
-        # someone else moved it (the owner's console, a reaper): the turn did its part
-        _event(status.lower() or "unknown", {"by": "other"})
+        # moved during the turn: by the turn itself (it put its own task back), or by someone else (the owner's
+        # console, a reaper) — then the turn did its part
+        _event(status.lower() or "unknown", None if turn_did else {"by": "other"})
         return AdvanceResult(True, tid, classification, f"task is {status or 'gone'} (set during its turn)")
 
     reply = ""
@@ -2547,6 +2611,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
             _settle_holds()
         finally:
             _release_subtasks()
+            _tell_owner()
             _flush_idle()
         raise
     except asyncio.TimeoutError:
@@ -2558,7 +2623,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
             logger.warning("task turn crashed on %s: %s: %s", tid, type(e).__name__, e)
     finally:
         RUNNING_TASK_TURNS.discard(rid)
-    if not exit_kind and not outer and is_deferral_reply(reply):
+    if not exit_kind and not outer and (is_deferral_reply(reply) or watch.deferred):
         # round 8: a BackgroundDeferred / LaneDeferred raised in the leaf's model call reaches here as agent.py's
         # catch-all reply — a deferral even with foreground_requests == 0 (an outside call on the main slot, the
         # slot kept, the owner's request ending before the unwind), never a model-server failure that rests
@@ -2607,6 +2672,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
     finally:
         watch.keep_task_edits()                 # §4XE: the task's edit times for its next turn
         _release_subtasks()
+        _tell_owner()
         _flush_idle()
         show_tasks(store, project_id, tid)
     # round 5 M3: the advancer books the daily allowance from this, once — any call ran = the turn worked

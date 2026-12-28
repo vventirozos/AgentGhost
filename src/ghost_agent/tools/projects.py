@@ -1641,6 +1641,16 @@ def _advance_batch_instruction(batch, max_tasks) -> str:
     )
 
 
+def _still_closed_note(store, project_id) -> Dict[str, str]:
+    """§5AZ: open work was added to a project that stays PAUSED / DONE (an unattended turn's add: only the owner takes
+    a project out of either) — the caller is told it will not run by itself."""
+    st = str((store.get_project(project_id) or {}).get("status") or "").upper()
+    if st not in ("PAUSED", "DONE"):
+        return {}
+    return {"project_note": f"the project stays {st}: the user set that and only the user takes it back — the new "
+                            f"work is on its list and runs after that"}
+
+
 def _resolve_store(context) -> Optional[ProjectStore]:
     return getattr(context, "project_store", None)
 
@@ -5004,6 +5014,7 @@ async def tool_manage_projects(
     # because _coerce_str_list returns None when the input is None.
     # §4SU Phase 2: object subtasks carry a declared kind + deliverable
     _subtask_deps: Dict[str, Any] = {}       # §4UL: depends_on declared in subtask objects
+    from ..core.llm import BackgroundDeferred
     try:
         subtasks, _subtask_kinds = _split_declared_subtasks(subtasks, deps_out=_subtask_deps)
         from ..core.task_kind import normalize_kind as _norm_kind
@@ -6109,6 +6120,7 @@ async def tool_manage_projects(
             return _ok({
                 "task_id": tid,
                 "status": "PENDING",
+                **_still_closed_note(store, project_id),
                 # §4WH: `subtasks` beside a description was dropped in silence
                 **({"subtasks_not_read": "task_add adds ONE task; to break this one down call "
                                          f"task_decompose task_id={tid} subtasks=[…]"} if subtasks else {}),
@@ -6392,6 +6404,8 @@ async def tool_manage_projects(
                                 _task_audit = await constraint_gate(
                                     context, task_constraints, _task_files,
                                     is_background=False)
+                            except BackgroundDeferred:
+                                raise       # §5AZ: unchecked is not passed — the task stays open for a later turn
                             except Exception:
                                 logger.debug("constraint judgment gate skipped",
                                              exc_info=True)
@@ -6965,9 +6979,10 @@ async def tool_manage_projects(
             # silent drop here left the agent operating on PHANTOM tasks for
             # a whole request (Mini AI incident) — every drop must be echoed
             # back so the model can re-add genuinely-distinct work.
-            _dropped_note = {}
+            _dropped_note = _still_closed_note(store, project_id) if ids else {}
             if dropped_dupes:
                 _dropped_note = {
+                    **_dropped_note,
                     "dropped_duplicates": dropped_dupes,
                     "agent_instruction_dropped": (
                         f"{len(dropped_dupes)} subtask(s) were NOT created — "
@@ -8311,6 +8326,8 @@ async def tool_manage_projects(
 
     except ValueError as e:
         return _err(str(e))
+    except BackgroundDeferred:
+        raise                       # §5AZ: put off for the owner's request, not a failed call (the task turn reads it)
     except Exception as e:
         logger.exception("manage_projects failed")
         return _err(f"internal error: {e}")

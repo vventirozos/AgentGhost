@@ -199,4 +199,4 @@ def test_digest_surfaces_release_and_failure_milestones(store):
     text = render_digest(res)
     assert "RELEASED" in text
     assert "forked a new development version" in text
-    assert "FAILED build during autoadvance" in text
+    assert "task(s) FAILED" in text and "build died" in text        # §5AZ: with its cause

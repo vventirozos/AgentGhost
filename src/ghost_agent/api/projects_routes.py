@@ -418,11 +418,29 @@ async def advance_project(pid: str, request: Request):
     # (a probe's advance has its own rule, §4PG R3-1: it runs as a probe's, never as owner-requested)
     # §4SU Phase 0 (audit): the same rule as the tool's autoadvance (§4PG
     # R1-1) — never build beside a live unattended step in this workspace
-    from ..core.project_advancer import unattended_step_live
-    _live = unattended_step_live(store, pid)
-    if _live:
-        raise HTTPException(409, f"an unattended autopilot step is running on this project "
-                                 f"(started {_live} ago) — wait for it to finish; nothing was started")
+    # §5AZ: and the owner's batch rule (§4XE) — this step marks the project like a batch of one, so a scheduled step
+    # does not start beside it and a second advance (or a batch in the chat) is refused. The marker goes in FIRST:
+    # an unattended step that starts after it sees it, one that started before it is seen here.
+    from ..core.project_advancer import (_owner_batch_enter, _owner_batch_heartbeat, _owner_batch_leave,
+                                         unattended_step_live)
+    _mine = await asyncio.to_thread(_owner_batch_enter, store, pid)
+    if _mine is None:
+        raise HTTPException(409, "another run of yours is advancing this project now — wait for it to finish; "
+                                 "nothing was started")
+    _beat = asyncio.ensure_future(_owner_batch_heartbeat(store, pid, _mine))
+    try:
+        _live = unattended_step_live(store, pid)
+        if _live:
+            raise HTTPException(409, f"an unattended autopilot step is running on this project "
+                                     f"(started {_live} ago) — wait for it to finish; nothing was started")
+        return await _advance_marked(ctx, store, pid, request)
+    finally:
+        _beat.cancel()
+        _owner_batch_leave(store, pid, _mine)
+
+
+async def _advance_marked(ctx, store, pid: str, request: Request):
+    """The advance itself, once the project is marked as being advanced."""
     # Build the SAME project-pinned tool runner the manage_projects
     # autoadvance action uses. advance_once without one runs the degraded
     # classify-only path, which marks a research leaf DONE having done

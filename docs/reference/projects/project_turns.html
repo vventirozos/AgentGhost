@@ -144,8 +144,10 @@
     <li><strong>Removed.</strong> The &sect;4PN confirm-wait takeover (<code>_confirm_wait_reply</code> and its regexes), the <code>NOT_ANSWERED_YET</code> and <code>CONFIRM_WAIT_REPLY_HEAD</code> marks, and <code>confirm_dead_end</code> in the dead-end refusals went with &sect;4UK's previews.</li>
   </ul>
 
+  <p><strong>&sect;5AZ (2026-12-28).</strong> The <code>task_turn</code> event carries <code>by: other</code> only for a status somebody else set during the turn; the turn's own WAITING used to be booked that way. How an unattended turn's end reaches the owner: <a href="project_advancer.html#5az">Project autopilot</a>.</p>
+
   <h2 id="tests">Tests</h2>
-  <p><code>tests/test_4ul_autopilot_turns.py</code>.</p>
+  <p><code>tests/test_4ul_autopilot_turns.py</code>, <code>tests/test_5az_autopilot.py</code>.</p>
 </main>
 </body>
 </html>

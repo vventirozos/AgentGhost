@@ -1059,7 +1059,7 @@ def _finalize_coding(context, store, plan, project_id, nxt, cres,
                             {"description": nxt.description, "reason": _why,
                              "files": list(cres.files or [])[:8], "hold": _hold})
             _record_needs_user_activity(context, project_id, nxt.description,
-                                        "autoadvance_needs_user")
+                                        "autoadvance_needs_user", _why)
         else:
             store.log_event(project_id, nxt.id, "autoadvance_step",
                             {"tool": "code_executor", "classification": "coding",
@@ -1265,7 +1265,9 @@ def _self_manual_for_prompt(context) -> str:
 async def _generate_self_analysis(context, description: str) -> str:
     """Let the agent answer an introspective task from its own knowledge
     instead of web-searching it. Returns "" on any failure, so the caller
-    silently degrades to the normal research path. Never raises."""
+    silently degrades to the normal research path. Raises only a deferral
+    (the owner's request came first — §5AZ)."""
+    from .llm import BackgroundDeferred
     llm = getattr(context, "llm_client", None)
     if llm is None:
         return ""
@@ -1293,26 +1295,26 @@ async def _generate_self_analysis(context, description: str) -> str:
                 icon=Icons.SELF_STATE,
             )
         return text
+    except BackgroundDeferred:
+        raise                     # not a failure: the step is put off (`advance_once`)
     except Exception as e:  # noqa: BLE001 — degrade to the web-search path
         logger.debug("self-analysis generation failed: %s", e)
         return ""
+
+
+#: §5AZ: pushes one project may send in a day about its unattended tasks. A plan where task after task fails or asks
+#: is one situation, not thirty messages; the last one says the rest is in the chat, and the digest has them all
+UNATTENDED_PUSHES_PER_DAY = 5
 
 
 def _record_failed_activity(context, project_id, description, why) -> None:
     """§4PG (R1-8/R3-3): an unattended build that FAILED reaches the owner
     through the activity ledger too — the digest's window was its only
     channel and a busy night pushed it out."""
-    try:
-        from .autonomous_activity import get_activity_log, SEVERITY_NOTIFY
-        log = get_activity_log(context)
-        if log is not None:
-            log.record("project", f"autopilot build FAILED: {str(description)[:120]} — {str(why)[:160]}",
-                       severity=SEVERITY_NOTIFY, kind="autoadvance_failed", project_id=str(project_id))
-    except Exception as e:  # noqa: BLE001
-        logger.debug("failed-build activity record skipped: %s", e)
+    push_outcomes(context, project_id, [("failed", description, why)])
 
 
-def _record_needs_user_activity(context, project_id, description, kind) -> None:
+def _record_needs_user_activity(context, project_id, description, kind, why: str = "") -> None:
     """Push a needs-user/human-gate outcome into the autonomous-activity
     ledger (severity=notify → immediate outbound push when configured).
     The next-turn DIGEST already renders these via core.project_digest —
@@ -1320,27 +1322,65 @@ def _record_needs_user_activity(context, project_id, description, kind) -> None:
     (DIGEST_EXCLUDED_PHASES); this record exists purely so a blocked
     project can reach the operator without them opening a chat.
     Fail-safe: never raises."""
+    push_outcomes(context, project_id, [("needs_user", description, why)], kind=kind)
+
+
+def push_outcomes(context, project_id, items, kind: str = "") -> None:
+    """§5AZ: ONE push for what one unattended step left the owner to know — ``items`` = [("failed" | "needs_user",
+    description, cause or what it needs)]. A task done is never pushed (the digest tells it). The same wait of the
+    same task is pushed once per process (§4PG R1-4), a project at most `UNATTENDED_PUSHES_PER_DAY` times a day, a
+    probe's step never. Never raises."""
     try:
-        _key = (str(project_id), str(description)[:160])
-        if _key in _NOTIFIED_HOLDS:
-            return                             # §4PG (R1-4): one push per held task, not one per tick
+        if _tick_origin(False) == "probe":
+            return
+        fresh = []
+        for what, desc, why in items or []:
+            desc, why = " ".join(str(desc or "").split()), " ".join(str(why or "").split())
+            _key = (str(project_id), desc[:160], why[:160])
+            if what == "needs_user" and _key in _NOTIFIED_HOLDS:
+                continue
+            fresh.append((what, desc, why, _key))
         from .autonomous_activity import get_activity_log, SEVERITY_NOTIFY
         log = get_activity_log(context)
-        if log is not None:
-            log.record(
-                "project",
-                f"project task needs your input: {str(description)[:160]}",
-                severity=SEVERITY_NOTIFY,
-                kind=str(kind), project_id=str(project_id),
-            )
-            _NOTIFIED_HOLDS.add(_key)          # r3: only once it is on the record
-            if len(_NOTIFIED_HOLDS) > 512:
-                _NOTIFIED_HOLDS.clear()
+        if log is None or not fresh:
+            return
+        _p = getattr(getattr(context, "project_store", None), "get_project", lambda _i: None)(project_id)
+        if isinstance(_p, dict) and str(_p.get("status") or "").upper() == "ARCHIVED":
+            return                             # the owner put it away while the step ran: it waits for nothing
+        n = _count_push(context, project_id)
+        if n > UNATTENDED_PUSHES_PER_DAY:
+            return
+        size = 160 if len(fresh) == 1 else 90
+        parts = [(f"autopilot build FAILED: {d[:120]}" if what == "failed"
+                  else f"project task needs your input: {d[:160]}") + (f" — {w[:size]}" if w else "")
+                 for what, d, w, _k in fresh[:3]]
+        text = "; ".join(parts) + (f"; and {len(fresh) - 3} more" if len(fresh) > 3 else "")
+        if n == UNATTENDED_PUSHES_PER_DAY:
+            text += " (anything more on this project today: in our next chat)"
+        log.record("project", text, severity=SEVERITY_NOTIFY, project_id=str(project_id),
+                   kind=str(kind or ("autoadvance_failed" if fresh[0][0] == "failed" else "autoadvance_needs_user")))
+        if len(_NOTIFIED_HOLDS) > 512:
+            _NOTIFIED_HOLDS.clear()
+        _NOTIFIED_HOLDS.update(k for what, _d, _w, k in fresh if what == "needs_user")   # r3: once it is on record
     except Exception as e:  # noqa: BLE001
-        logger.debug("needs-user activity record skipped: %s", e)
+        logger.debug("project outcome not pushed: %s", e)
 
 
-#: (project, task description) holds already pushed this process
+def _count_push(context, project_id) -> int:
+    """Today's number of this push for the project (kept with the project: a restart does not start it again)."""
+    store = getattr(context, "project_store", None)
+    if not callable(getattr(store, "_atomic_metadata_update", None)):
+        return 1
+
+    def _add(m):
+        p = m.get("unattended_pushes")
+        same = isinstance(p, dict) and p.get("day") == _today()
+        m["unattended_pushes"] = {"day": _today(), "n": (int(p.get("n") or 0) if same else 0) + 1}
+        return m
+    return int((((_bump_meta(store, project_id, _add) or {}).get("unattended_pushes")) or {}).get("n") or 1)
+
+
+#: (project, task description, what it waits for) already pushed this process
 _NOTIFIED_HOLDS: set = set()
 
 
@@ -1358,8 +1398,20 @@ async def advance_once(context, project_id: str, *args, owner_requested: bool = 
     _own = kwargs.get("claim_sink") is None
     if _own:
         kwargs["claim_sink"] = []
+    from .llm import BackgroundDeferred
     try:
         return await _advance_once_body(context, project_id, *args, owner_requested=owner_requested, **kwargs)
+    except BackgroundDeferred as e:
+        # §5AZ: a model call of the step itself (the classifier, a self-analysis, the brief's summary) waited behind the
+        # owner's request and gave up. Each caller took it for a failed call and went on with a weaker answer
+        # (keywords, a web search, no summary). The step stops here: its task goes back, nothing is charged or scored.
+        store, claimed = getattr(context, "project_store", None), list(kwargs["claim_sink"])
+        for tid in claimed:
+            if _task_status(store, project_id, tid) == "IN_PROGRESS":
+                store.release_claim(tid, failure_reason="deferred for the owner's request")
+        logger.info("project step deferred (%s): %s", e, project_id)
+        return AdvanceResult(True, claimed[0] if claimed else None, "deferred",
+                             "deferred: the owner's request took the slot — the task is reopened", worked=False)
     except asyncio.CancelledError:
         if _own:
             _reopen_stopped(getattr(context, "project_store", None), project_id, kwargs["claim_sink"])
@@ -1433,6 +1485,7 @@ async def _advance_once_body(
         returns a single executable command run via ``execute``. Without
         either, a coding task degrades to *researching* the task.
     """
+    from .llm import BackgroundDeferred
     store = getattr(context, "project_store", None)
     if store is None:
         return AdvanceResult(False, None, "idle",
@@ -1634,6 +1687,8 @@ async def _advance_once_body(
     else:
         try:
             classification = await llm_classifier(nxt.description)
+        except BackgroundDeferred:
+            raise
         except Exception:
             classification = classify_task(nxt.description, default=_default_bucket)
     classification = (classification or _default_bucket).lower()
@@ -1675,7 +1730,7 @@ async def _advance_once_body(
             store.log_event(project_id, nxt.id, "autoadvance_needs_user",
                             {"description": nxt.description, "reason": _why, "hold": "model_experiment"})
             _record_needs_user_activity(context, project_id, nxt.description,
-                                        "autoadvance_needs_user")
+                                        "autoadvance_needs_user", _why)
             return AdvanceResult(True, nxt.id, "needs_user", _why)
         if nxt in _held:
             # the owner's turn runs it — but until it does, the hold stands
@@ -1694,8 +1749,9 @@ async def _advance_once_body(
                            wait=("owner", "review", task_topic(nxt.description)[:200]))
         store.log_event(project_id, nxt.id, "autoadvance_needs_user",
                         {"description": nxt.description})
-        _record_needs_user_activity(context, project_id, nxt.description,
-                                    "autoadvance_needs_user")
+        if not owner_requested:                 # §5AZ: the owner's own run says it in its reply
+            _record_needs_user_activity(context, project_id, nxt.description,
+                                        "autoadvance_needs_user")
         _increment_budget(store, project_id)
         return AdvanceResult(True, nxt.id, "needs_user",
                              "task requires human input")
@@ -1843,6 +1899,8 @@ async def _advance_once_body(
         if code_generator is not None:
             try:
                 generated = (await code_generator(nxt.description) or "").strip()
+            except BackgroundDeferred:
+                raise
             except Exception as e:
                 logger.warning("autoadvance code_generator failed: %s", e)
                 generated = ""
@@ -1860,6 +1918,8 @@ async def _advance_once_body(
                                "(no executor/generator produced code)")
             store.log_event(project_id, nxt.id, "autoadvance_failed",
                             {"reason": "no build path for coding task"})
+            if not owner_requested:
+                _record_failed_activity(context, project_id, nxt.description, "no build path for the task")
             _increment_budget(store, project_id)
             return AdvanceResult(True, nxt.id, "coding",
                                  "coding task could not be built")
@@ -1891,6 +1951,8 @@ async def _advance_once_body(
     if not output and tool_runner is not None:
         try:
             output = await tool_runner(tool_name, tool_args)
+        except BackgroundDeferred:
+            raise
         except Exception as e:
             logger.warning("autoadvance tool_runner failed: %s", e)
             plan.update_status(
@@ -1932,6 +1994,8 @@ async def _advance_once_body(
             )
             store.log_event(project_id, nxt.id, "autoadvance_failed",
                             {"tool": tool_name, "reason": reason[:200]})
+            if not owner_requested:
+                _record_failed_activity(context, project_id, nxt.description, f"{tool_name} failed: {reason}")
             _increment_budget(store, project_id)
             record_runtime(store, project_id,
                            seconds=max(0.0, time.time() - _tick_started_at),
@@ -2001,6 +2065,8 @@ async def _advance_once_body(
                 # Prefer the synthesised summary as the task's result.
                 if rr.summary:
                     result_summary = _short_summary(rr.summary)
+        except BackgroundDeferred:
+            raise                               # no brief without its summary: the task runs again later
         except Exception:
             logger.debug("auto-research persist skipped", exc_info=True)
 
@@ -2089,7 +2155,7 @@ async def _advance_once_body(
                     step_payload)
     if _held:
         _record_needs_user_activity(context, project_id, nxt.description,
-                                    "autoadvance_needs_user")
+                                    "autoadvance_needs_user", _why)
     _work_log_step(store, project_id, nxt,
                    outcome=("needs_user" if _held
                             else "completed" if _step_ok else "had_failures"),
@@ -2250,6 +2316,8 @@ def default_llm_classifier(context, *, background: bool = False, on_error=None):
         return None
     model = getattr(getattr(context, "args", None), "model", "default")
 
+    from .llm import BackgroundDeferred
+
     async def _classify(description: str) -> str:
         out = ""
         try:
@@ -2267,6 +2335,8 @@ def default_llm_classifier(context, *, background: bool = False, on_error=None):
                 logger.info("project classify — %s (worker said %r): %s",
                             found[0], out[:40], str(description)[:80])
                 return found[0]
+        except BackgroundDeferred:
+            raise                                # not an answer to guess around: the step is put off (§5AZ)
         except Exception as e:  # noqa: BLE001 - network/LLM variance
             logger.info("project classify — worker failed (%s), keyword bucket: %s",
                         type(e).__name__, str(description)[:80])
@@ -2445,7 +2515,8 @@ BUDGET_METADATA_KEYS = (
     "tool_call_cap", "tool_call_used", "checkpoint_every", "no_progress_streak",
     "steps_since_checkpoint", "step_in_flight", "autopilot_paused", "last_autoadvance_ts",
     "unattended_runtime_seconds", "unattended_runtime_cap_seconds",
-    "unattended_day", "unattended_steps_today", "unattended_per_day")    # §4UL decision 3B
+    "unattended_day", "unattended_steps_today", "unattended_per_day",    # §4UL decision 3B
+    "unattended_pushes")                                                 # §5AZ
 
 #: this process — a `step_in_flight` stamped by another boot is a step that
 #: died with its process; one stamped by this boot is a step still running
@@ -2716,6 +2787,8 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
             m["no_progress_streak"] = int(m.get("no_progress_streak") or 0) + 1
         return m
     meta = _bump_meta(store, project_id, _score)
+    if score == "none":
+        await _book_attempt(context, store, project_id, res, t0)
     if int(meta.get("no_progress_streak") or 0) >= NO_PROGRESS_PAUSE_AT:
         # §4UL: rests until tomorrow (the next tick says so), never turned off waiting for the owner
         _rest_today(store, project_id, "no_progress",
@@ -2728,6 +2801,83 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
             pause_autopilot(context, project_id, "check-in",
                             f"{every} steps done since your last look (the check-in you set)")
     return res
+
+
+#: §5AZ (operator 12-28): attempts of ONE task that left it where it was, on any days and across restarts → FAILED
+TASK_ATTEMPTS_MAX = 3
+
+
+def _is_attempt(res) -> bool:
+    """Did this step try its task? Not when it never ran or could not: the model server failed, no turn could
+    start, or no time was left for one. (A deferral, a stop and a lab wait never get here.)"""
+    text = str(res.summary or "")
+    if text.startswith((MODEL_SERVER_FAILED_PREFIX, TASK_TURN_UNAVAILABLE_PREFIX)):
+        return False
+    return not (text.startswith(OUT_OF_TIME_PREFIX) and res.worked is False)
+
+
+def _task_job_running(context, task_id) -> bool:
+    """A background job one of the task's own turns started still runs: the task waits for it."""
+    try:
+        from ..sandbox.jobs import get_job_supervisor
+        from .project_turns import TASK_TURN_RID_PREFIX
+        sup = get_job_supervisor(getattr(context, "sandbox_manager", None))
+        mark = f"{TASK_TURN_RID_PREFIX}{str(task_id)[:12]}-"
+        return sup is not None and any(str(e.get("state") or "") == "running"
+                                       and str(e.get("started_by") or "").startswith(mark)
+                                       for e in sup.list_entries())
+    except Exception:  # noqa: BLE001
+        logger.debug("task jobs not read", exc_info=True)
+        return False
+
+
+def _files_since(store, project_id, t0: float) -> list:
+    """The project's files written since ``t0`` (whatever wrote them); [] when the folder cannot be compared."""
+    try:
+        from ..memory.projects import snapshot_folder
+        snap = snapshot_folder(Path(store._default_workspace(project_id)),
+                               sandbox_dir=getattr(store, "sandbox_root", None)) or {}
+        return sorted(r for r, v in snap.items() if v[1] / 1e9 >= t0 - 1.0)[:20]
+    except Exception:  # noqa: BLE001
+        logger.debug("attempt's files not read", exc_info=True)
+        return []
+
+
+async def _book_attempt(context, store, project_id, res, t0: float) -> None:
+    """§5AZ: the step tried ``res.task_id`` and left it open. Counted on the TASK (its own events, so days and restarts
+    do not clear it); the third closes it FAILED with what happened and the files left behind, and the owner is told
+    once. One task that always runs out of time took every step of every day before. The project goes on: plan order
+    does not wait behind a FAILED task. Never raises."""
+    from ..memory.projects import TASK_ATTEMPT_EVENT
+    from .planning import ProjectPlan, TaskStatus
+    tid = res.task_id
+    try:
+        if not _is_attempt(res) or await asyncio.to_thread(_task_job_running, context, tid):
+            return
+        files = await asyncio.to_thread(_files_since, store, project_id, t0)
+        with _get_project_lock(project_id):
+            plan = ProjectPlan(store, project_id)
+            node = plan.tree.nodes.get(tid)
+            if node is None or node.status not in (TaskStatus.PENDING, TaskStatus.READY) or node.children:
+                return                          # closed, taken by another run, or split into subtasks meanwhile
+            store.log_event(project_id, tid, TASK_ATTEMPT_EVENT, {"why": str(res.summary or "")[:300], "files": files})
+            last = str(res.summary or "").replace(OUT_OF_TIME_PREFIX, "it ran out of time")
+            last = re.split(r" — (?:task|leaf) left open", last)[0][:240]       # (it is closed now)
+            tries = [e["payload"] for e in store.list_task_events(project_id, tid, TASK_ATTEMPT_EVENT)]
+            if len(tries) < TASK_ATTEMPTS_MAX:
+                return
+            left = [f for f in dict.fromkeys(f for t in tries for f in (t.get("files") or []))
+                    if (Path(store._default_workspace(project_id)) / f).is_file()]
+            why = (f"{len(tries)} attempts on autopilot got nowhere; the last one: {last}"
+                   + (f". Files they left: {', '.join(left[:12])}"
+                      + (f" and {len(left) - 12} more" if len(left) > 12 else "") if left else ""))
+            plan.update_status(tid, TaskStatus.FAILED, failure_reason=why[:1000])
+        store.log_event(project_id, tid, "autoadvance_failed",
+                        {"description": node.description, "reason": why[:1000], "via": "attempts"})
+        _work_log_step(store, project_id, node, outcome="failed", files=left, note=why[:300])
+        _record_failed_activity(context, project_id, node.description, why)
+    except Exception:  # noqa: BLE001
+        logger.warning("attempt on task %s not booked", tid, exc_info=True)
 
 
 def _request_id_now() -> str:

@@ -36,20 +36,23 @@ _ROLLUP_EVENTS = ("project_auto_rollup",)
 # build only surfaced if the whole project rolled FAILED, and nothing
 # release/version-related ever surfaced).
 _MILESTONE_EVENTS = ("project_released", "version_forked",
-                     "release_rehearsal_failed", "autoadvance_failed",
+                     "release_rehearsal_failed",
                      "budget_exhausted", "project_reopened",
                      # §4MR: an unattended pause was only a push (held in
                      # quiet hours) and `status` — never in chat
                      "autopilot_paused")
 _RELEVANT = frozenset(_ADVANCE_EVENTS + _NEEDS_USER_EVENTS + _ROLLUP_EVENTS
-                      + _MILESTONE_EVENTS)
+                      + _MILESTONE_EVENTS + ("autoadvance_failed",))
+
+#: §5AZ: the types that say how ONE task ended. The newest of a task wins, so a task has one line however many steps
+#: worked on it — and none for an end a later run of the owner's own replaced
+_TASK_OUTCOMES = frozenset(_ADVANCE_EVENTS + _NEEDS_USER_EVENTS + ("autoadvance_failed",))
 
 # Human phrasings for the milestone lines, keyed by event type.
 _MILESTONE_PHRASES = {
     "project_released": "was RELEASED (v{version})",
     "version_forked": "forked a new development version",
     "release_rehearsal_failed": "FAILED its release rehearsal",
-    "autoadvance_failed": "hit a FAILED build during autoadvance",
     "budget_exhausted": "exhausted its step budget",
     "project_reopened": "was reopened ({reason})",
     "autopilot_paused": "PAUSED its autopilot — {reason} (say 'resume autopilot' to continue)",
@@ -65,7 +68,10 @@ _RECENT_TERMINAL_LIMIT = 10
 class DigestResult:
     advanced: int = 0
     projects_touched: int = 0
-    needs_user: List[Tuple[str, str]] = field(default_factory=list)  # (project_title, task_desc)
+    needs_user: List[Tuple[str, str]] = field(default_factory=list)  # (project_title, task_desc[ — what it needs])
+    done: List[Tuple[str, str, str]] = field(default_factory=list)  # §5AZ (project_title, task_desc, project id)
+    failed: List[Tuple[str, str, str]] = field(default_factory=list)  # §5AZ (…, task_desc — cause, project id)
+    ended_ids: List[str] = field(default_factory=list)  # §5AZ the project ids of ``finished``, in its order
     finished: List[Tuple[str, str]] = field(default_factory=list)  # (project_title, new_status)
     milestones: List[str] = field(default_factory=list)  # rendered lines
     new_event_id: int = 0
@@ -73,7 +79,7 @@ class DigestResult:
     @property
     def has_content(self) -> bool:
         return (self.advanced > 0 or bool(self.needs_user)
-                or bool(self.finished) or bool(self.milestones))
+                or bool(self.finished) or bool(self.milestones) or bool(self.failed))
 
 
 def summarize_since(store, last_event_id: int, *, per_project_limit: int = 50) -> DigestResult:
@@ -82,11 +88,13 @@ def summarize_since(store, last_event_id: int, *, per_project_limit: int = 50) -
     projects alongside ACTIVE ones: the advancer's tick rolls the project's
     status in the same batch that logs its digest-worthy events, so an
     ACTIVE-only scan hid exactly the batch where the user's input became
-    needed. ``new_event_id`` advances past every event scanned (so the next
+    needed (§5AZ: PAUSED and BLOCKED too — a project the owner paused while
+    a step ran keeps that step's outcome). ``new_event_id`` advances past every event scanned (so the next
     call doesn't re-show them), even types we don't surface."""
     res = DigestResult(new_event_id=int(last_event_id))
     candidates: List[dict] = []
     for status, cap in (("ACTIVE", None), ("NEEDS_USER", None),
+                        ("PAUSED", None), ("BLOCKED", None),
                         ("DONE", _RECENT_TERMINAL_LIMIT),
                         ("FAILED", _RECENT_TERMINAL_LIMIT),
                         # RELEASED joined 2026-07-25: version_forked logs on
@@ -100,7 +108,8 @@ def summarize_since(store, last_event_id: int, *, per_project_limit: int = 50) -
             continue
         candidates.extend(projs if cap is None else projs[:cap])
     touched = set()
-    _nu_seen: set = set()
+    _told: set = set()                           # (project, task) whose newest outcome was read
+    _reopened: List[Tuple[tuple, str]] = []      # ((project, task), line)
     finished_pids = set()
     for p in candidates:
         pid = p.get("id")
@@ -124,6 +133,26 @@ def summarize_since(store, last_event_id: int, *, per_project_limit: int = 50) -
             events = store.list_events(pid, limit=per_project_limit)
         except Exception:
             continue
+        def _task_line(ev, limit: int = 160) -> str:
+            """The task's text, and — for an end that has one — its cause or what it needs."""
+            pl = ev.get("payload") or {}
+            desc = str(pl.get("description") or "")
+            if not desc and ev.get("task_id"):
+                try:
+                    desc = str((store.get_task(ev["task_id"]) or {}).get("description") or "")
+                except Exception:  # noqa: BLE001
+                    desc = ""
+            desc = " ".join((desc or "(task)").split())[:80]
+            why = "" if ev.get("type") in _ADVANCE_EVENTS else " ".join(str(pl.get("reason") or "").split())
+            return desc + (f" — {why[:limit]}{'…' if len(why) > limit else ''}" if why else "")
+
+        def _done_now(ev) -> bool:
+            """The event's task has closed DONE since."""
+            try:
+                return bool(ev.get("task_id")) and (store.get_task(ev["task_id"]) or {}).get("status") == "DONE"
+            except Exception:  # noqa: BLE001
+                return False
+
         for ev in events:
             try:
                 eid = int(ev.get("id") or 0)
@@ -135,6 +164,11 @@ def summarize_since(store, last_event_id: int, *, per_project_limit: int = 50) -
             etype = ev.get("type")
             if etype not in _RELEVANT:
                 continue
+            _tk = (pid, ev.get("task_id")) if ev.get("task_id") and etype in _TASK_OUTCOMES else None
+            if _tk is not None:
+                if _tk in _told:
+                    continue                     # §5AZ: an older end of a task already read (events are newest first)
+                _told.add(_tk)
             if _probe_project or (ev.get("payload") or {}).get("origin") in ("probe", "owner"):
                 continue                         # a probe's side effect (§4MM) or the owner's own turn (§4PF): nothing shown
             if etype in _ADVANCE_EVENTS:
@@ -142,6 +176,12 @@ def summarize_since(store, last_event_id: int, *, per_project_limit: int = 50) -
                     continue                     # the owner's own run, not "on my own" (§4LP)
                 touched.add(pid)
                 res.advanced += 1
+                res.done.append((title, _task_line(ev), pid))
+            elif etype == "autoadvance_failed":
+                if _done_now(ev):
+                    continue                     # it was done after all (the owner's run, or by hand)
+                touched.add(pid)
+                res.failed.append((title, _task_line(ev, 300), pid))
             elif etype in _ROLLUP_EVENTS:
                 # Only terminal rollups are digest-worthy; a NEEDS_USER
                 # rollup already surfaces via its needs-user event.
@@ -160,6 +200,7 @@ def summarize_since(store, last_event_id: int, *, per_project_limit: int = 50) -
                     finished_pids.add(pid)
                     touched.add(pid)
                     res.finished.append((title, new_status))
+                    res.ended_ids.append(pid)
             elif etype in _MILESTONE_EVENTS:
                 touched.add(pid)
                 payload = ev.get("payload") or {}
@@ -170,60 +211,68 @@ def summarize_since(store, last_event_id: int, *, per_project_limit: int = 50) -
                     )
                 except Exception:
                     phrase = etype.replace("_", " ")
+                if etype == "project_reopened":
+                    _reopened.append(((pid, ev.get("task_id")), f"[{title}] {phrase}"))
+                    continue
                 res.milestones.append(f"[{title}] {phrase}")
             else:  # needs-user
-                # §4SU Phase 1 r4 L2: one row per task (a re-stated roll-up
-                # refusal logs again; it is still one task waiting)
-                _tk = (pid, ev.get("task_id"))
-                if ev.get("task_id") and _tk in _nu_seen:
-                    continue
-                _nu_seen.add(_tk)
-                payload = ev.get("payload") or {}
-                desc = str(payload.get("description") or "")
-                if ev.get("task_id"):
-                    # §4SU Phase 1 r7: a task that has since closed DONE no
-                    # longer waits for the owner
-                    try:
-                        _t_now = store.get_task(ev["task_id"]) or {}
-                    except Exception:
-                        _t_now = {}
-                    if _t_now.get("status") == "DONE":
-                        continue
-                    if not desc:
-                        desc = str(_t_now.get("description") or "")
+                if _done_now(ev):
+                    continue                     # §4SU Phase 1 r7: it no longer waits for the owner
                 touched.add(pid)                 # r8: after the skip — a hidden row touches nothing
-                res.needs_user.append((title, (desc or "(task)")[:80]))
+                res.needs_user.append((title, _task_line(ev, 300)))
+    # §5AZ: "reopened (new task added)" beside that same task's own line says one thing twice
+    res.milestones.extend(line for key, line in _reopened if key not in _told)
     res.projects_touched = len(touched)
     return res
 
 
-def render_digest(res: DigestResult, *, max_needs_user: int = 3) -> str:
+def render_digest(res: DigestResult, *, max_needs_user: int = 10) -> str:
     """Render the digest as a short markdown header. Empty when there's
-    nothing new worth surfacing."""
+    nothing new worth surfacing. §5AZ: one line per project for what got
+    done, one per task that failed or waits for the owner."""
     if not res.has_content:
         return ""
     lines = [
         (f"**While you were away** — I advanced {res.advanced} task(s) "
-         f"on {res.projects_touched} project(s) on my own.") if res.advanced
+         f"on {len({p for _, _, p in res.done}) or res.projects_touched} project(s) on my own.") if res.advanced
         else "**While you were away** — project updates:"      # never "advanced 0" (§4LP)
     ]
-    if res.finished:
-        lines.append(f"{len(res.finished)} project(s) finished their planned work or stopped:")
-        for title, status in res.finished[:max_needs_user]:
-            lines.append(f"  - [{title}] → "
-                         + ("all planned work done (stays open for changes)" if status == "READY" else status))
+    by_project: dict = {}
+    for title, desc, pid in reversed(res.done):                # oldest first: the order it was done in
+        by_project.setdefault(pid, (title, []))[1].append(desc)
+    ids = res.ended_ids or [""] * len(res.finished)
+    ended = dict(zip(ids, (st for _, st in res.finished)))
+    _all_done = "all planned work done (stays open for changes)"
+    if by_project:
+        lines.append("Done:")
+        for pid, (title, descs) in by_project.items():
+            more = f"; and {len(descs) - 5} more" if len(descs) > 5 else ""
+            lines.append(f"  - [{title}] " + "; ".join(descs[-5:]) + more
+                         + (f" → {_all_done}" if ended.get(pid) == "READY" else ""))
+
+    def _section(head: str, rows) -> None:
+        lines.append(head)
+        lines.extend(f"  - [{title}] {desc}" for title, desc in rows[:max_needs_user])
+        if len(rows) > max_needs_user:
+            lines.append(f"  - …and {len(rows) - max_needs_user} more")
+    if res.failed:
+        _section(f"{len(res.failed)} task(s) FAILED:", [(t, d) for t, d, _ in res.failed])
+    # a project whose end is already in a line above is not said again
+    told = {p for _, _, p in res.failed}
+    rest = [(t, _all_done if st == "READY" else st) for p, (t, st) in zip(ids, res.finished)
+            if not (st == "READY" and p in by_project) and not (st == "FAILED" and p in told)]
+    if rest:
+        lines.append(f"{len(rest)} project(s) finished their planned work or stopped:")
+        lines.extend(f"  - [{t}] → {st}" for t, st in rest[:max_needs_user])
+        if len(rest) > max_needs_user:
+            lines.append(f"  - …and {len(rest) - max_needs_user} more")
     if res.milestones:
         lines.append("Milestones:")
         lines.extend(f"  - {m}" for m in res.milestones[:4])
         if len(res.milestones) > 4:
             lines.append(f"  - …and {len(res.milestones) - 4} more")
     if res.needs_user:
-        lines.append(f"{len(res.needs_user)} now need your input:")
-        for title, desc in res.needs_user[:max_needs_user]:
-            lines.append(f"  - [{title}] {desc}")
-        extra = len(res.needs_user) - max_needs_user
-        if extra > 0:
-            lines.append(f"  - …and {extra} more")
+        _section(f"{len(res.needs_user)} now need your input:", res.needs_user)
     lines.append("(Ask me, or run `manage_projects action=status`, for details.)")
     return "\n".join(lines)
 
