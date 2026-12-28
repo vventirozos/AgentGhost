@@ -776,6 +776,14 @@ def unattended_turn_deadline_s(request_id) -> float:
 _WAKE_STOPPED = "[wake not started: shutting down]"
 
 
+def _turn_came_first(context, request_id: str) -> bool:
+    """§5AZ: did a request, a job's follow-up or a scheduled run get on its way while this unattended turn was
+    prepared? The preparation awaits after the busy check; handed over now, both would stand on the turn lock."""
+    from .tools import tasks as _t
+    own = [r for r in _t._RUNS if r.request_id == request_id][:1]
+    return _t.should_defer_scheduled_task(getattr(context, "llm_client", None), *own)
+
+
 async def _handle_chat_foreground(context, body, request_id: str, project_id=None, stop_check=None):
     """§4CB R1 A-F3 / R2 A-MAJ-4: every autonomous full-turn dispatch
     (scheduled task, job resume) is a FOREGROUND request for its duration —
@@ -820,7 +828,7 @@ async def _handle_chat_foreground(context, body, request_id: str, project_id=Non
             v.reset(t)
         pretty_log("Unattended Turn Skipped", f"{request_id}: {_why} — not run", level="WARNING", icon=Icons.WARN)
         return f"{PROJECT_TURN_SKIPPED}: {_why}]", None, None
-    if stop_check is not None and stop_check():       # no await between here and handle_chat
+    if stop_check is not None and (stop_check() or _turn_came_first(context, request_id)):      # no await between here and handle_chat
         for v, t in reversed(_clean):
             v.reset(t)
         return _WAKE_STOPPED, None, None
@@ -2098,10 +2106,8 @@ async def lifespan(app):
                 _content, _, _ = await _handle_chat_foreground(
                     context, body, _run.request_id,
                     project_id=_owner[len("project:"):] if _owner.startswith("project:") else None,
-                    # §5AZ: a request or a job's follow-up that came since the check goes first
-                    stop_check=lambda: _run.stopped or _tools_tasks.should_defer_scheduled_task(
-                        getattr(context, "llm_client", None), _run))
-                if _content is _WAKE_STOPPED and not _run.stopped:
+                    stop_check=lambda: _run.stopped)
+                if _content is _WAKE_STOPPED and not _run.stopped:      # another turn came first
                     _tools_tasks.drop_run(_run)
                     _run = None
                     return await _put_off(first=True)

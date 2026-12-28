@@ -175,7 +175,7 @@ closure is not reachable by a test (its helper is pinned).</p>
   on its way is put off for a minute, and again until it is free; so an owner's message waits for one unattended turn at
   most, not for every task of that minute. The runs put off go in the order they were first due (<code>WaitLine</code>), so
   a task that fires every minute does not take each free moment. The check is made again right before the turn is handed
-  over. Put-off runs carry <code>waiting_ts</code> in the store, renewed every 30 minutes: after a restart the 6-hour
+  over, for a job's follow-up too (it is then tried by the next sweep, and has spent no attempt). Put-off runs carry <code>waiting_ts</code> in the store, renewed every 30 minutes: after a restart the 6-hour
   window counts from it, not from the slot.</li>
   <li><strong>Cut short by a restart.</strong> A run is marked in the store (<code>run_started_ts</code>) from the moment its
   turn holds the turn lock until its result is recorded. A run that only waited for the lock has no mark and is a missed run. A mark found at boot is told to the owner once; the run is not repeated by itself. A watch reaction keeps

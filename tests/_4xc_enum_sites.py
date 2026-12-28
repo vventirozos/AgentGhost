@@ -942,7 +942,7 @@ SITES = {
         'PIL on in-memory bytes / BytesIO',
     ('tools/subject_photos.py', 'pad_photo', '.save'):
         'PIL on in-memory bytes / BytesIO',
-    ('tools/tasks.py', '_load_task_store', '.read_text'):
+    ('tools/tasks.py', '_read_task_file', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('tools/tasks.py', '_save_task_store', '.mkdir'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',

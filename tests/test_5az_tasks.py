@@ -994,10 +994,11 @@ async def test_a_request_that_came_after_the_check_goes_first(world, tmp_path, m
 
     def meanwhile(*a, **k):
         w.ctx.llm_client.foreground_requests = 1
+        time.sleep(0.1)                                      # `b` is put off before `a` is
         return real(*a, **k)
     monkeypatch.setattr(M, "_project_turn_scope", meanwhile)
     _due(w, ["a", "b"], time.time())
-    await asyncio.sleep(0.2)
+    await asyncio.sleep(0.4)
     assert not w.agent.calls and not T._RUNS and not w.log.rows and "run_started_ts" not in _file(w)["a"]
     monkeypatch.setattr(M, "_project_turn_scope", real)
     w.ctx.llm_client.foreground_requests = 0
@@ -1008,15 +1009,27 @@ async def test_a_request_that_came_after_the_check_goes_first(world, tmp_path, m
     assert w.agent.calls == ["sched-a", "sched-b"]
 
 
-async def test_a_jobs_follow_up_waits_for_a_scheduled_run_on_its_way(world):
+@pytest.mark.parametrize("when", ["before", "while the follow-up is prepared"])
+async def test_a_jobs_follow_up_waits_for_a_scheduled_run_on_its_way(world, monkeypatch, when):
     """Fails where the follow-up's check saw no counted turn yet, and both queued on the lock."""
     w = await world()
     await _make(w)
-    run = T.begin_run(w.s.get_jobs()[0].id)
-    w.ctx.args = SimpleNamespace(model="m")
+    jid, run = w.s.get_jobs()[0].id, None
+    w.ctx.args, w.ctx._reaper_stop = SimpleNamespace(model="m"), asyncio.Event()
+    real = M._project_turn_scope
+
+    def meanwhile(*a, **k):
+        nonlocal run
+        run = run or T.begin_run(jid)
+        return real(*a, **k)
+    if when == "before":
+        run = T.begin_run(jid)
+    else:
+        monkeypatch.setattr(M, "_project_turn_scope", meanwhile)
     entry = {"id": "job-5az00001", "state": "done", "exit_code": 0, "command": "true"}
     try:
         assert await M._resume_after_job(w.ctx, entry) is False and not w.agent.calls
+        assert run and "job-5az00001" not in M._RESUMED_JOBS          # the next sweep takes it
         T.drop_run(run)
         assert await M._resume_after_job(w.ctx, entry) is True and w.agent.calls == ["job-5az00001"]
     finally:
