@@ -830,8 +830,8 @@ def test_a_copy_being_written_is_locked(tmp_path, monkeypatch):
 
 async def test_too_little_disk_space_refuses_the_copy_and_says_so_once(tmp_path, monkeypatch):
     """Fails where the disk is filled first, or the refusal is repeated on every idle pass."""
-    p = _home(tmp_path)
-    (p / "data.bin").write_bytes(b"x" * 5000)
+    _home(tmp_path)
+    (tmp_path / "system" / "notes.jsonl").write_bytes(b"x" * 5000)
     free = {"n": 4000}
     monkeypatch.setattr(S.shutil, "disk_usage", lambda _p: SimpleNamespace(free=free["n"]))
     monkeypatch.setattr(D, "_SNAPSHOT_REFUSAL", {})
@@ -841,7 +841,7 @@ async def test_too_little_disk_space_refuses_the_copy_and_says_so_once(tmp_path,
     assert await d._maybe_snapshot() == "store snapshot FAILED"
     assert "not enough free disk space" in lines[0]
     with monkeypatch.context() as m:
-        m.setattr(S, "_bytes_to_copy", lambda _home: 9 * 10 ** 9)
+        m.setattr(S, "_bytes_of_stores", lambda _home: 9 * 10 ** 9)
         for n in (31 * 10 ** 8, 34 * 10 ** 8):          # other numbers, the same refusal
             free["n"] = n
             assert await d._maybe_snapshot() == "store snapshot FAILED"
@@ -906,3 +906,18 @@ def test_store_maintenance_stamped_ahead_is_due():
     assert D.Dreamer(ctx)._maintenance_due()
     ctx._last_store_maintenance = time.time() - 60
     assert not D.Dreamer(ctx)._maintenance_due()
+
+
+def test_project_files_that_do_not_fit_do_not_cost_the_stores_their_backup(tmp_path, monkeypatch):
+    """Fails where the size of the project files refuses the whole backup, or their absence is not said."""
+    p = _home(tmp_path)
+    (p / "data.bin").write_bytes(b"x" * 5_000_000)
+    room = S._bytes_of_stores(tmp_path) + 1000
+    monkeypatch.setattr(S.shutil, "disk_usage", lambda _p: SimpleNamespace(free=room))
+    r = S.take_snapshot(tmp_path)
+    assert r["ok"] and r["skipped"] == 1
+    out = Path(r["path"])
+    assert not (out / "sandbox").exists()
+    m = json.loads((out / "MANIFEST.json").read_text())
+    assert m["skipped"] == [{"path": "sandbox", "reason": "not enough free disk space for the project files"}]
+    assert m["files"]

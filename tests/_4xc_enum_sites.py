@@ -516,7 +516,7 @@ SITES = {
         "§5AZ r2: the agent's own snapshot copies (GHOST_HOME backups)",
     ('memory/snapshot.py', 'sweep_partials', '.iterdir (listing)'):
         "§5AZ r2: the agent's own snapshot copies (GHOST_HOME backups)",
-    ('memory/snapshot.py', '_bytes_to_copy', 'os.fwalk (listing)'):
+    ('memory/snapshot.py', '_bytes_of_projects', 'os.fwalk (listing)'):
         '§5AZ r2: sizes only, for the free-space check: walked by directory handle, no link followed, nothing opened for reading',
     ('memory/snapshot.py', 'take_snapshot', 'os.chmod (follows links)'):
         'system snapshots of GHOST_HOME (§5AZ: the finished copy is closed to other accounts; links are left alone)',

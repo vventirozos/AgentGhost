@@ -151,15 +151,20 @@ def _store_files(system: Path) -> list:
     return files
 
 
-def _bytes_to_copy(home: Path) -> int:
-    """§5AZ r2: what a snapshot of ``home`` would write, about."""
-    total = 0
-    system, sandbox = Path(home) / "system", Path(home) / "sandbox"
+def _bytes_of_stores(home: Path) -> int:
+    """§5AZ r2: what the stores in a snapshot of ``home`` take, about."""
+    total, system = 0, Path(home) / "system"
     for rel in _store_files(system):
         try:
             total += os.lstat(system / rel).st_size
         except OSError:
             continue
+    return total
+
+
+def _bytes_of_projects(home: Path) -> int:
+    """§5AZ r2: what the project files in a snapshot of ``home`` take, about."""
+    total, sandbox = 0, Path(home) / "sandbox"
     for _root, dirs, names, fd in (os.fwalk(sandbox) if sandbox.is_dir() else ()):
         dirs[:] = [d for d in dirs if d not in _SANDBOX_CACHES]
         for n in names:
@@ -173,11 +178,12 @@ def _bytes_to_copy(home: Path) -> int:
 
 
 def _no_room(home: Path, dest_root: Path) -> list:
-    """§5AZ r2: a problem when the disk cannot hold the copy (it was written until the disk was full)."""
+    """§5AZ r2: a problem when the disk cannot hold the copy of the stores (it was written until the disk was full).
+    The project files are judged by themselves, after the stores: they never cost the stores their backup (r3)."""
     at = Path(dest_root)
     while not at.exists() and at != at.parent:
         at = at.parent
-    need, free = _bytes_to_copy(home), shutil.disk_usage(at).free
+    need, free = _bytes_of_stores(home), shutil.disk_usage(at).free
     if free >= need:
         return []
     return [f"not enough free disk space: the copy needs about {need / 1e9:.1f} GB, {free / 1e9:.1f} GB are free"]
@@ -726,7 +732,13 @@ def _fill_and_publish(home: Path, dest_root: Path, part: Path, name: str, t0: fl
         say({"stores_copied": True})
         skipped: list = []
         caches: list = []
-        manifest += _copy_sandbox(home / "sandbox", part / "sandbox", skipped, caches)
+        need, free = _bytes_of_projects(home), shutil.disk_usage(part).free
+        if need > free:
+            logger.warning("snapshot %s: the project files are left out, %.1f GB do not fit in %.1f GB", name,
+                           need / 1e9, free / 1e9)
+            skipped.append({"path": "sandbox", "reason": "not enough free disk space for the project files"})
+        else:
+            manifest += _copy_sandbox(home / "sandbox", part / "sandbox", skipped, caches)
         os.chmod(part, 0o700)
         _make_private(part, skipped)
         problems = verify_snapshot(part)

@@ -1196,7 +1196,10 @@ async def _resume_after_job(context, entry) -> bool:
             already_paged=paged_by_turn(_alog, _ledger_at, _wake_id))     # §5AZ: one page per result
         return True
     except asyncio.CancelledError:
-        _RESUMED_JOBS.discard(jid)
+        # §5AZ r3: a stop by the owner arrives here too (a queued turn, a forced stop): that one is over
+        from .core.turns import get_turn_registry
+        if not get_turn_registry(context.agent).task_was_stopped(asyncio.current_task()):
+            _RESUMED_JOBS.discard(jid)
         raise
     except Exception:  # noqa: BLE001 — a failed wake must not kill the reaper
         if _reaper_stopping(context):

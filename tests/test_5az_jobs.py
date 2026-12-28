@@ -55,6 +55,7 @@ def _fresh(monkeypatch):
             s.clear()
     clear()
     monkeypatch.setattr(M, "_SANDBOX_JOB_REAP_EVERY_S", 0.03)
+    monkeypatch.setenv("GHOST_QUIET_HOURS", "off")          # these tests also run at night
     yield clear
     clear()
 
@@ -852,3 +853,37 @@ async def test_a_chain_of_follow_ups_ends_and_the_owner_is_told(tmp_path, monkey
         landed(sup, B)                                     # the owner's next job starts at 0
         await until(lambda: len(wakes) > M._MAX_WAKE_GENERATION)
     assert sup._load_launches()[B]["generation"] == 0
+
+
+# ── round 3: the owner's stop of a follow-up ────────────────────────────────
+
+@pytest.mark.parametrize("how", ["queued", "forced"])
+async def test_a_follow_up_the_owner_stops_does_not_start_again(tmp_path, how):
+    """World: the stop reaches the follow-up as a cancel, as a shutdown does; it was started again at the next sweep, and
+    the owner was told the agent went down."""
+    from ghost_agent.core.turns import get_turn_registry
+    ctx, sup, _ = world(tmp_path)
+    landed(sup, A)
+    agent, starts = make_agent(tmp_path / "ws"), []
+    real, reg = agent.handle_chat, get_turn_registry(agent)
+
+    async def chat(body, bg, request_id=None, **k):
+        starts.append(request_id)
+        return await real(body, bg, request_id=request_id, **k)
+    ctx.agent.handle_chat = chat
+    ctx.agent.turn_registry = reg
+    if how == "forced":
+        async def wedged(*a, **k):
+            await asyncio.sleep(99)
+            yield b""
+        agent.context.llm_client.stream_chat_completion = wedged
+        agent.context.llm_client.chat_completion = lambda *a, **k: asyncio.sleep(99)
+    else:
+        await agent.agent_semaphore.acquire()         # another turn holds the lock
+    async with sweeping(ctx):
+        await until(lambda: any(t.running == (how == "forced") for t in reg.list()))
+        await asyncio.sleep(0.2)
+        reg.cancel(reg.list()[0].req_id, hard=(how == "forced"))
+        await until(lambda: not sup.pending_wakes())
+        await asyncio.sleep(0.2)
+    assert len(starts) == 1 and not [p for p in pages(ctx) if "went down" in p]
