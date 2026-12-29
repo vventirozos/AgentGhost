@@ -843,7 +843,5 @@ class TestThoughtTelemetryFormat:
         src = AGENT_SRC.read_text()
         # The misleading merged form must be gone.
         assert "{thinking_token_count} tokens · {chars} chars" not in src
-        # The separated form must be present.
-        # §4KV: each channel carries its own token count.
-        assert "reasoning: {reasoning_token_count} tokens / {reasoning_chars} chars" in src
-        assert "content: {content_token_count} tokens / {content_chars} chars" in src
+        # The separated form (§4KV: each channel its own token count) is read from the log line itself, with the server's
+        # numbers (§5BI): tests/test_5bi_server_restart.py, test_the_rate_uses_the_servers_count.

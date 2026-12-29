@@ -178,7 +178,7 @@ async def test_the_stream_reports_when_it_opened():
     seen = {}
     L.note_head_reference(c, _head())
 
-    async def stream(payload, use_coding):
+    async def stream(payload, use_coding, **k):
         yield b"x"
     c._do_stream_chat_completion = stream
     real = L.note_main_slot_prompt
@@ -295,7 +295,7 @@ async def test_a_background_stream_that_opens_with_the_head_gets_it_back_first()
     async def hook(p):
         order.append("hook")
 
-    async def stream(payload, use_coding=False):
+    async def stream(payload, use_coding=False, **k):
         order.append("stream")
         yield b"data: [DONE]"
     c.before_main_dispatch = hook
@@ -346,7 +346,7 @@ async def test_the_hook_runs_before_a_foreground_main_stream():
     async def hook(p):
         order.append("hook")
 
-    async def stream(payload, use_coding):
+    async def stream(payload, use_coding, **k):
         order.append("stream")
         yield b"x"
     c.before_main_dispatch = hook

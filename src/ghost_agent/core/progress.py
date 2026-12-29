@@ -915,6 +915,8 @@ class ProgressNarrator:
         self._live: Optional[Dict[str, Any]] = None   # the step started and not done
         self._why_quiet = why_quiet or ("off" if llm_client is None else "")
         self._thinking_slow = False                # §4YD: one reading of the thinking was slow: no more this request
+        self._late: Optional[List[Dict[str, Any]]] = None
+        self._wait_seq = self._waits = 0           # §5BI: the step that says the model server is away; calls waiting
         self._token = None
         self.task = ""                             # §4XU-f: the project task whose turn runs inside the live step
         self._inner: List["_TaskTurnNarrator"] = []   # those turns: their running steps end with this one
@@ -984,6 +986,32 @@ class ProgressNarrator:
             self.tap.progress({"seq": live["seq"], "detail": _clip(text, LINE_MAX_CHARS)})
         except Exception:  # noqa: BLE001
             pass
+
+    def wait_frame(self, text: str) -> Optional[Dict[str, Any]]:
+        """§5BI: the line while the model server is away, as a running step of its own; "" takes it away again. None:
+        nothing changes (it is shown already, or another call still waits)."""
+        if text:
+            self._waits += 1
+            if self._wait_seq:
+                return None
+            self.seq += 1
+            self._wait_seq = self.seq
+            return {"seq": self.seq, "tools": {}, "label": text, "running": True, "at": round(time.time(), 1)}
+        self._waits = max(0, self._waits - 1)
+        if self._waits or not self._wait_seq:
+            return None
+        seq, self._wait_seq = self._wait_seq, 0
+        return {"seq": seq, "gone": True}
+
+    def late_frames(self) -> None:
+        """§5BI: after `close`, for a call of the streamed final: this context's server line is kept for `take_late`
+        (the tap is read no more)."""
+        self._late = []
+        _PARENT.set(self)
+
+    def take_late(self) -> List[Dict[str, Any]]:
+        late, self._late = self._late or [], [] if self._late is not None else None
+        return late
 
     @property
     def shows_tasks(self) -> bool:
@@ -1245,6 +1273,28 @@ class _TaskTurnNarrator:
 #: the step lists of the latest requests, for their turn record (``extra.progress``)
 _KEPT: "OrderedDict[str, List[Dict[str, Any]]]" = OrderedDict()
 _KEPT_MAX = 64
+
+
+def open_narrator():
+    """The request's step list, also after `close` (the streamed final shows its own frames), or None."""
+    return _PARENT.get()
+
+
+def server_wait_line(text: str) -> bool:
+    """§5BI: show ``text`` ("" = take it away) in the step list of the request this call belongs to. False: no list is
+    open here, a stream then hands the line to its reader."""
+    n = _PARENT.get()
+    if n is None or (n.closed and n._late is None):
+        return False
+    try:
+        frame = n.wait_frame(text)
+        if frame and n.closed:
+            n._late.append(frame)
+        elif frame:
+            n.tap.progress(frame)
+    except Exception as e:  # noqa: BLE001 — progress never breaks a turn
+        logger.debug("server line not shown: %s: %s", type(e).__name__, e)
+    return True
 
 
 def running_step():

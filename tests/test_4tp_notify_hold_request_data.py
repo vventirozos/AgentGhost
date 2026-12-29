@@ -434,6 +434,10 @@ async def test_the_portfolio_reaches_the_build_and_dies_with_the_request(monkeyp
     assert RD._DATA == {}
 
 
+class _Gone(BaseException):
+    """Not a KeyboardInterrupt: the stream is read in a task of its own (§5BI), where Python hands that one to the loop."""
+
+
 async def test_a_request_that_crashes_still_sends_and_says_so(monkeypatch, tmp_path):
     log = ActivityLog(tmp_path / "act.jsonl")
     state = {"n": 0}
@@ -442,15 +446,15 @@ async def test_a_request_that_crashes_still_sends_and_says_so(monkeypatch, tmp_p
         state["n"] += 1
         if state["n"] == 1:
             return _resp("tell", [_tc("n1", "notify_operator", {"message": "Dashboard done"})])
-        raise KeyboardInterrupt()          # BaseException: no handler in the turn loop catches it
+        raise _Gone()          # BaseException: no handler in the turn loop catches it
     agent, ctx = _scripted(monkeypatch, [], {})
     ctx.llm_client.chat_completion = AsyncMock(side_effect=scripted)
     ctx.activity_log = log
     agent.available_tools = {"notify_operator": lambda **kw: NT.tool_notify_operator(context=ctx, **kw)}
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(_Gone):
         await agent.handle_chat({"messages": [{"role": "user", "content": "build it"}]}, FakeBgTasks())
     (rec,) = log.read_since(0)[0]
-    assert "ended early — it ended with an error (KeyboardInterrupt)" in rec.summary
+    assert "ended early — it ended with an error (_Gone)" in rec.summary
 
 
 async def test_a_caller_handling_its_own_exception_is_not_reported_as_this_requests_end(monkeypatch, tmp_path):

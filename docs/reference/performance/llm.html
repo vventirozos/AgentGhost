@@ -314,12 +314,22 @@
   <div class="scroll"><table>
     <thead><tr><th>Constant</th><th>Env var</th><th>Default</th><th>Applies to</th></tr></thead>
     <tbody>
-      <tr><td><code>_STREAM_FIRST_BYTE_TIMEOUT</code></td><td><code>GHOST_STREAM_FIRST_BYTE_TIMEOUT</code></td><td>180s</td><td>Time to the FIRST byte (prompt prefill / time-to-first-token).</td></tr>
+      <tr><td><code>_STREAM_FIRST_BYTE_TIMEOUT</code></td><td><code>GHOST_STREAM_FIRST_BYTE_TIMEOUT</code></td><td>180s</td><td>Time to the FIRST byte (prompt prefill / time-to-first-token). On Splash the wait for the response headers counts too (§5BI): it sends them, and a keep-alive, after 2&nbsp;s. llama-server sends no headers before the prompt is read, minutes for a long one, so there only the client's 1200&nbsp;s bound that part.</td></tr>
       <tr><td><code>_STREAM_IDLE_TIMEOUT</code></td><td><code>GHOST_STREAM_IDLE_TIMEOUT</code></td><td>60s</td><td>Gap between subsequent bytes (catches a real mid-stream hang).</td></tr>
       <tr><td><code>_STREAM_ERROR_BODY_TIMEOUT</code></td><td><code>GHOST_STREAM_ERROR_BODY_TIMEOUT</code></td><td>15s</td><td>Reading the BODY of a &gt;=400 response, purely to improve the error message.</td></tr>
     </tbody>
   </table></div>
   <p>Any received line — including SSE keepalive/blank lines — ends the first-byte wait and resets the gap timer. A timeout yields an error SSE event + <code>[DONE]</code>; the agent then sees a turn with thinking but no actionable output and forces a retry. The earlier flat <b>30s</b> tripped that false "stall → forced retry" whenever a turn's prefill exceeded 30s, wastefully re-prefilling the whole (growing) context. The httpx client timeout (1200s) bounds the overall request above these. Tune the env vars for very slow or very fast nodes. Covered by <code>tests/test_stream_idle_timeout.py</code>.</p>
+
+  <h2 id="5bi">The end of an answer, and a server that is away (§5BI, 2026-12-29)</h2>
+  <p>Splash streams with <code>Connection: close</code> and no length. When its process is killed, the connection ends exactly as after a finished answer. So the end counts only when the server <em>says</em> it (<code>core/server_wait.py</code>, <code>read_frame</code>): the chunk with a <code>finish_reason</code>, the usage chunk without choices, <code>[DONE]</code>, or an error event. Splash and llama-server both send them in that order. A stream that stops without any of them:</p>
+  <ul>
+    <li>after a part of the answer: an error event (<code>server_gone</code>); the agent goes on with the answer, or says that it is cut. It is never asked a second time from the start.</li>
+    <li>before any part of it (only keep-alives or the role chunk): asked again, like a refused connection.</li>
+  </ul>
+  <p>A refusal that arrives as the first event of a 200 stream is handled as the HTTP error it would have been: "prompt does not fit" as a 400 (the conversation is pruned and answered), "engine is recovering" as a 503.</p>
+  <p><strong>Waiting.</strong> A connection refused or lost before the answer, or an HTTP 503 (also <code>Loading model</code>), is waited for: a new try every 1 to 3&nbsp;s (a <code>Retry-After</code> counts within that), at most 60&nbsp;s in all. The 60&nbsp;s belong to the request, not to the call, until one of its answers is complete. Background calls share the 60&nbsp;s of the outage, and let the owner's request go first when the server is back. A call never waits past its own timeout. The helper pools do not wait; they fall back as before, and their breaker closes again as soon as the main server has answered. A picture look on the main server does wait. From the second failed try on, the step list shows "The model server is restarting, waiting for it."; a 503 for a full queue says "busy". A Stop ends the wait at once.</p>
+  <p>Lines of a stream are cut at <code>\n</code> only: a raw U+2028, U+2029 or U+0085 inside a text used to lose the chunk. Covered by <code>tests/test_5bi_server_restart.py</code>.</p>
 
   <h2>The streaming coding pool joins the node discipline (2026-08-18, §4BV R7)</h2>
   <p>Until R7 <code>_do_stream_chat_completion</code> picked a coding node <em>once</em>, above
@@ -446,7 +456,7 @@
   <code>httpx.ConnectTimeout</code> and <code>httpx.PoolTimeout</code> — these mean
   the request was never put on the wire (connection / pool-slot acquisition
   failed before send), so a retry is idempotent and worth it right after a
-  llama-server restart. <code>ReadTimeout</code> is deliberately still <em>not</em>
+  llama-server restart (since §5BI: <a href="#5bi">for up to 60&nbsp;s</a>). <code>ReadTimeout</code> is deliberately still <em>not</em>
   retried: the request may already be executing upstream, so a retry could
   double-run a non-idempotent generation. Covered by
   <code>tests/test_llm_contention_fixes.py</code>.</p>

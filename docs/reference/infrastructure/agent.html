@@ -3026,5 +3026,15 @@ GHOST_HOME=~/Data/AI/Data PYTHONPATH=src python scripts/failure_census.py --inge
   <li>Parameters that leaked into another parameter's value are taken out by <code>_split_leaked_value</code>, only for arguments where such a text cannot be meant. File text, commands, and arguments of acquired skills stay as sent.</li>
 </ul>
 <p>Pins: <code>tests/test_5au_calls.py</code>, <code>tests/test_5au_r2_calls.py</code>, <code>tests/test_5au_r3_calls.py</code>, <code>tests/test_5au_slow_call.py</code>, <code>tests/test_5au_context.py</code>, <code>tests/test_5au_r2_context.py</code>, <code>tests/test_5au_r3_context.py</code>.</p>
+
+<h2 id="5bi">§5BI (2026-12-29): the server's failures inside a turn</h2>
+<ul>
+  <li><strong>Which end an answer had</strong> is said by the stream itself (<a href="../performance/llm.html#5bi">rules</a>). A text the server left is continued (<code>MAX_TRUNCATION_CONTINUATIONS</code>) or marked cut, and the turn is booked failed. The streamed final has no continuation: cut by the server or at the output limit, it keeps its text and gets the note. When the server left before any of the final was shown, it is asked for once more without streaming, and that call waits for the restart.</li>
+  <li><strong>A generation the server broke off while the model was thinking</strong> is the server's failure. The model is not told that it "stopped abruptly"; the next try comes after <code>SERVER_FAULT_PAUSE_S</code> (2&nbsp;s), and the second in a row ends the turn with the server's words.</li>
+  <li><strong>A Stop is read while the server is silent</strong>: in the turn's stream (<code>_until_stopped</code>), in the continuation of a cut answer and in the call after pruning (<code>_unless_stopped</code>). The closed stream has up to <code>STREAM_CLOSE_WAIT_S</code> (1&nbsp;s) to count its tokens before the turn's row is written.</li>
+  <li><strong>Tokens</strong> in the "Generation Channels" line and in the rate that sizes the time kept for the reply are the server's <code>completion_tokens</code> (<code>_tokens_by_channel</code>). They were chunks: with a draft model one chunk holds several tokens. Without a usage chunk they still are.</li>
+  <li><strong>The line "The model server is restarting, waiting for it."</strong> is an ordinary running step of the request's list (<code>progress.server_wait_line</code>), taken away with <code>{seq, gone}</code>. A client that asked for no steps gets none.</li>
+</ul>
+<p>Pins: <code>tests/test_5bi_server_restart.py</code>.</p>
 </body>
 </html>

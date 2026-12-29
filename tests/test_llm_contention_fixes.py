@@ -12,6 +12,7 @@ import inspect
 
 import httpx
 import pytest
+from unittest.mock import AsyncMock
 
 from ghost_agent.core.llm import LLMClient, _is_node_fault, OffMainNodeUnavailable
 
@@ -94,16 +95,23 @@ class TestWarmupOffMain:
 
 
 class TestRetryClassification:
-    def test_connect_and_pool_timeouts_are_retried(self):
-        # These mean the request was never put on the wire → safe to retry.
-        src = inspect.getsource(LLMClient._do_chat_completion)
-        # The retry-except tuple must include the connect/pool timeouts.
-        assert "httpx.ConnectTimeout" in src
-        assert "httpx.PoolTimeout" in src
-        # ReadTimeout must NOT be retried (may have executed upstream).
-        retry_line = next(l for l in src.splitlines()
-                          if "httpx.RemoteProtocolError" in l and "except" in l)
-        assert "ReadTimeout" not in retry_line
+    @pytest.mark.parametrize("exc,again", [(httpx.ConnectTimeout, True), (httpx.PoolTimeout, True),
+                                           (httpx.ReadTimeout, False)])
+    async def test_what_was_never_on_the_wire_is_asked_again(self, exc, again, monkeypatch):
+        """Fails where a call that never reached the server is lost, or one that may be running upstream is sent
+        twice. (Until §5BI this read the source text of the method, and the handler has moved.)"""
+        monkeypatch.setattr("ghost_agent.core.llm.ServerWait.sleep", AsyncMock())
+        monkeypatch.setattr("ghost_agent.core.llm.asyncio.sleep", AsyncMock())
+        c = LLMClient("http://main.invalid:8088")
+        good = httpx.Response(200, json={"choices": [{"message": {"content": "x"}}]},
+                              request=httpx.Request("POST", "http://main.invalid"))
+        c.http_client.post = AsyncMock(side_effect=[exc("boom"), good])
+        if again:
+            assert (await c.chat_completion({"messages": []}))["choices"][0]["message"]["content"] == "x"
+        else:
+            with pytest.raises(Exception):
+                await c.chat_completion({"messages": []})
+        assert c.http_client.post.await_count == (2 if again else 1)
 
 
 class TestTargetsMainNodeCoding:

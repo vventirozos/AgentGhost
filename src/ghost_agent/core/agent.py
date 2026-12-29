@@ -686,6 +686,10 @@ class _FinalStream:
     #  it reaches, and (r9) its tap `finally` when the turn finished untaken)
 
 
+#: how long the end of a stream waits for the closed connection's clean-up
+STREAM_CLOSE_WAIT_S = 1.0
+
+
 async def _until_stopped(it, stopped):
     """§5AU: iterate ``it`` and end as soon as ``stopped()`` is true, also while
     the server is silent (a long prefill sends no chunk to read the flag at).
@@ -705,6 +709,10 @@ async def _until_stopped(it, stopped):
             await asyncio.wait({get, src}, timeout=CANCEL_POLL_S,
                                return_when=asyncio.FIRST_COMPLETED)
             if stopped():
+                if get.done():          # §5BI: what had arrived before the Stop belongs to the partial reply
+                    yield get.result()
+                    if not q.empty():
+                        yield q.get_nowait()
                 return
             if get.done():
                 yield get.result()
@@ -714,7 +722,10 @@ async def _until_stopped(it, stopped):
                 return
     finally:
         get.cancel()
-        src.cancel()
+        if not src.done():
+            src.cancel()
+            # §5BI: until its clean-up has run (the tokens of a stopped stream are counted there), but not for long
+            await asyncio.wait({src}, timeout=STREAM_CLOSE_WAIT_S)
 
 
 async def _unless_stopped(start, stopped):
@@ -731,6 +742,23 @@ async def _unless_stopped(start, stopped):
         return call.result()
     finally:
         call.cancel()
+
+
+def _tokens_by_channel(usage, reasoning: int, content: int, args: int) -> tuple:
+    """§5BI: (thinking tokens, content tokens, all tokens) of one generation. The server's count where it sent one:
+    a chunk holds SEVERAL tokens on an engine with a draft model, and the counts here are chunks. Content is what the
+    chunks say, in that proportion."""
+    chunks = reasoning + content + args
+    try:
+        total = int((usage or {}).get("completion_tokens") or 0)
+        said = ((usage or {}).get("completion_tokens_details") or {}).get("reasoning_tokens")
+        if total <= 0 or not chunks:
+            return reasoning, content, chunks
+        thought = min(total, int(said)) if said is not None else round(total * reasoning / chunks)
+        rest = content + args
+        return thought, (round((total - thought) * content / rest) if rest else 0), total
+    except (TypeError, ValueError, AttributeError, OverflowError):
+        return reasoning, content, chunks
 
 
 def _asked_in(body) -> str:
@@ -6641,7 +6669,17 @@ UPSTREAM_ABORT_MARKER = "[ATTEMPT_ABORTED_UPSTREAM]"
 #: exception in the LLM block, which are the agent's own trouble
 _MODEL_SERVER_OUTAGE_TEXTS = ("The upstream LLM server is unreachable",
                               "the model server could not answer this time",
-                              "the model server returned empty replies")
+                              "the model server returned empty replies",
+                              "the model server broke off its reply twice")
+
+#: §5BI: between a generation the server failed and the next one
+SERVER_FAULT_PAUSE_S = 2.0
+
+
+def server_words(text: str) -> str:
+    """What the server said, for the reply: one line, without addresses, paths or our own marks."""
+    text = " ".join(re.sub(r"\S*(?:://|/)\S*", "", str(text or "")).replace("[", "(").replace("]", ")").split())
+    return text[:160].strip(" .:") or "no reason given"
 
 
 def is_outage_reply(reply) -> bool:
@@ -30922,6 +30960,7 @@ class GhostAgent:
         try:
             # Ensure msg is always defined in this scope
             msg = {"role": "assistant", "content": "", "tool_calls": []}
+            _server_cut = ""               # §5BI: the server's own words when IT ended this generation
             _raw_reply_empty = False       # §4MD M4: set from the RAW reply, before think-stripping
             thinking_loop_detected = False
             # Which of the two collapse shapes killed the stream. Both
@@ -30958,7 +30997,7 @@ class GhostAgent:
                 thinking_cap_events=thinking_cap_events, thinking_loop_detected=thinking_loop_detected,
                 tool_call_flood_detected=tool_call_flood_detected, tool_calls=tool_calls,
                 tools_run_this_turn=tools_run_this_turn, transient_failure_count=transient_failure_count,
-                turn=turn, ui_content=ui_content,
+                turn=turn, ui_content=ui_content, _server_cut=_server_cut,
             )
             try:
                 _phase = await self._turn_generate(rs, _ts)
@@ -30975,6 +31014,7 @@ class GhostAgent:
                 reasoning_content = _ts.reasoning_content
                 stream_finish_reason = _ts.stream_finish_reason
                 thinking_cap_events = _ts.thinking_cap_events
+                _server_cut = _ts._server_cut
                 if hasattr(_ts, "_tap"):
                     _tap = _ts._tap
             if _phase is not None:
@@ -31194,7 +31234,7 @@ class GhostAgent:
                 repair_round=repair_round, req_id=req_id, stream_finish_reason=stream_finish_reason,
                 strikes=strikes, thinking_cap_events=thinking_cap_events, tool_calls=tool_calls,
                 tools_run_this_turn=tools_run_this_turn, transient_failure_count=transient_failure_count,
-                turn=turn, ui_content=ui_content,
+                turn=turn, ui_content=ui_content, _server_cut=_server_cut,
             )
             if "_tap" in locals():
                 _ts._tap = locals()["_tap"]
@@ -31303,6 +31343,20 @@ class GhostAgent:
         transient_failure_count = _ts.transient_failure_count
         turn = _ts.turn
         ui_content = _ts.ui_content
+        _server_cut = _ts._server_cut
+        # §4RD-c: a cooperative Stop lands inside the generation (a
+        # live-streamed reply ran on for minutes, the client hung up,
+        # and the Stop was booked as an interruption). §5BI: read while
+        # the server is silent too, not at chunks only.
+        _cancelled_mid_gen = False
+
+        def _stop_now() -> bool:
+            nonlocal _cancelled_mid_gen
+            if (_turn_reg is not None and stream_finish_reason is None     # r1: a finished reply is not cut
+                    and _turn_reg.is_cancelled(req_id)):
+                _cancelled_mid_gen = True
+            return _cancelled_mid_gen
+
         try:
             try:
                 payload["stream"] = True
@@ -31464,20 +31518,12 @@ class GhostAgent:
                     except Exception:  # noqa: BLE001 — never costs the turn
                         _tap = None
 
-                # §4RD-c: a cooperative Stop lands inside the generation (a
-                # live-streamed reply ran on for minutes, the client hung up,
-                # and the Stop was booked as an interruption)
-                from .turns import CANCEL_POLL_S as _cancel_poll_s
-                _cancel_read_at = 0.0
-                _cancelled_mid_gen = False
-                async for chunk in self.context.llm_client.stream_chat_completion(payload, use_coding=has_coding_intent):
+                _gen_usage = None
+
+                _gen_stream = _until_stopped(self.context.llm_client.stream_chat_completion(
+                    payload, use_coding=has_coding_intent), _stop_now)
+                async for chunk in _gen_stream:
                     self._heartbeat() # Heartbeat to prevent Hippocampus from waking up
-                    if (_turn_reg is not None and stream_finish_reason is None     # r1: a finished reply is not cut
-                            and time.monotonic() - _cancel_read_at >= _cancel_poll_s):
-                        _cancel_read_at = time.monotonic()
-                        if _turn_reg.is_cancelled(req_id):
-                            _cancelled_mid_gen = True
-                            break
                     try:
                         chunk_str = chunk.decode("utf-8")
                         if chunk_str.startswith("data: ") and chunk_str.strip() != "data: [DONE]":
@@ -31491,7 +31537,10 @@ class GhostAgent:
                             # path treats the turn as cut off.
                             if "error" in chunk_data and "choices" not in chunk_data:
                                 stream_errored = True
-                                stream_error_msg = str(chunk_data.get("error"))[:200]
+                                _e = chunk_data.get("error")
+                                stream_error_msg = str(_e.get("message") if isinstance(_e, dict) and _e.get("message")
+                                                       else _e)[:200]
+                                _server_cut = stream_error_msg
                                 pretty_log(
                                     "Stream Aborted",
                                     f"Upstream aborted the stream mid-answer: "
@@ -31499,6 +31548,8 @@ class GhostAgent:
                                     f"reply as truncated.",
                                     level="WARNING", icon=Icons.WARN,
                                 )
+                            if isinstance(chunk_data.get("usage"), dict):
+                                _gen_usage = chunk_data["usage"]
                             if "choices" in chunk_data and len(chunk_data["choices"]) > 0:
                                 delta = chunk_data["choices"][0].get("delta", {})
                                 _fr = chunk_data["choices"][0].get("finish_reason")
@@ -31730,8 +31781,10 @@ class GhostAgent:
                     except Exception as e:
                         logger.debug(f"XML Tool parse text stream chunk error: {type(e).__name__}")
 
+                await _gen_stream.aclose()        # a loop left early: its connection and its token count end here
                 _flush_thinking()
-                if _cancelled_mid_gen:
+
+                def _stopped_turn() -> TurnCancelled:
                     # what the client was shown is the partial reply; without
                     # a tap, this generation's text when it is reply text
                     _lead = ""
@@ -31745,8 +31798,11 @@ class GhostAgent:
                     else:
                         _shown = full_content
                     _t = _turn_reg.get(req_id)
-                    raise TurnCancelled(req_id, getattr(_t, "reason", "") or "cancelled",
-                                        partial=_shown, lead=_lead)
+                    return TurnCancelled(req_id, getattr(_t, "reason", "") or "cancelled",
+                                         partial=_shown, lead=_lead)
+
+                if _cancelled_mid_gen:
+                    raise _stopped_turn()
                 thinking_duration = time.monotonic() - thinking_started
                 try:
                     from .task_state import note_reply_seconds as _note_reply_s, note_reply_tokens as _note_reply_t   # §4OE-1
@@ -31754,8 +31810,8 @@ class GhostAgent:
                     _glog.note_turn_seconds(request_id_context.get() or "", thinking_duration)   # §4SD: sizes the stall window
                     _gen_s = (time.monotonic() - _first_delta_at) if _first_delta_at else thinking_duration
                     _note_reply_t(request_id_context.get(),                                   # §4OG-5 (f): the GENERATION rate
-                                  int(reasoning_token_count or 0) + int(content_token_count or 0)
-                                  + int(tool_arg_token_count or 0), _gen_s)                   # (prefill/TTFT excluded, reader 3 M3;
+                                  _tokens_by_channel(_gen_usage, reasoning_token_count, content_token_count,
+                                                     tool_arg_token_count)[2], _gen_s)        # (prefill/TTFT excluded, reader 3 M3;
                                                                                               # a 44 KB write batch read as 5 tok/s without its args)
                 except Exception:  # noqa: BLE001
                     pass
@@ -31778,10 +31834,12 @@ class GhostAgent:
                                         for _t in (msg.get("tool_calls") or []))
                     except Exception:  # noqa: BLE001
                         _tc_chars = 0
+                    _r_tokens, _c_tokens, _ = _tokens_by_channel(
+                        _gen_usage, reasoning_token_count, content_token_count, tool_arg_token_count)
                     pretty_log(
                         "thought",
-                        f"reasoning: {reasoning_token_count} tokens / {reasoning_chars} chars "
-                        f"| content: {content_token_count} tokens / {content_chars} chars "
+                        f"reasoning: {_r_tokens} tokens / {reasoning_chars} chars "
+                        f"| content: {_c_tokens} tokens / {content_chars} chars "
                         + (f"| tool args: {_tc_chars} chars " if _tc_chars else "")
                         + (f"| stop: {stream_finish_reason} " if stream_finish_reason
                            not in (None, "stop", "tool_calls") else "")
@@ -31887,9 +31945,12 @@ class GhostAgent:
                         # §4SC-c: with tools it opens with the head (the main
                         # path); without them it is a non-head call of this
                         # request — a side call, so the conversation is saved
-                        cont_result = await self.context.llm_client.chat_completion(
-                            cont_payload, timeout=TRUNCATION_CONTINUATION_TIMEOUT_S,
-                            side_main=not cont_payload.get("tools"))
+                        cont_result = await _unless_stopped(
+                            lambda _p=cont_payload: self.context.llm_client.chat_completion(
+                                _p, timeout=TRUNCATION_CONTINUATION_TIMEOUT_S,
+                                side_main=not _p.get("tools")), _stop_now)
+                        if _cancelled_mid_gen:
+                            raise _stopped_turn()             # §5BI: stopped, not "cut off"
                         cont_choice = (cont_result or {}).get("choices", [{}])[0]
                         cont_text = (cont_choice.get("message", {}) or {}).get("content", "") or ""
                         stream_finish_reason = cont_choice.get("finish_reason")
@@ -31939,6 +32000,8 @@ class GhostAgent:
                                 full_content = _CALL_TAG_TAIL.sub("", full_content.rstrip())
                                 _cut_unrecovered = True
                                 break
+                    except TurnCancelled:
+                        raise
                     except Exception as exc:
                         logger.warning("Truncation continuation failed: %s", exc)
                         _cut_unrecovered = True
@@ -32242,7 +32305,8 @@ class GhostAgent:
                     return "continue"
             except TurnCancelled:
                 raise                    # §4RD-c: a Stop, not an LLM failure
-            except (httpx.ConnectError, httpx.ConnectTimeout):
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadError,
+                    httpx.WriteError):          # §5BI: and lost before any answer, for as long as we waited
                 # the marker books the turn FAILED (§4MD M3: an outage was
                 # "turn outcome ok" and credited every lesson shown in it)
                 final_ai_content = _with_carry(self.context, request_id_context.get(),
@@ -32395,7 +32459,11 @@ class GhostAgent:
                             if isinstance(_kept.get("content"), str):
                                 _kept["content"] = recovery_msgs[len(system_msgs)]["content"]   # as sent (cut)
                             messages[len(system_msgs)] = _kept
-                        data = await self.context.llm_client.chat_completion(payload, use_coding=has_coding_intent)
+                        data = await _unless_stopped(
+                            lambda: self.context.llm_client.chat_completion(payload, use_coding=has_coding_intent),
+                            _stop_now)
+                        if _cancelled_mid_gen:
+                            raise TurnCancelled(req_id, getattr(_turn_reg.get(req_id), "reason", "") or "cancelled")
                         if "choices" in data and len(data["choices"]) > 0:
                             msg = data["choices"][0]["message"]
                             _raw_reply_empty = (not str(msg.get("content") or "")
@@ -32405,6 +32473,8 @@ class GhostAgent:
                             if _q_t is not None and not _raw_reply_empty:
                                 _q_note_overflow(_q_t, _q_rows, _q_sent)    # (r2/r3: the OLDEST rows left out are unread;
                                 #  r4: an empty 200 answered nothing — the rows stay in `messages` for the next reply)
+                    except TurnCancelled:
+                        raise
                     except Exception as retry_e:
                         # Surface a calm, actionable message instead of a
                         # raw CRITICAL/traceback. The task state is intact;
@@ -32452,7 +32522,7 @@ class GhostAgent:
             return None
         finally:
             _loc = locals()
-            for _n in ('_raw_reply_empty', 'cross_turn_repeat_hits', 'execution_failure_count', 'final_ai_content', 'force_final_response', 'force_stop', 'messages', 'msg', 'prev_turn_opening_words', 'reasoning_content', 'stream_finish_reason', 'thinking_cap_events', '_tap'):
+            for _n in ('_raw_reply_empty', 'cross_turn_repeat_hits', 'execution_failure_count', 'final_ai_content', 'force_final_response', 'force_stop', 'messages', 'msg', 'prev_turn_opening_words', 'reasoning_content', 'stream_finish_reason', '_server_cut', 'thinking_cap_events', '_tap'):
                 if _n in _loc:
                     setattr(_ts, _n, _loc[_n])
 
@@ -32509,6 +32579,7 @@ class GhostAgent:
         transient_failure_count = _ts.transient_failure_count
         turn = _ts.turn
         ui_content = _ts.ui_content
+        _server_cut = _ts._server_cut
         if hasattr(_ts, "_tap"):
             _tap = _ts._tap
         try:
@@ -32628,9 +32699,12 @@ class GhostAgent:
                     final_ai_content = _fs_out
                     return "continue"
                 _ue = getattr(self, "_upstream_empty_by_req", None)
-                if not _raw_reply_empty and _ue:
+                # §5BI: broken off by the server while the model was thinking is the server's failure too: the model
+                # was told IT had "stopped abruptly", and asked again at once, 8 times in 0.1 s
+                _server_failed = _raw_reply_empty or bool(_server_cut)
+                if not _server_failed and _ue:
                     _ue.pop(req_id, None)        # only CONSECUTIVE empty replies count
-                if not clean_ui and _raw_reply_empty:
+                if not clean_ui and _server_failed:
                     # an EMPTY 200 is the SERVER (out of memory, restarting),
                     # not the model: it ran the strike budget down and then
                     # told the user to rephrase (§4MD M4). Transient, and the
@@ -32643,16 +32717,23 @@ class GhostAgent:
                     if len(_ue) > 256:
                         _ue.pop(next(iter(_ue)))
                     transient_failure_count += 1
-                    pretty_log("Upstream Empty", f"the model server returned an empty reply "
-                               f"({_ue[req_id]})", level="WARNING", icon=Icons.WARN)
+                    _said = _server_cut
+                    pretty_log("Upstream Empty", (f"the model server broke off its reply: {_said} " if _said else
+                                                  "the model server returned an empty reply ")
+                               + f"({_ue[req_id]})", level="WARNING", icon=Icons.WARN)
                     if _ue[req_id] >= 2:
                         final_ai_content = _with_carry(self.context, request_id_context.get(),
-                                                       "CRITICAL: Upstream error — the model server returned empty replies "
-                                                       "(it may be out of memory or restarting). Please try again in a moment. "
+                                                       (f"CRITICAL: Upstream error — the model server broke off its reply twice "
+                                                        f"({server_words(_said)}). Please try again in a moment. "
+                                                        if _said else
+                                                        "CRITICAL: Upstream error — the model server returned empty replies "
+                                                        "(it may be out of memory or restarting). Please try again in a moment. ")
                                                        + UPSTREAM_ABORT_MARKER
                                                        + done_before_failure(tools_run_this_turn))      # §4SB r2
                         force_stop = True
                         return "break"
+                    await _unless_stopped(lambda: asyncio.sleep(SERVER_FAULT_PAUSE_S),     # the loop reads the Stop
+                                          lambda: _turn_reg is not None and _turn_reg.is_cancelled(req_id))
                     return "continue"
                 if not clean_ui and not force_final_response and not is_final_generation:
                     messages.append(msg)
@@ -37443,6 +37524,9 @@ class GhostAgent:
         # healed) — the drain's fallback when the snapshot tag mismatches.
         _stream_captured_pid = self._captured_project_id()
 
+        from .progress import open_narrator
+        _steps = open_narrator()           # §5BI: this request's step list; None: the client shows none
+
         async def stream_wrapper():
             full_content = ""
             _model_text = ""              # §4SB r5: the model's OWN deltas (no prefix, no fallback, no notes)
@@ -37573,11 +37657,21 @@ class GhostAgent:
                 return False
 
             from .reply_smoothing import narration_only as _narration_only_s
+            from .server_wait import wait_text as server_wait_text, server_gone as _server_gone
+            from .progress import frame_bytes as progress_frame_bytes
+            _server_left = False            # §5BI: the server went away, it did not refuse
             async for chunk in _stream_or_abort_frames(_until_stopped(
                     self.context.llm_client.stream_chat_completion(
                         payload, use_coding=has_coding_intent), _stop_cuts)):
                 if loop_detected: break
                 self._heartbeat() # Heartbeat
+
+                _wait_line = server_wait_text(chunk)
+                if _wait_line is not None:         # §5BI: the server is away / answers again: a step, never raw
+                    _wait_step = _steps.wait_frame(_wait_line) if _steps is not None else None
+                    if _wait_step:
+                        yield progress_frame_bytes(f"chatcmpl-{req_id}", created_time, stream_model, _wait_step)
+                    continue
 
                 # Decode FIRST so we can decide whether to
                 # yield the raw chunk or substitute a
@@ -37597,6 +37691,7 @@ class GhostAgent:
                         # error frame): the cut is said in the reply, below.
                         if "error" in chunk_data and "choices" not in chunk_data:
                             stream_aborted = True   # §4O B-MAJOR-1
+                            _server_left = _server_gone(chunk_data)
                             _err_txt = str(chunk_data.get("error"))[:200]
                             pretty_log(
                                 "Stream Aborted",
@@ -37896,10 +37991,37 @@ class GhostAgent:
                                                    stream_tools_snapshot, has_text=_had_text or bool(_kept_s))),
                         b"data: [DONE]\n\n"]
 
-            if _answer_shown() and getattr(_active_turn, "kept_answer", "") and _gen_reason != "stop" \
-                    and not _drain_flags["cut"]:
+            def _limit_cut_answer() -> bool:
+                # §5BI: an answer that ends at the output limit is cut; narration or a call is not one (retried below)
+                if _gen_reason != "length":
+                    return False
+                from .reply_smoothing import forced_final_has_no_answer, unparsed_call_markup_present
+                _raw = (full_content or "")[len(stream_prefix or ""):]
+                return not (unparsed_call_markup_present(_raw)
+                            or forced_final_has_no_answer(_MODULE_SCRUB_RE.sub("", _raw).strip(), stream_prefix or ""))
+
+            _cut_by = "upstream aborted the stream"
+            if _answer_shown() and not stream_aborted and not _drain_flags["cut"] and (
+                    (getattr(_active_turn, "kept_answer", "") and _gen_reason != "stop") or _limit_cut_answer()):
                 stream_aborted = True            # §5AV r2 M3: a rewrite cut at the output limit ends as a broken one
-            if stream_aborted:
+                if _gen_reason == "length":
+                    _cut_by = "the reply hit the output limit"
+                    pretty_log("Truncated Output", "the streamed final hit the output limit mid-answer — said in it",
+                               level="WARNING", icon=Icons.WARN)
+
+            def _no_final_text() -> str:
+                return _kept_first(
+                    "CRITICAL: The final answer was not written — the model server could not answer "
+                    "this time. Please try again in a moment. " + UPSTREAM_ABORT_MARKER) + done_before_failure(
+                        stream_tools_snapshot)
+
+            # §5BI: a server that went away before any of the answer was shown is asked once more, by the retry
+            # below (it waits for a restart); the failure is said only when that brings nothing either
+            _ask_again = (_server_left and stream_aborted and _stream_scrub_active and not _answer_shown()
+                          and not _drain_flags["cut"] and not _kept_first("") and not _draft_after(cut=False))
+            if _ask_again:
+                full_content = stream_prefix or ""
+            elif stream_aborted:
                 # §5AU: the server ended this reply: said in it, in the words the
                 # loop uses, so the owner sees it, the session stores what was shown
                 # and the record is a failure
@@ -37908,13 +38030,9 @@ class GhostAgent:
                                    + TRUNCATED_ANSWER_NOTE + " " + UPSTREAM_ABORT_MARKER
                                    + _draft_after(cut=True))                              # §5AV E-1
                     yield _say(_abort_note)
-                    full_content += (_abort_note + "\n\n[⚠ RESPONSE TRUNCATED — upstream "
-                                     "aborted the stream mid-answer]")
+                    full_content += _abort_note + f"\n\n[⚠ RESPONSE TRUNCATED — {_cut_by} mid-answer]"
                 else:
-                    _abort_text = ("\n\n" if (stream_prefix or "").strip() else "") + _kept_first(
-                        "CRITICAL: The final answer was not written — the model server could not answer "
-                        "this time. Please try again in a moment. " + UPSTREAM_ABORT_MARKER)
-                    _abort_text += done_before_failure(stream_tools_snapshot)
+                    _abort_text = ("\n\n" if (stream_prefix or "").strip() else "") + _no_final_text()
                     yield _say(_abort_text)
                     full_content = (stream_prefix or "") + _abort_text
 
@@ -38136,7 +38254,7 @@ class GhostAgent:
                     and not loop_detected and not stream_aborted
                     and ((_ff_tried_tool and (not _ff_turn or _ff_narr(_ff_turn, tool_attempt=True)   # §4LK
                                               or _ff_breaker))
-                         or _ff_no_answer(_ff_turn, stream_prefix or "")))
+                         or _ff_no_answer(_ff_turn, stream_prefix or ""))) or _ask_again
 
                 def _stop_retry() -> bool:
                     if _turn_reg.is_cancelled(req_id):
@@ -38147,6 +38265,7 @@ class GhostAgent:
                 if _ff_fire and not _stop_retry():
                     pretty_log(
                         "Forced Final",   # §4VV: was "Turn Budget" whatever forced it
+                        "the model server went away before the streamed final — asking once more" if _ask_again else
                         "streamed final produced NO ANSWER (narration and/or a "
                         "tool call on a text-only turn) — one non-streamed retry "
                         "with the answer-now directive, appended to the stream",
@@ -38191,9 +38310,23 @@ class GhostAgent:
                     ]
                     if _ff_payload.get("tools"):
                         _ff_payload["tool_choice"] = "none"
-                    _ff_data = await _unless_stopped(
-                        lambda: self.context.llm_client.chat_completion(
-                            _ff_payload, task_label="forced-final-retry"), _stop_retry)
+
+                    async def _ff_ask():
+                        if _steps is not None:
+                            _steps.late_frames()         # §5BI: a wait for the server is said in the step list
+                        return await self.context.llm_client.chat_completion(
+                            _ff_payload, task_label="forced-final-retry")
+
+                    _ff_call = asyncio.ensure_future(_unless_stopped(_ff_ask, _stop_retry))
+                    try:
+                        _ff_done = False
+                        while not _ff_done:
+                            _ff_done = bool((await asyncio.wait({_ff_call}, timeout=0.5))[0])
+                            for _late in (_steps.take_late() if _steps is not None else ()):
+                                yield progress_frame_bytes(f"chatcmpl-{req_id}", created_time, stream_model, _late)
+                    finally:
+                        _ff_call.cancel()
+                    _ff_data = _ff_call.result()
                     _ff_msg = ((_ff_data or {}).get("choices") or [{}])[0].get("message") or {}
                     # think-strip FIRST, then scrub (review §4IY): a `<tool_call>` MENTION inside a closed
                     # think block ("tools are off, so I must not emit a <tool_call>") was scrubbed to
@@ -38208,6 +38341,8 @@ class GhostAgent:
                     if _ff_candidate and not _ff_narr(_ff_candidate):
                         _ff_retry_text = _ff_candidate
                         _model_text += _ff_candidate      # §4SB r6: the retry ANSWERED — model text, not the system's
+                        if _ask_again:
+                            stream_aborted = _ask_again = False
                     elif not _drain_flags["cut"]:
                         pretty_log(
                             "Forced Final",   # §4VV: was "Turn Budget" whatever forced it
@@ -38236,6 +38371,8 @@ class GhostAgent:
                 for _frame in await _stopped_frames():
                     yield _frame
                 return
+            if _ask_again:                               # no answer the second time either
+                _ff_retry_text = _no_final_text()
             if _ff_retry_text and not requester_is_member():
                 # the retry wrote `![…](/api/download/gen_1024x1024.png)` for an
                 # image that was never generated (§4ME F1) — the non-stream

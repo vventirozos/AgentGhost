@@ -293,7 +293,7 @@ def _seq_client(scripts):
     import asyncio as _a
     import httpx
     from unittest.mock import MagicMock
-    from ghost_agent.core.llm import LLMClient
+    from ghost_agent.core.llm import LLMClient, NodeCircuitBreaker
     it = iter(scripts)
 
     class _Resp:
@@ -327,6 +327,7 @@ def _seq_client(scripts):
             sc, lines = next(it)
             return _Resp(sc, lines)
     c = LLMClient.__new__(LLMClient)
+    c.circuit_breaker = NodeCircuitBreaker()
     c.http_client = _Cl()
     c.coding_clients = None
     return c
@@ -342,7 +343,7 @@ async def test_an_http_error_attempt_is_not_a_step_and_its_retry_records_once(mo
     seen = []
     monkeypatch.setenv("GHOST_LLM_RECORD", "1")
     monkeypatch.setattr(L.LLMClient, "_maybe_record_call", staticmethod(lambda p, r, kind="", **m: seen.append((r, m))))
-    monkeypatch.setattr(L.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(L.ServerWait, "sleep", _no_sleep)
     c = _seq_client([(503, []), (200, [_sse({"content": "hi"}), _sse({}, "stop")])])
     async for _ in c._do_stream_chat_completion({"model": "m", "messages": []}):
         pass
