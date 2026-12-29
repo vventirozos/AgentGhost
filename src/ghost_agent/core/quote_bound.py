@@ -457,6 +457,12 @@ def _finish(done: str, at_start: bool = True) -> str:
         if prev.endswith("(") and nxt.lstrip(" \t").startswith(")"):
             prev = prev[:-1].rstrip(" \t")
             nxt = nxt.lstrip(" \t")[1:]
+        if not bad and prev.endswith(",") and re.match(r"[ \t]*[,.;:!?)]", nxt):      # §5BC: "Its name, [src: …], is odd"
+            nxt = nxt.lstrip(" \t")
+            if nxt[0] == ",":
+                nxt = nxt[1:]
+            else:
+                prev = prev[:-1]
         if bad and prev.endswith("\n"):
             prev = prev.rstrip("\n").rstrip(" \t")
         elif not bad and (prev.endswith("\n") or (not prev and ("".join(out).endswith("\n") if any(out) else at_start))) and nxt.startswith("\n"):
@@ -578,8 +584,9 @@ _CONTENT_END_RE = re.compile(r"^[ \t]*(?:$|\n|[.,;!?)]|\s[\u2014\u2013-]\s)")
 #: §4YI: a word that cannot end a clause — the marker after it IS the missing words ("The treaty I did find is the
 #: [src: …] — so …" was delivered as "find is the — so"). Three determiners and nothing else: a copula, "called", "of",
 #: "a" can each end a complete sentence ("An ambulance was called.", "Yes, we are.", "option a").
+#: §5BC: nor can "and" / "or" end one ("app.ini and [src: "calc.py"].").
 _HOLE_RE = re.compile(
-    r"\b(?:the|its|their)[ \t]*$", re.I)
+    r"(?:\b(?:the|its|their)|(?<=[\s,])(?:and|or|και))[ \t]*$", re.I)
 #: …and only where the clause ends right there: anything else after the marker may be the thing itself ("is [src: …] $59")
 _HOLE_END_RE = re.compile(r"[ \t]*(?:$|\n|[.,;:!?)]|[\u2014\u2013-][ \t]|(?:which|that|who|but|so)\b)")
 #: what stands in such a place when no quote there was found: the gap is said, never left
@@ -595,6 +602,40 @@ def _leaves_hole(before: str, after: str = "") -> bool:
     while (m := _PH_RE.match(after.lstrip(" \t"))):              # a run of markers is one place
         after = after.lstrip(" \t")[m.end():]
     return bool(_HOLE_END_RE.match(after))
+
+
+#: §5BC: what may stand between two markers of one list. Whatever the markers were, without them it is debris
+#: ("3 files, listed as,, and.", "(,)")
+_LIST_SEP_RE = re.compile(r"[ \t]*(?:,[ \t]*(?:(?:and|or|και)[ \t]+|&[ \t]*)?|(?<=[ \t])(?:(?:and|or|και)[ \t]+|&[ \t]*))", re.I)
+_CONJ_RE = re.compile(r"\b(?:and|or|και)\b|&", re.I)
+_LIST_SEP_FORMS = tuple(c + w for c in (",", ", ", " ", " , ", " ,") for w in ("", "and ", "or ", "και ", "& "))
+
+
+def _sep_begun(t: str) -> bool:
+    """Can ``t`` still grow into what stands between two markers?"""
+    t = re.sub(r"[ \t]+", " ", t).lower()
+    return any(f.startswith(t) for f in _LIST_SEP_FORMS)
+
+
+def _stands_in(quote: str, sources) -> bool:
+    """§5BC: a name that is shown as itself (`shop/app.ini`) need not be a quote of several words: it stands, whole, in
+    a tool result."""
+    if marker_ok(quote, "", sources)[0]:
+        return True
+    q = _norm(quote).strip(" \"',;")
+    return len(q) >= 2 and any(_find_identifier(src, q) >= 0 for src in ([sources] if isinstance(sources, str) else sources))
+
+
+def _list_is_the_content(before: str, quotes: list, seps: list) -> bool:
+    """A list of markers ("listed as [src: "a.py"], [src: "b.py"], and [src: "c.py"].") names the things themselves, or
+    is several sources for what the sentence has said. The things: after a lead-in, or when "and" joins them and no
+    quote repeats a word or a figure of the clause (a source does: it is about the same thing)."""
+    if _COLON_RE.search(before) or _LEAD_IN_RE.search(before) or _HOLE_RE.search(before):
+        return True
+    if not any(_CONJ_RE.search(x) for x in seps):
+        return False
+    said = set(re.findall(r"\w{4,}|\d+", _norm(_claim_before(before, len(before)))))
+    return not any(said & set(re.findall(r"\w{4,}|\d+", _norm(q))) for q in quotes)
 
 
 def _shown_quote(q: str) -> str:
@@ -637,6 +678,29 @@ def _says_nothing_more(before: str, after: str) -> bool:
 _QUOTED_MARKER_RE = re.compile(r"[\"“”]|src:[ \t]*'", re.I)
 
 
+_PH_LIST_RE = re.compile(r"\x02\d+\x03(?:[ \t]*\x02\d+\x03)*(?:" + _LIST_SEP_RE.pattern + r"\x02\d+\x03(?:[ \t]*\x02\d+\x03)*)+", re.I)
+
+
+def _read_lists(masked: str, marks: list) -> Tuple[str, set]:
+    """§5BC: (the text, the markers that are the content). A list of sources becomes one run of markers, its commas and
+    its "and" gone with it; a list of the things themselves stays as it is written."""
+    listed: set = set()
+
+    def _one(m, base):
+        ids = [int(x) for x in _PH_RE.findall(m.group(0))]
+        at = base + m.start()
+        before = _PH_RE.sub(_OK, masked[max(0, at - 600):at])
+        if _list_is_the_content(before, [marks[i].group(1) for i in ids], _PH_RE.split(m.group(0))[2::2]):
+            listed.update(ids)
+            return m.group(0)
+        return "".join(f"\x02{i}\x03" for i in ids)
+    out, at = [], 0
+    for i, part in enumerate(_FENCE_RE.split(masked)):
+        out.append(part if i % 2 else _PH_LIST_RE.sub(lambda m, base=at: _one(m, base), part))
+        at += len(part)
+    return "".join(out), listed
+
+
 def apply_quotes(reply: str, sources) -> Tuple[str, dict]:
     """(reply with markers removed, stats). Code spans are left untouched.
     A failed quote — not in any source, or not carrying the figures of the
@@ -655,6 +719,7 @@ def apply_quotes(reply: str, sources) -> Tuple[str, dict]:
     for ph in _PH_RE.finditer(masked):
         before = _PH_RE.sub(_OK, masked[:ph.start()])          # backticks: _figures normalises them away
         claim_of[int(ph.group(1))] = _claim_before(before, len(before))
+    masked, listed = _read_lists(masked, marks)
     tok = _NEAR_BUDGET.set([NEAR_MAX_PER_REPLY, NEAR_MAX_CHARS_PER_REPLY])
     try:
         parts = _FENCE_RE.split(masked)
@@ -671,12 +736,15 @@ def apply_quotes(reply: str, sources) -> Tuple[str, dict]:
                 if between.strip(" \t") or not pos:              # a new run
                     if hole and not marks_shown():
                         buf.append(HOLE_UNVERIFIED)
-                    hole = _leaves_hole(between, part[ph.end():]) or _says_nothing_more(between, part[ph.end():])
+                    hole = (int(ph.group(1)) in listed or _leaves_hole(between, part[ph.end():])
+                            or _says_nothing_more(between, part[ph.end():]))
                 buf.append(between)
                 stats["quotes"] += 1
                 q = marks[int(ph.group(1))].group(1)
                 found, figs_ok = marker_ok(q, claim_of.get(int(ph.group(1)), ""), sources)
-                inline = found and (hole or _quote_is_the_content(between, part[ph.end():]))
+                inline = hole or _quote_is_the_content(between, part[ph.end():])
+                found = found or (inline and _stands_in(q, sources))
+                inline = inline and found
                 ok = found and (figs_ok or inline)     # the quote IS the claim: no clause figures to carry
                 if found and not figs_ok:                 # review: still booked when shown (the reader sees both)
                     stats["figure_mismatch"] += 1
@@ -707,7 +775,8 @@ def apply_quotes(reply: str, sources) -> Tuple[str, dict]:
                 stats["missing"].extend(["(unclosed marker)"] * n_unclosed)
                 done = _UNCLOSED_RE.sub(_BAD, done)
             out_parts.append(_finish(done, at_start=(i == 0)))
-        return "".join(out_parts), stats
+        shown = "".join(out_parts).replace("(" + HOLE_UNVERIFIED, "(" + HOLE_UNVERIFIED.strip())
+        return (shown.lstrip(" ") if shown.startswith(HOLE_UNVERIFIED) else shown), stats
     finally:
         _NEAR_BUDGET.reset(tok)
 
@@ -906,7 +975,7 @@ class MarkerFilter:
     ``sources`` (a callable: the evidence text, asked for once) is written there, as on the plain path."""
 
     def __init__(self, sources=None) -> None:
-        self.sources = sources
+        self.sources = sources or []
         self.coded = False             # §5AV n11: the marker opened an `inline code` span
         self.out: List[str] = []
         self.n_out = 0
@@ -929,9 +998,18 @@ class MarkerFilter:
         self.esc = False               # §4YO: the quote holds a backslash-escaped quote mark (a quote of code)
         self.esc_end = self.esc_close = -1   # r1: after `\"` + `]`: where it ends if the line does first
         self.head_raw = _SRC_HEAD      # r1: the head as written (`[ src:`): given back when no quote mark follows
+        self.link: List[Tuple[str, str]] = []   # §5BC: [(what stood before it, quote)] of a list of markers, undecided
+        self.shown: set = set()        # the markers whose quote was written into the reply
+        self.link_sep = ""             # what came after the last of them: `, and ` so far
+        self.link_paren = False
 
     # ── output ─────────────────────────────────────────────────────────
     def _emit(self, t: str) -> None:
+        if t and self.link:
+            self._end_link(t)
+            if self.after_paren is not None:
+                self._emit(self.paren_lead + "(" + self.after_paren); self.after_paren = None
+            self._flush_pending()
         if t:
             if not self.n_out:
                 t = t.lstrip(" \t\r\n")                           # r6/r8: a reply opening with a marker
@@ -974,19 +1052,63 @@ class MarkerFilter:
             return
         quote = self._quote_of(body)
         self.markers.append((quote, self.n_out, abandoned))
-        if (quote and self.sources and body.endswith("]") and "(" not in self.pending and not self.inline and not self.fence
-                and _COLON_RE.search("".join(self.out[-4:]))):
-            if callable(self.sources):
-                self.sources = self.sources()
-            if marker_ok(quote, "", self.sources)[0]:
-                self._emit((self.pending or " ") + _shown_quote(quote))
+        linked = bool(quote and body.endswith("]") and not self.inline and not self.fence)
+        if linked:
+            if not self.link:
+                self.link_paren = "(" in self.pending
+                self.link.append((self.pending, quote))
+            else:
+                self.link.append((self.link_sep + self.pending, quote))
+            self.link_sep = ""
+        elif self.link:
+            self.markers.pop()
+            self._end_link("")
+            self.markers.append((quote, self.n_out, abandoned))
         had_paren = "(" in self.pending
         self.paren_lead = self.pending.split("(")[0] if had_paren else ""   # spaces before a kept "("
         self.pending, self.buf, self.state = "", "", "text"
         self.quoted, self.last_close = None, -1
         self.depth, self.cand, self.esc = 0, -1, False
         self.esc_end = self.esc_close = -1
+        if linked and len(self.link) > 1:
+            return                                             # the list goes on: its "(" is remembered already
         self.after_paren = "" if had_paren else None
+
+    def _end_link(self, nxt: str) -> None:
+        """§5BC: the marker, or the list of markers, before ``nxt`` is over. The things themselves are written (a found
+        quote only; the gap is said for another), as on the plain path; sources go with their commas."""
+        link, sep, self.link, self.link_sep = self.link, self.link_sep, [], ""
+        lead, first = link[0]
+        before = "".join(self.out[-200:])[-600:] + lead
+        seps = [x for x, _q in link[1:] if _LIST_SEP_RE.fullmatch(x)]
+        quotes = [q for _x, q in link]
+        if seps:
+            shown = _list_is_the_content(before, quotes, seps)
+        else:
+            shown = (_quote_is_the_content(before, sep + nxt) or _leaves_hole(before, sep + nxt)
+                     or _says_nothing_more(before, sep + nxt))
+        if shown:
+            if callable(self.sources):
+                self.sources = self.sources()
+            texts = [_shown_quote(q) if _stands_in(q, self.sources) else "" for q in quotes]
+            self.shown.update(len(self.markers) - len(link) + i for i, t in enumerate(texts) if t)
+            if seps:
+                if self.link_paren:
+                    self.after_paren = None
+                items = [[lead or " ", ""]]                    # [what stands before it, its first found quote]
+                for i, ((x, _q), t) in enumerate(zip(link, texts)):
+                    if i and _LIST_SEP_RE.fullmatch(x):
+                        items.append([x, ""])
+                    items[-1][1] = items[-1][1] or t           # "[src: …] [src: …]" is one item with two sources
+                self._emit("".join(x + (t or HOLE_UNVERIFIED.strip()) for x, t in items))
+            elif any(texts):
+                self._emit((lead or " ") + next(t for t in texts if t))
+            elif _leaves_hole(before, sep + nxt) or _says_nothing_more(before, sep + nxt):
+                self._emit(HOLE_UNVERIFIED)
+        if not shown and sep[:1] == "," and "".join(self.out[-4:])[-1:] == ",":
+            sep = sep[1:]                                      # "Its name, [src: …], is odd"
+        for ch in sep:
+            self._text(ch)
 
     def _abandon(self, then: str = "") -> None:
         """End an unfinished marker; replay what follows its closed quote."""
@@ -1018,6 +1140,14 @@ class MarkerFilter:
 
     # ── characters ─────────────────────────────────────────────────────
     def _text(self, c: str) -> None:
+        if self.link:
+            if c == "[" and (not self.link_sep.strip(" \t") or _LIST_SEP_RE.fullmatch(self.link_sep)):
+                self.state, self.buf = "maybe", "["
+                return
+            if _sep_begun(self.link_sep + c):
+                self.link_sep += c
+                return
+            self._end_link(c)
         if c == "`":
             self._flush_pending()
             if self.after_paren is not None:
@@ -1216,6 +1346,9 @@ class MarkerFilter:
             self._drop(self.buf, abandoned=True)
         else:
             self._flush_pending()
+        if self.link:
+            self._end_link("")
+            self._flush_pending()
         if self.after_paren is not None:
             self._emit(self.paren_lead + "(" + self.after_paren)
         self.pending, self.buf, self.state, self.after_paren = "", "", "text", None
@@ -1244,7 +1377,7 @@ class MarkerFilter:
             for k, (q, pos, abandoned) in enumerate(self.markers):
                 prev = cuts[k - 1] if k and cuts[k - 1] <= pos else 0
                 own = text[prev:pos]                               # r7 M1: from the previous marker on
-                ok = not abandoned and all(marker_ok(q, _claim_before(own, len(own)), sources))
+                ok = k in self.shown or not abandoned and all(marker_ok(q, _claim_before(own, len(own)), sources))
                 if not ok:
                     clause = _plain_clause(own)
                     if clause and clause not in out:
@@ -1278,10 +1411,10 @@ def run_filter(text: str) -> "MarkerFilter":
     return f
 
 
-def strip_view(text: str, final: bool = False) -> str:
+def strip_view(text: str, final: bool = False, sources=None) -> str:
     """The reply as the user may see it (see `MarkerFilter`). ``final`` False:
-    what may be shown while the text is still growing."""
-    f = MarkerFilter()
+    what may be shown while the text is still growing. Without ``sources`` no quote counts as found."""
+    f = MarkerFilter(sources)
     f.feed(text)
     if final:
         f.finish()

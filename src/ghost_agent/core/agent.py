@@ -37931,7 +37931,8 @@ class GhostAgent:
             full_content = full_content[:_prefix_len] + strip_raw_orphan_reasoning(
                 full_content[_prefix_len:])
             if _qb_stream:                                   # §4OJ-c: the record keeps no quote markers
-                full_content = _qbs.strip_view(full_content, final=True)
+                full_content = _qbs.strip_view(full_content, final=True, sources=lambda: _qbs.evidence_text(
+                    _qbs.tool_contents(stream_tools_snapshot or [], messages or [])))    # §5BC: what the filter showed
             _stream_effective_content = full_content
             if _qa_cut_prefix is not None:
                 # re-taken after the rewrites above (nothing is appended
