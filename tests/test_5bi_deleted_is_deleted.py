@@ -144,7 +144,8 @@ def _stored(w):
 
 def _holds(text):
     import re
-    return [v for v in ("Vesper", "41") if re.search(rf"\b{v}\b", text)]
+    # (not the 41 of a time of day: "21:41:07" in a diary row failed the test now and then)
+    return [v for v in ("Vesper", "41") if re.search(rf"(?<![\w:.\-+]){v}(?![\w:\-]|\.\d)", text)]
 
 
 @pytest.mark.parametrize("way", ["update_profile", "forget"])
