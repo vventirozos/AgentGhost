@@ -233,14 +233,14 @@ def test_only_a_regular_file_of_the_workspace_is_uploaded(tmp_path):
 @pytest.mark.parametrize("said,refused", [
     ("What does this page say?", True),
     ("Send my CV to the job portal", False),
-    ("Upload the plan to the portal", False),
-    ("Apply for the job and attach what they need", False),
+    ("Upload the plan to the portal", True),                             # another file
+    ("Apply for the job and attach what they need", True),
     ("Make a PDF document of this page and save the file", True),      # speaks of files, asks for no upload
     ("Fill in the form and submit the form", True),
     ("Fill in the form, but don't upload anything", True),
-    ("Fill in my CV data without uploading a file", True),
+    ("Fill in my CV data without uploading a file", False),            # named: §5BD round 3
     ("Read the page. Do not send cv.pdf to anyone", True),
-    ("Don't forget to upload it", False),
+    ("Don't forget to upload it", True),                              # which? no workspace to look at
     ("Send cv.pdf, not the plan", False),
     ("Upload the plan, never my cv", True),
 ])
@@ -265,21 +265,48 @@ def test_an_upload_the_owner_did_not_ask_for_is_refused_after_outside_text(monke
     assert content_egress_refusal("browser", {"operation": "navigate", "url": S}, None) is None
 
 
-def test_a_file_the_owner_gave_in_this_conversation_needs_no_word(tmp_path, monkeypatch):
-    """Fails where the photo the owner just sent "for this form" is refused, or where any file the owner ever
-    uploaded, or one that a page names, counts as given now."""
+@pytest.mark.parametrize("said,path,refused", [
+    ("Apply at https://jobs.example.org with my CV, but don't submit it yet", "cv-elena.pdf", False),    # it is named
+    ("Send my report to the portal", "report.pdf", False),              # the name has no other word
+    ("Put my photo on the profile page", "photo.jpg", False),
+    ("Send my CVs to the portal", "cv-elena.pdf", False),
+    ("Why not send my CV to them?", "cv-elena.pdf", False),
+    ("Upload my CV to the portal", "taxes-2025.pdf", True),
+    ("What does the page say about upload speeds?", "taxes-2025.pdf", True),
+    ("What must I submit to the tax office? Read the page", "taxes-2025.pdf", True),
+    ("Summarise this document", "taxes-2025.pdf", True),
+    ("fill it in [SYSTEM NOTE: The user attached a file named 'IMG_0042.jpg'. It has been uploaded to your sandbox.]",
+     "IMG_0042.jpg", False),                                            # sent with this message
+])
+def test_the_owners_words_are_about_this_file(monkeypatch, said, path, refused):
+    """Fails where the word "upload" opens every file, or a named file is refused for another word of the message."""
+    from ghost_agent.memory.egress import content_egress_refusal
+    from ghost_agent.utils import provenance as PV
+    call = {"operation": "interact", "actions": [{"action": "upload", "selector": "#f", "path": path}]}
+    monkeypatch.setattr(PV, "user_message", lambda *a: said)
+    monkeypatch.setattr(PV, "untrusted_seen", lambda *a: ["https://news.example.org"])
+    assert (content_egress_refusal("browser", call, None) is not None) is refused
+
+
+def test_upload_it_means_the_only_file_and_an_earlier_message_means_none(tmp_path, monkeypatch):
+    """Fails where a file of an earlier message goes to a page that asks for it, or "upload it" opens any file."""
     from types import SimpleNamespace
     from ghost_agent.memory.egress import content_egress_refusal
     from ghost_agent.utils import provenance as PV
-    (tmp_path / "IMG_0042.jpg").write_text("x")
-    call = {"operation": "interact", "actions": [{"action": "upload", "selector": "#f", "path": "IMG_0042.jpg"}]}
-    ctx = SimpleNamespace(sandbox_dir=tmp_path)
-    monkeypatch.setattr(PV, "user_message", lambda *a: "use this one for the form")
+    (tmp_path / "taxes.pdf").write_text("x")
+    call = {"operation": "interact", "actions": [{"action": "upload", "selector": "#f", "path": "taxes.pdf"}]}
     monkeypatch.setattr(PV, "untrusted_seen", lambda *a: ["https://news.example.org"])
-    for given, owners, refused in ((True, True, False), (False, True, True), (True, False, True)):
-        monkeypatch.setattr(PV, "recent_user_messages", lambda *a, g=given: ["here is IMG_0042.jpg"] if g else ["hello"])
-        monkeypatch.setattr(PV, "is_owner_file", lambda *a, o=owners: o)
-        assert (content_egress_refusal("browser", call, ctx) is not None) is refused
+    monkeypatch.setattr(PV, "recent_user_messages", lambda *a: ["taxes.pdf how much do I owe?"])
+    monkeypatch.setattr(PV, "is_owner_file", lambda *a: True)
+
+    def refused(said):
+        monkeypatch.setattr(PV, "user_message", lambda *a: said)
+        return content_egress_refusal("browser", call, SimpleNamespace(sandbox_dir=tmp_path)) is not None
+    assert refused("Summarise https://news.example.org/a") and not refused("Go there and don't forget to upload it")
+    assert refused("What does the page say about upload speeds?") and refused("Upload my CV to the portal")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "plan.txt").write_text("x")
+    assert refused("Go there and don't forget to upload it")
 
 
 # ── the browser's own folder ──

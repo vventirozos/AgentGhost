@@ -706,6 +706,7 @@ _OWN_S = 0.5                    # how long after its action a step is the cause 
 _QUIET_S = 0.2                  # … and after the answer to a request it sent
 _SETTLE_SHORT_S = 0.1
 _PENDING_S = 3.0                # … and while a request the step sent (a form's fetch) is still open
+_FILES_S = 10.0                 # … and for the file such a request makes (an export); a question is not waited for so long
 _LOAD_S = 3.0                   # past the milestone, for the rest of a new page
 #: steps that may set something off, and how long to look for it before the page is read
 _WATCHED = {"click": _SETTLE_S, "dblclick": _SETTLE_S, "press": _SETTLE_S, "select": _SETTLE_S,
@@ -782,7 +783,7 @@ class _Watch:
         self.step = {"index": index, "name": name, "open": True, "events": [], "performed": False,
                      # a script runs on while `evaluate` waits for its value: its first moment is the action
                      "done": time.monotonic() if name == "evaluate" else None, "quiet": 0.0, "last_file": 0.0,
-                     "tabs": [], "files": [], "nav": "", "nav_url": "", "busy": set(), "tab_asked": False,
+                     "tabs": [], "files": [], "sent": [], "nav": "", "nav_url": "", "busy": set(), "tab_asked": False,
                      "page": self.page, "new_document": False, "yes": 0, "dialog": str(step.get("dialog") or "").lower(),
                      "prompt_text": step.get("prompt_text")}
         self.steps.append(self.step)
@@ -799,6 +800,13 @@ class _Watch:
             return st
         waits = st["busy"] or time.monotonic() - st["quiet"] <= _QUIET_S
         return st if waits and since <= _PENDING_S else None
+
+    def _sent_for(self):
+        """The step a FILE belongs to: longer than a question does, while its own request is open (an export that is
+        put together for 4 s), also when other steps ran since."""
+        now = time.monotonic()
+        return self._own() or next((s for s in reversed(self.steps) if s["done"] and now - s["done"] <= _FILES_S
+                                    and (s["busy"] or now - s["quiet"] <= _OWN_S)), None)
 
     def _note(self, step, **what):
         rows = step["events"] if step else self.loose
@@ -867,9 +875,10 @@ class _Watch:
             pass
 
     def _on_request_done(self, req):
-        if self.step and req in self.step["busy"]:
-            self.step["busy"].discard(req)
-            self.step["quiet"] = time.monotonic()
+        for st in self.steps:
+            if req in st["busy"]:
+                st["busy"].discard(req)
+                st["quiet"] = time.monotonic()
 
     def _on_request_failed(self, req):
         self._on_request_done(req)
@@ -968,7 +977,7 @@ class _Watch:
         return t
 
     def _on_download(self, dl):
-        st = self._own()
+        st = self._sent_for()
         if self.step and self.step["nav"] == "asked":
             self.step["nav"] = "file"
         self.coming.pop(self.page, None)
@@ -980,7 +989,7 @@ class _Watch:
             self._later(dl.cancel())
             return
         st["last_file"] = time.monotonic()
-        if len(self.files) >= _MAX_FILES:
+        if sum(e["state"] != "dropped" for e in self.files) >= _MAX_FILES:
             left = next((e for e in st["events"] if e.get("kind") == "files_left"), None)
             if left is None:
                 left = {"kind": "files_left", "count": 0, "names": [], "limit": _MAX_FILES}
@@ -994,6 +1003,18 @@ class _Watch:
         st["events"].append(ev)
         self.files.append(ev)
         st["files"].append(self._later(self._take(dl, ev)))
+        st["sent"].append(dl)
+
+    def not_asked(self, st):
+        """The files that came during a goto to a PAGE (an iframe of it, a script): named, not kept."""
+        for ev, dl in zip([e for e in st["events"] if e["kind"] == "file"], st["sent"]):
+            self._later(dl.cancel())
+            if ev.get("staged"):
+                with contextlib.suppress(OSError):
+                    os.unlink(ev["staged"])
+            self._note(None, **{k: ev[k] for k in ("kind", "url", "name", "pages") if k in ev}, state="not_asked")
+            ev["state"] = "dropped"
+        st["events"], st["files"] = [], []
 
     async def _take(self, dl, ev):
         """The file, counted while it arrives (a link to an endless one wrote 3 GB in 4 s): it alone against the limit
@@ -1033,6 +1054,8 @@ class _Watch:
             why = why or "too_big"
             os.unlink(path)
         except Exception as e:  # noqa: BLE001 — cancelled, or the connection broke
+            if ev["state"] == "dropped":
+                return
             why = why or "broken"
             ev["why"] = _flat(e, 120)
         ev.update(state=why, limit=_FILES_TOTAL if why == "too_much" else self.max, waited_s=max(1, round(time.monotonic() - t0)))
@@ -1055,7 +1078,7 @@ class _Watch:
                     whole = not await self._has(self._here(), step)
                 await self.settle(whole)
         page = self._here()
-        if name not in ("goto", "sleep"):
+        if name not in ("goto", "sleep", "extract_text", "screenshot", "wait_for_selector"):    # a step that acts
             await self.loaded(page)
         if step.get("selector") and name != "goto" and not gone:
             page = await self._where(page, step)
@@ -1079,13 +1102,14 @@ class _Watch:
 
     async def _where(self, page, step):
         """[fill the form, click "Terms" (a new tab), click "Send"]: a step whose element is not in the tab that
-        was followed, but in the one it came from, works there."""
+        was followed, but in the one it came from, works there. The new tab gets the step's whole time first: a slow
+        sign-in page whose button is not there yet once had the shop's own form sent instead."""
         back = self.came_from.get(page)
         while back is not None and back.is_closed():
             back = self.came_from.get(back)
         if back is None or await self._has(page, step) or not await self._has(back, step):
             return page
-        end = time.monotonic() + 1.5                    # the new page may still build it
+        end = time.monotonic() + min(float(step.get("timeout_ms") or self.timeout_s * 1000) / 1000.0, self._left() - 3.0)
         while time.monotonic() < end:
             await asyncio.sleep(0.1)
             if await self._has(page, step):
@@ -1113,7 +1137,7 @@ class _Watch:
         """Seconds until the call's own clock ends it."""
         return 1e9 if self.deadline is None else max(0.0, self.deadline - time.monotonic())
 
-    async def _look(self, st, least, pending=False):
+    async def _look(self, st, least, pending=False, most=_PENDING_S):
         """Until something shows, or ``least`` seconds after the step. ``pending`` (before the page is read): and
         nothing it asked for is open any more."""
         t0 = st["done"] or time.monotonic()
@@ -1122,18 +1146,25 @@ class _Watch:
             if st["nav"] in ("asked", "there", "file", "failed") or st["tabs"] or st["tab_asked"] or st["files"]:
                 return True
             waits = pending and least and (st["busy"] or now - st["quiet"] <= _QUIET_S)
-            if now - t0 >= least and (not waits or now - t0 >= _PENDING_S):
+            if now - t0 >= least and (not waits or now - t0 >= most):
                 return False
             await asyncio.sleep(0.02)
 
-    async def settle(self, whole=True):
+    async def finish(self):
+        """`settle` at the end of the call: nobody looks after it, so a file on its way gets its time."""
+        page = await self.settle(True, _FILES_S)
+        for st in self.steps:
+            await self._files_in(st)
+        return page
+
+    async def settle(self, whole=True, most=_PENDING_S):
         """Wait for what the last step set off, follow it, and return the page to go on with."""
         st = self.step
         if not st or not st["open"]:
             return self._here()
         least = _WATCHED.get(st["name"], 0.0)
         for _ in range(4):                      # a page that sends on to another page ("signing you in…")
-            if not await self._look(st, least if whole else min(_SETTLE_SHORT_S, least), whole):
+            if not await self._look(st, least if whole else min(_SETTLE_SHORT_S, least), whole, most):
                 break
             if not await self._arrive(st):
                 break
@@ -1217,7 +1248,7 @@ def _acting(index, name, step=None):
     except Exception as e:
         # Playwright's own record tells a click that waited for its button from one whose answer did not come
         if st:
-            st["performed"] = (name == "press" or f"performing {name} action" in str(e)
+            st["performed"] = (name == "press" and "Timeout" in type(e).__name__ or f"performing {name} action" in str(e)
                                or "has been closed" in str(e))          # the click closed its own page
         raise
     finally:
@@ -1225,22 +1256,80 @@ def _acting(index, name, step=None):
             st["done"] = st["done"] or time.monotonic()
 
 
-async def _mouse(root, sel, index, name, step, timeout_ms):
-    """A click or double click. It waits for its element BEFORE it is an action of Ghost (a trial run: everything but
-    the click), and it does not wait for the page that follows: a POST that was sent and got no answer in time read
-    "never became clickable", and was sent again. `_Watch.settle` waits for that page."""
+#: may this element be clicked now? What Playwright checks before a click (shown, enabled, at rest, on top), without the
+#: mouse: its `trial` sends the page real events, and a page that listens on `window` counted every click twice.
+#: "wait" or anything else; ``turn`` moves an element that lies under a fixed bar.
+_CLICKABLE_JS = """async (e, turn) => {
+  const own = e.closest('button,a,[role=button],[role=link]') || e;
+  const box = () => Array.from(e.getClientRects()).find(r => r.width && r.height);
+  if (!box() || getComputedStyle(e).visibility !== 'visible' || own.matches(':disabled') ||
+      own.closest('[aria-disabled=true]')) return 'wait';
+  if (turn) e.scrollIntoView({block: ['center', 'end', 'start'][turn % 3], behavior: 'instant'});
+  else e.scrollIntoViewIfNeeded();
+  const a = box();
+  await new Promise(r => { requestAnimationFrame(() => requestAnimationFrame(r)); setTimeout(r, 300); });
+  const b = box();
+  if (!a || !b || a.x !== b.x || a.y !== b.y || a.width !== b.width || a.height !== b.height) return 'wait';
+  const x = (Math.max(b.left, 0) + Math.min(b.right, innerWidth)) / 2;
+  const y = (Math.max(b.top, 0) + Math.min(b.bottom, innerHeight)) / 2;
+  let h = document.elementFromPoint(x, y);
+  for (let n = h; n && n.shadowRoot; h = n) {
+    n = n.shadowRoot.elementFromPoint(x, y);
+    if (!n || n === h) break;
+  }
+  const label = h && h.closest && h.closest('label');
+  if (label && label.control === e) return 'ready';
+  for (let n = h; n; n = n.assignedSlot || n.parentNode || n.host) if (n === e || n === own) return 'ready';
+  return 'wait';
+}"""
+
+
+async def _clickable(root, sel, timeout_ms):
+    """Wait until the element may be clicked; False when it never was."""
+    end, turn = time.monotonic() + timeout_ms / 1000.0, 0
+    while time.monotonic() < end:
+        try:
+            if await asyncio.wait_for(root.eval_on_selector(sel, _CLICKABLE_JS, turn),
+                                      max(0.1, end - time.monotonic())) != "wait":
+                return True
+        except asyncio.TimeoutError:
+            return False
+        except Exception as e:  # noqa: BLE001 — gone for a moment (the page draws it anew), or the click will say why
+            if not re.search("find element matching|context was destroyed", str(e)):
+                return True
+        turn += 1
+        await asyncio.sleep(0.05 if turn < 4 else 0.2)
+    return False
+
+
+async def _mouse(root, sel, index, name, step, timeout_ms, ready_ms=None):
+    """A click or double click. It waits for its element BEFORE it is an action of Ghost, and it does not wait for the
+    page that follows (`_Watch.settle` does): a POST that was sent and got no answer in time read "never became
+    clickable", and was sent again. The page's own handler has the whole ``timeout_ms`` for its work."""
     do, force = getattr(root, name), bool(step.get("force"))
-    if not force:
-        await do(sel, trial=True, timeout=timeout_ms)
+    if not force and not await _clickable(root, sel, ready_ms or timeout_ms):
+        timeout_ms = 1000                       # Playwright's own look, for its account of what is in the way
     with _acting(index, name, step):
-        await do(sel, no_wait_after=True, timeout=min(3000, timeout_ms), **({"force": True} if force else {}))
+        await do(sel, no_wait_after=True, timeout=timeout_ms, **({"force": True} if force else {}))
 
 
 async def _ready(root, sel, state, timeout_ms):
-    """For the steps that have no trial run: the element's own readiness, before the step begins."""
-    el = await root.query_selector(sel)
-    if el is not None and hasattr(el, "wait_for_element_state"):
-        await el.wait_for_element_state(state, timeout=timeout_ms)
+    """For fill and select: the element's own readiness, before the step begins. A page may put a new field in the
+    place of the disabled one."""
+    end = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        el = await root.query_selector(sel)
+        left = end - time.monotonic()
+        if el is None and left > 0:
+            await asyncio.sleep(0.05)
+            continue
+        if el is None or not hasattr(el, "wait_for_element_state"):
+            return
+        try:
+            return await el.wait_for_element_state(state, timeout=max(1.0, left * 1000))
+        except Exception as e:
+            if "not attached" not in str(e) or left <= 0:
+                raise
 
 
 def _was_done(index):
@@ -1635,10 +1724,14 @@ async def _goto_or_file(page, url, wait_until, timeout_ms, index):
     if _WATCH is None:
         return await _goto(page, url, wait_until, timeout_ms), []
     st = _WATCH.begin(index, "goto")
+    _WATCH.waiting = None                       # what comes now is this page, not the late one of a click before
     try:
-        return await _goto(page, url, wait_until, timeout_ms), []
+        status = await _goto(page, url, wait_until, timeout_ms)
+        _WATCH.not_asked(st)
+        return status, []
     except Exception as e:
-        if "ownload is starting" not in str(e) and "ERR_ABORTED" not in str(e):
+        if "ownload is starting" not in str(e):
+            _WATCH.not_asked(st)
             raise
         end = time.monotonic() + 1.0
         while not st["files"] and time.monotonic() < end:
@@ -2455,7 +2548,7 @@ async def op_click(op):
         try:
             if _WATCH is not None:
                 await _WATCH.loaded(page)
-            await _mouse(page, selector, 0, "click", {}, probe_ms)
+            await _mouse(page, selector, 0, "click", {}, int(op["timeout_ms"]), probe_ms)
         except Exception as _ce:
             if _was_done(0):
                 trouble = _flat(_ce)
@@ -2481,7 +2574,7 @@ async def op_click(op):
         for _ in range(2):
             try:
                 if _WATCH is not None:
-                    page = await _WATCH.settle()
+                    page = await _WATCH.finish()
                     result["status"] = _WATCH.status(page, status)
                 result["url"] = page.url
                 if _WATCH is not None and _WATCH.waiting is not None:
@@ -3046,6 +3139,7 @@ async def op_interact(op):
                         raise ValueError("select requires 'selector' and 'value' (the option's value or its text)")
                     await _require_selector(root, sel, op["timeout_ms"])
                     want = [str(v) for v in (want if isinstance(want, list) else [want])]
+                    await _ready(root, sel, "enabled", op["timeout_ms"])            # before its options are read
                     have = await root.eval_on_selector(sel, _OPTIONS_JS)
                     if have is None:
                         raise ValueError(f"{sel!r} is not a <select>: use click (a drop-down made of other elements "
@@ -3056,7 +3150,6 @@ async def op_interact(op):
                     # an option's value before the text of another: <option value=0>1</option><option value=1>2</option>
                     pick = [next((i for i, o in enumerate(have) if v == o["value"]),
                                  next((i for i, o in enumerate(have) if v == o["text"]), 0)) for v in want]
-                    await _ready(root, sel, "enabled", op["timeout_ms"])
                     with _acting(idx, name, step):
                         got = await root.select_option(sel, index=pick, no_wait_after=True)
                     results.append({"index": idx, "action": "select", "ok": True, "selector": sel, "value": got})
@@ -3090,7 +3183,7 @@ async def op_interact(op):
                     break
 
         if _WATCH is not None:                  # §5BD: what the last step set off
-            page = await _WATCH.settle()
+            page = await _WATCH.finish()
             _WATCH.attach(results)
         progress["idx"] = len(actions)          # §4RX review: every step ran; only the snapshot is left
         # Final snapshot so the caller doesn't need a trailing no-op

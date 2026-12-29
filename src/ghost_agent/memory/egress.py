@@ -19,6 +19,7 @@ The suburb and the city stay: they are what a local search needs.
 from __future__ import annotations
 
 import json
+import os
 import re
 import unicodedata
 from urllib.parse import quote, unquote_plus
@@ -951,11 +952,12 @@ def _haystack(args) -> str:
     return " ".join(parts)
 
 
-#: §5BD: words of a file's name that say nothing about WHICH file it is
+#: §5BD: words of a file's name that say nothing about WHICH file it is (they count when the name has no other)
 _NO_NAME = frozenset("file files document documents doc docs pdf csv image picture photo scan copy new old final draft page "
                      "form data my the and for with from this that report".split())
-_ASKS_UPLOAD = r"\b(?:upload(?:ing)?|attach(?:ing)?|submit(?:ting)?(?!\s+(?:(?:the|a|this|that|my|your)\s+)?(?:\w+\s+)?form))\b"
-_REFUSES = re.compile(r"\b(?:do not|don['’]?t|never|not|without|no|nor)\b(?! forget\b| only\b)", re.IGNORECASE)
+#: "upload it", "attach the file": an upload in so many words that names no file ("submit it" is about the form)
+_ASKS_UPLOAD = r"\b(?:upload|attach)\s+(?:it|this|(?:(?:the|my|this|that)\s+)?(?:file|document))\b(?!\s+(?:speed|size|limit|name|type|format))"
+_REFUSES = re.compile(r"\b(?:do not|don['’]?t|never|(?<!why )not|without|no|nor)\b(?! forget\b| only\b)", re.IGNORECASE)
 
 
 def _said_and_meant(pattern: str, said: str) -> tuple:
@@ -971,10 +973,10 @@ def _said_and_meant(pattern: str, said: str) -> tuple:
 
 
 def _uploaded_without_a_word(call, said: str, context=None) -> str:
-    """§5BD: the file of a browser `upload` step the owner's own message does not call for, else "". It calls for it
-    when it names the file (a distinctive word of its name: "send my CV", cv.pdf), when it asks for an upload in so
-    many words, or when it is a file the owner put in this conversation. A message that refuses uploads opens nothing.
-    A message that only speaks of files ("make a PDF of this page") does not call for one: any page could then ask."""
+    """§5BD: the file of a browser `upload` step the owner's CURRENT message does not call for, else "". It calls for it
+    when it names the file (a word of its name: "send my CV", cv.pdf; a file sent with the message is named in it), or
+    when it says "upload it" and the workspace holds no other file. Earlier messages do not count: a page read now
+    could ask for the file of last week."""
     if isinstance(call, str):
         try:
             call = json.loads(call)
@@ -984,35 +986,32 @@ def _uploaded_without_a_word(call, said: str, context=None) -> str:
         return ""
     from ..tools.browser_support import browser_effective_call
     plain = fold(said)[0]
-    asked, refused = _said_and_meant(_ASKS_UPLOAD, said)            # not `plain`: `fold` turns "ch" into "kh"
     for step in browser_effective_call(call)[1]:
         if str(step.get("action") or "").strip().lower() != "upload":
             continue
-        path = str(step.get("path") or "")
-        name = re.split(r"[/\\]", path)[-1]
+        name = re.split(r"[/\\]", str(step.get("path") or ""))[-1]
         full = fold(name)[0]
-        words = [w for w in re.findall(r"[^\W_]+", full.rsplit(".", 1)[0])
-                 if len(w) > 1 and not w.isdigit() and w not in _NO_NAME]
-        named, not_this = _said_and_meant("|".join(rf"(?<![^\W_]){re.escape(w)}(?![^\W_])" for w in [full, *words]),
+        words = [w for w in re.findall(r"[^\W_]+", full.rsplit(".", 1)[0]) if len(w) > 1 and not w.isdigit()]
+        words = [w for w in words if w not in _NO_NAME] or words
+        named, not_this = _said_and_meant("|".join(rf"(?<![^\W_]){re.escape(w)}s?(?![^\W_])" for w in [full, *words]),
                                           plain) if full else (False, False)
-        if (refused and not asked) or (not_this and not named) or not (
-                asked or named or _put_in_by_owner(path, full, context)):
+        if not named and (not_this or not _said_and_meant(_ASKS_UPLOAD, said)[0] or not _only_file(name, context)):
             return name or "a file"
     return ""
 
 
-def _put_in_by_owner(path: str, full: str, context) -> bool:
-    """A file the owner gave in THIS conversation: one of its recent messages has the whole name (every client sends
-    it with the upload) and the bytes are the owner's."""
-    from ..utils.provenance import is_owner_file, recent_user_messages
+def _only_file(name: str, context) -> bool:
+    """Is it the one file of the workspace, so that "upload it" can mean no other?"""
     box = getattr(context, "sandbox_dir", None)
-    if not full or box is None or not any(full in fold(m)[0] for m in recent_user_messages()):
+    if box is None:
         return False
-    try:
-        from ..tools.file_system import _get_safe_path
-        return bool(is_owner_file(_get_safe_path(box, path), box))
-    except Exception:  # noqa: BLE001 — not known to be the owner's
-        return False
+    found = set()
+    for n, (_dir, dirs, files) in enumerate(os.walk(str(box))):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        found.update(f for f in files if not f.startswith("."))
+        if found - {name} or n > 500:
+            return False
+    return found == {name}
 
 
 def content_egress_refusal(tool_name: str, args, context):
