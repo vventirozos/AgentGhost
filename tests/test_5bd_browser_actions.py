@@ -2,6 +2,7 @@
 works in, several files at once. The real tool and the real runner with this machine's Chromium, an invented site."""
 import asyncio
 import gzip
+import json
 import os
 import re
 import time
@@ -90,6 +91,29 @@ page("/data.gz", gzip.compress(b"<!doctype html><html>please sign in</html>"), c
      headers={"Content-Disposition": "attachment; filename=data.gz"})
 page("/data.dat.gz", gzip.compress(b"<!doctype html><html>please sign in</html>"), headers={
     "Content-Encoding": "gzip", "Content-Disposition": "attachment; filename=data.dat.gz"})
+page("/events", """<title>E</title><button id=a>a</button><button id=c>c</button><input id=i><p id=late></p><script>n={};
+for(const e of ['pointerdown','pointerup','pointermove','pointerover','mousedown','mouseup','mousemove','mouseover','click',
+'dblclick','keydown','keyup','keypress','focusin','input'])addEventListener(e,()=>{n[e]=(n[e]||0)+1},true)</script>""")
+page("/busy", """<title>B</title><button id=b onclick="const t=Date.now();while(Date.now()-t<4000);this.textContent='DONE'">b
+</button><button id=x onclick="const r=new XMLHttpRequest();r.open('GET','/four',false);r.send();this.textContent='SAVED'">x
+</button>""")
+page("/four", "{}", ctype="application/json", delay=4.0)
+page("/shop", """<title>Shop</title><form action=/ordered><button type=submit>Order</button></form>
+<a id=in href=/slow-login target=_blank>sign in</a>""")
+page("/slow-login", """<title>Login</title><div id=d>…</div><script>setTimeout(()=>{d.innerHTML=
+'<button type=submit onclick="this.textContent=\\'SIGNED IN\\'">Go</button>'},2500)</script>""")
+page("/ordered", "<title>Ordered</title>ORDER PLACED")
+page("/drive", "<title>D</title>the news<iframe src=/part1></iframe><script src=/slow.js></script>")
+page("/slow.js", "1", ctype="text/javascript", delay=1.2)
+page("/redrawn", """<title>R</title><div id=h><input id=i disabled><select id=s disabled><option>-</select></div><script>
+setTimeout(()=>{h.innerHTML='<input id=i><select id=s><option value=a>A<option value=b>B</select>'},1200)</script>""")
+page("/export", """<title>X</title><button id=e onclick="fetch('/four').then(()=>{const a=document.createElement('a');
+a.href=window.URL.createObjectURL(new Blob(['x,y']));a.download='export.csv';a.click()})">e</button>""")
+page("/covered", """<title>C</title><style>#o{position:fixed;inset:0}#m{position:absolute;animation:a .6s 1}@keyframes a{from{left:0}to{left:300px}}</style><button id=m
+onclick="this.textContent='HIT'">m</button><div id=host style="padding-top:100px"></div><div id=wc style="display:inline-block">
+</div><div id=o></div><script>wc.attachShadow({mode:'open'}).innerHTML='<button>w</button>';wc.onclick=()=>wc.title='OWN';
+setTimeout(()=>document.title='answer '+confirm('Cancel your subscription?'),800);host.attachShadow({mode:'open'}).innerHTML='<button id=in>s</button>';host.shadowRoot.getElementById('in').onclick=
+e=>e.target.textContent='SHADOW';setTimeout(()=>o.remove(),1300)</script>""")
 
 
 def _asked(path):
@@ -171,6 +195,59 @@ def test_only_a_browser_that_did_not_start_is_started_again(web, monkeypatch, sa
     assert len(n) == runs
 
 
+def test_a_page_sees_each_event_of_a_step_once(web):  # noqa: F811
+    """Fails where the wait for the button sends the page a click of its own: a listener on `window` counted two."""
+    count = {"action": "evaluate", "js": "n"}
+
+    def seen(step):
+        r = str(web.steps("/events", step, count))
+        return json.loads(re.search(r"VALUE: ({.*})", r)[1])
+    move = {"pointermove": 1, "mousemove": 1, "pointerover": 1, "mouseover": 1, "focusin": 1}
+    assert seen(click("#a")) == {**move, "pointerdown": 1, "mousedown": 1, "pointerup": 1, "mouseup": 1, "click": 1}
+    assert seen({"action": "dblclick", "selector": "#c"}) == {
+        **move, "pointerdown": 2, "mousedown": 2, "pointerup": 2, "mouseup": 2, "click": 2, "dblclick": 1}
+    assert seen({"action": "fill", "selector": "#i", "text": "Kos"}) == {"focusin": 1, "input": 1}
+    assert seen({"action": "press", "selector": "#i", "key": "k"}) == {
+        "focusin": 1, "input": 1, "keydown": 1, "keypress": 1, "keyup": 1}
+
+
+def test_a_click_waits_for_what_moves_and_what_covers(web):  # noqa: F811
+    """Fails where the click lands on a cover or beside a moving button, is long in coming to one in a shadow root, or
+    owns the question a timer asks while the click still waits for the cover to go."""
+    t = time.monotonic()
+    r = str(web.steps("/covered", click("#m"), click("#in"), click("#wc"), {"action": "evaluate", "js":
+                      "wc.title + ' ' + m.textContent + ' ' + host.shadowRoot.getElementById('in').textContent"}))
+    assert "OWN HIT SHADOW" in r and "FINAL_TITLE: answer false" in r and time.monotonic() - t < 6
+
+
+@pytest.mark.parametrize("sel,says", [("#b", "DONE"), ("#x", "SAVED")])
+def test_a_handler_that_takes_its_time_is_no_error(web, sel, says):  # noqa: F811
+    """Fails where a click whose handler works for 4 s, or asks the server and waits, ends after 3 s as an error."""
+    r = web("click", "/busy", selector=sel, timeout_ms=15000)
+    assert "STATUS: OK" in str(r) and says in str(r)
+    assert "2 OK, 0 errors" in str(web.steps("/busy", click(sel), READ, timeout_ms=15000))
+
+
+def test_an_unknown_key_was_not_pressed(web):  # noqa: F811
+    r = str(web.steps("/events", {"action": "press", "selector": "#i", "key": "Entr"}))
+    assert "Unknown key" in r and "WAS done" not in r
+
+
+def test_the_page_of_a_goto_is_not_the_late_page_of_a_click(web):  # noqa: F811
+    page("/to-never", "<title>L</title><a id=a href=/deleted>x</a>")
+    r = str(web.steps("/to-never", click("#a"), {"action": "goto", "url": S + "/other"}, READ, timeout_ms=2000))
+    assert "CAME LATE" not in r and "HAS NOT ANSWERED" in r and "text of the other page" in r
+
+
+def test_a_field_the_page_draws_anew_is_filled(web):  # noqa: F811
+    """Fails where the disabled field is held on to while the page puts a new one in its place."""
+    pick = {"action": "select", "selector": "#s", "value": "b"}
+    r = str(web.steps("/redrawn", {"action": "fill", "selector": "#i", "text": "Elena"}, pick,
+                      {"action": "evaluate", "js": "i.value + ' ' + s.value"}))
+    assert "Elena b" in r and "0 errors" in r
+    assert "0 errors" in str(web.steps("/redrawn", pick))
+
+
 # ── the tab a step works in ──
 
 def test_the_step_after_a_terms_tab_works_on_the_form(web):  # noqa: F811
@@ -179,6 +256,12 @@ def test_the_step_after_a_terms_tab_works_on_the_form(web):  # noqa: F811
                       READ))
     assert _asked("/sent?n=Elena") == 1 and "TEXT: your form was sent" in r
     assert "BACK TO THE TAB BEFORE: '#go' is not on " + S + "/terms" in r
+
+
+def test_a_slow_sign_in_tab_gets_the_click_that_is_meant_for_it(web):  # noqa: F811
+    """Fails where the browser goes back too early: the shop's own form was sent instead of the sign-in."""
+    r = str(web.steps("/shop", click("#in"), click("button[type=submit]"), READ))
+    assert _asked("/ordered") == 0 and "SIGNED IN" in r
 
 
 def test_a_page_that_moved_on_itself_stays_the_page(web):  # noqa: F811
@@ -282,6 +365,30 @@ def test_an_address_that_is_a_file_is_saved_as_asked(web, how):  # noqa: F811
     """Fails where Ghost's own goto to a file reads as something the page did by itself."""
     r = str(web(how, "/part1") if how == "navigate" else web("interact", actions=[{"action": "goto", "url": S + "/part1"}]))
     assert "FILE SAVED" in r and "BY ITSELF" not in r and _here(web) == ["part1.csv"] and "STATUS: OK" in r
+
+
+@pytest.mark.parametrize("how", ["navigate", "interact"])
+def test_a_file_an_iframe_starts_is_not_the_file_of_the_goto(web, how):  # noqa: F811
+    """Fails where a page that sends a file by itself while it loads has it saved as if Ghost had asked for it."""
+    r = str(web(how, "/drive") if how == "navigate" else
+            web("interact", actions=[{"action": "goto", "url": S + "/drive"}, READ]))
+    assert list((web.ws / ".browser_profile" / ".downloads").iterdir()) == []
+    assert _here(web) == [] and "THE PAGE STARTED A DOWNLOAD BY ITSELF: 'part1.csv'" in r and "the news" in r
+
+
+@pytest.mark.parametrize("steps", [None, [click("#e"), {"action": "sleep", "ms": 5000}, READ]])
+def test_an_export_that_takes_four_seconds_arrives(web, steps):  # noqa: F811
+    """Fails where the file is lost because the server took longer than a question is waited for."""
+    r = str(web.steps("/export", *steps, timeout_ms=15000) if steps else
+            web("click", "/export", selector="#e", timeout_ms=15000))
+    assert _here(web) == ["export.csv"] and "FILE SAVED" in r
+
+
+def test_a_read_does_not_wait_for_the_last_picture(web):  # noqa: F811
+    """Fails where a mere read after goto waits for the page's `load`; a click does."""
+    t = time.monotonic()
+    r = str(web("interact", actions=[{"action": "goto", "url": S + "/hanging"}, READ]))
+    assert "the whole article" in r and time.monotonic() - t < 2.8
 
 
 def test_a_gz_the_browser_unpacked_is_named_as_unpacked(web):  # noqa: F811

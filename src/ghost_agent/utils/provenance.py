@@ -23,6 +23,7 @@ import os
 import queue
 import re
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -1636,6 +1637,7 @@ def untrusted_seen(req_id: Optional[str] = None) -> List[str]:
 
 
 _USER: "OrderedDict[str, str]" = OrderedDict()
+_USER_AT: Dict[str, float] = {}          # §5BD: when it came (time.time()); rows of `_USER` only
 #: §4PU: the recent user messages per request (newest last, at most 4)
 _RECENT: "OrderedDict[str, List[str]]" = OrderedDict()
 #: §4RZ step 4: what the user SENT MID-TURN to this request (oldest first)
@@ -1666,6 +1668,7 @@ def note_user_message(text: str, req_id=None) -> None:
     with _LOCK:
         _USER[rid] = str(text or "")
         _USER.move_to_end(rid)
+        _USER_AT[rid] = time.time()
         _ASKED[rid] = [str(text or "")]                  # §4UY P5: a new request under this id starts over
         _ASKED.move_to_end(rid)
         while len(_ASKED) > _CAP:
@@ -1675,7 +1678,7 @@ def note_user_message(text: str, req_id=None) -> None:
         # words — the one provenance map that would fail OPEN on reuse
         _ADDED.pop(rid, None)
         while len(_USER) > _CAP:
-            _USER.popitem(last=False)
+            _USER_AT.pop(_USER.popitem(last=False)[0], None)
 
 
 def note_recent_user_messages(texts, req_id=None) -> None:
@@ -1729,6 +1732,12 @@ def recent_user_messages(req_id: Optional[str] = None) -> List[str]:
     if own and own not in out:
         out.append(own)
     return out
+
+
+def user_message_at(req_id: Optional[str] = None) -> float:
+    """When this request's own message came (0.0 = not known)."""
+    with _LOCK:
+        return _USER_AT.get(_lineage(_rid(req_id))[-1], 0.0)
 
 
 def user_message(req_id: Optional[str] = None) -> str:
@@ -2010,6 +2019,7 @@ def _reset_for_tests() -> None:
         _SAVED.clear()
         _HASHES.clear()
         _USER.clear()
+        _USER_AT.clear()
         _RECENT.clear()
         _ADDED.clear()
         _PARENT.clear()

@@ -66,13 +66,9 @@ class _FakePage:
         return None
 
     async def click(self, selector, force=False, **kw):
-        if kw.get("trial"):          # §5BD: waits for the element, does not click
-            return
         self.click_calls.append((selector, force))
 
     async def dblclick(self, selector, force=False, **kw):
-        if kw.get("trial"):          # §5BD: waits for the element, does not click
-            return
         self.dblclick_calls.append((selector, force))
 
     async def fill(self, selector, text):

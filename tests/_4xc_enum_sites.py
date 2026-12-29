@@ -840,6 +840,8 @@ SITES = {
         "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
     ('tools/browser_runner.py', '_drop_half_logins', 'os.unlink'):
         "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_Watch.not_asked', 'os.unlink'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
     ('tools/browser_runner.py', '_empty_dir', 'os.makedirs'):
         "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
     ('tools/browser_runner.py', '_empty_dir', 'os.unlink'):
@@ -1186,6 +1188,8 @@ SITES = {
         "§4XC r2 D listing: the agent's own snapshot COPIES (GHOST_HOME backups), never the live sandbox",
     ('optim/loader.py', '_dir_stamp', '.glob (listing)'):
         '§4XC r2 D listing: GHOST_HOME optimiser artefacts — agent data, not the sandbox',
+    ('memory/egress.py', '_only_file', 'os.walk'):
+        '§5BD: names only, to see whether the workspace holds one file; nothing is opened or followed',
     ('tools/browser_runner.py', '_profile_holders', 'os.listdir (listing)'):
         '§4XC r2 D listing: /proc listing (process ids) — not a filesystem path of the sandbox',
     ('tools/file_versions.py', 'list_versions', '.iterdir (listing)'):

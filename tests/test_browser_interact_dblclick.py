@@ -58,13 +58,9 @@ class _FakePage:
         return None
 
     async def click(self, selector, **kw):
-        if kw.get("trial"):          # §5BD: waits for the element, does not click
-            return
         self.click_calls += 1
 
     async def dblclick(self, selector, **kw):
-        if kw.get("trial"):          # §5BD: waits for the element, does not click
-            return
         self.dblclick_calls += 1
         self.dblclick_selectors.append(selector)
 
@@ -246,13 +242,9 @@ class _WebOSPage(_FakePage):
         self.covered, self.dbl_only = covered, dbl_only
 
     async def click(self, selector, force=False, **kw):
-        if kw.get("trial"):          # §5BD: waits for the element, does not click
-            return
         self.click_calls += 1
 
     async def dblclick(self, selector, force=False, **kw):
-        if kw.get("trial"):          # §5BD: waits for the element, does not click
-            return
         self.dblclick_calls += 1
 
     async def eval_on_selector(self, sel, js):
