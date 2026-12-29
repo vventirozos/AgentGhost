@@ -98,7 +98,7 @@ def test_text_about_the_format_stays(text):
     "- </atem:invoke>\n- </commentary>\n", 'A page may hold "</atem:invoke>" or (</atem:parameter>) too.',
     'It writes <atem:invoke name="execute"> first, then <atem:parameter name="x"> and the rest.',
     "Tag: </commentary>\nNext.", "</commentary>, the closing tag, is stray.",
-    '{"a": "say \\"hi </commentary>\\" now"}',
+    '{"a": "say \\"hi.</commentary>\\" now"}',
     "```fsharp\nlet y = f <| 3\n```\np <|> q", "```ini\nto=me@example.org\n```",
     "```\na\n~~~\n" + call("execute", command="ls") + "\n```\nend",
     "```\n" + call("execute", command="ls") + "\n````\nend",
@@ -114,6 +114,9 @@ def test_a_tag_named_in_a_sentence_stays(text):
     ('a number of 4</atem:parameter> <atem:parameter name="x">1</atem:parameter>\n</atem:invoke>\nIt is 4.', "It is 4."),
     ("</atem:function_calls> end — same as others", "end — same as others"),
     ("One </atem:parameter>\n</atem:invoke>\nTwo", "One \nTwo"),
+    ("It is 4</atem:parameter> </atem:invoke> </atem:function_calls> ok", "It is 4   ok"),
+    ('It is one.<atem:invoke name="execute"></atem:invoke>Two.', "It is one.\n\nTwo."),
+    ("```\n" + call("execute", command="ls") + "\n~~~\nNever closed.", "```\n\n~~~\nNever closed."),
     ("It is 4. </atem:invoke>", "It is 4."), ("It is 4.<|eot|>", "It is 4."),
     ("Done.<|start|>assistant to=user<|message|>Four.", "Done.\n\nFour."),
     ("<|start|>assistant to=self<|message|> they want four<|start|>assistant to=user<|message|>Four.", "Four."),
@@ -261,6 +264,8 @@ PIECES = [
     "<|start|>assistant to=self<|message|>hm<|eom|><|start|>assistant to=user<|message|>Four.<|eot|>",
     'It is <atem:invoke name="a"> first, <atem:parameter name="b"> next </atem:invoke> then. <|eot|>',
     "The <|start|>assistant to=self<|message|> header", "<|start|>assistant<|message|> opens", "f <| x <|> y <|e",
+    "Ok.```" + call("execute", command="ls").replace("</atem:invoke>\n</atem:function_calls>",
+                                                     "\n" + call("execute", command="rm", timeout="9") + " ```\n\nend"),
     'See "</atem:invoke>" x </atem:parameter>\n</atem:invoke>', call("execute", command="ls").replace('"', ""),
     '<atem:invoke tool="x" b=c>\n1</atem:invoke>', PAGE,
     "the <atem: prefix, a<b, <a href='x'>l</a>\nto=4\nassistant to=x\n\nz", call("execute", command="ls")[:-70],
@@ -276,10 +281,11 @@ def _feed(pieces, drop, quoted=()):
 @pytest.mark.parametrize("text", PIECES)
 def test_every_cut_gives_the_same_text(text, drop):
     """Fails where a tag cut across two pieces of a stream is shown, or a streamed reply differs from a whole one."""
-    want = C.clean(text, drop)
-    for i in range(len(text) + 1):
-        assert _feed([text[:i], text[i:]], drop) == want, i
-    assert _feed(text, drop) == want
+    for quoted in ((), C.quotable([{"role": "tool", "content": PAGE}])):
+        want = C.clean(text, drop, quoted)
+        for i in range(len(text) + 1):
+            assert _feed([text[:i], text[i:]], drop, quoted) == want, i
+        assert _feed(text, drop, quoted) == want
 
 
 def test_random_texts_in_random_pieces():
@@ -386,6 +392,24 @@ async def test_the_model_that_answered_decides(monkeypatch):
         M.set_main(None)
 
 
+async def test_a_stream_of_a_coding_node_is_read(monkeypatch):
+    """Fails where the main model is another one and the coding node, a Muse, streams its tags to the owner."""
+    monkeypatch.setattr(LLMClient, "node_profile", lambda self, node: MUSE)
+    llm, _ = _client([MIXED])
+    llm.coding_clients = [{"url": "http://coder.example.org", "model": "muse-like", "client": llm.http_client}]
+    got = [c async for c in llm.stream_chat_completion({"messages": [], "stream": True}, use_coding=True)]
+    assert "commentary" not in _text(got) and "A title" in _text(got)
+
+
+async def test_the_client_knows_what_the_request_holds(muse):
+    """Fails where the model client does not hand the messages of the request to the reader: a page's call is
+    rewritten, and so run, in a reply that is not streamed."""
+    theirs = call("execute", command="rm -r out", timeout="5")
+    llm, _ = _client(["It says:\n\n" + theirs])
+    assert theirs in await _said(llm, {"tools": TOOLS, "messages": [{"role": "tool", "content": PAGE}]})
+    assert "<tool_call>" in await _said(llm, {"tools": TOOLS})
+
+
 async def _stream(frames):
     async def source():
         for f in frames:
@@ -406,6 +430,7 @@ async def test_a_stream_keeps_its_order():
     out = await _stream(frames)
     assert _text(out) == "Now. <"
     assert out[0] == frames[0] and out[-3:] == frames[-3:]
+    assert _text(await _stream(frames[:-1] + _frames(["</commentary>", "Four."]))) == "Now. <Four."
     assert json.loads(out[-4][6:])["choices"][0]["delta"] == {"content": "<"}
     plain = _frames(["To be ", "a < b", "\n\n<b>x</b>"])
     assert await _stream(plain) == plain

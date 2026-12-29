@@ -11,7 +11,10 @@ TOOLS = [{"name": "file_system", "content": "x"}] * 3
     ["Option A is cheaper.", "Option B is cheaper."], ["**A** is cheaper than the rest.", "**B** is cheaper than the rest."],
     ["Class a is open.", "Class b is open."], [".env is written and safe.", ".bashrc is written and safe."],
     ["Team I won the match.", "Team J won the match."], ["eu is healthy and in sync.", "us is healthy and in sync."],
-    ["src/a.py is fixed.", "lib/a.py is fixed."], ["Built data.tar.gz for the host.", "Built data.tar.bz2 for the host."],
+    ["src/a.py is fixed.", "lib/a.py is fixed."],
+    ["src/a.py is fixed and all the tests pass now.", "lib/a.py is fixed and all the tests pass now."],
+    ["Plan A and plan B are cheaper than the rest.", "Plan A is cheaper than the rest."],
+    ["The page of the bakery has no error in main.py now.", "The page of the bakery has error now."], ["Built data.tar.gz for the host.", "Built data.tar.bz2 for the host."],
     ["The meeting is at 5 a.m. on Friday.", "The meeting is at 5 p.m. on Friday."],
     ["The page has no error in main.py now.", "The page has an error now."],
     ["Fixed a.py and b.py in the menu.", "Fixed a.py in the menu, and c.py too."],
@@ -41,6 +44,7 @@ def test_a_summary_said_twice_is_still_said_once():
     ("The backup finished, e.g. the nightly dump is on the standby host.", "The backup finished and the nightly dump is on the standby host."),
     ("The meeting with Markos is moved to Friday noon, U.S. time.", "The meeting with Markos is moved to Friday noon, US time."),
     ("The page is ready.It shows the opening hours of the bakery.", "The page is ready. It shows the opening hours of the bakery."),
+    ("The parser I fixed is in place and all tests pass now.", "The parser is fixed, in place, and all tests pass now."),
     ("The file `a b` is written and the host is up.", "The file a b is written and the host is up."),
 ])
 def test_another_spelling_of_a_name_is_the_same_statement(first, later):
