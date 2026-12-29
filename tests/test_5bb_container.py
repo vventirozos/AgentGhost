@@ -295,14 +295,107 @@ def test_no_command_for_five_minutes_restarts_it_once(world, monkeypatch):
     assert "let no command start for 5 min and was started again" in world.sb._lost_note
 
 
-def test_a_few_tries_far_apart_are_not_evidence(world, monkeypatch):
-    """Fails where: one failure today and one in an hour count as an hour of failures."""
+@pytest.mark.parametrize("gap", [160, 301, 600, 7200])
+def test_it_heals_however_far_apart_the_tries_are(world, monkeypatch, gap):
+    """Fails where: a pause of more than 300 s starts the count again — who came back every ten minutes was told "in
+    about 300 s" for ever."""
     now = _clock(monkeypatch)
     c = _used(world, broken=(255, b"Resource temporarily unavailable"))
-    for _ in range(6):
+    world.on_start = lambda c: setattr(c, "broken", None)
+    assert "the second failed command from now restarts the container" in _stuck(world)
+    now[0] += gap
+    assert "the next failed command from now restarts the container" in _stuck(world)
+    now[0] += gap
+    world.sb.ensure_running()
+    assert c.stops == 1 and world.removed == []
+
+
+def test_a_success_in_between_starts_the_count_anew(world, monkeypatch):
+    """Fails where: three failures of a day, each followed by hours of work, restart the container."""
+    now = _clock(monkeypatch)
+    c = _used(world)
+    for _ in range(5):
+        c.broken = (255, b"Resource temporarily unavailable")
         _stuck(world)
+        c.broken = None
+        world.sb.invalidate_ready()
+        world.sb.ensure_running()
         now[0] += 3600
     assert c.stops == 0
+
+
+def test_many_failures_in_a_short_time_are_not_evidence(world, monkeypatch):
+    now = _clock(monkeypatch)
+    c = _used(world, broken=(255, b"Resource temporarily unavailable"))
+    for _ in range(50):
+        _stuck(world)
+        now[0] += 5
+    assert c.stops == 0
+
+
+@pytest.mark.parametrize("kind", ["full", "unknown"])
+@pytest.mark.parametrize("gap", [None, 1, 20, 100, 400])
+def test_the_time_and_the_number_in_the_message_are_true(world, monkeypatch, gap, kind):
+    """Fails where: the message names a moment at which the restart does not come, or it comes before."""
+    now = _clock(monkeypatch)
+    c = _used(world, broken=(255, b"Resource temporarily unavailable"))
+    if kind == "full":
+        world.api.stats = lambda *a, **k: {"pids_stats": {"current": 200, "limit": 200}}
+    world.on_start = lambda c: setattr(c, "broken", None)
+    said = _stuck(world)
+    if gap is not None:                      # else: the message of the first failure
+        now[0] += gap
+        said = _stuck(world)
+    m = re.search(r"the (second|next) failed command from now restarts the container(?:, (\d+) s from now)?", said)
+    wait = int(m.group(2) or 0)
+    assert m.group(1) == ("second" if gap is None else "next")
+    if wait:
+        now[0] += wait - 2
+        _stuck(world)
+        now[0] += 2
+    world.sb.ensure_running()
+    assert c.stops == 1
+
+
+def test_a_full_process_table_that_docker_confirms_needs_less_time(world, monkeypatch):
+    """Fails where: the old version healed at the first try, this one after 300 s although docker's own count is
+    clear — or at the first sign."""
+    now = _clock(monkeypatch)
+    c = _used(world, broken=(255, b"Resource temporarily unavailable"))
+    world.api.stats = lambda *a, **k: {"pids_stats": {"current": 200, "limit": 200}}
+    world.on_start = lambda c: setattr(c, "broken", None)
+    for _ in range(3):
+        _stuck(world)
+        now[0] += 15
+    assert c.stops == 0
+    world.sb.ensure_running()
+    assert c.stops == 1 and world.removed == []
+
+
+def test_a_restart_that_failed_is_tried_again_by_the_next_command(world, monkeypatch):
+    """Fails where: a stop without an answer counts as the restart of the next 30 minutes."""
+    now = _clock(monkeypatch)
+    c = _used(world, broken=(255, b"Resource temporarily unavailable"))
+    world.on_start = lambda c: setattr(c, "broken", None)
+    real, c.stop = c.stop, MagicMock(side_effect=TimeoutError("Read timed out."))
+    for _ in range(3):
+        said = _stuck(world)
+        now[0] += 150
+    assert "A restart was tried and failed" in said and "kept" not in said
+    c.stop = real
+    world.sb.ensure_running()
+    assert c.stops == 1
+
+
+@pytest.mark.parametrize("answer", [
+    b'exec: "chdir": permission denied', b"chdir to cwd (/workspace) set in config.json failed: no such file or directory",
+    b"error mounting /proc: permission denied", b'exec: "/workspace/run.sh": permission denied',
+    b"/workspace/push: no such file or directory"])
+def test_an_answer_that_does_not_name_the_shell_replaces_nothing(world, answer):
+    """Fails where: "permission denied" about anything removes the container."""
+    c = _used(world, broken=(126, b"OCI runtime exec failed: exec failed: unable to start container process: " + answer))
+    _stuck(world)
+    assert world.removed == [] and c.stops == 0
 
 
 def test_docker_silent_never_counts_against_the_container(world, monkeypatch):
@@ -315,6 +408,24 @@ def test_docker_silent_never_counts_against_the_container(world, monkeypatch):
     world.down = None
     world.sb.ensure_running()
     assert c.stops == 0 and world.sb.container is c
+
+
+def test_docker_that_goes_silent_in_the_middle_never_counts_either(world, monkeypatch):
+    """Fails where: docker shows the container, then nothing answers: that is docker's trouble, not the container's."""
+    now = _clock(monkeypatch)
+    c = _used(world, broken=ConnectionError("Connection refused"))
+    real, asked = world.sb._docker_status, []
+
+    def status():
+        asked.append(1)
+        if len(asked) % 2 == 0:
+            raise SandboxStateUnknown("docker does not answer (inspect)", daemon=True)
+        return real()
+    monkeypatch.setattr(world.sb, "_docker_status", status)
+    for _ in range(20):
+        assert "docker does not answer" in _stuck(world)
+        now[0] += 60
+    assert c.stops == 0 and len(asked) == 40
 
 
 def test_no_restart_storm(world, monkeypatch):

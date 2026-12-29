@@ -118,7 +118,7 @@ def test_a_resume_outside_a_usable_sidecar_is_refused_so_the_caller_recreates(tm
     starting it would put it in a dead namespace — and nothing is enforced."""
     sb = _stopped(tmp_path)
     sb.sidecar = None
-    sb.client.images.get.side_effect = RuntimeError("no such image")
+    sb.client.images.get.side_effect = sb.ImageNotFound("no such image")
     with patch("ghost_agent.sandbox.docker.pretty_log"), \
          patch("ghost_agent.sandbox.docker.time.sleep", lambda *_a: None):
         assert sb._try_resume_stopped() is False

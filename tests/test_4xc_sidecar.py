@@ -334,19 +334,22 @@ def test_a_port_conflict_retries_without_ports(tmp_path, monkeypatch):
     assert sb._published_service_ports == set()
 
 
-def test_another_create_error_is_not_retried_and_yields_no_sidecar(tmp_path, monkeypatch):
+def test_a_create_docker_refuses_twice_yields_no_sidecar(tmp_path, monkeypatch):
     sb, made, runs = _fresh(tmp_path, monkeypatch)
 
     def _run(**kw):
         runs.append(kw)
-        raise sb.APIError("no space left on device")
+        exc = sb.APIError("invalid mount config")
+        exc.status_code = 500
+        raise exc
     sb.client.containers.run.side_effect = _run
-    assert sb._ensure_sidecar() is None and len(runs) == 1
+    assert sb._ensure_sidecar() is None and len(runs) == 2
+    assert sb._ensure_sidecar() is None and len(runs) == 2      # not again by every command
 
 
 def test_a_missing_image_yields_no_sidecar_and_says_so(tmp_path, monkeypatch):
     sb, made, runs = _fresh(tmp_path, monkeypatch)
-    sb.client.images.get.side_effect = RuntimeError("No such image")
+    sb.client.images.get.side_effect = sb.ImageNotFound("No such image")
     assert sb._ensure_sidecar() is None and runs == []
     log = docker_mod.pretty_log.call_args_list
     assert any(c.kwargs.get("level") == "CRITICAL" and T.SIDECAR_IMAGE in str(c.args[1]) for c in log)
@@ -673,8 +676,8 @@ def test_a_paused_sandbox_whose_sidecar_restarted_is_restarted_into_it_not_recre
 
 def test_a_rejoin_restarts_the_sandbox_only_after_the_sidecars_rules_are_confirmed(tmp_path, monkeypatch):
     """Same sidecar id, restarted: the restart into it waits for `_ensure_sidecar`
-    (rules loaded). A sidecar that cannot confirm its rules → no restart into it;
-    the sandbox is removed and recreated (network none if still no sidecar)."""
+    (rules loaded). Certainly no sidecar → no restart into it; the sandbox keeps what
+    runs in it (§5BB: a new one would have no network either)."""
     sb = _stub(tmp_path)
     events = []
     sb._ensure_sidecar = MagicMock(side_effect=lambda: events.append("ensure") or None)
@@ -682,7 +685,7 @@ def test_a_rejoin_restarts_the_sandbox_only_after_the_sidecars_rules_are_confirm
     sb.container.remove.side_effect = lambda **k: events.append("remove")
     monkeypatch.setattr(docker_mod, "pretty_log", MagicMock())
     sb._rejoin_sidecar()
-    assert events == ["ensure", "remove"]
+    assert events == ["ensure"] and sb.container is not None
     sb2 = _stub(tmp_path)
     ev2 = []
     sb2._ensure_sidecar = MagicMock(side_effect=lambda: ev2.append("ensure") or sb2.sidecar)
@@ -928,7 +931,7 @@ def test_a_failed_reload_never_removes_the_sandbox(tmp_path):
     sb = _stub(tmp_path)
     sb._tor_attempted = True
     sb.container.reload.side_effect = RuntimeError("daemon hiccup")
-    with patch.object(docker_mod, "pretty_log"):
+    with patch.object(docker_mod, "pretty_log"), pytest.raises(docker_mod.SandboxStateUnknown):
         sb._rejoin_sidecar()
     assert not sb.container.remove.called and not sb.container.restart.called
     assert sb.container is not None and sb._tor_attempted is False
@@ -1063,9 +1066,10 @@ def test_a_sandbox_whose_namespace_owner_is_gone_is_recreated(tmp_path):
         assert sb._recreate_if_cut_off() is True
 
 
-def test_a_sandbox_in_a_replaced_sidecar_is_removed_before_the_new_one_is_ensured(tmp_path):
-    """`rejoin_always_ensure`: joined to a sidecar id that is no longer the current one —
-    the old sandbox (it holds the namespace the ports were published from) goes first."""
+def test_a_sandbox_in_a_replaced_sidecar_is_removed_once_the_new_one_is_there(tmp_path):
+    """Joined to a sidecar id that is no longer the current one. §5BB: the new sidecar comes
+    first — without it the sandbox and what runs in it would go for nothing (the ports were
+    the old sidecar's and went with it)."""
     sb = _stub(tmp_path)
     old = sb.container
     old.attrs["HostConfig"]["NetworkMode"] = "container:replaced00001"
@@ -1074,7 +1078,7 @@ def test_a_sandbox_in_a_replaced_sidecar_is_removed_before_the_new_one_is_ensure
     sb._ensure_sidecar = MagicMock(side_effect=lambda: events.append("ensure-sidecar") or sb.sidecar)
     with patch.object(docker_mod, "pretty_log"):
         sb._rejoin_sidecar()
-    assert events == ["remove-sandbox"] and sb.container is None
+    assert events == ["ensure-sidecar", "remove-sandbox"] and sb.container is None
 
 
 def test_a_paused_sandbox_still_outside_after_its_restart_is_not_resumed(tmp_path, monkeypatch):
@@ -1355,8 +1359,17 @@ def test_an_owner_removed_between_lookup_and_reload(tmp_path, hop):
     sb = _stub(tmp_path)
     sb.container.attrs["HostConfig"]["NetworkMode"] = "container:h0"
     hops = [_hop("h0", "container:h1"), _hop("h1", "bridge", ["x"])]
-    hops[hop].reload.side_effect = sb.NotFound("raced")
     _chain(sb, *hops)
+    find = sb.client.containers.get.side_effect
+
+    def _raced():
+        def _get(n):
+            if n == f"h{hop}":
+                raise sb.NotFound(n)
+            return find(n)
+        sb.client.containers.get.side_effect = _get
+        raise sb.NotFound("raced")
+    hops[hop].reload.side_effect = _raced
     assert sb._network_holder() is (docker_mod._OWNER_GONE if hop == 0 else None)
 
 

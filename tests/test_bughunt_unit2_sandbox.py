@@ -282,6 +282,8 @@ class TestProbeRetry:
     def test_notfound_is_definitive_no_retry(self, tmp_path):
         sb = _stub(tmp_path)
         sb._probe_container_ready = MagicMock(side_effect=sb.NotFound("gone"))
+        sb.container, sb.client = MagicMock(), MagicMock()     # §5BB: docker's inspect and lookup confirm it
+        sb.container.reload.side_effect = sb.client.containers.get.side_effect = sb.NotFound("gone")
         assert sb._is_container_ready() is False
         assert sb._probe_container_ready.call_count == 1
 

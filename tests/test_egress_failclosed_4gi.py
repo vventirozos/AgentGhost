@@ -23,7 +23,9 @@ import ast
 import os
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -52,7 +54,7 @@ def test_unloaded_rules_disconnect_the_sidecar_from_every_network_and_read_as_bl
 
 def test_a_rules_read_that_fails_disconnects_the_sidecar(tmp_path):
     sb = _stub(tmp_path)
-    seen, plog = _drive(sb, {"iptables-nft-save": (126, b"exec failed")})
+    seen, plog = _drive(sb, {"iptables-nft-save": (1, b"iptables-nft-save: Permission denied")})
     assert sb._egress_state == "blocked"
     assert sb.egress_is_enforced_or_blocked() is True
     assert _disconnects(sb)
@@ -71,12 +73,32 @@ def test_a_missing_sidecar_reads_as_blocked_without_a_network(tmp_path, monkeypa
     assert not _disconnects(sb)
 
 
-def test_an_exception_before_the_rules_land_disconnects_the_container(tmp_path):
-    sb = _stub(tmp_path)
+@pytest.mark.parametrize("answer", ["raises", 126, 137])
+def test_a_rules_read_that_did_not_run_stops_the_command_and_cuts_off_only_when_it_lasts(tmp_path, answer):
+    """§5BB: one docker call without an answer took the network from a healthy pair, and the
+    recreate then ended its services. No command runs without an answer; after 3 tries over
+    300 s the network is cut off."""
+    sb, now = _stub(tmp_path), [1000.0]
 
     def _boom(cmd):
-        raise RuntimeError("daemon wedged")
-    seen, plog = _drive(sb, {"iptables-nft-save": _boom})
+        if answer == "raises":
+            raise RuntimeError("daemon wedged")
+        return (answer, b"")
+    with patch.object(docker_mod.time, "monotonic", lambda: now[0]):
+        for _ in range(4):
+            with pytest.raises(docker_mod.SidecarProbeUnknown):
+                _drive(sb, {"iptables-nft-save": _boom})
+            assert not _disconnects(sb) and sb.egress_is_enforced_or_blocked() is False
+            now[0] += 70
+        now[0] += 700
+        _drive(sb, {"iptables-nft-save": _boom})
+    assert sb._egress_state == "blocked" and _disconnects(sb)
+
+
+def test_an_exception_before_the_rules_land_disconnects_the_container(tmp_path):
+    sb = _stub(tmp_path)
+    sb._sandbox_not_confined = MagicMock(side_effect=ValueError("a fault of ours"))
+    seen, plog = _drive(sb)
     assert sb._egress_state == "blocked"
     assert _disconnects(sb)
     assert any("raised before the rules landed" in str(c.args[1]) for c in plog.call_args_list)
@@ -224,11 +246,9 @@ def test_every_egress_state_write_is_enforced_blocked_or_the_two_named_exception
     assert others and all(val in ("enforced", "blocked")
                           or (val == "" and fn in _resets)
                           for fn, val in others), others
-    # §4XC review r2/r3: `_rejoin_sidecar` resets three times — its normal tail, the branch
-    # where the sandbox's mode could not be read, and an UNKNOWN sidecar probe (nothing is
-    # removed in either; enforcement re-runs)
-    assert sorted(fn for fn, val in others if val == "") == sorted(
-        _resets + ("_rejoin_sidecar", "_rejoin_sidecar"))
+    # §5BB: `_enforce_egress_once` resets it a second time, when docker did not answer one of the
+    # questions: no command runs and the next one asks again
+    assert sorted(fn for fn, val in others if val == "") == sorted(_resets + ("_enforce_egress_once",))
     # ⚠ EVERY BRANCH THAT LEARNS EGRESS IS NOT TOR MUST CUT THE CONTAINER
     # OFF — counted, because a count is what catches a new branch that only
     # LABELS the state. §4GK round 4 added the fourth: a verification that
@@ -243,7 +263,8 @@ def test_every_egress_state_write_is_enforced_blocked_or_the_two_named_exception
     # §4XC: six — not in a sidecar, sidecar missing/not joined, the sandbox's own
     # privileges could step around the rules (review r1), rules not the
     # entrypoint's, a corroborated leak, an exception before the rules landed
-    assert len(calls) == 6, len(calls)
+    # §5BB: seven — a sidecar that has not answered its rules check for 300 s
+    assert len(calls) == 7, len(calls)
     # (Whether the LEAK branch in particular blocks is pinned by execution in
     # tests/test_sandbox_tor_egress.py, which drives the branch and asserts
     # the container was really disconnected — a stronger instrument than any

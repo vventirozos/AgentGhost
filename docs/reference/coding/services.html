@@ -665,6 +665,9 @@ bin/remote.sh --help</code></pre>
     <li>The service keeps its pid and exit code. The writer is not its child, ignores the signals of a stop, and ends when the last
       process that holds the pipe has ended, with everything written.</li>
     <li>With a full disk the service runs on; the lost output is counted in the log once there is room.</li>
+    <li>If the writer itself is killed, the output is lost and many programs answer with nothing. <code>status</code> and <code>logs</code> then
+      say "its log writer is gone" and name <code>action='restart'</code>; the liveness sweep logs it once. They ask the service's end of
+      the pipe whether anything still reads it (<code>registry_guard.output_unread</code>).</li>
     <li>A service started by an older version has no limit until it is restarted; <code>logs</code> says so when its log is larger.</li>
   </ul>
   <h3 id="5bb-stop">Stop ends what the service started, and nothing else</h3>
