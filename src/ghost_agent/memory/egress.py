@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import unicodedata
 from urllib.parse import quote, unquote_plus
 
@@ -957,6 +958,11 @@ _NO_NAME = frozenset("file files document documents doc docs pdf csv image pictu
                      "form data my the and for with from this that report".split())
 #: "upload it", "attach the file": an upload in so many words that names no file ("submit it" is about the form)
 _ASKS_UPLOAD = r"\b(?:upload|attach)\s+(?:it|this|(?:(?:the|my|this|that)\s+)?(?:file|document))\b(?!\s+(?:speed|size|limit|name|type|format))"
+#: the file made for this message is meant by any of these ("draw the prices and send the chart to …")
+_SENDS = r"\b(?:upload|attach|send|submit|post)\b"
+#: (conversation, file, site) → when the owner's words let it through
+_LET_THROUGH: dict = {}
+_LET_THROUGH_S = 3600.0
 _REFUSES = re.compile(r"\b(?:do not|don['’]?t|never|(?<!why )not|without|no|nor)\b(?! forget\b| only\b)", re.IGNORECASE)
 
 
@@ -972,12 +978,13 @@ def _said_and_meant(pattern: str, said: str) -> tuple:
     return yes, no
 
 
-def _uploaded_without_a_word(call, said: str, context=None) -> str:
+def _uploaded_without_a_word(call, said: str, context=None, outside: bool = True) -> str:
     """§5BD: the file of a browser `upload` step the owner did not ask for, else "". It is asked for when the CURRENT
     message names it (a word of its name: "send my CV", cv.pdf; a file sent with the message is named in it), or says
-    "upload it" and the file was made for this message or is the only one of the workspace. A short answer without an
-    address ("yes, try again") stands for the message before it, if that one asked to upload this very file. Nothing
-    else earlier counts: a page read now could ask for the file of last week."""
+    "upload it" and the file is the only one of the workspace; for a file made since the message came any "upload",
+    "send" or "submit" will do. Of earlier messages one thing counts: this file was let through to this very site in
+    this conversation within the hour ("yes, try again"). A page read now could ask for the file of last week.
+    ``outside`` False: this request has read nothing from outside yet, the call is the owner's; it is only remembered."""
     if isinstance(call, str):
         try:
             call = json.loads(call)
@@ -986,19 +993,34 @@ def _uploaded_without_a_word(call, said: str, context=None) -> str:
     if not isinstance(call, dict):
         return ""
     from ..tools.browser_support import browser_effective_call
+    site = _site_of(call.get("url") or call.get("link") or call.get("href"))
     for step in browser_effective_call(call)[1]:
-        if str(step.get("action") or "").strip().lower() != "upload":
+        action = str(step.get("action") or "").strip().lower()
+        if action == "goto":
+            site = _site_of(step.get("url") or step.get("value"))
+        if action != "upload":
             continue
         path = str(step.get("path") or "")
         name = re.split(r"[/\\]", path)[-1]
         named, not_this = _names_the_file(name, said)
-        if named or (not not_this and _said_and_meant(_ASKS_UPLOAD, said)[0]
-                     and (_made_for_this(path, context) or _only_file(name, context))):
-            continue
-        if not not_this and _answers_an_upload(name, said):
+        pair = (str(getattr(context, "conversation_key", "") or ""), os.path.normpath(re.sub(r"^/workspace/", "", path)), site)
+        if not outside or named or (not not_this and (
+                _said_and_meant(_ASKS_UPLOAD, said)[0] and _only_file(name, context)
+                or _said_and_meant(_SENDS, said)[0] and _made_for_this(path, context)
+                or not _REFUSES.search(said) and time.monotonic() - _LET_THROUGH.get(pair, -1e9) < _LET_THROUGH_S)):
+            if all(pair):
+                _LET_THROUGH.pop(pair, None)
+                _LET_THROUGH[pair] = time.monotonic()
+                while len(_LET_THROUGH) > 200:
+                    _LET_THROUGH.pop(next(iter(_LET_THROUGH)), None)
             continue
         return name or "a file"
     return ""
+
+
+def _site_of(url) -> str:
+    m = re.match(r"\s*(?:https?://)?([^/?#\s]+)", str(url or ""), re.IGNORECASE)
+    return m[1].rsplit("@", 1)[-1].lower() if m else ""
 
 
 def _names_the_file(name: str, said: str) -> tuple:
@@ -1009,17 +1031,6 @@ def _names_the_file(name: str, said: str) -> tuple:
     words = [w for w in re.findall(r"[^\W_]+", full.rsplit(".", 1)[0]) if len(w) > 1 and not w.isdigit()]
     words = [w for w in words if w not in _NO_NAME] or words
     return _said_and_meant("|".join(rf"(?<![^\W_]){re.escape(w)}s?(?![^\W_])" for w in [full, *words]), fold(said)[0])
-
-
-def _answers_an_upload(name: str, said: str) -> bool:
-    """Is the message a short answer to go on, after one that asked to upload or send this file?"""
-    if not said.strip() or len(said) > 60 or re.search(r"://|www\.|\w\.[a-z]{2,}\b", said, re.IGNORECASE) \
-            or _REFUSES.search(said):
-        return False
-    from ..utils.provenance import recent_user_messages
-    before = [m for m in recent_user_messages() if m != said][-1:]
-    return bool(before and _names_the_file(name, before[0])[0]
-                and _said_and_meant(r"\b(?:upload|attach|send|submit)\b", before[0])[0])
 
 
 def _made_for_this(path: str, context) -> bool:
@@ -1060,9 +1071,10 @@ def content_egress_refusal(tool_name: str, args, context):
     # a mid-turn REFUSAL ("don't send my files", "don't search for <name>")
     from ..utils.provenance import untrusted_seen, user_message
     src = untrusted_seen()
+    # asked before `src` decides: an upload the owner's words allow is remembered for "yes, try again"
+    _file = _uploaded_without_a_word(args, str(user_message() or ""), context, bool(src)) if tool_name == "browser" else ""
     if not src:
         return None
-    _file = _uploaded_without_a_word(args, str(user_message() or ""), context) if tool_name == "browser" else ""
     if _file:
         from ..tools.outcome import ToolOutcome
         return ToolOutcome.rejected(
