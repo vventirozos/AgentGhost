@@ -2630,8 +2630,9 @@ class LLMClient:
         _declared = int(kwargs.pop("concurrency", 1) or 1)
         _busiest = max(
             [self._node_inflight(n.get("url") or "") for n in pool] or [0])
-        _cap = max([self._node_slot_built_cap.get(n.get("url") or "", 0)
-                    for n in pool] or [0]) or None
+        # §5BI: Splash's gate is wider than what it runs together (`_node_capacity`)
+        _cap = max([_engine.RUNS_AT_ONCE if self._on_splash_main(n.get("url") or "")
+                    else self._node_slot_built_cap.get(n.get("url") or "", 0) for n in pool] or [0]) or None
         _conc = max(1, _declared, _busiest + 1)
         # The gate itself guarantees no more than `cap` run at once, so a
         # larger number is planning for a node that cannot exist — and it is

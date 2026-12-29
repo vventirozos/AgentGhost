@@ -115,7 +115,9 @@ async def test_a_batch_that_just_arrived_reaches_the_model_whole(loop, profile, 
     """World where it fails: the kept tail is six messages, so of nine results of one step the first three are cut to
     a few lines before the model has seen them. The results read earlier are still shortened."""
     r = loop(profile, window)
-    body = "\n".join(f"row {i} value {i * 7} MID{i}." for i in range(lines))
+    # figures as letters: without a tokenizer a digit counts as a token (§5BI), and the sizes here are for plain text
+    word = lambda n: str(n).translate(str.maketrans("0123456789", "abcdefghij"))
+    body = "\n".join(f"row {word(i)} value {word(i * 7)} MID{word(i)}." for i in range(lines))
     r.tool("execute", lambda **k: run_output(k["command"], body))
     r.script = [[("execute", {"command": f"old{i}"}) for i in range(2)],
                 [("execute", {"command": f"new{i}"}) for i in range(calls)], "Compared."]
@@ -123,7 +125,7 @@ async def test_a_batch_that_just_arrived_reaches_the_model_whole(loop, profile, 
     last = r.sent[-1]
     for i in range(calls):
         row = next(m["content"] for m in last if f"FIRST-new{i}." in str(m["content"]))
-        assert f"MID{lines // 2}." in row and f"LAST-new{i}." in row
+        assert f"MID{word(lines // 2)}." in row and f"LAST-new{i}." in row
     assert any("lines compressed" in str(m["content"]) for m in last)        # what it has read made the room
     assert "arrived together and do not fit" not in text_of(last)
 
@@ -159,7 +161,7 @@ def test_the_results_already_read_are_cut_first():
     """World where it fails: the largest row is cut, although the model has not read it and has read the others."""
     def step(i, size):
         return [{"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}", "function": {"name": "execute", "arguments": "{}"}}]},
-                {"role": "tool", "name": "execute", "tool_call_id": f"c{i}", "content": f"{i}" * size}]
+                {"role": "tool", "name": "execute", "tool_call_id": f"c{i}", "content": "abcd"[i] * size}]
     rows = [u("q")] + step(1, 30000) + step(2, 30000) + step(3, 60000)
     A.GhostAgent._cap_oversized_tail(rows, 30000)
     assert len(rows[-1]["content"]) == 60000 and len(rows[2]["content"]) < 15000

@@ -12,7 +12,7 @@ from .browser import tool_browser
 # §4SX D5: tool_manage_services / tool_jobs and their definitions are no longer advertised — `run` replaced them
 # (the old names dispatch to tools/runs.py aliases); the modules stay (the supervisors are the run adapters)
 from .runs import RUN_TOOL_DEFINITION as _RUN_TOOL_DEFINITION, tool_run, manage_services_alias, jobs_alias
-from .probe_model import tool_probe_model, PROBE_MODEL_TOOL_DEFINITION  # §4QA
+from .probe_model import tool_probe_model, PROBE_MODEL_TOOL_DEFINITION, definition_for as _probe_model_for  # §4QA
 from .notify_tool import (
     tool_notify_operator, NOTIFY_OPERATOR_TOOL_DEFINITION,
 )
@@ -1038,7 +1038,7 @@ def get_active_tool_definitions(context, query: str = None, *,
 
     A name list does not need descriptions. Pass `serve_tuned=False`.
     """
-    active_tools = list(TOOL_DEFINITIONS)
+    active_tools = [_probe_model_for(context) if t is PROBE_MODEL_TOOL_DEFINITION else t for t in TOOL_DEFINITIONS]
 
     # Native vision allows us to always include vision_analysis for Qwen 3.5
     if True:

@@ -16,7 +16,7 @@ from ghost_agent.core import turn_facts as TF
 from ghost_agent.utils import logging as L
 
 RID = "4rc0dflt"
-XHIGH = "<|im_start|>system\nS\n\n" + E.XHIGH_SENTENCE + "<|im_end|>\n"
+XHIGH = "<|im_start|>system\nS\n\n" + "Reasoning effort is set to xhigh. Think it through." + "<|im_end|>\n"
 
 
 @pytest.fixture(autouse=True)
