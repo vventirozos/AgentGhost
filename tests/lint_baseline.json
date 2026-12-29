@@ -49,7 +49,6 @@
     "unused-import|src/ghost_agent/tools/memory.py|Unused import hashlib": 1,
     "unused-import|src/ghost_agent/tools/memory.py|Unused import pymupdf": 1,
     "unused-import|src/ghost_agent/tools/memory.py|Unused import time": 1,
-    "unused-import|src/ghost_agent/tools/memory.py|Unused recursive_split_text imported from utils.helpers": 1,
     "unused-import|src/ghost_agent/tools/projects.py|Unused ProjectKind imported from memory.projects": 1,
     "unused-import|src/ghost_agent/tools/projects.py|Unused ProjectStatus imported from memory.projects": 1,
     "unused-import|src/ghost_agent/tools/registry.py|Unused Callable imported from typing": 1,
