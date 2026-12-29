@@ -26,7 +26,7 @@ from PIL import Image
 import ghost_agent.tools.face_region as FR
 import ghost_agent.tools.image_gen as IG
 import ghost_agent.tools.subject_photos as SP
-from ghost_agent.core.agent import GhostAgent, _turn_edit_reference, _turn_edit_was_joined
+from ghost_agent.core.agent import GhostAgent, _turn_edit_reference
 from ghost_agent.tools.image_gen import expected_render_seconds, tool_generate_image
 from ghost_agent.tools.registry import get_active_tool_definitions
 
@@ -785,7 +785,7 @@ async def test_the_whole_render_is_kept_and_the_visual_check_gets_the_first_file
     assert len(joined) == 1 and joined[0].name in out
     assert Image.open(joined[0]).size[0] == 1152
     turn = [{"name": "image_generation", "content": out}]
-    assert _turn_edit_reference(turn) == "scene.jpg" and _turn_edit_was_joined(turn)
+    assert _turn_edit_reference(turn) == "scene.jpg"
 
 
 async def test_no_face_in_the_picture_falls_back_to_the_whole_picture_edit_and_says_so(tmp_path):

@@ -12,7 +12,7 @@ swap regresses:
     rejects other sizes for this model); a requested size is only a SHAPE and
     the node's `_resolve_size` tells ONE story (R5 — one input, one story on
     both surfaces).
-  * A1111 weight syntax is flattened to plain words before it reaches the
+  * white space is tidied and nothing else (§5BG) before the prompt reaches the
     encoder; the agent no longer advertises it.
   * The subprocess runner starts the page-cache sidecar bound to sd-cli's
     pid (the Tegra NvMap trap — see the server docstring), reaps it, turns
@@ -116,25 +116,15 @@ class TestResolveSize:
 
 
 # ---------------------------------------------------------------- prompt
-class TestAttentionSyntax:
-    def test_weights_are_flattened_to_words(self, monkeypatch):
+class TestPromptAsWritten:
+    # §5BG: the node used to strip the old "(x:1.3)" weight syntax, and with it the brackets and
+    # times of text meant for the picture; the tests that pinned it are gone with the parser
+    def test_argv_carries_the_prompt_as_written(self, monkeypatch):
+        """Fails where the node reads "(Saturday 20:00)" as a weight and draws "Saturday 20"."""
         mod = _load_server(monkeypatch)
-        assert mod.strip_attention_syntax("(sharp focus:1.2), [background], ((x))") == \
-            "sharp focus, background, x"
-
-    def test_plain_prose_is_untouched(self, monkeypatch):
-        mod = _load_server(monkeypatch)
-        p = 'A rustic sign that reads "GHOST BAKERY", warm light.'
-        assert mod.strip_attention_syntax(p) == p
-
-    def test_escaped_parens_survive_as_literal(self, monkeypatch):
-        mod = _load_server(monkeypatch)
-        assert mod.strip_attention_syntax(r"a \(real\) bracket") == "a (real) bracket"
-
-    def test_argv_carries_the_flattened_prompt(self, monkeypatch):
-        mod = _load_server(monkeypatch)
-        argv = mod.build_sd_cli_args("(cat:1.4) on a mat", 768, 512, 30, "o.png")
-        assert argv[argv.index("-p") + 1] == "cat on a mat"
+        argv = mod.build_sd_cli_args('A poster  that reads\n"Party (Saturday 20:00) [free entry] (v:1.2.3)"',
+                                     768, 512, 30, "o.png")
+        assert argv[argv.index("-p") + 1] == 'A poster that reads "Party (Saturday 20:00) [free entry] (v:1.2.3)"'
 
     def test_agent_no_longer_advertises_weights(self, monkeypatch):
         # Behavioural (R4): build the schema the model is actually shown and
@@ -202,8 +192,8 @@ class TestBuildArgs:
                                     guidance=1.0, negative_prompt="blurry")
         assert "--negative-prompt" not in off
         on = mod.build_sd_cli_args("p", 768, 512, 30, "o.png",
-                                   guidance=4.0, negative_prompt="(blurry:1.3)")
-        assert on[on.index("--negative-prompt") + 1] == "blurry"
+                                   guidance=4.0, negative_prompt="blurry  text")
+        assert on[on.index("--negative-prompt") + 1] == "blurry text"
         assert on[on.index("--cfg-scale") + 1] == "4"
 
 
@@ -1566,14 +1556,14 @@ class TestNodeInputHardening:
 
 def test_an_oversized_sandbox_reference_is_refused_before_it_is_read(tmp_path):
     """The reference read sits OUTSIDE the tool's try/except, so a MemoryError
-    on a huge file escaped the tool entirely — and the node rejects anything
-    over its cap anyway, after the bytes have crossed the LAN. Refuse first."""
+    on a huge file escaped the tool entirely. §5BG: what is over the node's cap is
+    made smaller first; a file that cannot be (a damaged one) is still refused here."""
     from unittest.mock import MagicMock
     import sys
     sys.path.insert(0, str(REPO / "src"))
     from ghost_agent.tools import image_gen as tool
     big = tmp_path / "huge.png"
-    big.write_bytes(_PNG_1x1 + b"\0" * (tool.MAX_REFERENCE_BYTES + 1 - len(_PNG_1x1)))
+    big.write_bytes(_PNG_1x1[:30] + b"\0" * tool.MAX_REFERENCE_BYTES)
     llm = MagicMock()
     llm.image_gen_clients = [{"x": 1}]
     llm.generate_image = MagicMock()
@@ -1587,9 +1577,7 @@ def test_an_oversized_sandbox_reference_is_refused_before_it_is_read(tmp_path):
 class TestNodeHousekeeping:
     def test_an_overlong_prompt_is_a_400_not_an_E2BIG(self, monkeypatch):
         """A prompt is an argv entry (Linux caps one at 128 KiB → Popen fails
-        with E2BIG, a 500) and a parser input (the A1111 attention parser is
-        quadratic in bracket depth, burning CPU on the GPU thread while the
-        lock is held)."""
+        with E2BIG, a 500)."""
         mod = _load_server(monkeypatch)
         mod._ready, mod._load_error = True, None
         called = []

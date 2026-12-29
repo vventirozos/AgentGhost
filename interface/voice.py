@@ -116,6 +116,34 @@ STT_MAX_SECONDS = _env_num("GHOST_STT_MAX_SECONDS", 900.0)
 # Must clear the thinking-token budget — see trap 1 in the module docstring.
 STT_MAX_TOKENS = _env_num("GHOST_STT_MAX_TOKENS", 2048, int)
 STT_TIMEOUT_S = _env_num("GHOST_STT_TIMEOUT_S", 180.0)
+# §5BG: a host that is off is known after this long; the limit above covered connecting too, and two
+# such calls kept both slots for three minutes ("Voice is busy" for every later try).
+STT_CONNECT_TIMEOUT_S = 2.0
+# A clip of a conversation (turn=1): the page itself gives up after 20 s and asks again.
+STT_TURN_TIMEOUT_S = 18.0
+
+
+def stt_timeout(duration: float, *, turn: bool, slow: bool = False) -> httpx.Timeout:
+    """How long the transcriber gets for a clip of ``duration`` seconds. A recording made by holding the
+    button can be 15 minutes long: it gets its own length and more, up to GHOST_STT_TIMEOUT_S (a minute of
+    speech takes the speech server about a second; a transcription of a document may be before it in the
+    queue). ``slow``: the audio model behind GHOST_AUDIO_NODE_URL, which thinks before it writes."""
+    read = min(STT_TIMEOUT_S, (60.0 if slow else 15.0) + max(0.0, duration))
+    if turn:
+        read = min(read, STT_TURN_TIMEOUT_S)
+    return httpx.Timeout(read, connect=STT_CONNECT_TIMEOUT_S)
+
+
+async def _post_clip(client, url: str, *, timeout: httpx.Timeout, **kw):
+    """POST to the transcriber; one that is off or silent is a VoiceError that says so."""
+    try:
+        return await client.post(url, timeout=timeout, **kw)
+    except (httpx.ConnectTimeout, httpx.ConnectError) as exc:
+        raise VoiceError("The speech service cannot be reached.", 503) from exc
+    except httpx.TimeoutException as exc:
+        raise VoiceError("The speech service did not answer in time.", 504) from exc
+
+
 # §4ML: a clip this short is no speech the model can hear — at 0.2 s the
 # audio model answered "The quick brown fox jumps over the lazy dog." 12
 # times, and twice that reached the agent as the owner's words. Was 0.05 s.
@@ -449,8 +477,8 @@ async def _transcribe(raw: bytes, *, client, turn: dict | None = None) -> str:
         raise VoiceError("No speech-to-text service is configured: set GHOST_STT_URL (stt-service) "
                          "or GHOST_AUDIO_NODE_URL (an audio-capable llama-server).", 503)
 
-    resp = await client.post(f"{AUDIO_NODE_URL}/v1/chat/completions",
-                             json=_audio_message_payload(wav), timeout=STT_TIMEOUT_S)
+    resp = await _post_clip(client, f"{AUDIO_NODE_URL}/v1/chat/completions", json=_audio_message_payload(wav),
+                            timeout=stt_timeout(duration, turn=turn is not None, slow=True))
     if resp.status_code != 200:
         body = (resp.text or "")[:200]
         raise VoiceError(f"Audio node returned HTTP {resp.status_code}: {body}", 502)
@@ -493,12 +521,12 @@ async def _transcribe_whisper(wav: bytes, duration: float, *, client, turn: dict
     or as a 200 carrying ``{"error": …}`` — both are a VoiceError, never "".
     Segment line breaks are joined with spaces: the agent receives what was
     said, as one message, exactly as the Gemma path delivered it."""
-    resp = await client.post(
-        f"{STT_URL}/inference",
+    resp = await _post_clip(
+        client, f"{STT_URL}/inference",
         files={"file": ("clip.wav", wav, "audio/wav")},
         data={"response_format": "json", "temperature": "0.0", "language": STT_LANGUAGE,
               **({"turn": "1"} if turn is not None else {})},
-        timeout=STT_TIMEOUT_S)
+        timeout=stt_timeout(duration, turn=turn is not None))
     if resp.status_code != 200:
         raise VoiceError(f"Speech server returned HTTP {resp.status_code}: {(resp.text or '')[:200]}", 502)
     try:
@@ -551,6 +579,7 @@ _SPEECH_SWAPS = (
     (re.compile("[`\u200b]+"), ""),                              # code ticks; the web client's mid-line mark
     (re.compile(r"!\[[^\]]*\]\([^)]*\)"), " "),                  # an image says nothing
     (re.compile(r"\[([^\]]*)\]\([^)\s]*\)"), r"\1"),               # a link says its label
+    (re.compile(r"(?<=[^\W_])[\[\]]+(?=[^\W_])"), " "),              # "disk[0]" is two words
     (re.compile(r"[\[\]]"), ""),
     (re.compile(r"\s*[()]\s*"), ", "),
     (re.compile(r"(?:\.{3,}|…)(?=\s*$)"), "."),

@@ -8,18 +8,19 @@ from pathlib import Path
 APP = Path(__file__).resolve().parent.parent / "interface" / "externals" / "screen_app"
 
 HARNESS = r"""
+let clock = 1e12; Date.now = () => clock;
 const log = [], H = { speaking: false, working: false, sounding: false, aloud: '', lastReply: '', wasRead: true, dictating: false, refuse: false, loud: false }; let answers = [];
-const host = { openMic: () => { log.push('mic'); return H.refuse ? Promise.reject({ name: 'NotAllowedError', message: 'No microphone access.' }) : 'Desk Mic'; },
+const host = { began: () => H.began || 0, openMic: () => { log.push('mic'); return H.refuse ? Promise.reject({ name: 'NotAllowedError', message: 'No microphone access.' }) : 'Desk Mic'; },
   loud: () => H.loud, silence: () => log.push('silence'), dictating: () => H.dictating, refused: () => log.push('refused'), closeMic: () => log.push('mic closed'),
   hear: () => Promise.resolve(answers.length ? answers.shift() : { text: '', ended: true }),
   speaking: () => H.speaking, sounding: () => H.sounding, working: () => H.working, aloud: () => H.aloud, lastReply: () => H.lastReply, wasRead: () => H.wasRead,
-  send: (t) => { log.push('send:' + t); H.working = true; },      // the app marks the request as running before it returns
+  send: (t) => { log.push('send:' + t); H.working = true; H.began = clock; },      // the app marks the request as running before it returns
   add: (t) => log.push('add:' + t), cancel: () => log.push('cancel'),
   hush: () => { if (H.speaking) log.push('hush'); H.speaking = false; }, mute: () => log.push('mute'), pause: () => {}, duck: () => {},
   chime: (up) => log.push(up ? 'chime up' : 'chime down'), note: (t) => log.push('note:' + t), changed: () => {}, retry: () => log.push('retry') };
 const V = createVoice(host);
 const tick = () => new Promise((r) => setTimeout(r));
-const sound = async (ms, level) => { for (let t = 0; t < ms; t += 32) { V.frame(new Float32Array(512).fill(level), 16000); V.tick(.032); await tick(); } };
+const sound = async (ms, level) => { for (let t = 0; t < ms; t += 32) { clock += 32; V.frame(new Float32Array(512).fill(level), 16000); V.tick(.032); await tick(); } };
 const quiet = (ms) => sound(ms, .001);
 const say = async (text, ended = true) => { answers.push({ text, ended }); for (let t = 0; t < 900; t += 320) { await sound(288, .1); await sound(32, .002); } await quiet(1200); };
 const reading = async (text) => { H.speaking = H.sounding = true; H.aloud = H.lastReply = text; await quiet(300); };

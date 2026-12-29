@@ -11415,15 +11415,16 @@ def _result_failure_shaped(str_res: str, res_is_error: bool, outcome) -> bool:
 
 
 def _salvage_vision_args(block: str) -> dict:
-    """`target` / `action` / `prompt` of a malformed vision_analysis call,
+    """`target` / `action` / `prompt` (§5BG: and `region`, `page`, `pages`) of a malformed vision_analysis call,
     each read from its OWN tag or JSON key; {} when no target is found."""
     out: dict = {}
-    for key in ("target", "action", "prompt"):
+    for key in ("target", "action", "prompt", "region", "page", "pages"):
         m = (re.search(rf"<{key}>(.*?)</{key}>", block or "", re.DOTALL | re.IGNORECASE)
              # each quote style closes only on ITS OWN quote: "Is the user's
              # avatar visible?" kept its apostrophe (review)
              or re.search(rf"[\"']{key}[\"']\s*:\s*\"((?:[^\"\\]|\\.)*)\"", block or "", re.DOTALL)
-             or re.search(rf"[\"']{key}[\"']\s*:\s*'((?:[^'\\]|\\.)*)'", block or "", re.DOTALL))
+             or re.search(rf"[\"']{key}[\"']\s*:\s*'((?:[^'\\]|\\.)*)'", block or "", re.DOTALL)
+             or (key.startswith("page") and re.search(rf"[\"']{key}[\"']\s*:\s*(\d+)", block or "")))
         if m and m.group(1).strip():
             out[key] = m.group(1).strip()
     return out if out.get("target") else {}
@@ -11754,29 +11755,57 @@ def _foreign_image_note(text, tools_run_this_turn, sandbox_root=None, include_mi
         return ""
 
 
+#: a render's file name, in the tool's own lines about what a picture was made from
+_RENDER_NAME_RE = re.compile(r"\bgen_[\w-]+\.(?:png|jpe?g|webp)\b")
+
+
+def _renders_started_from(tools_run_this_turn) -> set:
+    """Basenames of the renders another render of this request started from (named in its result before
+    the picture's own line): the steps on the way, not results of their own."""
+    out: set = set()
+    for t in (tools_run_this_turn or []):
+        if not isinstance(t, dict) or t.get("_synthetic"):
+            continue
+        body = str(t.get("content") or "")
+        if body.lstrip().startswith("SUCCESS: Image generated"):
+            out.update(_RENDER_NAME_RE.findall(body.split("![generated image](", 1)[0]))
+    return out
+
+
 def _unshown_image_note(text, tools_run_this_turn, sandbox_root=None) -> str:
     """The markdown line for the LAST image generated this request when the
-    reply DISPLAYS none of them, else "" (§4MG). Live 2026-10-07: the time
-    budget ran out after two ~10-minute renders; the forced report linked
-    no image, so the user saw prose about three pictures and none of them.
+    reply DISPLAYS none of them (§4MG), and a line naming the others it left
+    out (§5BG: three made, one shown, not a word about two). "" when nothing
+    is missing. Live 2026-10-07: the time budget ran out after two ~10-minute
+    renders; the forced report linked no image, so the user saw prose about
+    three pictures and none of them.
 
     Displayed = an `/api/download/…<name>` link, not the bare name: "saved
     as gen_a.png" shows nothing, and on the streamed path the raw text still
     holds tool-call markup the user never saw (review) — callers pass the
-    VISIBLE text. A file that no longer exists is not linked."""
+    VISIBLE text. A file that no longer exists is not linked. A picture
+    another render started from, or one the reply names, is not listed."""
     try:
+        body = str(text or "")
+
+        def _exists(note: str) -> bool:
+            return sandbox_root is None or not _drop_missing_download_links(note, sandbox_root)[1]
         gen = _turn_generated_images(tools_run_this_turn)
         if not gen:
             return ""
-        shown = {os.path.basename(m.group(2).split("?", 1)[0])
-                 for m in _DOWNLOAD_LINK_RE.finditer(str(text or ""))}
-        if any(os.path.basename(g) in shown for g in gen):
-            return ""
-        note = f"\n\n![generated image](/api/download/{gen[-1]})"
-        if sandbox_root is not None:
-            _, dropped = _drop_missing_download_links(note, sandbox_root)
-            if dropped:
-                return ""
+        shown = {os.path.basename(m.group(2).split("?", 1)[0]) for m in _DOWNLOAD_LINK_RE.finditer(body)}
+        note = ""
+        if not any(os.path.basename(g) in shown for g in gen):
+            note = f"\n\n![generated image](/api/download/{gen[-1]})"
+            if not _exists(note):
+                note = ""
+            shown.add(os.path.basename(gen[-1]))
+        steps = _renders_started_from(tools_run_this_turn)
+        left = [f"[{os.path.basename(g)}](/api/download/{g})" for g in gen
+                if os.path.basename(g) not in shown | steps and os.path.basename(g) not in body]
+        left = [x for x in left if _exists(x)]
+        if left:
+            note += "\n\nℹ️ Earlier versions or other pictures from this request: " + ", ".join(left) + "."
         return note
     except Exception:  # noqa: BLE001
         return ""
@@ -12146,8 +12175,6 @@ _SUBJECT_REFERENCE_RE = re.compile(r"^REFERENCE PHOTO: (\S+) — (?:left to righ
                                    re.MULTILINE)
 #: §4PB: a plain edit's record of the picture it started from — "EDITED FROM: <file>"
 _EDIT_REFERENCE_RE = re.compile(r"^EDITED FROM: (\S+)\s*$", re.MULTILINE)
-_JOINED_EDIT_RE = re.compile(r"^REFERENCE: the model saw these pictures (?:joined left to right|as separate "
-                             r"references, the first one the picture it edited): ", re.MULTILINE)
 
 
 def pivot_steer_message(pivot_num: int, failures: int, last_error, tool_names,
@@ -12265,8 +12292,11 @@ class _UrlProvenance:
 def _turn_edit_reference(tools_run_this_turn):
     """The file the LAST image generated this request was EDITED from, else
     None — the visual check then sees before AND after instead of judging
-    the result cold (§4PB)."""
-    last = None
+    the result cold (§4PB). §5BG: an edit of an edit made in this request is
+    followed back to the picture the FIRST of them started from: the owner
+    asked for all the changes together, the step between is not "before"."""
+    from urllib.parse import unquote
+    last, source = None, {}          # source: a render of this request -> what it was edited from
     for t in (tools_run_this_turn or []):
         try:
             if not isinstance(t, dict) or t.get("_synthetic"):
@@ -12276,25 +12306,14 @@ def _turn_edit_reference(tools_run_this_turn):
                 continue
             m = _EDIT_REFERENCE_RE.search(body)
             last = m.group(1).strip() if m else None
+            source.update({os.path.basename(g): last for g in _turn_generated_images([t])})
         except Exception:  # noqa: BLE001
             continue
-    return last
-
-
-def _turn_edit_was_joined(tools_run_this_turn) -> bool:
-    """The LAST image generated this request was a `keep_first` edit. The user
-    names several pictures then, so the first one named may be the face and
-    not the picture that was changed: its own record says which it was."""
-    last = False
-    for t in (tools_run_this_turn or []):
-        try:
-            if not isinstance(t, dict) or t.get("_synthetic"):
-                continue
-            body = str(t.get("content") or "")
-            if body.lstrip().startswith("SUCCESS: Image generated"):
-                last = bool(_JOINED_EDIT_RE.search(body))
-        except Exception:  # noqa: BLE001
-            continue
+    for _ in source:                 # at most one step per render: a circle ends
+        step = source.get(os.path.basename(unquote(last or "")))
+        if not step:
+            break
+        last = step
     return last
 
 
@@ -12372,10 +12391,9 @@ def _images_inspected_this_turn(messages) -> set:
                     args = json.loads(args)
                 if not isinstance(args, dict):
                     continue
+                from ..utils.picture_files import picture_targets
                 for key in ("target", "path", "image", "file", "image_path", "url"):
-                    v = args.get(key)
-                    if isinstance(v, str) and v.strip():
-                        seen.add(os.path.basename(v.strip()))
+                    seen.update(os.path.basename(v) for v in picture_targets(args.get(key)))
             except Exception:  # noqa: BLE001
                 continue
     return seen
@@ -15359,7 +15377,7 @@ class GhostAgent:
                         if isinstance(block, dict) and block.get("type") == "image_url" and is_screen_turn():
                             new_content.append(block)            # §4YN: the pending question's (older ones went above)
                         elif isinstance(block, dict) and block.get("type") == "image_url":
-                            new_content.append({"type": "text", "text": "[Image attached and passed to vision node]"})
+                            new_content.append({"type": "text", "text": self._attachment_text(block, msg["content"])})
                         else:
                             new_content.append(block)
                     scrubbed_truncated.append({**msg, "content": new_content})
@@ -15542,7 +15560,7 @@ class GhostAgent:
             or (m.get("_summary") and m.get("_foreign")) for m in middle_messages)
 
         # Condense the middle messages using a fast LLM worker
-        condense_prompt = "The following is the middle segment of a long conversational transcript between an AI Agent and a User. Summarize the key actions taken, facts learned, and the current state of progress. Be concise. DO NOT write code. ONLY output the summary.\n\nTRANSCRIPT:\n"
+        condense_prompt = "The following is the middle segment of a long conversational transcript between an AI Agent and a User. Summarize the key actions taken, facts learned, and the current state of progress. Be concise. Keep the file name of every attached image, and what it was about. DO NOT write code. ONLY output the summary.\n\nTRANSCRIPT:\n"
         for m in middle_messages:
             if m.get("_summary"):
                 # s3-r13: an earlier summary is read from its KEY here too — the
@@ -15558,7 +15576,7 @@ class GhostAgent:
                         if item.get("type") == "text":
                             text_parts.append(item.get("text", ""))
                         elif item.get("type") == "image_url":
-                            text_parts.append("[Image attached and passed to vision node]")
+                            text_parts.append(self._attachment_text(item, content_val, short=True))
                 content_val = "\n".join(text_parts)
             content_str = str(content_val)
             condense_prompt += f"{m.get('role').upper()}:\n{content_str[:4000]}\n---\n"
@@ -27736,6 +27754,7 @@ class GhostAgent:
                     # traceback sit at the TAIL; the head+tail cut below keeps both
                     if len(str_res) > shield_limit and fname not in ["file_system", "recall", "deep_research", "web_search", "knowledge_base",
                                                                  "youtube_transcribe",   # §4TA: the same result as knowledge_base's
+                                                                 "vision_analysis",      # §5BG: a scan's pages and the call for the next ones
                                                                  "execute"]:
                         # Use a DISTINCT variable, not `payload`: the
                         # outer `payload` is reused later (e.g. the
@@ -29887,7 +29906,7 @@ class GhostAgent:
             pass
         if _img_note:
             final_ai_content = (final_ai_content or "").rstrip() + _img_note
-            pretty_log("Unshown Image", "the reply showed no generated image — appended the last one",
+            pretty_log("Unshown Image", f"the reply left out generated images — appended: {_img_note.strip()[:160]}",
                        icon=Icons.IMAGE_GEN)
         # §4QX: the system shows what the picture shows (after the unshown-image
         # link, which decides which picture is shown) — §4UY image-1: DIRECTLY
@@ -30048,7 +30067,7 @@ class GhostAgent:
                                     text_parts.append(item.get("text", ""))
                                 elif item.get("type") == "image_url":
                                     if bool(getattr(self.context.llm_client, 'vision_clients', None)):
-                                        text_parts.append("[Image attached and passed to vision node]")
+                                        text_parts.append(self._attachment_text(item, content_val, short=True))
                                     else:
                                         text_parts.append(item) # Keep image dict
                         content_val = "\n".join(text_parts) if all(isinstance(x, str) for x in text_parts) else text_parts
@@ -35253,45 +35272,7 @@ class GhostAgent:
                                             if item.get("type") == "text":
                                                 text_parts.append(item.get("text", ""))
                                             elif item.get("type") == "image_url":
-                                                try:
-                                                    import base64 as __base64
-                                                    img_url = item.get("image_url", {}).get("url", "")
-                                                    if img_url.startswith("data:"):
-                                                        header, encoded = img_url.split(",", 1)
-                                                        img_data = __base64.b64decode(encoded)
-                                                        # Named by CONTENT (R11): this translation runs on every
-                                                        # model call and thread history re-sends images, so a
-                                                        # random name wrote (and, for a member, registered) a new
-                                                        # copy each time — evicting the member's own older files.
-                                                        filename = _attachment_filename(img_data, header)
-                                                        # Save into the active project's dir so the scoped
-                                                        # vision_analysis finds it by bare name and it shows
-                                                        # in the scoped listing (vision also has a root
-                                                        # fallback as a safety net).
-                                                        from ..tools.file_system import project_scoped_sandbox
-                                                        tmp_path = project_scoped_sandbox(self.context)[0] / filename
-                                                        if not os.path.lexists(tmp_path):
-                                                            # atomic (§4LM): a write cut short left a
-                                                            # truncated file the exists() gate never
-                                                            # rewrote — every later turn shipped it.
-                                                            # §4XC r1b: temp + rename relative to the
-                                                            # folder pinned from the OUTER root (a
-                                                            # project folder swapped for a link wrote
-                                                            # the attachment onto the host)
-                                                            from ..utils.host_paths import write_into_sandbox
-                                                            write_into_sandbox(tmp_path.parent, tmp_path, img_data)
-                                                        if requester_is_member():
-                                                            # the member's own pasted image is a member file (R10)
-                                                            self._note_member_files({filename})
-                                                        elif not _foreign_row(content_val):
-                                                            from ..utils import provenance as _prov_img   # §5BA
-                                                            if _prov_img.owner_acts():
-                                                                _prov_img.note_owner_file(img_data, tmp_path)
-                                                        text_parts.append(f"[Image attached. SAVED LOCALLY to '{filename}'. The picture itself is not shown to you here: you MUST use the `vision_analysis` tool with target='{filename}' to see it!]")
-                                                    else:
-                                                        text_parts.append(f"[Image attached at URL: {img_url}. The picture itself is not shown to you here: you MUST use the `vision_analysis` tool with target='{img_url}' to see it!]")
-                                                except Exception as e:
-                                                    text_parts.append(f"[Image attached but failed to parse: {e}]")
+                                                text_parts.append(self._attachment_text(item, content_val))
                                     content_val = "\n".join(text_parts)
                                     req_messages.append({"role": "user", "content": content_val})
                                 else:
@@ -36810,7 +36791,7 @@ class GhostAgent:
     # (R6 review: path checks lost twice — a leading space turned a URL into a
     # local path, and six synonym keys carried a reference the check never
     # read). Key allowlists close the class: an unknown key is refused.
-    _MEMBER_VISION_KEYS = frozenset({"action", "target", "prompt", "question"})
+    _MEMBER_VISION_KEYS = frozenset({"action", "target", "prompt", "question", "page", "pages", "region"})
     # §4MG review: `subjects` is allowed — a member was SHOWN it in the schema and
     # refused for using it, and the refusal steered to a name-only render (a
     # stranger). It fetches only the encyclopedia's own image for a name, over
@@ -36837,6 +36818,56 @@ class GhostAgent:
                 v = v[len(_pre):]
                 break
         return bool(v) and v in ok          # `ok` holds bare basenames only
+
+    def _attachment_text(self, item, row_content, short: bool = False) -> str:
+        """The line that stands for an attached picture in a message to the model: the picture is saved into the
+        workspace and the line names the file. §5BG: also where the conversation is condensed; the row said "passed to
+        vision node" there, without a name, so nothing could look at the picture again. ``short``: the name only."""
+        try:
+            import base64 as __base64
+            img_url = item.get("image_url", {}).get("url", "")
+            if not img_url.startswith("data:"):
+                if not re.match(r"https?://", img_url, re.IGNORECASE):
+                    return "[Image attached, but it could not be read: neither picture data nor a web address]"
+                return (f"[Image attached at URL: {img_url}]" if short else
+                        f"[Image attached at URL: {img_url}. The picture itself is not shown to you here: you MUST use the "
+                        f"`vision_analysis` tool with target='{img_url}' to see it!]")
+            header, encoded = img_url.split(",", 1)
+            img_data = __base64.b64decode(encoded)
+            # Named by CONTENT (R11): this translation runs on every
+            # model call and thread history re-sends images, so a
+            # random name wrote (and, for a member, registered) a new
+            # copy each time — evicting the member's own older files.
+            filename = _attachment_filename(img_data, header)
+            # Save into the active project's dir so the scoped
+            # vision_analysis finds it by bare name and it shows
+            # in the scoped listing (vision also has a root
+            # fallback as a safety net).
+            from ..tools.file_system import project_scoped_sandbox
+            tmp_path = project_scoped_sandbox(self.context)[0] / filename
+            if not os.path.lexists(tmp_path):
+                # atomic (§4LM): a write cut short left a
+                # truncated file the exists() gate never
+                # rewrote — every later turn shipped it.
+                # §4XC r1b: temp + rename relative to the
+                # folder pinned from the OUTER root (a
+                # project folder swapped for a link wrote
+                # the attachment onto the host)
+                from ..utils.host_paths import write_into_sandbox
+                write_into_sandbox(tmp_path.parent, tmp_path, img_data)
+            if requester_is_member():
+                # the member's own pasted image is a member file (R10)
+                self._note_member_files({filename})
+            elif not _foreign_row(row_content):
+                from ..utils import provenance as _prov_img   # §5BA
+                if _prov_img.owner_acts():
+                    _prov_img.note_owner_file(img_data, tmp_path)
+        except Exception as e:  # noqa: BLE001
+            return f"[Image attached but failed to parse: {e}]"
+        if short:
+            return f"[Image attached: '{filename}']"
+        return (f"[Image attached. SAVED LOCALLY to '{filename}'. The picture itself is not shown to you here: you MUST use the "
+                f"`vision_analysis` tool with target='{filename}' to see it!]")
 
     def _member_tool_refusal(self, cname, raw_args, tools_run_this_turn):
         """Why a MEMBER may not make this call, or None. Tools outside
@@ -36867,7 +36898,11 @@ class GhostAgent:
             tgt = args.get("target")
             if tgt is None:
                 return None
-            return None if self._member_file_value_ok(tgt, ok) else \
+            from ..utils.picture_files import picture_targets
+            # one name: exactly as written; a list: each as the tool will read it
+            tgts = picture_targets(tgt)
+            as_read = [tgt] if isinstance(tgt, str) and tgts == [tgt.strip()] else tgts
+            return None if tgts and all(self._member_file_value_ok(t, ok) for t in as_read) else \
                 "only an image generated for this channel, or a web URL, can be inspected"
         if set(args) - self._MEMBER_IMAGE_KEYS:
             return ("on this channel image_generation takes only the arguments "
@@ -36927,12 +36962,13 @@ class GhostAgent:
             if ref_path:
                 return ref_path, ref[1]
         # §4PB: a plain edit is judged before/after against the picture it
-        # started from (a user's screenshot still wins when one was given,
-        # except over a joined edit: see _turn_edit_was_joined)
-        if not before or _turn_edit_was_joined(tools_run):
-            edited_from = _turn_edit_reference(tools_run)
-            if edited_from:
-                ref_path = _resolve_image_path(edited_from, sbx)
+        # started from. §5BG: the tool's own record before any name found in the
+        # message — "photo.jpg" is read out of "my photo.jpg", and may exist
+        edited_from = _turn_edit_reference(tools_run)
+        if edited_from:
+            from urllib.parse import unquote
+            for name in dict.fromkeys((edited_from, unquote(edited_from))):      # written percent-encoded
+                ref_path = _resolve_image_path(name, sbx)
                 if ref_path:
                     return ref_path, None
         return before, None
@@ -38363,7 +38399,7 @@ class GhostAgent:
                     full_content = (full_content or "") + _img_note_s
                     if locals().get("_stream_effective_content"):
                         _stream_effective_content = _stream_effective_content + _img_note_s
-                    pretty_log("Unshown Image", "the streamed reply showed no generated image — appended the last one",
+                    pretty_log("Unshown Image", f"the streamed reply left out generated images — appended: {_img_note_s.strip()[:160]}",
                                icon=Icons.IMAGE_GEN)
             except Exception as _ui_exc:  # noqa: BLE001
                 logger.debug("streamed unshown-image check skipped: %s", _ui_exc)

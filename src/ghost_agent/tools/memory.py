@@ -100,9 +100,26 @@ _GRAPH_EXTRACT_TIMEOUT_S = 20.0
 # recorded conference talk is far more often an .mp4 than a .wav.
 _AUDIO_INGEST_EXTS = (
     ".wav", ".mp3", ".m4a", ".m4b", ".flac", ".ogg", ".oga", ".opus", ".aac", ".wma",
-    ".aiff", ".aif", ".amr", ".3gp", ".weba", ".mpga",
-    ".mp4", ".mov", ".mkv", ".mka", ".webm", ".avi",
+    ".aiff", ".aif", ".caf", ".amr", ".3gp", ".weba", ".mpga",
+    ".mp4", ".m4v", ".m4r", ".mov", ".mkv", ".mka", ".webm", ".avi", ".mpg", ".mpeg",
 )
+
+
+def _is_recording(name: str, file_path, sandbox_dir) -> bool:
+    """Does this file go to the transcriber? By its ending; a ".ts" is one of two things, a TV recording
+    (MPEG transport stream: packets of 188 bytes that each begin with 0x47) or TypeScript, so its first
+    bytes decide. One that cannot be read is no recording: the text route reports it."""
+    low = str(name).lower()
+    if low.endswith(_AUDIO_INGEST_EXTS):
+        return True
+    if not low.endswith(".ts"):
+        return False
+    try:
+        from ..utils.host_paths import read_agent_path
+        head = read_agent_path(file_path, 4096, sandbox_dir=sandbox_dir)
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(head, bytes) and len(head) > 376 and head[0] == head[188] == head[376] == 0x47
 
 # Suffixes a downloader gives a file it is STILL WRITING. The fuzzy resolver
 # below matches by stem/substring, and `yt_audio.m4a.part` matched
@@ -936,6 +953,8 @@ def _audio_success_message(filename: str, stats, passages, gaps) -> str:
     if getattr(stats, "truncated_windows", 0):
         note += f" ({_plural(stats.truncated_windows, 'window')} cut short at the token budget)"
     gap_note = f" NOT transcribed: {'; '.join(gaps)}." if gaps else ""
+    if getattr(stats, "note", ""):
+        gap_note += f" {stats.note}"
     stopped = str(getattr(stats, "aborted", "") or "")
     if stopped:
         gap_note += (f" STOPPED EARLY: {stopped}. What was transcribed is kept; to redo the whole "
@@ -2016,7 +2035,7 @@ async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, langu
             # door: a 45-minute conference talk is 700 MB–1.3 GB of video, and
             # the cap's advice ("Split it into chunks first") is useless for a
             # recording.
-            is_audio_video = filename.lower().endswith(_AUDIO_INGEST_EXTS)
+            is_audio_video = await asyncio.to_thread(_is_recording, filename, file_path, sandbox_dir)
             if file_size > MAX_INGEST_FILE_BYTES and not is_audio_video:
                 return (
                     f"Error: '{filename}' is {file_size // (1024*1024)} MB; ingest refuses files "
@@ -2072,13 +2091,15 @@ async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, langu
                 _scans = list(getattr(stats, "empty_pages", []) or [])
                 if not _scans:
                     return "Error: Extracted text is empty."
-                # §5BA: a scan. The vision tool reads the pages as pictures, ten at most (`tools/vision.py`)
+                # §5BA: a scan. The vision tool reads the pages as pictures, some in one call (`tools/vision.py`)
+                from .vision import PDF_PAGES_TEXT
                 _n = int(stats.pages_total or len(_scans))
                 return (f"Error: Extracted text is empty. '{filename}' is a scan: its {_n} page(s) are pictures with no "
                         f"text in them, so nothing was stored. To read it, call "
                         f"vision_analysis(action='extract_text_pdf', target='{filename}')"
-                        + (f" — it reads the first 10 of the {_n} pages; for the rest, split the file into parts of "
-                           f"10 pages with execute and call it on each part." if _n > 10 else "."))
+                        + (f" — one call reads {PDF_PAGES_TEXT} of the {_n} pages; for the next ones add "
+                           f"page={PDF_PAGES_TEXT + 1}, and so on: each answer names the next call."
+                           if _n > PDF_PAGES_TEXT else "."))
 
             # STRUCTURE, persisted (request e0f4a8bd): the TOC was computed
             # to build the breadcrumbs and then dropped, leaving no route to
@@ -2155,7 +2176,7 @@ async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, langu
         # every chunk is stamped with its TIMESTAMP RANGE so a retrieved
         # passage is citable back to the moment in the recording. Video
         # containers work too — ffmpeg simply takes the audio track.
-        if filename.lower().endswith(_AUDIO_INGEST_EXTS):
+        if await asyncio.to_thread(_is_recording, filename, file_path, sandbox_dir):
             from ..memory.audio_ingest import (
                 ingest_audio_streaming, format_timestamp,
             )

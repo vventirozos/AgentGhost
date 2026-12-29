@@ -492,12 +492,31 @@ def _photo_bytes(path: Path) -> bytes:
     return data
 
 
-def _open_photo(path: Path):
-    """`Image.open` on `_photo_bytes` (a context manager like Image.open)."""
-    from PIL import Image
+def open_picture(data: bytes):
+    """`Image.open` for a photo's bytes (a context manager like it). §5BG: a JPEG with more pixels than
+    this process decodes (a 48-megapixel phone photo; PIL refused it) is read at half, a quarter or an
+    eighth of its size, which the format gives without decoding the rest; `info["reduced_by"]` says which."""
+    from PIL import Image, JpegImagePlugin
     from ..utils.host_paths import cap_image_pixels
     cap_image_pixels()
-    return Image.open(io.BytesIO(_photo_bytes(path)))
+    if data[:3] != b"\xff\xd8\xff":
+        return Image.open(io.BytesIO(data))
+    im = JpegImagePlugin.JpegImageFile(io.BytesIO(data))
+    w, h = im.size
+    if w * h <= 2 * Image.MAX_IMAGE_PIXELS:         # where Image.open refuses
+        return im
+    by = next((k for k in (2, 4, 8) if (w // k) * (h // k) <= Image.MAX_IMAGE_PIXELS), 0)
+    if by:
+        im.draft(im.mode, (w // by, h // by))
+    if im.width * im.height > 2 * Image.MAX_IMAGE_PIXELS:
+        raise Image.DecompressionBombError(f"{w}x{h} is more than this process decodes")
+    im.info["reduced_by"] = by
+    return im
+
+
+def _open_photo(path: Path):
+    """`open_picture` on `_photo_bytes` (a context manager like Image.open)."""
+    return open_picture(_photo_bytes(path))
 
 
 def photo_is_complete(path: Path) -> bool:

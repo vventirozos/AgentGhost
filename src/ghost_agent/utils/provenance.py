@@ -1385,6 +1385,18 @@ def _found_files(name) -> list:
     return [(os.path.join(r, rel), r) for r in _scope_roots() if os.path.lexists(os.path.join(r, rel))] if rel else []
 
 
+def _pictures_named(args) -> list:
+    """§5BG: the files of a `vision_analysis` call as the tool reads its target: several names, and a bare name that is
+    only in one project's folder."""
+    from .picture_files import in_projects, picture_targets
+    out = []
+    for n in picture_targets(args.get("target")):
+        rel, roots = _rel_name(n), _scope_roots()
+        found = in_projects(roots[0], rel) if rel and roots and not _found_files(n) else []
+        out.append(os.path.relpath(found[0], roots[0]) if len(found) == 1 else n)
+    return out
+
+
 def _files_origin(names):
     """"own" when every file the names can mean is the owner's and each names one, else "foreign". While an upload is
     still being read: the hashes that are not known yet, looked up again when a save asks (`_settled`)."""
@@ -1406,7 +1418,7 @@ def _settled(origin) -> str:
 def _read_nothing(tool_name: str, args) -> bool:
     """A failed read of files that are not there (a mistyped name): no content came in."""
     name, a = str(tool_name or "").strip().lower(), args if isinstance(args, dict) else {}
-    named = ([a.get("target")] if name == "vision_analysis" else _paths(a) if name == "file_system"
+    named = (_pictures_named(a) if name == "vision_analysis" else _paths(a) if name == "file_system"
              and str(a.get("operation") or a.get("action") or "").strip().lower() in _FS_READS else [])
     return bool(named) and bool(_scope_roots()) and all(_rel_name(n) and not _found_files(n) for n in named)
 
@@ -1429,7 +1441,7 @@ def _origin_of(tool_name: str, args):
         paths = _paths(a)
         return _files_origin(paths) if paths else "foreign"
     elif name == "vision_analysis":
-        return _files_origin([a.get("target")])
+        return _files_origin(_pictures_named(a))
     elif name == "execute" and not execute_reads_outside(a):
         got = [_files_origin([t]) for t in list(dict.fromkeys(_path_tokens(execute_code_text(a))))[:50]]
         return "own" if "own" in got else next((o for o in got if o != "foreign"), "foreign")

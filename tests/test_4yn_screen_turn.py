@@ -299,6 +299,7 @@ async def test_making_room_keeps_the_pictures_asked_about(screen):
     now = {**ASK[0], "_request": True}
     me = MagicMock()
     me._cap_oversized_tail = lambda m, n: m
+    me._attachment_text = lambda item, row, short=False: "[Image attached: 'x.png']"
     out = await A.GhostAgent._prune_context(me, [older, {"role": "assistant", "content": "x" * 400}, now], max_tokens=100)
     assert [b["type"] for b in out[-1]["content"]] == ["image_url", "image_url", "text"]
     assert out[0]["content"][0] == {"type": "text", "text": S.DROPPED}
@@ -307,7 +308,7 @@ async def test_making_room_keeps_the_pictures_asked_about(screen):
         out = await A.GhostAgent._prune_context(me, [{"role": "user", "content": "x" * 9000}, now], max_tokens=100)
     finally:
         screen_turn_context.reset(tok)
-    assert "vision node" in out[-1]["content"][0]["text"]
+    assert "Image attached" in out[-1]["content"][0]["text"]
 
 
 def test_side_calls_get_the_rows_as_the_main_loop_renders_them(screen):

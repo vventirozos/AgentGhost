@@ -149,10 +149,10 @@
   <p>The node's binary is <code>qwen21/build-a1ded76/bin/sd-cli</code> (default of <code>IMGGEN_SD_CLI</code>); the previous build stays at <code>qwen21/build/bin/sd-cli</code> for rollback (set <code>IMGGEN_SD_CLI</code> in the unit, or restore <code>server.pre-4mh.bak.py</code>). Same model files (Q4_K DiT, Q4_K_M encoder, bf16 VAE) and same arguments. Measured on ghost, seed 7, 768×512: a plain image 198 → 186 s with near-identical pixels; an edit (one reference, 20 steps, cfg 4) 658 → 462 s from the Qwen-Image-2.1 prefix KV cache (#2035), peak memory unchanged at 6.7 GB; RGBA fixed as above. Built with <code>-DSD_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=87 -DGGML_CUDA_FA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc</code> (nvcc is not on PATH in a non-interactive ssh), target <code>sd-cli</code> only. Rejected by the operator: the Turbo8 8-step LoRA (3× faster merged, but text broke and 1024² was not better) and higher-precision DiT quants — quality first, Q4_K kept.</p>
 
   <h2>Prompt handling</h2>
-  <p>The text encoder is an LLM that reads the prompt as prose, so A1111 attention syntax
-  (<code>(x:1.4)</code>, <code>[x]</code>) would enter it as literal characters. The node flattens that
-  syntax to plain words (<code>strip_attention_syntax</code>) in case a user types it; the agent no
-  longer advertises it. Text meant to appear in the image goes in double quotes and renders legibly.
+  <p>The prompt reaches the text encoder as written (<code>clean_prompt</code>): only white space is tidied.
+  Until §5BG (2026-12-29) both servers removed the old A1111 weight syntax (<code>(x:1.4)</code>,
+  <code>[x]</code>), and with it the brackets and times of text meant for the picture: "Party (Saturday 20:00)
+  [free entry]" was drawn as "Party Saturday 20 free entry", and "(v:1.2.3)" was an HTTP 500. Text meant to appear in the image goes in double quotes and renders legibly.
   Any language works, including Greek. Prompts are used in full — no 77-token truncation.</p>
 
   <div class="note">
@@ -195,7 +195,7 @@
 
   <h2 id="4kd-review">Node review <span class="tag">2026-09-24 &sect;4KD</span></h2>
   <p>Confirmed and fixed (pins in <code>tests/test_4kd_image_pipeline_review.py</code>): <strong><code>negative_prompt</code>
-  was uncapped</strong> — under CFG (every edit) it goes through the quadratic attention-syntax parser on the GPU thread
+  was uncapped</strong> — under CFG (every edit) it went through the quadratic attention-syntax parser (removed in §5BG) on the GPU thread
   with the lock held and no timeout (0.9 s at 16 KB, 36 s at 100 KB, hours at the 24 MB body cap) — same
   <code>MAX_PROMPT_CHARS</code> 400 now; <strong>EXIF orientation was ignored</strong> — a phone portrait stored 400×200
   with orientation 6 rendered landscape from a sideways reference — <code>image_size</code> and

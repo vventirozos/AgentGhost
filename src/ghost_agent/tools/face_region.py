@@ -227,7 +227,7 @@ _MAX_PHOTO_BYTES = 64 * 1024 * 1024
 
 def _open(path: Path, max_side: int = MAX_SIDE, sandbox_dir=None):
     from PIL import Image, ImageOps
-    import io
+    from .subject_photos import open_picture
     from ..utils.host_paths import read_agent_path
     # §4XC r2 D: the photo (often a sandbox image) is read as capped bytes at the path AS CHECKED — inside the
     # sandbox through the pinned walk from its outer root, a link or FIFO refused; never re-resolved at use
@@ -235,9 +235,10 @@ def _open(path: Path, max_side: int = MAX_SIDE, sandbox_dir=None):
     _data = read_agent_path(path, _MAX_PHOTO_BYTES + 1, sandbox_dir=sandbox_dir)
     if len(_data) > _MAX_PHOTO_BYTES:
         raise OSError(27, "the picture is over the size cap")
-    with Image.open(io.BytesIO(_data)) as im:
+    with open_picture(_data) as im:
+        by = im.info.get("reduced_by", 1)
         rgb = _on_white(ImageOps.exif_transpose(im))
-    full = rgb.size
+    full = (rgb.width * by, rgb.height * by)
     if max(rgb.size) > max_side:
         k = max_side / max(rgb.size)
         rgb = rgb.resize((max(1, round(rgb.width * k)), max(1, round(rgb.height * k))), Image.Resampling.LANCZOS)

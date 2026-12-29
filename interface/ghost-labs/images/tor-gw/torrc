@@ -8,4 +8,6 @@ VirtualAddrNetworkIPv4 10.192.0.0/10
 ClientRejectInternalAddresses 1
 ControlPort 127.0.0.1:9051
 CookieAuthentication 1
+# idle for a day = dormant, and that survives a restart: ghost-labs would wait for a bootstrap that never comes
+DormantCanceledByStartup 1
 Log notice stdout

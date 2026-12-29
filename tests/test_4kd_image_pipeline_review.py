@@ -61,8 +61,7 @@ H = {"X-Ghost-Key": "sekrit"}
 # ---------------------------------------------------------------------------
 
 def test_negative_prompt_has_the_same_cap_as_the_prompt(monkeypatch):
-    """[MAJOR] uncapped, it went through the quadratic attention parser on
-    the GPU thread with the lock held (36 s at 100 KB)."""
+    """[MAJOR] uncapped, a prompt-sized argv entry past the system's limit is a 500."""
     mod = _load_server(monkeypatch)
     seen = {}
     c = _client(mod, seen)
@@ -77,7 +76,7 @@ def test_nul_and_empty_prompts_are_400_not_500(monkeypatch):
     c = _client(mod, seen)
     assert c.post("/generate", json={"prompt": "a\x00cat"}, headers=H).status_code == 400
     assert c.post("/generate", json={"prompt": "ok", "negative_prompt": "b\x00"}, headers=H).status_code == 400
-    r = c.post("/generate", json={"prompt": "((("}, headers=H)
+    r = c.post("/generate", json={"prompt": " \n\t "}, headers=H)
     assert r.status_code == 400 and "empty" in r.json()["detail"]
     assert not seen
 

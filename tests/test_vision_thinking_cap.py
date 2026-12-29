@@ -113,8 +113,8 @@ async def test_a_truncated_answer_with_content_says_so(tmp_path):
     llm = _llm(content="Page 1 text … Page 2 te", finish_reason="length")
     out = await tool_vision_analysis(action="extract_text_picture", target="img.png",
                                      llm_client=llm, sandbox_dir=tmp_path)
-    assert "cut at the model's token cap" in str(out)
+    assert "cut at its length limit" in str(out)
     llm2 = _llm(content="Complete text.", finish_reason="stop")
     out2 = await tool_vision_analysis(action="extract_text_picture", target="img.png",
                                       llm_client=llm2, sandbox_dir=tmp_path)
-    assert "token cap" not in str(out2)
+    assert "length limit" not in str(out2)

@@ -4,6 +4,8 @@ staleness test). SITES: not a by-path operation on a sandbox entry, with why. OP
 ON sandbox paths that round 2 did not convert — listed, not excused (reported to the coordinator)."""
 
 SITES = {
+    ('memory/audio_ingest.py', '_wav_seconds', '.open'):
+        '§5BG: wave opens the BYTES ffmpeg gave back (io.BytesIO) to measure a cut window; no path',
     ('api/routes.py', '_pinned_mkdirs', 'os.open'):
         "§4XC r2: opens the walk's ROOT (the resolved sandbox root the route was handed); every folder below is created/opened O_NOFOLLOW relative to its parent's fd",
     ('api/routes.py', 'save_workspace', 'FileResponse'):
@@ -716,8 +718,10 @@ SITES = {
         'renames the registry entry itself (a link is renamed, never its target)',
     ('tools/image_gen.py', '_fits_alone', '.open'):
         '§4ZU: PIL opens BYTES already in memory (io.BytesIO) to read a photo\'s size; no path',
-    ('tools/image_gen.py', '_picture_shape', '.open'):
-        '§5AH: PIL opens BYTES already in memory (io.BytesIO) to read a picture\'s size; no path',
+    ('tools/image_gen.py', '_is_animated', '.open'):
+        '§5BG: PIL opens BYTES already in memory (io.BytesIO) to count a picture\'s frames; no path',
+    ('tools/image_gen.py', '_shrink_to_cap', '.save'):
+        '§5BG: PIL writes into a BytesIO; no path',
     ('tools/introspect.py', '_overview_owner', '.open'):
         'host state under GHOST_HOME (the diary, opened only to see that it can be read) — no sandbox path reaches it',
     ('selfhood/autobiographical.py', '_file_lines', '.read_text'):
@@ -942,8 +946,6 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('tools/checklist.py', 'load', '.unlink'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('tools/face_region.py', '_open', '.open'):
-        '§4XC r2: PIL opens IN-MEMORY bytes (io.BytesIO) that read_capped_verified read at the resolved path — no path is opened here',
     ('tools/face_region.py', 'face_change', '.open'):
         'PIL on in-memory bytes / BytesIO',
     ('tools/face_region.py', 'paste_back', '.open'):
@@ -1074,13 +1076,11 @@ SITES = {
         'the turn-scratch ledger and its trash under GHOST_HOME',
     ('tools/turn_scratch.py', 'purge_old_trash', 'shutil.rmtree'):
         'the turn-scratch ledger and its trash under GHOST_HOME',
-    ('tools/vision.py', '_alpha_may_matter', '.open'):
+    ('tools/vision.py', '_encoded', '.save'):
         'PIL/pymupdf on in-memory bytes',
-    ('tools/vision.py', '_normalize_for_node', '.open'):
+    ('tools/vision.py', '_open_picture', '.open'):
         'PIL/pymupdf on in-memory bytes',
-    ('tools/vision.py', '_normalize_for_node', '.save'):
-        'PIL/pymupdf on in-memory bytes',
-    ('tools/vision.py', 'tool_vision_analysis._process_pdf', 'pymupdf.open'):
+    ('tools/vision.py', '_pdf_pages', 'pymupdf.open'):
         'PIL/pymupdf on in-memory bytes',
     ('utils/content_check.py', 'pdf_text', 'pymupdf.open'):
         'pymupdf.open(stream=bytes) — in memory',

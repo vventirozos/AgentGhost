@@ -15,6 +15,7 @@ from ..utils.logging import Icons, pretty_log
 from ..utils import image_node as _image_node   # §4ZS: what the texts say about the node
 import os
 import re
+import math
 
 # SIZE IS THE NODE'S DECISION (§4KA). This tool used to snap every request to
 # five fixed shapes, a habit from the SD1.5 node whose server could only scale
@@ -41,37 +42,22 @@ MAX_REFERENCES = 1
 #: no route, so the model wrote its own montage.
 MAX_JOINED_REFERENCES = 3
 MAX_REFERENCE_BYTES = 12 * 1024 * 1024   # mirrors the node's own cap
+#: §5BG: a larger photo is read up to subject_photos.PHOTO_READ_CAP and made smaller here (the node
+#: scales a reference to at most 1152x768 anyway): the longest side of what is sent, tried in order
+SHRINK_SIDES = (3072, 2304, 1536, 1152)
 #: After a multi-subject render, ask the vision node whether the picture came
-#: out as separate side-by-side panels and, if so, render again: attempt 2
-#: with a fresh seed, attempt 3 with the FIRST render's seed at
-#: COLLAGE_RETRY_GUIDANCE (true CFG, where the anti-collage negative prompt is
-#: read; ~2× the time) — §4VJ: OFF (COLLAGE_CFG_LEG), attempt 3 is another
-#: fresh seed at cfg 1. Measured §4OZ on the 5 collages of 10 ordinary scenes:
-#: a reseed fixed 3/5, the SAME seed at cfg 4 fixed 4/5, different ones
-#: (§4QG: attempt 3 used to draw a fresh seed, which is not what was
-#: measured). GHOST_SUBJECTS_COLLAGE_RETRIES: 0 = never check, 1 = reseed
-#: only, 2 (default) = reseed twice (§4VJ; reseed then cfg 4 with COLLAGE_CFG_LEG).
+#: out as separate side-by-side panels and, if so, render again with a fresh
+#: seed. Measured §4OZ on the 5 collages of 10 ordinary scenes: a reseed fixed
+#: 3/5. (A third attempt under true CFG existed until §5BG; both nodes run at
+#: guidance 1, whatever is asked.) GHOST_SUBJECTS_COLLAGE_RETRIES: 0 = never
+#: check, 1 = one more render, 2 (default) = two.
 try:
     COLLAGE_RETRIES = max(0, min(2, int(os.getenv("GHOST_SUBJECTS_COLLAGE_RETRIES", "2") or 2)))
 except ValueError:
     COLLAGE_RETRIES = 2
-COLLAGE_RETRY_GUIDANCE = 4.0
-#: §4VJ (operator, 2026-11-23): the cfg-4 leg is OFF — every re-render is a
-#: fresh seed at cfg 1. At 1152x768 a cfg-4 leg measured 1,060 s (80 s/step
-#: vs 22.5 at cfg 1, ~2.9x a plain 2-subject render) and alone would have set
-#: the node's render limit at ~20 min. True restores the §4QG ladder, and
-#: then needs ALL of: the node's MAX_GUIDANCE back above 1 (it clamps to 1),
-#: GEN_TIMEOUT_S past ~1,100 s, CLIENT_TIMEOUT_S / IMAGE_NODE_TIMEOUT_S re-derived
-#: (~2,250 s — past a channel's 1800 s budget, so the ladder's deadline check
-#: would skip the leg there), and COLLAGE_CFG_COST ≈ 2.9.
-COLLAGE_CFG_LEG = False
 #: the collage verdict's confidence floor; below it the picture is kept
 COLLAGE_MIN_CONFIDENCE = 0.7
 COLLAGE_CHECK_TIMEOUT_S = 120.0
-#: §4QG: a cfg-4 leg runs true CFG (two DiT passes per step) — its cost as a
-#: share of a single render's, used for that leg before one was timed
-#: (§4QG-b: only the ladder's own pre-leg deadline check reads it)
-COLLAGE_CFG_COST = 1.8          # §4VJ: measured 2.9× at 1152x768 (1,066 / 369 s) — see COLLAGE_CFG_LEG
 #: §4QG: how long collage verdicts take, newest last (the deadline estimate
 #: adds one per possible check); before any was timed, a quarter of the
 #: 120 s timeout — budgeting the full timeout per check would refuse most
@@ -408,6 +394,75 @@ def _is_supported_image(data: bytes) -> bool:
     file is a clear error now, not a 400 after it crossed the LAN (§4KD)."""
     return bool(data) and (data.startswith(_IMAGE_MAGIC)
                            or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"))
+
+
+def _shrink_to_cap(data: bytes) -> bytes:
+    """The picture as bytes the node accepts: as it is when it fits, else upright (the camera's rotation
+    applied, a JPEG written here carries none), flattened on white and made smaller. Unreadable bytes come
+    back unchanged: the caller's own size check answers."""
+    if len(data) <= MAX_REFERENCE_BYTES:
+        return data
+    try:
+        from PIL import Image, ImageOps
+        from .subject_photos import _on_white, open_picture
+        with open_picture(data) as im:
+            full = _on_white(ImageOps.exif_transpose(im))
+        for side in SHRINK_SIDES:
+            k = min(1.0, side / max(full.size))
+            small = full if k == 1.0 else full.resize(
+                (max(1, round(full.width * k)), max(1, round(full.height * k))), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            small.save(buf, format="JPEG", quality=95, subsampling=0)
+            if buf.tell() <= MAX_REFERENCE_BYTES:
+                return buf.getvalue()
+    except Exception:  # noqa: BLE001 — not decodable, or more pixels than this process decodes
+        pass
+    return data
+
+
+def _is_animated(data: bytes) -> bool:
+    """More than one frame (an animated WEBP or PNG): the node reads one of them. Never a JPEG: a phone
+    keeps a depth map or a small copy beside the photo, which PIL counts as frames."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return False
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as im:
+            return bool(getattr(im, "is_animated", False))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _other_format(data: bytes) -> str:
+    """The name of a picture format the node does not take but the sandbox's `convert` reads, else ""."""
+    if data[:4] == b"GIF8":
+        return "GIF"
+    if data[4:8] == b"ftyp":
+        brand = data[8:12]
+        if brand in (b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1"):
+            return "HEIC"
+        return "AVIF" if brand in (b"avif", b"avis") else ""
+    if data[:4] in (b"II*\x00", b"MM\x00*"):
+        return "TIFF"
+    return "BMP" if data[:2] == b"BM" else ""
+
+
+def _convert_command(kind: str, path: Path, sandbox_dir) -> str:
+    """The shell line that turns the file into one the node takes, as `execute` runs it: the name from the
+    working directory, or the container path of a file outside it (a root file while a project is open)."""
+    import shlex
+    from ..utils.host_paths import sandbox_boundary
+    try:
+        src = str(path.relative_to(Path(sandbox_dir).resolve()))
+    except ValueError:
+        src = "/workspace/" + str(path.relative_to(sandbox_boundary(sandbox_dir)))
+    if src.startswith("-"):
+        src = "./" + src
+    out = str(Path(src).with_name(Path(src).stem + "_converted")) + (".png" if kind == "GIF" else ".jpg")
+    return (f"convert {shlex.quote(src + '[0]')} {shlex.quote(out)}" if kind == "GIF" else
+            f"convert {shlex.quote(src)} -auto-orient -quality 95 {shlex.quote(out)}")
+
+
 _REF_KEYS = ("reference_images", "reference_image", "references", "input_image",
              "image_path", "source_image", "base_image")
 
@@ -442,7 +497,8 @@ def _png_transparent_share(data: bytes) -> float:
     """The share of the picture's pixels that are clearly see-through
     (alpha < TRANSPARENT_ALPHA_MAX); 0.0 for no alpha or undecodable bytes."""
     if not (len(data) >= 26 and data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR"
-            and data[25] in (3, 4, 6)):          # palette (+tRNS), grey+alpha, RGBA
+            and data[25] in (3, 4, 6)            # palette (+tRNS), grey+alpha, RGBA
+            or data[:4] == b"RIFF" and data[8:12] == b"WEBP"):      # §5BG: a reference may be a WEBP sticker
         return 0.0
     try:
         from PIL import Image
@@ -470,10 +526,7 @@ def _png_has_alpha(data: bytes) -> bool:
 async def _render_leg(llm_client, payload, kind: str):
     """One node render, timed on its own: the turn loop's deadline estimate
     reads RECENT_RENDER_SECONDS, and a 3-render ladder call used to book its
-    whole wall (~8 min) as ONE render (§4PB). §4QG-b: `kind` "edit_cfg" (the
-    collage ladder's cfg-4 leg) is booked under its own key — in "edit" it
-    became the next call's single-render estimate and was then multiplied
-    by COLLAGE_CFG_COST again (counted twice)."""
+    whole wall (~8 min) as ONE render (§4PB)."""
     t0 = time.monotonic()
     resp = await llm_client.generate_image(payload)
     took = time.monotonic() - t0
@@ -511,17 +564,9 @@ def _request_time_left():
         return None
 
 
-def _retry_leg_seconds(cfg_leg: bool) -> float:
-    """§4QG-b: what one more collage re-render costs — the leg plus its
-    verdict. The cfg-4 leg reads its own history (booked under "edit_cfg"),
-    else COLLAGE_CFG_COST × a single edit."""
-    single = _single_render_seconds("edit")
-    if cfg_leg:
-        seen = RECENT_RENDER_SECONDS["edit_cfg"]
-        leg = float(max(seen)) if seen else single * COLLAGE_CFG_COST
-    else:
-        leg = single
-    return leg + _verdict_seconds()
+def _retry_leg_seconds() -> float:
+    """§4QG-b: what one more collage re-render costs — the render plus its verdict."""
+    return _single_render_seconds("edit") + _verdict_seconds()
 
 
 def _resolve_reference(name, sandbox_dir) -> Path:
@@ -588,7 +633,46 @@ def _resolve_reference(name, sandbox_dir) -> Path:
                 raise ValueError(f"reference image {name!r} is outside the sandbox")
             if target.is_file():
                 return target
-    raise ValueError(f"reference image {name!r} not found in the sandbox")
+    found, note = _find_by_other_means(candidates, roots, boundary)
+    if found is not None:
+        return found
+    raise ValueError(f"reference image {name!r} not found in the sandbox{note}")
+
+
+def _same_but_spacing(name: str) -> str:
+    """A file name with every kind of space made plain (macOS writes a narrow no-break space before
+    "PM" in a screenshot's name) and its accents composed."""
+    import unicodedata
+    return re.sub(r"\s", " ", unicodedata.normalize("NFC", name))
+
+
+def _find_by_other_means(candidates, roots, boundary) -> tuple:
+    """§5BG: (file or None, what to add to "not found") for a name no root holds as written. A file that
+    differs only in the kind of its spaces; else, for the owner, a render's bare name (`gen_1a2b3c4d.png`)
+    in any project's folder: it was made while that project was open. Only a unique match counts."""
+    from ..utils.host_paths import listdir_in_sandbox, regular_files_named
+    for base in roots:
+        for cand in candidates:
+            want = Path(cand)
+            folder = (base / want).resolve().parent         # inside the boundary: checked by the caller
+            try:
+                names = [n for n in listdir_in_sandbox(boundary, folder)
+                         if _same_but_spacing(n) == _same_but_spacing(want.name)]
+            except (OSError, ValueError):
+                continue
+            if len(names) == 1:
+                target = (folder / names[0]).resolve()
+                if target.is_relative_to(boundary) and target.is_file():
+                    return target, ""
+    from ..utils.logging import requester_is_member
+    bare = next((c for c in candidates if re.fullmatch(r"gen_[0-9a-f]{8}\.png", c)), "")
+    if not bare or requester_is_member():
+        return None, ""
+    hits = [p for p, _st in regular_files_named(boundary, boundary, bare)]
+    if len(hits) == 1:
+        return hits[0], ""
+    return None, (" under that name alone; it is in several places: "
+                  + ", ".join(str(p.relative_to(boundary)) for p in hits[:3]) if hits else "")
 
 
 def _ref_name(path, sandbox_dir) -> str:
@@ -616,6 +700,16 @@ def _ref_name(path, sandbox_dir) -> str:
         return rel
     import urllib.parse as _up
     return _up.quote(rel, safe="/._-")
+
+
+def _ref_record(path, sandbox_dir) -> str:
+    """`_ref_name` as ONE word, for the `EDITED FROM:` line the before/after check reads: a name with a
+    space in it ("my photo.jpg") goes percent-encoded too."""
+    name = _ref_name(path, sandbox_dir)
+    if not re.search(r"\s", name):
+        return name
+    import urllib.parse as _up
+    return _up.quote(name, safe="/._-")
 
 
 #: §4VQ: how many times a face-only edit is rendered again when the pixels say
@@ -720,11 +814,30 @@ def _smaller_words() -> str:
 def _picture_shape(data: bytes):
     """(width, height) of a picture as it will be drawn, or None."""
     try:
-        from PIL import Image
-        with Image.open(io.BytesIO(data)) as im:
-            return im.size
+        from .subject_photos import open_picture
+        with open_picture(data) as im:
+            w, h = im.size
+            return (h, w) if im.getexif().get(0x0112, 1) in (5, 6, 7, 8) else (w, h)    # a phone photo on its side
     except Exception:  # noqa: BLE001
         return None
+
+
+def _new_space_words(data: bytes, width: int, height: int) -> str:
+    """§5BG: what an edit into another SHAPE tells the model. The node keeps the whole picture in the middle
+    and fills up with white (past its 2% band, where it crops instead), also when a wide picture becomes a
+    square. Measured on nova, the same picture and seed: with nothing said, or with the white areas named as
+    empty space to fill, the bars stayed; asked for the same scene in a wider frame, the scene went on to the
+    edges. So the bars are not mentioned. "" when none are added."""
+    shape = _picture_shape(data)
+    if not shape or not width or not height:
+        return ""
+    have, want = shape[0] / shape[1], width / height
+    if int(abs(math.log(have) - math.log(want)) / math.log(1.02)) == 0:
+        return ""
+    frame, where = ("wider", "to its left and right") if want > have else ("taller", "above and below it")
+    return (f" Unless the change asks for a crop, a border or a plain background there, show the same scene in a "
+            f"{frame} frame: what is in image 1 stays in the middle, and the scene goes on {where} up to the edges, "
+            "in the same style and light, ONE continuous picture without borders.")
 
 
 async def _face_only_plan(face_only, photos, sandbox_dir=None):
@@ -777,6 +890,14 @@ def _fits_alone(data: bytes) -> bool:
     except Exception:  # noqa: BLE001
         return False
     return min(w, h) >= 64 and max(w, h) <= 4 * min(w, h)
+
+
+async def _own_references(photos) -> list:
+    """§4ZU: the pictures as separate references, each in its own shape, or [] when one of them cannot go
+    alone (an icon, a banner, unreadable): the joined strip is sent then."""
+    from .subject_photos import pad_photo
+    own = [await asyncio.to_thread(lambda p=p: _shrink_to_cap(pad_photo(p, None))) for p in photos]
+    return own if all(len(b) <= MAX_REFERENCE_BYTES and _fits_alone(b) for b in own) else []
 
 
 def _join_label(path, i: int) -> str:
@@ -889,6 +1010,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
     ref_b64: list = []
     ref_bytes: list = []
     ref_paths: list = []
+    _frame_note = ""
     if refs_in:
         if not isinstance(refs_in, (list, tuple)):
             return "ERROR: reference_images must be a list of sandbox image filenames."
@@ -898,22 +1020,29 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                     f"(got {_distinct}). Pick the ones that matter most. Nothing was rendered.")
         for name in refs_in:
             try:
-                _ref_path = _resolve_reference(name, sandbox_dir)
+                _ref_path = await asyncio.to_thread(_resolve_reference, name, sandbox_dir)
                 # Bound the read: this block sits OUTSIDE the tool's
                 # try/except, so a MemoryError on a huge file (execute output
-                # is not size-capped) escaped the tool entirely — and the node
-                # rejects anything over 12 MB anyway, after it crossed the LAN.
+                # is not size-capped) escaped the tool entirely. §5BG: read up to
+                # PHOTO_READ_CAP; what is over the node's 12 MB is made smaller here.
                 # §4XC r1: ONE capped read through the pinned walk from the
                 # outer sandbox root (a stat then `read_bytes` by path followed
                 # a parent swapped in between, and blocked on a FIFO)
                 from ..utils.host_paths import read_capped, sandbox_boundary
-                data = await asyncio.to_thread(read_capped, _ref_path, MAX_REFERENCE_BYTES + 1,
+                from .subject_photos import PHOTO_READ_CAP
+                data = await asyncio.to_thread(read_capped, _ref_path, PHOTO_READ_CAP + 1,
                                                root=sandbox_boundary(sandbox_dir))
-                if len(data) > MAX_REFERENCE_BYTES:
+                if len(data) > PHOTO_READ_CAP:
                     return (f"ERROR: reference image {name!r} is over "
-                            f"{MAX_REFERENCE_BYTES // (1024*1024)} MB; "
-                            f"the node accepts at most {MAX_REFERENCE_BYTES // (1024*1024)} MB. "
-                            f"Use a smaller image.")
+                            f"{PHOTO_READ_CAP // (1024*1024)} MB. Use a smaller image.")
+                _kind_other = _other_format(data)
+                if _kind_other:
+                    return (f"ERROR: reference image {name!r} is a {_kind_other} file; the image node takes PNG, "
+                            "JPEG or WEBP. Nothing was rendered. Convert it with `execute`, then call again with "
+                            "the new file"
+                            + (" (this takes the first frame)" if _kind_other == "GIF" else "") + ":\n"
+                            + _convert_command(_kind_other, _ref_path, sandbox_dir)
+                            + "\nIf you cannot run it, ask the user for a PNG or JPEG.")
                 if not _is_supported_image(data):
                     return (f"ERROR: reference image {name!r} is empty or not a PNG/JPEG/WEBP "
                             f"({len(data)} bytes). Pass an image file.")
@@ -931,8 +1060,19 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             if _ref_path in ref_paths:      # the same file twice is one picture, not a join
                 continue
             ref_paths.append(_ref_path)
+            if await asyncio.to_thread(_is_animated, data):
+                _frame_note += (f"NOTE: {_plain(_ref_path.name)} is animated; only one frame of it was used and the "
+                                "result is a still picture. Tell the user. ")
             ref_bytes.append(data)
-            ref_b64.append(base64.b64encode(data).decode("ascii"))
+
+    _ref_data = dict(zip(ref_paths, ref_bytes))      # the files as they are, for what the result says
+    if len(ref_bytes) == 1:                          # several are read from their files, full size, where they are joined
+        ref_bytes = [await asyncio.to_thread(_shrink_to_cap, ref_bytes[0])]
+        if len(ref_bytes[0]) > MAX_REFERENCE_BYTES:
+            return (f"ERROR: reference image {str(refs_in[0])!r} is over {MAX_REFERENCE_BYTES // (1024*1024)} MB and "
+                    "could not be made smaller (it has too many pixels, or it is damaged). Nothing was rendered. "
+                    "Use a smaller copy of it.")
+    ref_b64 = [base64.b64encode(b).decode("ascii") for b in ref_bytes]
 
     # SUBJECTS (§4MG): specific real people / places / products are drawn
     # from PHOTOS the tool fetches itself — a name alone renders a stranger
@@ -987,7 +1127,6 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
         # uploaded photo of one person + a named other was refused). Req
         # 8473053b: several files with no subjects join the same way.
         _uploads = list(ref_paths)
-        _ref_data = dict(zip(ref_paths, ref_bytes))
         # §4VQ: `face_only` IS an edit of the first picture — it implies `keep_first`
         _keep = (_truthy(keep_first) or _truthy(face_only)) and bool(_uploads)
         ref_b64, ref_bytes = [], []
@@ -1084,15 +1223,19 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             names = ["the picture to edit"] + [_join_label(u, i) for i, u in enumerate(_uploads[1:], 2)] + names
         else:
             # §4PA: a previously GENERATED picture (gen_*) is the SCENE to keep —
-            # it goes first ("turn one: X and Y hug; turn two: add Z"); a user's
-            # photo is one more person and goes last.
-            _scene_pic = next((u for u in _uploads if Path(u.name).name.startswith("gen_")), None)
+            # ("turn one: X and Y hug; turn two: add Z") when it is listed FIRST (§5BG: a
+            # generated logo after the photo of a shirt is what to add, not the scene); a
+            # user's photo is one more person and goes last.
+            # An uploaded photo with ONE generated picture after it (that logo on this shirt) is a change of the
+            # photo too: a new scene would redraw the shirt.
+            _scene_pic = _uploads[0] if _uploads and (_uploads[0].name.startswith("gen_") or (
+                not subj and len(_uploads) == 2 and _uploads[1].name.startswith("gen_"))) else None
             _scene = _scene_pic is not None
             _rest = [u for u in _uploads if u is not _scene_pic]
             photos.extend(_rest)
             _rest_gen = len(_rest) == 1 and Path(_rest[0].name).name.startswith("gen_")
             names.extend(["the other generated picture"] if _rest_gen else
-                         ["the person in the uploaded photo"] if len(_rest) == 1 else
+                         ["the main subject of the uploaded photo"] if len(_rest) == 1 else
                          [_join_label(u, i) for i, u in enumerate(_rest, 1)])
             if _scene:
                 photos.insert(0, _scene_pic)
@@ -1113,7 +1256,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
         if not size_asked and _scene:
             # §4PB: "the scene to keep" keeps its own shape (a portrait came
             # back landscape at the strip's landscape default)
-            _scene_wh = _png_size(_upload_bytes) if _upload_bytes else None
+            _scene_wh = _picture_shape(_upload_bytes) if _upload_bytes else None
             if _scene_wh:
                 raw_w, raw_h = _scene_wh
                 size_asked, _size_by_tool = True, True
@@ -1148,7 +1291,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                     if _face_plan is not None:
                         _own = [_face_plan.head, _face_plan.other] if _face_plan.head and _face_plan.other else []
                     else:
-                        _own = [await asyncio.to_thread(pad_photo, p, None) for p in photos]
+                        _own = await _own_references(photos)
                     _shape = _picture_shape(_own[0]) if _own else None
                     if _shape and all(len(b) <= MAX_REFERENCE_BYTES and _fits_alone(b) for b in _own):
                         _separate, _sep_keep = _own, True
@@ -1174,15 +1317,14 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                     pass
                 from ..utils.host_paths import write_into_sandbox
                 await asyncio.to_thread(write_into_sandbox, sandbox_dir, Path(sandbox_dir) / ref_name, data)
-                if 1 < len(photos) <= _image_node.references() and not _scene:
+                if 1 < len(photos) <= _image_node.references():
                     # §4ZU (req 08420b28): the node's model on nova copied the joined strip, 3 of 3
                     # renders came back as the two portraits side by side. It reads several
                     # references as "image 1", "image 2": each photo goes as its own reference,
                     # in its own shape. The strip above stays the file the result names and the
-                    # verifier compares with.
-                    _own = [await asyncio.to_thread(pad_photo, p, None) for p in photos]
-                    if all(len(b) <= MAX_REFERENCE_BYTES and _fits_alone(b) for b in _own):
-                        _separate = _own
+                    # verifier compares with. §5BG: so does something added to an earlier picture
+                    # ("now add my dog"), the existing picture as image 1.
+                    _separate = await _own_references(photos)
         except Exception as e:  # noqa: BLE001 — a corrupt photo must be a result, not a crash
             return f"ERROR: could not prepare the reference pictures ({e.__class__.__name__}). Nothing was rendered."
         if len(data) > MAX_REFERENCE_BYTES:
@@ -1242,9 +1384,29 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                     + ", ".join(names) + ". The existing picture is the scene to keep: keep its setting "
                     "and the people already in it exactly as they are (same faces, poses and "
                     "appearance). Keep " + ", ".join(names[1:]) + " looking exactly as in their photo (same "
-                    "face, identity and appearance). Create ONE single photograph of ONE continuous "
+                    + ("face, " if subj else "") + "identity and appearance). Create ONE single photograph of ONE continuous "
                     "scene: the existing picture with them added into it, in the same frame — not a "
                     "collage, not split panels, not side-by-side pictures. The change: ")
+            if _separate:
+                # §5BG, built like the wordings measured on this node (§5AH: "Edit image 1 … the change
+                # to image 1"; §4ZU: what each image shows after the scene, nothing about looking
+                # "exactly as in the photo", which made it copy the photos side by side)
+                _strip_prompt = (lead + prompt)[:MAX_PROMPT_CHARS]
+                _more = "image 2" if len(names) == 2 else "images 2 and 3"
+                # An upload may be a thing, a place or a style: only the change says which.
+                # ("uploaded picture 1" beside "image 1" would be two numberings)
+                _shown = [f"shows {n}" if p not in _uploads else
+                          "is another generated picture" if p.name.startswith("gen_") else
+                          "is the uploaded photo" if len(_rest) == 1 else "is an uploaded photo"
+                          for n, p in zip(names[1:], photos[1:])]
+                lead = "Edit image 1. The change to image 1: "
+                _tail = (". Image 1 is the scene to keep: its framing, its background and everything in it that "
+                         "the change does not name. "
+                         + ", ".join(f"image {i} {n}" for i, n in enumerate(_shown, 2)).replace("i", "I", 1)
+                         + f". Take from {_more} what the change asks for, be it a thing, a place or a style, and draw "
+                         "it inside image 1 the way the change describes it (pose, size, place), still recognisable, in the light and scale of the scene: ONE continuous "
+                         "picture. When a thing is added, do not copy the background around it, nor the framing or "
+                         f"borders of {_more}.")
         elif _separate:
             # what the joined strip would be sent with, if the node refuses several references
             _strip_lead = (f"The reference image is {len(names)} separate photos side by side; left to right: "
@@ -1272,7 +1434,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                     "faces, identities and appearance). Create ONE single photograph of ONE continuous "
                     "scene with all of them together in the same frame — not a collage, not split "
                     "panels, not side-by-side pictures. The scene: ")
-        if len(names) > 1 and not _keep:
+        if len(names) > 1 and not _keep and _image_node.references() == 1:
             _no_panels = "collage, split screen, diptych, two panels, side-by-side photos, border, frame divider"
             if isinstance(negative_prompt, (list, tuple)):
                 negative_prompt = ", ".join(str(x) for x in negative_prompt if x)
@@ -1295,7 +1457,6 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
         if _keep:
             _keep_ref_note_strip = ("REFERENCE: the model saw these pictures joined left to right: "
                                     + ", ".join(_plain(p.name) for p in photos) + ". " + _articles_note + "\n\n")
-            # (core/agent.py `_JOINED_EDIT_RE` reads either opening)
             _keep_ref_note = (_keep_ref_note_strip if not _sep_keep else
                               "REFERENCE: the model saw these pictures as separate references, the first one "
                               "the picture it edited: " + ", ".join(_plain(p.name) for p in photos) + ". "
@@ -1334,6 +1495,17 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
         # like the reference and subjects paths do
         return "ERROR: no sandbox to save the image in. Nothing was rendered."
 
+    if size_requested and not _size_by_tool and len(ref_bytes) == 1 and not subject_note and not _crop_box:
+        _space = await asyncio.to_thread(_new_space_words, ref_bytes[0], raw_w, raw_h)
+        if _space:
+            _room = MAX_PROMPT_CHARS - len(_space) - 1
+            if len(prompt) > _room:
+                prompt = prompt[:_room]
+                _prompt_note = (f"NOTE: the prompt was truncated to fit the node's {MAX_PROMPT_CHARS}-character "
+                                "limit; the tail was dropped. ")
+            prompt = prompt.rstrip()
+            prompt += ("" if prompt.endswith((".", "!", "?")) else ".") + _space
+
     try:
         # operator 2026-10-14: the WHOLE prompt, in the log file too — the
         # 30-char cut hid what the model actually asked for (no_truncate: the
@@ -1360,6 +1532,11 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             transparent = False
             _transparent_note = ("NOTE: `transparent` was ignored — a render from a reference or "
                                  "from photos keeps an opaque background on this node. ")
+        _edited = (_scene_pic if subject_note else ref_paths[0] if ref_paths else None)
+        if (_edited is not None and not _transparent_note
+                and await asyncio.to_thread(_png_has_alpha, _ref_data.get(_edited, b""))):
+            _transparent_note = ("NOTE: the picture this started from has a transparent background; the result "
+                                 "does not (an edit comes back opaque, normally on white). Tell the user. ")
         if transparent:
             payload["transparent"] = True
         try:
@@ -1367,7 +1544,8 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                 payload["seed"] = int(seed)  # reproducible variations
         except (TypeError, ValueError):
             pass
-        if negative_prompt and isinstance(negative_prompt, str):
+        # a node that takes several references (nova) has no use for a negative prompt: not sent there
+        if negative_prompt and isinstance(negative_prompt, str) and _image_node.references() == 1:
             if len(negative_prompt) > MAX_PROMPT_CHARS:      # §4PB: the node 400s above it
                 negative_prompt = negative_prompt[:MAX_PROMPT_CHARS]
                 _prompt_note += f"NOTE: the negative prompt was truncated to {MAX_PROMPT_CHARS} characters. "
@@ -1510,34 +1688,17 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             # §4OZ: the model copies a joined reference's layout — half of the
             # ordinary two-person scenes measured on 2026-10-14 came out as two
             # panels. Look at the pixels; while the verdict is a confident YES
-            # render again, at most COLLAGE_RETRIES times: a fresh seed first,
-            # then (COLLAGE_CFG_LEG only) the FIRST render's seed under true CFG —
-            # §4QG: §4OZ measured the SAME seed at cfg 4 (fixed 4/5). §4VJ: that
-            # leg is off by default (~18 min at 1152x768); attempt 3 is another
-            # fresh seed at cfg 1. Never more.
-            _first_seed = resp_data.get("seed") if isinstance(resp_data, dict) else None
-            if _first_seed is None or isinstance(_first_seed, bool):
-                _first_seed = payload.get("seed")       # the node did not echo it: the one we sent
+            # render again with a fresh seed, at most COLLAGE_RETRIES times.
             _v = await collage_verdict(llm_client, image_bytes)
             _attempts = 0
             _is_collage = lambda v: bool(v and v["collage"] and v["confidence"] >= COLLAGE_MIN_CONFIDENCE)  # noqa: E731
             while _is_collage(_v) and _attempts < COLLAGE_RETRIES:
                 _attempts += 1
                 _retry = {k: v for k, v in payload.items() if k != "seed"}
-                _same_seed = False
-                _cfg_leg = COLLAGE_CFG_LEG and _attempts >= 2
-                if _cfg_leg:
-                    _retry["guidance_scale"] = COLLAGE_RETRY_GUIDANCE
-                    try:
-                        if _first_seed is not None:
-                            _retry["seed"] = int(_first_seed)
-                            _same_seed = True
-                    except (TypeError, ValueError):
-                        pass                          # an unreadable seed: a fresh one, as before
                 # §4QG-b: a re-render that cannot finish before this
                 # request's report reserve is not started — the picture we
                 # have is kept and the result says so
-                _need = _retry_leg_seconds(_cfg_leg) + COLLAGE_LEG_MARGIN_S
+                _need = _retry_leg_seconds() + COLLAGE_LEG_MARGIN_S
                 _left = _request_time_left()
                 if _left is not None and _left < _need:
                     pretty_log("Image Generation",
@@ -1552,13 +1713,10 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                         f"two-panel picture. {_NO_RERENDER_NOTE} in this request.\n\n")
                     break
                 pretty_log("Image Generation", f"two-panel output ({_v['evidence'][:60]}) → re-render {_attempts}/"
-                           f"{COLLAGE_RETRIES} with "
-                           + (f"the first seed ({_retry['seed']})" if _same_seed else "a fresh seed")
-                           + (f" at cfg {COLLAGE_RETRY_GUIDANCE:g}" if _cfg_leg else ""),
+                           f"{COLLAGE_RETRIES} with a fresh seed",
                            icon=Icons.IMAGE_GEN)
                 try:
-                    _resp2 = await _render_leg(llm_client, _retry,
-                                               "edit_cfg" if _cfg_leg else _kind)
+                    _resp2 = await _render_leg(llm_client, _retry, _kind)
                     _bytes2 = _image_bytes_of(_resp2)
                 except Exception as _e:  # noqa: BLE001 — keep the picture we have
                     pretty_log("Image Generation", f"re-render failed ({_e.__class__.__name__}) — previous picture kept",
@@ -1668,11 +1826,13 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
         _size_note = (
             _prompt_note
             + _size_drop_note
+            + _frame_note
             + (f"Rendered at {_rw}x{_rh}" if _rw and _rh else "Rendered")
             + (f" in {int(_steps_used)} steps" if isinstance(_steps_used, (int, float)) and _steps_used else "")
             + _asked
             + ("; built from the existing picture and the subjects' photos" if subject_note and _scene and subj else
                "; built from the subjects' photos" if subject_note and subj else
+               "; built from the reference pictures" if subject_note and _separate else
                "; built from the joined reference pictures" if subject_note else
                "; the first picture with only its head area redrawn from the face in the other" if _face_plan is not None else
                "; edited from the first picture, with the other pictures as separate references" if _sep_keep else
@@ -1737,7 +1897,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             # §4PB: a machine-readable record of the picture this edit started
             # from — the verifier compares before/after instead of judging the
             # result cold (core/agent.py `_EDIT_REFERENCE_RE`)
-            _edit_note += f"EDITED FROM: {_plain(Path(_ref_names[0].strip()).name)}\n\n"
+            _edit_note += f"EDITED FROM: {_ref_record(ref_paths[0], sandbox_dir)}\n\n"
         _edit_note = subject_note + _collage_note + _edit_note
         return (
             "SUCCESS: Image generated and saved to sandbox. "
@@ -1789,10 +1949,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
 #: deadline check reads it: a render that would end inside the report
 #: reserve is refused BEFORE it starts (a 614 s edit started with 863 s left
 #: right after an 860 s one, and the turn nearly shipped nothing).
-RECENT_RENDER_SECONDS = {"edit": collections.deque(maxlen=3), "generate": collections.deque(maxlen=3),
-                         # §4QG-b: the collage ladder's cfg-4 leg, kept OUT of "edit" (the
-                         # single-render estimate) — read only for that leg's own cost
-                         "edit_cfg": collections.deque(maxlen=3)}
+RECENT_RENDER_SECONDS = {"edit": collections.deque(maxlen=3), "generate": collections.deque(maxlen=3)}
 #: before any render was timed. §4QG-b: the Turbo node (§4OY, 2026-10-14):
 #: T2I 768x512 measured 70 s, edits 117–118 s, a cfg-4 edit 220–224 s, the
 #: worst healthy run 230 s. The old 600/240 s were the base model's (09-25 →
@@ -1849,7 +2006,7 @@ def expected_render_seconds(t_args) -> float:
     for a call whose joined reference will have ≥2 photo panels (≥2
     subjects, subjects + an uploaded/existing picture, or several files), the TYPICAL
     collage ladder (§4QG-b): two renders plus one vision verdict. §4QG
-    budgeted the worst ladder (1 + reseed + COLLAGE_CFG_COST + a verdict per
+    budgeted the worst ladder (three renders + a verdict per
     render) and, with an empty history, refused every 2-subject call against
     an 1800 s budget; the ladder itself now skips a re-render that would not
     finish before the report reserve (`_request_time_left`), so the worst

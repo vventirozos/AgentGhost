@@ -64779,3 +64779,194 @@ Decided by the operator: (1) logins last between browser calls; (2) a question a
 - **Missed at first (same day).** The profile files on both hosts say `think_off_request: null`, and null meant "none": the deployed default did nothing, my checks had sent the field by hand. Seen by loading the real profiles on the second host. On Splash null is now the engine's own value. Lesson: check a default through the files that are live, and count helper calls in the server's log.
 - Live 12-29 on both hosts (1.9.3).
 - **Facts.** `timings`, `usage` and `probe_splash` read the same on 1.9.3. Its first start deletes the prompt cache of 1.9.2 (32 GB): old conversations are read once more. Homebrew links the newest version, so launchers name `~/Data/AI/bin/splash-1.9.2` until the switch; launcher backup `.pre-193-20261229`.
+
+## §5BG — Voice and pictures, reviewed (operator 12-29: "proceed with voice and images, then mood and self-improvement")
+
+Three readers, three fixers, a second reader for each part; every part went back at least once.
+
+### Voice: nothing said is lost, nothing goes out late, nothing shown is left out
+
+Was wrong:
+- A failed transcription threw away the first half of a message or all of it; a held recording was gone.
+- "disk < 4 and > 80%" was read without the words between the signs; `max_load`, `#4`, `2*3` were read wrongly.
+- A recording downloaded to 3 of 10 minutes was reported as "10:00 of 10:00", SUCCESS.
+- A voice clip that failed left out one step of five without a word.
+- A dead speech host held both slots for up to 3 minutes. Connecting now has 2 s.
+- The Mac app threw status answers away; the dashboard only showed them. A lost line ended the voice.
+
+Now:
+- One list for everything kept (sentences, held recordings): `createKept` in `bargein.js`, both pages and the Mac app. Age by the
+  wall clock: 2 minutes sent by itself, to 10 minutes into the tray (app: given up), then gone with a note.
+- In order, one message each, nothing sent while somebody talks. Esc, Stop, New chat, closing the talk: `forget`. A late "stop" does
+  nothing to what began after it.
+- One set of rules for spoken text (dashboard, classic page, Mac app). `SPEECH_TABLE`, `_speechSite`, `isWordless` are the three
+  places for the decisions "table", "address" and "mm".
+- Failure tone, status read aloud, reading goes on after a lost connection, one note for "Hey Ghost" per outage.
+- `audio_ingest`: the real length of every window is measured; 3 s of tolerance. `.ts` is decided by content.
+
+Lessons:
+- Something kept needs an end: an age in real time and one way to drop it. Round 1 counted clock steps (a sleeping laptop has none)
+  and had two lists with different rules; the second reader found six ways to send old words. Tests now jump the clock.
+- Random talks with random failures found the word cut in two at the 60 s limit; hand-written cases had not.
+- `inner_text` gives CSS upper case: a note was "missing" that was there.
+
+Open:
+- "Yeah." alone, asleep, over a reading does not stop it (coughs are written down as "Yeah."): `SOUNDS` in converse.js.
+- WAV and Ogg cut in the middle are not noticed: they state only what is there.
+- The handheld (`speech.py`) keeps its own rules: it skips tables and says "a link".
+- The Mac app was only type-checked, not run.
+- One broken recording can hold later speech back for up to 2 minutes.
+- A hole inside a recording shifts the times of the window it is in.
+
+### Making pictures: the way of a picture request
+
+- **Prompt as written.** Both node servers removed the old weight syntax from every prompt: "Party (Saturday 20:00) [free entry]" became "Party Saturday 20 free entry" with SUCCESS, "(v:1.2.3)" was an HTTP 500 and opened the breaker. The parser is gone from both, only white space is tidied. Nothing on the agent's side changes quoted text (tested through the tool).
+- **Adding to an earlier picture** went as one joined strip, which this node copies (§4ZU). Now separate references, the existing picture as image 1, on a node that takes several; the strip is the fallback with its own words. Image 2 is "the uploaded photo", and the model takes "what the change asks for, a thing, a place or a style" (a second reader: "the main subject … do not copy the background" was wrong for "move the scene to the beach in the photo"). A generated picture is the scene only when listed first.
+- **Names with spaces**: `EDITED FROM:` is percent-encoded, and the before/after check takes that record before a name found in the message ("photo.jpg" is read out of "my photo.jpg"). Two edits in one request are compared with the picture before the first.
+- **Large photos**: read up to 50 MB, sent upright and at most 3072 px (JPEG 95). Found on the way: this process refuses to decode more than 40 megapixels, so 48 MP phone photos also failed with two pictures and with face edits; `subject_photos.open_picture` opens such JPEGs at half size or less.
+- **Finding a file**: other kinds of spaces (macOS screenshots) match when unique; the owner's bare `gen_xxxxxxxx.png` is found in any project, unique only. `vision_analysis` opens the same names.
+- **Results say more**: transparency lost by an edit, one frame of an animated WEBP, pictures made and not shown (steps on the way are not listed), HEIC / GIF / AVIF / TIFF / BMP with the exact `convert` command (tried in a throwaway container of the sandbox image, no network).
+- **"Make it wider"** (taller, square): the node pads the picture with white. Real renders, same bytes and seed: a sentence that names the bars as empty space to fill kept them; "show the same scene in a wider frame … the scene goes on to its left and right" gave one scene. The reference was the same in both and the node padded both: the words made the difference, so the padding stays (it came with §4PB, the node stretched references before). A crop, border or plain background can still be asked for.
+- **Removed**: klein in nova/server.py, the cfg-4 collage attempt, `_turn_edit_was_joined`. `negative_prompt` goes only to a node with one reference.
+- **Texts**: "do not chain more than one edit" gone from the system prompt (it contradicted the tool), "generate_image" in the error is now `image_generation`.
+- **Tests**: `tests/test_5bg_pictures.py`; `test_4zv_image_node_klein.py` is now `test_nova_image_node.py`. 47 hand mutants, all killed.
+- **Lesson**: a phone JPEG with a depth map counts as "animated" in PIL.
+- **Lesson**: a test that pins a clean-up ("(blurry:1.3)" → "blurry") hid that the same clean-up ate the owner's words.
+- **Renders**: the first addition wording came out right at the first try on the node with one and two things added. **Open**: the final wordings, place, border, logo, taller, square (`.claude/worktrees/fm/renders.py` writes the exact requests).
+- **Open**: sd-cli on the fallback server may read `(x:1.2)` itself; not checked.
+- **Open**: a scene of two uploads without a base picture still says "Keep their faces and identities", as measured in §4ZU, also for two objects.
+- **Deploy**: nova/server.py must be copied to nova; the agent needs a restart. Either order works.
+- Real renders on nova (16, invented drawings, about 3 min each): adding one or two things, a place from an upload, a logo on a shirt, a polaroid border, taller, square, wider all right at the first try. "The white areas … continue the scene into them" failed; "show the same scene in a wider frame" works. A pose asked for ("sitting") is followed in about half the tries, whatever the wording.
+- An uploaded photo with ONE generated picture after it ("print the logo you made on my shirt") is an edit of the photo, in the photo's upright shape; two uploads, or `subjects`, are still a new scene. Before, neither was the scene and the shirt was asked for as "a new picture".
+
+### Looking at pictures and scans
+
+**What was wrong.** A scan of more than 10 pages could not be read past page 10: `vision_analysis` named `read_chunked`
+for page 11, which named a `vision_analysis` call that read pages 1-10 again. Ten pages shared 4,096 tokens. A picture
+the server refused (HTTP 400 with a reason) was told as "offline … the main model does not support images". BMP, over
+64 Mi pixels and over 32 MB went out unchanged and were refused. A rotated WebP lost its EXIF tag in the conversion.
+Tall screenshots were shrunk without a word. An attached picture lost its name when the conversation was condensed, and
+when that happened to the pending question its file had never been saved. HEIC got an SVG example.
+
+**What is so now.** `page` / `pages`; 5 pages and 10,240 tokens a text look; every note names the exact next call; a
+cut answer goes on from the page it was cut in, then fewer pages, then halves of a page. `core.llm.PictureRefused`
+carries the server's words (`vision_refused`); a real node failure says what the node did. Formats and sizes as Splash
+1.9.3 takes them; upright before every conversion or cut. Tall pictures in up to 8 strips; else a note with the scale
+and a region that is seen at full size. New: several pictures in one look (8), `region`, a project's picture by its
+bare name (owner, unique). `utils/picture_files.py` is the one reading of a target (tool, member check, file ledger).
+A TIFF of several pages was read as its first page, silently: one page a look now. HEIC: recognised by content, the refusal carries the `convert` command.
+
+**Numbers.** Tokens of an invented A4 page (tokenizers of Muse / Qwen): letter 1,076 / 1,075, contract 1,327 / 1,326,
+9-point 1,635 / 1,634, two columns 1,654 / 1,653, 7-point 2,834 / 2,833, ledger of 60 rows 2,156 / 3,208. Limits:
+Muse 4,096 cells of 28x28 a picture (3.21 M pixels), Qwen 4.19 M, 1,024 pictures and 128 MB a request. 1280x12000: 5
+strips at full size, before 46%.
+
+**Lessons.**
+- Two tools that point at each other for the rest are a loop; test by FOLLOWING the notes until nothing is named, with
+  a model that is cut after 1, 3 and all pages.
+- A list in an argument must be read by one function wherever a check reads it: the member check saw one name, the tool two.
+- PIL shrinks black-and-white pictures by dropping pixels (faxes lose strokes) and turns 16-bit grey white.
+- `Image.open` refuses above the process-wide cap (40 M pixels), so a 48-megapixel phone photo could not be cut or
+  shrunk here; the format's own class opens it, one at a time, to 100 M (JPEG 400 M).
+- `convert` in the sandbox turns a HEIC upright itself; tried in a throwaway container.
+
+**Open.** No live model was asked: strips, page marks and parts are measured against a fake with Splash's decoder. A
+picture over 200:1 is refused by Qwen (the reason is told).
+`vision_analysis` has more than one optional field now, so it is no longer a strict tool on Splash (`engine.shape`).
+
+**After the reader (7 MINOR, all fixed).** Filled-in empty arguments (0, "none", "full", [], …) refused an ordinary look, because
+the tool is not strict any more: `nothing_said` in `utils/picture_files.py`, one test over 21 spellings, all arguments, picture and PDF.
+A cut quarter named itself: halves of the current part only, then stop. A refused list says "one at a time". The Context Shield
+condensed a scan's answer at a 65k window. Cut notes keep "with the same prompt". A list written in Python's spelling is read.
+No repetition guard was reused: they all read the main stream, and `chat_completion` (vision) does not stream.
+
+### Tried with the real model on eve (throwaway agent, invented files)
+
+- A 12-page scan (code on the last page, an order in the middle), three pictures compared, a serial number of 40 pixels in 24 megapixels, a broken file, a question back to an earlier picture: all right, 11 s to 2 min.
+- A 1280x11000 screenshot took 242 s: the model cut it by hand and once wrote 206,000 characters of arguments. The tool did not say that a tall picture is read whole. With that sentence: 35 s and 31 s, right.
+- The first try ran without `--visual-nodes`: the model installed an OCR program and still answered right. A trial agent needs the launcher's node flags, or it tests something else.
+
+## §5BH — Mood, character, self-knowledge and skills, reviewed (operator 12-29: "voice and images, then mood and self-improvement")
+
+### Mood: reasons, notes, manners
+
+**What was wrong.**
+- The reason named for a mood was the event that changed the label LAST. A failure eased by good turns read "restless — a
+  turn of 5 tool calls went through without a failure"; a level that came down read "it wore off"; "Why" was the last three
+  events, so three good turns pushed the failure out. Invented years: 141 of 595 bad-mood replies (24 %), 541 of 1,865 for
+  an unhappy owner (29 %).
+- `forget` never looked at the mood journal: the sentence on why a mood was set (300 characters) stayed and was shown.
+- `/clear` goes on under the same id and kept "you already let this mood show here".
+- Thanks sent with a picture skipped the praise check (it got the raw message parts).
+- "Be warmer / blunt / funny / dry" were refused with a list that holds nothing like them; "be more sarcastic" with
+  no manner on started at 1, whose line says "word choice only".
+**What is so now.**
+- Each remembered event carries its push (`dp`, `de`), which wears off with the pair. The reason is the event that pushed
+  hardest toward the present label (`mood.reasons`), in every view. "It wore off" only for a mood that is gone. The five
+  remembered events are the newest and the weightiest (`mood.remember`), not the last five. The reactions to one reply are
+  one push; the owner's word ends every push before it. "Why" shows the reasons, hardest first, and on its own line what is
+  recent and NOT a reason. Journal rows: "it eased; still from: …", "<good turn>; still from: …".
+- Nothing moves differently: two invented years (5,168 and 4,937 replies), same moods, numbers, levels, journal rows
+  (without the cause) and event log, by hash. Wrong reasons 0.7 % and 2.4 %; what is left is "restless", where the owner's
+  return gave more energy than any one failure.
+- `state.forget_mood_notes`, one call in `forget_said.py`: the diary's rules (same turn, retells, names; more than five
+  or a common word are shown first). Rows of the first format ("evidence") are reached too; the row stays.
+- `forget_mood_heard` in `_forget_conversation`; `message_text` before `has_praise`.
+- Manners warm, blunt, funny, dry with a sentence of their own per level (`MANNER_OWN_LEVELS`). "+1" on a manner that is
+  off starts at 2, also when another manner was on. A manner sent as `mood` is taken as the manner (was refused).
+- The tool description and rule SELF SURFACE name them: the cached head changes ONCE at the deploy; it stays
+  byte-identical with and without a mood or manner.
+- Removed, used by tests only: `state.private_share`, `_private_now`, `model._last_reply_id`, `sentiment.journal_rows`,
+  `days.TALK_NO_SIGNAL_INTENTS`, `recognition.strip_wakeup_prefix`. KEPT (a script calls it): `build_wakeup_prefix`.
+- Second round, after a reader. The named event was often hours older than the date beside it (127 of 815 reads): its own
+  time goes with it now (`MoodView.cause_at`, `why_at` in the journal): "4 tool calls failed (that was 6.5h ago)". "In this
+  turn" is left out wherever a cause is told, the journals keep it (`days` counts by it). `/api/health` gives the age too.
+- Forget: a capitalised name matches only capitalised words, what went is quoted, partial names and "too short to look for"
+  are said. `/clear` drops a member's memo too. "Friendlier" = warm, "more direct" = blunt; the tool text says a manner is
+  how Ghost talks, not the wording of a text (its definition is now at its size limit, 5,118 characters).
+**Checks.** 56 hand-made wrong versions in two rounds, all caught, some only after a new test (five of mine, six of the
+reader's; one of those needs a damaged state file: time alone never changes a label).
+**Lessons.** "What changed it last" is not "what it comes from"; the two differ exactly when a mood fades.
+**Open.** How the four manners sound was not heard: no model was run. State files from before have no pushes: their
+stored cause is shown until the next event (a live mood that says "it wore off" shows none).
+
+### Self-knowledge, own skills, forget, the pitch of a reply
+
+**What was wrong, what is so now**
+- Skills: the third failure in a row looked like the first two, the skill vanished from the next request, and the next `manage_skills` call moved it to `retired/`: "list my skills" said there were none. Now the third failing result says it, `list` shows it with day, reason and last error, `show` gives code and parameters, `restore` switches on again or goes back to the replaced version. `retire_degraded_skills` is gone.
+- An outage does not count: exit status 75 (create_skill's text asks for it), and a failure while the sandbox has no network (`DockerSandbox.network_is_down`: sidecar state, Tor running and bootstrapped; before the switching-off failure one real request through Tor, 10 s). The skill's printed text is never read (§4LS kept).
+- A second skill under a used name erased the first with a plain "Success". Now it names what it replaced; the old version goes to `retired/<name>.<time>.json` (5 per skill, 50 in all).
+- Parameter schemas: `[]`, `null`, `{"town": "string"}` were stored and sent with every request. Refused at creation; one stored before is repaired when offered.
+- Skill registry: damaged = its files are named; unreadable for a moment = an error, no longer an empty list that the next save made true.
+- "keep the prose brief" came with "write a detailed report". First tried with lists of texts and lengths: a reader's 30 new requests got past them 22 times. Now the clause itself says it: "keep your own remarks brief; a text or a detail that was asked for gets its full length"; the lists are gone. "Explain your reasoning" got "unless a short answer was asked for".
+- Forget: workspace log, its summary, its changelogs and `autonomous_activity.jsonl` are cleaned by the diary's rules (more than five: shown first). Matching skills, tasks and watched files are named. In these two stores a name with a capital matches only words with a capital ("Rose" took "prices rose by 3 %"); small-letter matches are counted, and the removed lines are quoted (five, shortened). A summary being written during a forget is thrown away (also in the old diary).
+- 👍 now takes a 👎 or a typed correction back from the episode; a failure it had before, or "refuted after the reply", stays.
+- Dead loops: the summary line is ⚠⚠, so the overview (first line) and the brief show it. The manual names what is not configured, from settings only.
+- One unreadable byte no longer takes the diary, its history or the workspace log down.
+- Podcast notes with a "Transcript" heading are no model experiment (outside a model-run task the file must also mention a prompt, probe_model or "Model response:"); a reply that quotes the truncation marker was not cut; `dream` is protected in `pruned.json` (it makes the backup).
+- Workspace notes written after reading a page carry the scratchpad's label.
+- Limits: ledger 8 MB → newest 4 MB at boot, positions moved with it; 5 `.corrupt-*` copies per store.
+
+**Removed:** `core/failure_dimension.py` with the work-log field (no reader), `core/knowledge_shadow.py` (§4OH measured 0/3 and 0/2; its reader went in §4SZ).
+**Kept on purpose:** `selfhood/narrative.py` (switch, §4UP), `core/metacog*.py` (operator, §4PT), all launcher flags.
+
+**Lessons**
+- A list of the requests a sentence does not fit is never complete: change the sentence.
+- Never shorten a file whose byte positions others remember: blank in place, or cut only at boot and move the positions.
+- `_turn_failure_texts` looked like part of the dead module; the episode record reads it. Grep each accumulator before it goes with its module.
+
+**Open**
+- `core/llm.py` still has `RoutingTask.CLASSIFY_FAILURE` and names test_failure_dimension.py (file reserved for another fixer).
+- An episode marked by a 👎 before this version has no "had failed before": a 👍 on such an old one makes it a success.
+- A failure in the first two of a row that came from the line itself (Tor fine, line down) still counts; only the third asks.
+- The new pitch clauses were checked for what they say on 98 invented requests, not for their effect on replies of the real model.
+- A name at the start of a sentence ("Mark the invoice as paid") still counts as the name; the quoted line shows it.
+
+**Numbers after the reader (nine points):** 15 more mutants, all killed; 297 files: 18565 passed, 1 failed (a stand-in matcher in test_5as_forget.py), fixed and rerun.
+**Numbers before:** 27 mutants, 26 killed (one only after a new test), 1 equivalent (the caller catches the same error). 680 test files: 34653 passed, 4 failed; 3 fixed and rerun with their neighbours (4225 passed), the 4th only fails in a worktree (`bin/ghost` link).
+
+### Tried with the real model on eve (throwaway agent, invented texts)
+
+- "Be warmer to Elena in this mail", "make this text funny", "make this mail blunter", "so it sounds friendlier": only the text changed, no manner was set, 4 of 4.
+- "Be more blunt with me" → blunt 2, and the next answer sounds like it ("Terrible idea — unless the first one is already profitable …"); "back to normal" clears it; "be funnier when we talk" → funny 2. Warm and dry were not tried.
+- "Forget Rose" with nothing stored: says that nothing was removed.
