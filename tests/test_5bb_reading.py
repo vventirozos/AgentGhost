@@ -37,6 +37,11 @@ class Sandbox:
         if self.force is not None:
             return self.force(cmd)
         argv = [a.replace("/workspace", self.root) for a in shlex.split(cmd)]
+        if argv[0] == "rg" and argv.count("-e") > 1:
+            # ripgrep 13, the container's, joins its expressions with a bare `|` (this machine's may wrap each)
+            at = [i for i, a in enumerate(argv) if a == "-e"]
+            joined = "|".join(argv[i + 1] for i in at)
+            argv = argv[:at[0]] + ["-e", joined] + argv[at[-1] + 2:]
         r = subprocess.run(argv, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
                            check=False)
         out = r.stdout.decode("utf-8", "replace").replace(self.root, "/workspace")
@@ -104,6 +109,186 @@ def test_quotes_belong_to_the_pattern(tmp_path):
     assert "2:" not in call(tmp_path, "search", path="q.js", pattern='"')
     out = call(tmp_path, "search", path="q.js", pattern="'b = 1'")
     assert "2:b = 1;" in out and "without them" in out
+
+
+def found(root, pattern, **kw):
+    """The lines a search shows, as ``name:number``."""
+    return sorted(set(re.findall(r"(?m)^/workspace/(.+?:\d+):", call(root, "search", pattern=pattern, **kw))))
+
+
+@needs_rg
+@pytest.mark.parametrize("pattern,want", [
+    ("apt-get install \\", ["D:2"]), ("&& \\", ["D:1"]), ("\\", ["D:1", "D:2", "D:3"]), ("a\\\\b", []),
+    ("(?i)RUN X\\(1\\)", ["D:4"]), ("[&", ["D:5"]),
+    ("done\\n", ["D:3"]), ('print("done\\n")', ["D:3"])])
+def test_one_reading_does_not_change_the_other(tmp_path, pattern, want):
+    """Fails where the two readings are joined with a bare `|` and what one leaves open reaches the other: a pattern
+    that ends in a backslash was NOT FOUND."""
+    put(tmp_path, "D", 'RUN u && \\\n  apt-get install \\\nprint("done\\n")\nrun x(1)\nv[&1]\n')
+    assert found(tmp_path, pattern) == want
+
+
+@needs_rg
+def test_flags_in_the_pattern_stay_with_the_expression(tmp_path):
+    """Fails where `(?i)` also makes the exact text ignore case, or an expression is searched as text only."""
+    put(tmp_path, "a", "(?i)f(1)\n(?I)F(1)\nF1\n")
+    assert found(tmp_path, "(?i)f(1)") == ["a:1", "a:3"]
+
+
+@needs_rg
+def test_a_typed_line_break_is_one_in_the_text_and_in_the_source(tmp_path):
+    """Fails where `\\n` is answered with ripgrep's "enable multiline", or finds only one of the two."""
+    put(tmp_path, "s.py", 'p("a\\nb")\n')
+    put(tmp_path, "t.txt", "a\nb\n")
+    put(tmp_path, "w.txt", "a\r\nb\r\n")
+    assert found(tmp_path, "a\\nb") == ["s.py:1", "t.txt:1", "t.txt:2", "w.txt:1", "w.txt:2"]
+    assert found(tmp_path, "a\\x0ab") == ["t.txt:1", "t.txt:2"]
+    assert found(tmp_path, "[ab]\\nb$") == ["t.txt:1", "t.txt:2", "w.txt:1", "w.txt:2"]
+    assert found(tmp_path, "[\\n]b") == ["t.txt:1", "t.txt:2", "w.txt:1", "w.txt:2"]
+
+
+@needs_rg
+def test_windows_line_ends(tmp_path):
+    """Fails where `$` or a pattern of two lines misses a CRLF file whose lines `read` shows just so."""
+    put(tmp_path, "w.py", "def f():\r\n    return 1\r\n")
+    put(tmp_path, "u.py", "def f():\n    return 1")
+    for p in ("def f():\n    return 1", "def f():\r\n    return 1", "def f():\n    return 1\n", "f\\(\\):\n +return 1$"):
+        assert found(tmp_path, p) == ["u.py:1", "u.py:2", "w.py:1", "w.py:2"], p
+    assert found(tmp_path, "return 1$") == ["u.py:2", "w.py:2"]
+
+
+TABLE = "| Name | Age |\n|---|---|\n| Elena | 30 |\nother foo\n\nac\n"
+
+
+@needs_rg
+@pytest.mark.parametrize("pattern,want", [
+    ("| Name |", [1]), ("|---|---|", [2]), ("|", [1, 2, 3]), ("foo|", []), ("(|q)", []), ("a*|b", []), ("a || b", [])])
+def test_an_alternative_that_is_empty_is_text(tmp_path, pattern, want):
+    """Fails where a row of a table returns every line of every file."""
+    put(tmp_path, "t.md", TABLE)
+    out = call(tmp_path, "search", pattern=pattern)
+    assert found(tmp_path, pattern) == [f"t.md:{n}" for n in want] and "matches every line" in out
+
+
+@needs_rg
+@pytest.mark.parametrize("pattern,want", [
+    ("(a||b)c", [6]), ("[||]", [1, 2, 3]), (r"a\|\|c|foo", [4]), ("^$|foo", [4, 5]), ("Name|foo", [1, 4]),
+    (".*", [1, 2, 3, 4, 5, 6]), ("^", [1, 2, 3, 4, 5, 6])])
+def test_an_expression_that_does_not_match_everything_is_one(tmp_path, pattern, want):
+    """Fails where the characters `||` alone decide, and `(a||b)c` is refused."""
+    put(tmp_path, "t.md", TABLE)
+    assert found(tmp_path, pattern) == [f"t.md:{n}" for n in want]
+    assert "matches every line" not in call(tmp_path, "search", pattern=pattern)
+
+
+@needs_rg
+def test_a_plain_word_or_two_cost_one_command(tmp_path):
+    """Fails where the question "does it match everything" is asked for every search."""
+    put(tmp_path, "a.txt", "import x\n")
+    for p in ("import", "import|class"):
+        sm = Sandbox(os.path.realpath(tmp_path))
+        call(tmp_path, "search", pattern=p, sm=sm)
+        assert len(sm.cmds) == 1, sm.cmds
+
+
+@needs_rg
+def test_text_that_is_not_utf8_is_found_in_a_folder(tmp_path):
+    """Fails where `Müller` in a spreadsheet export is NOT FOUND, or where UTF-8 text read wrongly is a hit."""
+    put(tmp_path, "d/k.csv", "Müller;40\n".encode("cp1252"))
+    put(tmp_path, "d/g.csv", "Κως\n".encode("cp1253"))
+    put(tmp_path, "d/w.csv", ("a;" * 300 + "Jürgen" + ";b" * 300 + "\n").encode("cp1252"))
+    put(tmp_path, "d/u.csv", "café\n" + "é" * 400 + "\n")
+    out = call(tmp_path, "search", pattern="Müller")
+    assert "/workspace/d/k.csv:1:Müller;40" in out and "windows-1252" in out
+    assert "Müller;40" in call(tmp_path, "search", pattern="Müller", path="d/k.csv")
+    assert found(tmp_path, "Κως") == ["d/g.csv:1"]
+    assert "Jürgen;b" in call(tmp_path, "search", pattern="Jürgen")
+    out = call(tmp_path, "search", pattern="©")               # `é` in UTF-8 is `Ã©` in windows-1252
+    assert "No matches" in out and "UTF-8 and windows-1252 text only" in out
+
+
+@needs_rg
+def test_the_match_in_a_long_line_is_shown(tmp_path):
+    """Fails where the answer is `[Omitted long matching line]`."""
+    put(tmp_path, "m.js", "é" * 3000 + "f(3)" + "x" * 3000 + "f(3)" + "y" * 900 + "\nf(3) short\n")
+    for kw in ({}, {"path": "m.js"}):
+        out = call(tmp_path, "search", pattern="f(3)", **kw)
+        assert "Omitted" not in out and "éf(3)x" in out and "xf(3)y" in out and "2:f(3) short" in out, out
+        assert len(out) < 1200
+    put(tmp_path, "n.js", ("k=1;" + "z" * 400) * 9 + "\n")
+    out = call(tmp_path, "search", pattern="k=[0-9]", path="n.js")
+    assert out.count("k=1;") == 3 and "[6 more places in this long line]" in out
+
+
+def test_a_kill_before_the_time_is_up_is_not_a_timeout(tmp_path, monkeypatch):
+    """Fails where a search that was killed for memory after 0.1 s "was stopped after 20 seconds"."""
+    clock = [0.0]
+    monkeypatch.setattr(FS.time, "monotonic", lambda: clock[0])
+
+    def dies(code, after, out="", only=None):
+        def run(cmd):
+            clock[0] += after
+            return out, code
+        return Sandbox(tmp_path, force=run)
+    for op in ("search", "find"):
+        early = call(tmp_path, op, pattern="q", sm=dies(137, 0.1))
+        assert "killed after 0.1 seconds" in early and "memory" in early and result_is_failure(early)
+        late = call(tmp_path, op, pattern="q", sm=dies(137, 25))
+        assert "stopped after" in late and "memory" not in late
+        gone = call(tmp_path, op, pattern="q", sm=dies(137, 0.1, "[SANDBOX INFRA ERROR] the container stopped"))
+        assert "container stopped" in gone and "memory" not in gone
+
+
+@needs_rg
+def test_a_huge_file_is_named_and_not_loaded(tmp_path, monkeypatch):
+    """Fails where the look at binary files holds a disk image in memory, or leaves it out in silence."""
+    monkeypatch.setattr(FS, "_WIDE_MAX", "1M")
+    put(tmp_path, "disk.img", b"\0" * 600 + b"q" * (2 << 20) + b"needle")
+    put(tmp_path, "s.bin", b"\0" * 600 + b"other")
+    out = call(tmp_path, "search", pattern="needle")
+    assert "NOT FOUND" in out and "disk.img" in out and "over 1MB" in out and "s.bin" not in out
+    assert "over 1MB" not in call(tmp_path, "search", pattern="other")
+
+
+@pytest.mark.parametrize("kw,want", [
+    (dict(pattern="[id].tsx"), ["ap/[id].tsx", "ap/i.tsx"]), (dict(pattern="[slug]/*.tsx"), ["ap/[slug]/page.tsx"]),
+    (dict(pattern="/workspace/ap/[slug]/page.tsx"), ["ap/[slug]/page.tsx"]),
+    (dict(pattern="a{1,2}.txt"), ["a1.txt", "a{1,2}.txt"]), (dict(pattern="[slug]/[0-9].{ts,js}"), ["ap/[slug]/7.ts"]),
+    (dict(pattern="**/[slug]/**"), ["ap/[slug]/7.ts", "ap/[slug]/page.tsx"])])
+def test_brackets_and_braces_can_be_the_name(tmp_path, kw, want):
+    """Fails where `[slug]` (a folder of Next.js) is only a set of letters."""
+    for n in ("ap/[slug]/page.tsx", "ap/[slug]/7.ts", "ap/[id].tsx", "ap/i.tsx", "ap/x.tsx", "a{1,2}.txt", "a1.txt"):
+        put(tmp_path, n, "x")
+    out = call(tmp_path, "find", **kw)
+    assert sorted(x[len("/workspace/"):] for x in out.split("\n") if x.startswith("/")) == want, out
+
+
+def test_a_section_without_text_is_not_read(tmp_path):
+    """Fails where a section shown as "[… bytes of binary data, no text]" counts as read."""
+    p = put(tmp_path, "b.txt", b"text line\n" * 1000 + bytes(range(256)) * 80 + b"\0" * 30000)
+    FS._READ.clear()
+    for page in range(3, 7):
+        assert "no text]" in call(tmp_path, "read_chunked", path="b.txt", page=page, chunk_size=10000)
+    assert FS.read_coverage(p.resolve()) == 0
+    call(tmp_path, "read_chunked", path="b.txt", page=1, chunk_size=10000)
+    assert FS.read_coverage(p.resolve()) > 0
+
+
+@pytest.mark.parametrize("enc", ["utf-16", "utf-16-be"])
+def test_one_answer_for_a_utf16_file(tmp_path, enc):
+    """Fails where UTF-8 is written into it, or where it is "binary" though every read shows its text."""
+    data = (b"\xfe\xff" if enc == "utf-16-be" else b"") + "Κως ΑΒΓ\nδύο\n".encode(enc)
+    p = put(tmp_path, "u.txt", data)
+    outs = {o.split(" (This call's")[0] for o in (
+        call(tmp_path, "append", path="u.txt", content="x\n"),
+        call(tmp_path, "replace", path="u.txt", content="δύο", replace_with="x"),
+        call(tmp_path, "edit", path="u.txt", old_string="δύο", new_string="x"))}
+    assert len(outs) == 1 and p.read_bytes() == data, outs
+    out = outs.pop()
+    assert "UTF-16" in out and "binary" not in out and result_is_failure(out)
+    subprocess.run(["sh", "-c", out.split("`")[1].replace("/tmp/u8", str(tmp_path / "u8"))], cwd=tmp_path,
+                   check=True, timeout=10)
+    assert p.read_text(encoding="utf-8") == "Κως ΑΒΓ\nδύο\n"
 
 
 @needs_rg
