@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
@@ -224,8 +225,9 @@ def body_mismatch(filename: str, content_type: Optional[str], head: bytes, total
         if kind == "text" and expected:            # a format whose magic is known: text is never it
             return f"the body is plain text, not a {suffix} file"
         return ""
-    if suffix in _TEXT_NOT_HTML and kind == "html/xml" and re.match(
-            rb"\s*(?:<!--.*?-->\s*)*<(?:!doctype\s+html|html|head|body)\b", bytes(head or b""), re.I | re.S):
+    # §5BD m9: comments are stepped over, not matched — 40 of them in a row held the old pattern for hours
+    if suffix in _TEXT_NOT_HTML and kind == "html/xml" and _PAGE_START_RE.match(
+            _after_comments(bytes(head or b"")[:_FORM_HEAD_CHARS].decode("latin-1"))):
         return f"the body is an HTML page, not a {suffix} file"
     return ""
 
@@ -428,7 +430,7 @@ def challenge_reason(status: Optional[int], title: str = "", text: Optional[str]
 
 def is_wall_text(text: str) -> bool:
     """A fetched page's TEXT alone is a wall (the readers that have no title, url or status)."""
-    return bool(classify_page(None, "", str(text or ""), "")[0])
+    return bool(classify_page(None, "", flat_text(text), "")[0])
 
 
 # ── readers ─────────────────────────────────────────────────────────────
@@ -460,13 +462,9 @@ def _is_main(t) -> bool:
     return t.name == "main" or str(t.get("role") or "").lower() == "main"
 
 
-def _in_main_or_article(t) -> bool:
-    return t.find_parent(lambda p: p.name == "article" or _is_main(p)) is not None
-
-
-def _keep_furniture(t) -> bool:
+def _keep_furniture(t, holds_title: bool) -> bool:
     """r5: furniture that is content — it holds a title/byline, or it is a footnote."""
-    if t.find(_TITLE_TAGS) is not None:
+    if holds_title:
         return True
     if t.name == "aside":
         role = str(t.get("role") or "").lower()
@@ -498,50 +496,439 @@ def _is_consent_banner(attrs) -> bool:
 
 
 def _text_of(node) -> str:
+    """The node's text on ONE line — for measuring and for the wall classifier. What a reader gets is
+    `_layout_text`, which keeps table columns and lines."""
     return " ".join(node.get_text(separator=" ", strip=True).split()) if node is not None else ""
+
+
+def flat_text(text: Any) -> str:
+    """A reader's text as one line, without the table separators `_layout_text` writes: a wall phrase broken
+    by a ``<br>`` or a cell border is still that phrase, and the size limits count words, not layout."""
+    return " ".join(w for w in str(text or "").split() if w != "|")
+
+
+# §5BD M3: the text a reader gets keeps what the layout says — a line per block, a table row as one line with
+# " | " between its cells (an empty cell stays), <pre> as written. All of it was one line of words: "70" under
+# 2025 read as 2024's, and a program lost its lines.
+_BLOCK_TAGS = frozenset("""
+    address article aside blockquote body center dd details dialog dir div dl dt fieldset figcaption figure footer
+    form h1 h2 h3 h4 h5 h6 header hgroup hr legend li main menu nav ol p pre section summary table ul
+    caption tr td th thead tbody tfoot""".split())
+_CELL_TAGS = ("td", "th")
+#: the text of a cell that spans rows or columns is repeated in each of them when it is at most this long
+_SPAN_REPEAT_CHARS = 60
+_WIDE_GAP_RE = re.compile(r"[ \t]{200,}")
+
+
+def _is_text(node) -> bool:
+    """A string `get_text` would show (not a comment, a script, a ruby reading)."""
+    from bs4.element import CData, NavigableString
+    return type(node) in (NavigableString, CData)
+
+
+def _walk(root, skip=frozenset()):
+    """("start" | "end" | "text", node) for everything inside ``root``, in page order and without recursion.
+    A tag whose id is in ``skip`` — also when the caller adds it on its "start" — is passed over whole."""
+    from bs4.element import Tag
+    stack = [(root, iter(root.contents))]
+    while stack:
+        owner, it = stack[-1]
+        node = next(it, None)
+        if node is None:
+            stack.pop()
+            if stack:
+                yield "end", owner
+        elif isinstance(node, Tag):
+            if id(node) in skip:
+                continue
+            yield "start", node
+            if id(node) not in skip:
+                stack.append((node, iter(node.contents)))
+        elif _is_text(node):
+            yield "text", node
+
+
+class _Lines:
+    """The lines of one place (the page, or a table cell) while its text is collected."""
+    __slots__ = ("lines", "words", "raw", "has_table", "has_code", "colspan", "rowspan")
+
+    def __init__(self, tag=None):
+        self.lines, self.words, self.raw = [], [], []
+        self.has_table = self.has_code = False
+        self.colspan, self.rowspan = _span(tag, "colspan", 1000), _span(tag, "rowspan", 65534)
+
+    def add(self, text: str, pre: bool) -> None:
+        if pre:
+            if text:
+                self.raw.append(text)
+            return
+        t = " ".join(text.split())
+        if t:
+            self.words.append(t)
+
+    def new_raw_line(self) -> None:
+        if self.raw and not self.raw[-1].endswith("\n"):
+            self.raw.append("\n")
+
+    def end_line(self) -> None:
+        if self.words:
+            self.lines.append(" ".join(self.words))
+            self.words = []
+        if self.raw:
+            text = _WIDE_GAP_RE.sub(" " * 200, "".join(self.raw).replace("\r\n", "\n").replace("\xa0", " "))
+            self.raw = []
+            got: list = []
+            for ln in text.split("\n"):
+                ln = ln.rstrip()
+                if ln or (got and got[-1]):          # one empty line is kept, a run of them is one
+                    got.append(ln)
+            while got and not got[-1]:
+                got.pop()
+            self.has_code = self.has_code or len(got) > 1
+            self.lines.extend(got)
+
+    def one_line(self) -> str:
+        return self.lines[0] if len(self.lines) == 1 else " ".join(x.strip() for x in self.lines if x)
+
+
+def _span(tag, name: str, top: int) -> int:
+    try:
+        n = int(str(tag.get(name)).strip()) if tag is not None and tag.get(name) else 1
+    except (TypeError, ValueError):
+        return 1
+    if n == 0 and name == "rowspan":
+        return top                                   # to the end of the table
+    return max(1, min(n, top))
+
+
+class _Table:
+    __slots__ = ("outer", "pre", "outside", "rows", "layout")
+
+    def __init__(self, tag, outer: _Lines, pre: int):
+        self.outer, self.pre, self.outside, self.rows = outer, pre, _Lines(), []
+        self.layout = str(tag.get("role") or "").strip().lower() in ("presentation", "none")
+
+
+def _grid(rows) -> Optional[list]:
+    """Each row as ``{column: (text, cell)}`` with the row and column spans laid out; None when the spans
+    would make far more cells than the table has (a page can claim 65,000 rows)."""
+    budget = 4 * sum(len(r) for r in rows) + 2000
+    out, held = [], {}                               # held: column -> (rows left, text, cell)
+    for r in rows:
+        line = {c: (t, cell) for c, (_n, t, cell) in held.items()}
+        held = {c: (n - 1, t, cell) for c, (n, t, cell) in held.items() if n > 1}
+        col = 0
+        for cell in r:
+            while col in line:
+                col += 1
+            text = cell.one_line()
+            again = text if len(text) <= _SPAN_REPEAT_CHARS else ""
+            budget -= cell.colspan
+            if budget < 0:
+                return None
+            for k in range(col, col + cell.colspan):
+                if k in line:
+                    break
+                line[k] = (text if k == col else again, cell)
+                if cell.rowspan > 1:
+                    held[k] = (cell.rowspan - 1, again, cell)
+            col += 1
+        budget -= max(line, default=0) + 1
+        if budget < 0:
+            return None
+        out.append(line)
+    return out
+
+
+def _text_columns(grid) -> list:
+    """The columns in which some cell with text begins."""
+    seen, cols = set(), set()
+    for line in grid:
+        for k in sorted(line):
+            text, cell = line[k]
+            if id(cell) not in seen:
+                seen.add(id(cell))
+                if text:
+                    cols.add(k)
+    return sorted(cols)
+
+
+def _table_lines(t: _Table) -> list:
+    """A table's lines. A data table: one line per row, columns kept in place; columns and rows with no text
+    at all (spacers) are left out. A row that holds another table, or code of several lines, and a table that
+    only places blocks on the page: the cells' own lines, one cell after the other."""
+    lines = list(t.outside.lines)
+    rows = [r for r in t.rows if r]
+    several = sum(1 for r in rows if sum(1 for c in r if c.lines) > 1)
+    grid = None if t.layout else _grid(rows)
+    if grid is None:
+        grid = [{i: (c.one_line(), c) for i, c in enumerate(r)} for r in rows]
+    kept = _text_columns(grid)
+    for r, line in zip(rows, grid):
+        if (t.layout or len(kept) < 2 or any(c.has_table or c.has_code for c in r)
+                or (several < 2 and any(len(c.lines) > 1 for c in r))):
+            for c in r:
+                lines.extend(c.lines)
+            continue
+        last = max(line, default=-1)
+        shown = [line.get(k, ("", None)) for k in kept if k <= last]
+        if not any(text for text, _c in shown):
+            continue
+        cells = {id(c) for text, c in shown if c is not None}
+        # one cell over the whole row (a section title) is said once
+        lines.append(shown[0][0] if len(cells) == 1 and len(shown) > 1 else
+                     " | ".join(text for text, _c in shown).rstrip())
+    return lines
+
+
+def _layout_text(root, skip=frozenset()) -> str:
+    """The text of ``root`` as a reader sees it: a line per block, table rows with their columns, <pre> as
+    written. The words are `_text_of`'s, each once and in page order."""
+    page = cur = _Lines()
+    tables: list = []
+    pre = 0
+    for what, node in _walk(root, skip):
+        if what == "text":
+            cur.add(str(node), pre > 0)
+            continue
+        name = node.name
+        if name == "br":
+            if what == "start":
+                if pre:
+                    cur.raw.append("\n")
+                else:
+                    cur.end_line()
+            continue
+        if name not in _BLOCK_TAGS:
+            continue
+        # a cell or a row starts a new one wherever it stands: "<td>a<td>b" is two cells, though the parser
+        # puts the second inside the first
+        if name == "table":
+            cur.end_line()
+            if what == "start":
+                tables.append(_Table(node, cur, pre))
+                cur = tables[-1].outside
+            else:
+                t = tables.pop()
+                got = _table_lines(t)
+                cur, pre = t.outer, t.pre
+                cur.lines.extend(got)
+                cur.has_table = cur.has_table or bool(got)
+        elif tables and name in ("tr", "td", "th", "caption"):
+            if what == "end":
+                cur.end_line()
+                continue
+            cur.end_line()
+            rows = tables[-1].rows
+            if name == "caption":
+                cur = tables[-1].outside
+            elif name == "tr":
+                rows.append([])
+            else:
+                if not rows:
+                    rows.append([])
+                cur = _Lines(node)
+                rows[-1].append(cur)
+        elif name == "pre":
+            cur.end_line()
+            pre = max(0, pre + (1 if what == "start" else -1))
+        elif pre:
+            cur.new_raw_line()
+        else:
+            cur.end_line()
+    page.end_line()
+    return "\n".join(page.lines).strip("\n")
+
+
+class _Size:
+    """What `_measure` counts inside one tag."""
+    __slots__ = ("chars", "pieces", "title", "heading")
+
+    def __init__(self):
+        self.chars = self.pieces = 0
+        self.title = self.heading = False
+
+    @property
+    def length(self) -> int:                         # len(_text_of(tag))
+        return self.chars + max(0, self.pieces - 1)
+
+
+def _measure(root, skip=frozenset()) -> Dict[int, _Size]:
+    """The text size of every tag inside ``root`` (and of ``root``) by id, and whether it holds a title or a
+    heading — in ONE pass. §5BD m9: each nested cookie banner used to be measured on its own, and 264 KB of
+    them held a thread for 25 s."""
+    sizes = {id(root): _Size()}
+    open_ = [sizes[id(root)]]
+    for what, node in _walk(root, skip):
+        if what == "text":
+            t = " ".join(str(node).split())
+            if t:
+                open_[-1].chars += len(t)
+                open_[-1].pieces += 1
+        elif what == "start":
+            sizes[id(node)] = _Size()
+            open_.append(sizes[id(node)])
+        else:
+            me, up = open_.pop(), open_[-1]
+            up.chars, up.pieces = up.chars + me.chars, up.pieces + me.pieces
+            up.title = up.title or me.title or node.name in _TITLE_TAGS
+            up.heading = up.heading or me.heading or node.name in _HEADING_TAGS
+    return sizes
+
+
+def _is_region(t) -> bool:
+    return t.name == "article" or _is_main(t)
+
+
+def _furniture(soup, skip: set) -> list:
+    """Put the page furniture outside any <article>/<main> into ``skip``; return the furniture that was kept
+    because it holds the page's title or date."""
+    sizes, titles = _measure(soup, skip), []
+    region = in_title = 0
+    for what, t in _walk(soup, skip):
+        if what == "text":
+            continue
+        step = 1 if what == "start" else -1
+        if what == "start" and t.name in _FURNITURE_TAGS and not region:
+            if not _keep_furniture(t, sizes[id(t)].title):
+                skip.add(id(t))
+                continue
+            if sizes[id(t)].title and not in_title:
+                titles.append(t)
+        if _is_region(t):
+            region += step
+        if any(t is x for x in titles[-1:]):
+            in_title += step
+    return titles
+
+
+def _consent_banners(soup, skip: set) -> None:
+    """Put the short consent banners without a heading into ``skip``."""
+    sizes = _measure(soup, skip)
+    for what, t in _walk(soup, skip):
+        if what != "start" or not t.attrs or t.name in ("html", "body", "main", "article"):
+            continue
+        size = sizes[id(t)]
+        if not size.heading and size.length < _CONSENT_MAX_CHARS and _is_consent_banner(t.attrs):
+            skip.add(id(t))
+
+
+def _regions(soup, skip, titles) -> tuple:
+    """(the outermost <main>s — else the outermost <article>s —, the ``titles`` that stand outside them)."""
+    mains, articles, inside, holds = [], [], set(), set()
+    title_ids = {id(t) for t in titles}
+    m = a = 0
+    open_titles: list = []
+    for what, t in _walk(soup, skip):
+        if what == "text":
+            continue
+        step = 1 if what == "start" else -1
+        if id(t) in title_ids:
+            if what == "start":
+                open_titles.append(id(t))
+                inside.add(id(t))
+            else:
+                open_titles.pop()
+        if _is_main(t):
+            if what == "start" and not m:
+                mains.append(t)
+                holds.update(("main", x) for x in open_titles)
+            m += step
+        if t.name == "article":
+            if what == "start" and not a:
+                articles.append(t)
+                holds.update(("article", x) for x in open_titles)
+            a += step
+    kind = "main" if mains else "article"
+    return mains or articles, [t for t in titles if id(t) in inside and (kind, id(t)) not in holds]
 
 
 def extract_main_text(html: Any) -> str:
     """The page's main text (r4, minimal): scripts/styles, the nav/header/footer/aside OUTSIDE any
-    <article>/<main>, and short heading-less consent banners removed — nothing else (forms, buttons and
-    class-named blocks stay). An <article>/<main> holding half the cleaned text is returned alone. When the
-    removals leave under a fifth of the raw visible text, the raw text is returned. Plain text, whitespace
-    collapsed; "" for an empty page. ``html`` may be str or bytes (bytes honour a <meta charset>)."""
+    <article>/<main>, and short heading-less consent banners left out — nothing else (forms, buttons and
+    class-named blocks stay). An <article>/<main> holding most of the cleaned text is returned alone. When the
+    removals leave under a fifth of the raw visible text, the raw text is returned. The text keeps the page's
+    lines, table columns and code (`_layout_text`); "" for an empty page. ``html`` may be str or bytes (bytes
+    honour a <meta charset>). Every step is one pass over the page."""
     try:
         soup = _soup(html)
     except Exception:  # noqa: BLE001
         return ""
-    for t in soup(list(_INVISIBLE_TAGS)):
-        t.decompose()
-    raw_text = _text_of(soup.find("body") or soup)
-    titles = []                         # r7: kept title furniture outside the region (page title, date)
-    for t in soup(list(_FURNITURE_TAGS)):
-        if t.decomposed or _in_main_or_article(t):
-            continue
-        if not _keep_furniture(t):
-            t.decompose()
-        elif t.find(_TITLE_TAGS) is not None and not any(p in titles for p in t.parents):
-            titles.append(t)
-    for t in soup.find_all(True):
-        if t.decomposed or t.name in ("html", "body", "main", "article"):
-            continue
-        attrs = getattr(t, "attrs", None) or {}
-        if (attrs and _is_consent_banner(attrs) and t.find(_HEADING_TAGS) is None
-                and len(_text_of(t)) < _CONSENT_MAX_CHARS):
-            t.decompose()
-    body_text = _text_of(soup.find("body") or soup)
-    if len(body_text) < _CLEAN_MIN_SHARE * len(raw_text):
-        return raw_text
-    mains = [n for n in soup.find_all(True) if _is_main(n) and not any(_is_main(p) for p in n.parents)]
+    skip = {id(t) for t in soup(list(_INVISIBLE_TAGS))}
+    unseen = frozenset(skip)
+    body = soup.find("body") or soup
+    raw_len = _measure(body, unseen)[id(body)].length
+    titles = _furniture(soup, skip)     # r7: kept title furniture outside the region (page title, date)
+    _consent_banners(soup, skip)
+    body_len = _measure(body, skip)[id(body)].length
+    if body_len < _CLEAN_MIN_SHARE * raw_len:
+        return _layout_text(body, unseen)
     # r5: role="main" is <main>; several articles (a question and its answers) are read together, never alone
-    region = mains or [n for n in soup.find_all("article") if n.find_parent("article") is None]
-    inside = " ".join(t for t in (_text_of(n) for n in region) if t)
+    region, titles = _regions(soup, skip, titles)
+    sizes = _measure(soup, skip)
+    inside = _Size()
+    for n in region:
+        inside.chars += sizes[id(n)].chars
+        inside.pieces += sizes[id(n)].pieces
     # r6: ONE rule for both — the region alone only when what lies OUTSIDE it is under a fifth of the page
-    if inside and len(body_text) - len(inside) < _OUTSIDE_MAX_SHARE * len(body_text):
+    if inside.chars and body_len - inside.length < _OUTSIDE_MAX_SHARE * body_len:
         # r7: the page's title/date furniture outside the region goes in front of it
-        head = " ".join(x for x in (_text_of(n) for n in titles if not n.decomposed) if x)
-        return f"{head} {inside}" if head else inside
-    return body_text
+        return "\n".join(x for x in (_layout_text(n, skip) for n in titles + region) if x)
+    return _layout_text(body, skip)
+
+
+#: tags that say a body is markup although it has no <html>: a closing tag of a common element, or an empty one.
+#: Not "<name>" alone: "#include <map>" and "std::vector<int>" are program text
+_MARKUP_RE = re.compile(r"</(?:p|div|a|span|h[1-6]|li|ul|ol|dl|table|tr|td|body|html|head|title|script|style|b|i|em|"
+                        r"strong|font|center|pre|code|form|section|article|main)\s*>|<(?:br|hr|p|meta|link|img|li)\b[^<>]*>",
+                        re.I)
+_PAGE_START_RE = re.compile(r"\s*<(?:!doctype\s+html|html|head|body)\b", re.I)
+_ENTITY_RE = re.compile(r"&(?:#\d{1,7}|#x[0-9a-f]{1,6}|[a-z][a-z0-9]{1,30});", re.I)
+#: the start of a body that `body_form` looks at
+_FORM_HEAD_CHARS = 65536
+
+
+def _after_comments(text: str) -> str:
+    """``text`` from its first character that is neither space nor an HTML comment."""
+    i = 0
+    while True:
+        while i < len(text) and (text[i].isspace() or text[i] == "\ufeff"):
+            i += 1
+        if not text.startswith("<!--", i):
+            return text[i:]
+        end = text.find("-->", i + 4)
+        if end < 0:
+            return ""
+        i = end + 3
+
+
+def body_form(content_type: Optional[str], text: str) -> str:
+    """§5BD M4: what a fetched (decoded) body is — "html", "text" or "binary" — by its declared type AND its
+    first characters: servers send pages as text/plain and programs as text/html. An HTML parser takes
+    ``<vector>`` and ``if (a<b && c>d)`` out of a program without a word, so only markup goes through it."""
+    ct = str(content_type or "").split(";")[0].strip().lower()
+    head = str(text or "")[:_FORM_HEAD_CHARS]
+    start = _after_comments(head)
+    if _PAGE_START_RE.match(start):
+        return "html"
+    first = head[:4096]
+    odd = sum(1 for c in first if ord(c) < 9 or (13 < ord(c) < 32 and c != "\x1b"))
+    if start.startswith("%PDF-") or odd * 100 > len(first):
+        return "binary"
+    if "xml" in ct:
+        return "html"
+    if ct in ("", "text/html"):
+        return "html" if start[:5].lower() == "<?xml" or _MARKUP_RE.search(head) else "text"
+    return "text"
+
+
+def plain_text(content_type: Optional[str], text: str) -> str:
+    """A body that is not markup, as written. (Sent as text/html, its character references are read.)"""
+    import html
+    t = str(text or "").replace("\r\n", "\n").lstrip("\ufeff").strip("\n")
+    if str(content_type or "").split(";")[0].strip().lower() == "text/html":
+        t = _ENTITY_RE.sub(lambda m: html.unescape(m.group(0)), t)
+    return t if t.strip() else ""
 
 
 _DATE_META = ("article:published_time", "og:published_time", "datePublished", "pubdate", "publishdate",
@@ -613,39 +1000,57 @@ def page_meta(html: Any, headers: Optional[Mapping[str, Any]] = None) -> Dict[st
     return out
 
 
-def pdf_text(data: bytes, max_pages: int = 20, max_chars: int = 200_000) -> str:
-    """The text of a PDF's first ``max_pages`` pages ("" when it has none — a scanned PDF — or cannot be
-    read, and "" for a password-protected PDF). Pure and SYNCHRONOUS (it blocks on the parse); call it in a thread (`asyncio.to_thread`) from async code. Each call opens
-    its own document, so concurrent calls do not share state."""
+class PdfText(str):
+    """A PDF's text, with how many of its pages were read."""
+    pages_read = 0
+    pages_total = 0
+
+
+#: the longest a PDF is read; the pages after it are named as not read. Under the fetch's PDF_PARSE_TIMEOUT_S, so
+#: the pages read by then are kept
+PDF_READ_S = 10.0
+
+
+def pdf_text(data: bytes, max_pages: Optional[int] = None, max_chars: int = 200_000,
+             max_seconds: float = PDF_READ_S) -> str:
+    """The text of a PDF ("" when it has none — a scanned PDF — or cannot be read, and "" for a
+    password-protected one), as a `PdfText` that says how many pages were read: all of them, until
+    ``max_chars`` or ``max_seconds`` is reached (§5BD M5: it was the first 20, and nothing said so). Pure and
+    SYNCHRONOUS (it blocks on the parse); call it in a thread (`asyncio.to_thread`) from async code. Each call
+    opens its own document, so concurrent calls do not share state."""
     if not data or not bytes(data[:5]).startswith(b"%PDF-"):
         return ""
-    parts = []
+    stop_at = time.monotonic() + max_seconds
+
+    def _read(count: int, page_text) -> PdfText:
+        parts, size, read = [], 0, 0
+        for i in range(count):
+            if i and ((max_pages is not None and i >= max_pages) or size >= max_chars
+                      or time.monotonic() >= stop_at):
+                break
+            lines = (" ".join(ln.split()) for ln in str(page_text(i) or "").splitlines())
+            text = "\n".join(ln for ln in lines if ln)
+            read += 1
+            if text:
+                parts.append(text)
+                size += len(text) + 1
+        out = PdfText("\n".join(parts)[:max_chars])
+        out.pages_read, out.pages_total = read, count
+        return out
     try:
         import pymupdf
         with pymupdf.open(stream=bytes(data), filetype="pdf") as doc:
             if doc.needs_pass:                     # §4UN-fetch r1: a password-protected PDF has no readable text
                 return ""
-            for i, page in enumerate(doc):
-                if i >= max_pages:
-                    break
-                parts.append(page.get_text("text") or "")
-                if sum(len(p) for p in parts) >= max_chars:
-                    break
+            return _read(doc.page_count, lambda i: doc[i].get_text("text"))
     except Exception:  # noqa: BLE001
-        parts = []
-        try:
-            import io
-            from pypdf import PdfReader
-            reader = PdfReader(io.BytesIO(bytes(data)))
-            if reader.is_encrypted and not reader.decrypt(""):
-                return ""
-            for i, page in enumerate(reader.pages):
-                if i >= max_pages:
-                    break
-                parts.append(page.extract_text() or "")
-                if sum(len(p) for p in parts) >= max_chars:
-                    break
-        except Exception:  # noqa: BLE001
+        pass
+    try:
+        import io
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(bytes(data)))
+        if reader.is_encrypted and not reader.decrypt(""):
             return ""
-    text = "\n".join(" ".join(p.split()) for p in parts if p and p.strip())
-    return text[:max_chars]
+        return _read(len(reader.pages), lambda i: reader.pages[i].extract_text())
+    except Exception:  # noqa: BLE001
+        return ""

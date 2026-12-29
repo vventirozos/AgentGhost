@@ -29,6 +29,7 @@ state (`core/request_effects.py`).
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from typing import Any, Dict, Optional, Tuple
@@ -45,12 +46,16 @@ SEARCH_FRESH_S = 600.0
 _TRUNCATED_RE = re.compile(r"LENGTH:\s*\d+\s*\(truncated\)|\[\.\.\. (?:range |output )?capped|\(truncated\)", re.I)
 _FAILED = "FAILED"
 _RETRY_ONCE = "RETRY_ONCE"
+#: the operation of a deep_research that only reads the ``urls`` it was given
+_PAGES = "pages"
 #: §4UN-web: a SEARCH that failed because the engines refused or could not be
 #: reached says nothing about the query — and its own message tells the model
 #: "Retry the SAME query once". The memo refused exactly that retry ("ALREADY
 #: FAILED … do not fetch it again"). Such a failure is filed under a soft key
 #: first; only a SECOND one is the declared failure the memo refuses.
-_TRANSIENT_SEARCH_MARKERS = ("failed on TRANSPORT", "Tor proxy is not reachable")
+#: §5BD m2: a search that found nothing while some engines refused asks for one more try, too
+WEAK_NEGATIVE_MARK = "WEAK negative"
+_TRANSIENT_SEARCH_MARKERS = ("failed on TRANSPORT", "Tor proxy is not reachable", WEAK_NEGATIVE_MARK)
 
 Key = Tuple[str, str, str, str]
 
@@ -63,40 +68,86 @@ class _Kept(str):
 
 def fresh_for(key: Key) -> float:
     """How long an entry of this key answers a repeat."""
-    return PAGE_FRESH_S if key[0] == "browser" else SEARCH_FRESH_S
+    return PAGE_FRESH_S if _is_page(key) else SEARCH_FRESH_S
+
+
+def _is_page(key: Key) -> bool:
+    """Is this the read of named pages (the browser, or a deep_research of ``urls`` without a query)?"""
+    return key[0] == "browser" or key[2] == _PAGES
 
 
 def _norm(s: Any) -> str:
     return " ".join(str(s or "").strip().lower().split())
 
 
+def _norm_url(u: Any) -> str:
+    """An address as compared: scheme and host in lower case, the path as written (``/aB`` and ``/ab`` are two
+    pages), no closing slash."""
+    t = " ".join(str(u or "").split())
+    m = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*", t)
+    return ((m.group(0).lower() + t[m.end():]) if m else t).rstrip("/")
+
+
+def _as_list(v: Any) -> list:
+    """A list argument in any of the forms the tools take: a list, one string, a list written as JSON."""
+    if isinstance(v, str):
+        if v.strip().startswith("["):
+            try:
+                v = json.loads(v)
+            except (ValueError, RecursionError):
+                pass
+        if isinstance(v, str):
+            v = [v]
+    return [x for x in v if isinstance(x, str) and x.strip()] if isinstance(v, (list, tuple, set)) else []
+
+
+def _joined(pairs) -> str:
+    """The arguments that are set, by name — an absent one, an empty one and an empty list are the same."""
+    return "|".join(f"{k}={v}" for k, v in pairs if v)
+
+
 def fetch_key(cname: str, args: Dict[str, Any]) -> Optional[Key]:
-    """The memo key of a read-only fetch — (tool, url-or-query, op, extra) —
-    or None for anything else. A navigate and an extract_text of one URL are
-    DIFFERENT keys (the extract is the fuller read the schema teaches)."""
+    """The memo key of a read-only fetch — (tool, url-or-query, op, extra) — or None for anything else. ``extra``
+    holds every other argument that changes what is read (§5BD M1: a repeat of the query with other ``urls`` or
+    ``extra_queries`` was answered "ALREADY READ", and the page it named was never opened). A navigate and an
+    extract_text of one URL are DIFFERENT keys (the extract is the fuller read the schema teaches)."""
     if not isinstance(args, dict) or cname not in FETCH_TOOLS:
         return None
     if cname == "browser":
-        op = _norm(args.get("operation") or args.get("action") or args.get("op") or "")
-        url = _norm(args.get("url") or args.get("link") or args.get("href"))   # the aliases the tool heals
-        if not url or args.get("actions"):
+        op = _norm(args.get("operation") or args.get("op") or args.get("action"))
+        url = _norm_url(args.get("url") or args.get("link") or args.get("href"))   # the aliases the tool heals
+        if not url or args.get("actions") or args.get("steps") or args.get("sequence"):
             return None
+        waits = [(k, _norm(args.get(k))) for k in ("wait_until", "settle_ms")]
         if op in _BROWSER_NAV_OPS:
-            return ("browser", url.rstrip("/"), "navigate", _norm(args.get("nav_text_chars") or ""))
+            return ("browser", url, "navigate", _joined([("nav_text_chars", _norm(args.get("nav_text_chars")))] + waits))
         if op in _BROWSER_EXTRACT_OPS:
-            extra = _norm(args.get("selector") or "") + "|" + _norm(args.get("max_chars") or "")
-            return ("browser", url.rstrip("/"), "extract", extra)
+            css = args.get("selector") or args.get("css") or args.get("query_selector")
+            offset = _norm(args.get("offset"))
+            return ("browser", url, "extract", _joined([
+                ("selector", " ".join(str(css or "").split())), ("max_chars", _norm(args.get("max_chars"))),
+                ("offset", "" if offset == "0" else offset)] + waits))
         return None
     q = _norm(args.get("query") or args.get("q") or args.get("url"))
-    return (cname, q, "", "") if q else None
+    if cname == "deep_research":
+        urls = sorted({_norm_url(u) for u in _as_list(args.get("urls"))})
+        extra = _joined([("question", _norm(args.get("question"))), ("urls", " ".join(urls))])
+        if urls and not q:
+            return (cname, " ".join(urls), _PAGES, extra)
+    elif cname == "darkweb_search":
+        more = sorted({_norm(x) for x in _as_list(args.get("extra_queries"))} - {q})
+        extra = _joined([("extra_queries", " / ".join(more)), ("max_results", _norm(args.get("max_results")))])
+    else:
+        extra = ""
+    return (cname, q, "", extra) if q else None
 
 
 def failed_key(key: Optional[Key]) -> Optional[Key]:
-    """The key a declared failure is filed under: the URL alone — a 404 is a
-    404 whatever operation asked for it."""
+    """The key a declared failure is filed under: a browser page by its URL alone — a 404 is a 404 whatever
+    operation asked for it —, a search by everything it asked."""
     if not key:
         return None
-    return (key[0], key[1], _FAILED, "")
+    return (key[0], key[1], _FAILED, "" if key[0] == "browser" else key[3])
 
 
 def is_truncated_result(text: Any) -> bool:
@@ -111,7 +162,7 @@ def retry_key(key: Optional[Key]) -> Optional[Key]:
     """§4UN-web: the key a first transient search failure is filed under."""
     if not key:
         return None
-    return (key[0], key[1], _RETRY_ONCE, "")
+    return (key[0], key[1], _RETRY_ONCE, "" if key[0] == "browser" else key[3])
 
 
 def transient_search_failure(key: Optional[Key], text: Any) -> bool:
@@ -254,7 +305,7 @@ def repeat_result(memo: Dict[Key, str], key: Optional[Key]) -> Optional[str]:
         return None
     fk = failed_key(key)
     if _still_fresh(memo, fk):
-        what = "URL" if key[0] == "browser" else "search"
+        what = "URL" if _is_page(key) else "search"
         head = ("--- BROWSER RESULT ---\nSTATUS: BLOCKED (already failed this request)\n" if key[0] == "browser"
                 else "STATUS: ERROR (already failed this request)\n")        # reader 2 M4: a declared failure, so the URL vouches for nothing
         return (head + f"ALREADY FAILED this request: this exact {what} ({key[1][:120]}) was tried at {memo[fk].clock} and the "
@@ -262,8 +313,8 @@ def repeat_result(memo: Dict[Key, str], key: Optional[Key]) -> Optional[str]:
                 f"search). The same call runs again {_span(fresh_for(key))} after that time.")
     if not _still_fresh(memo, key):
         return None
-    what = "page" if key[0] == "browser" else "search"
-    how = f" with the same {key[2]}" if key[2] else ""
+    what = "page" if _is_page(key) else "search"
+    how = f" with the same {key[2]}" if key[0] == "browser" else ""
     return (f"ALREADY READ this request: this exact {what} ({key[1][:120]}){how} was fetched at "
             f"{memo[key].clock}, {int(time.monotonic() - memo[key].at)} s ago, and was NOT looked at again now: it may have "
             f"changed since. The same call runs again {_span(fresh_for(key))} after that time; to watch it for a "

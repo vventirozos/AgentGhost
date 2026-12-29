@@ -10,6 +10,7 @@ import time
 import unicodedata
 from typing import List, Dict, Any, Callable, Optional, Tuple
 from ..utils.logging import Icons, pretty_log
+from ..utils.content_check import flat_text
 from ..utils.helpers import helper_fetch_url_content
 from ..utils.aio import wait_for as _cancel_safe_wait_for
 
@@ -1334,6 +1335,7 @@ def _fetch_error_is_retryable(err: str) -> bool:
     e = (err or "").lower()
     _definitive = (
         "binary file", "refusing to read", "(403)", "(401)",
+        "(429)",               # §5BD M2: the fetcher has asked twice by then, as a browser and as curl
         "will not help", "not allowed", "internal address",
         "loopback", "private address", "invalid url", "ssrf",
     )
@@ -3010,6 +3012,8 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
     if stats is not None:
         for engine, msg in failures:
             _engine_tally(stats, engine, _failure_category(msg))
+        # §5BD m2: the engines still out when the wave ended said nothing either (`engines_not_heard`)
+        stats.setdefault("unfinished", set()).update(set(tasks.values()) - {e for e, _m in _all_failures} - _probe_only)
     if failures or timed_out:
         # Operator stream gets ONE terse line — categories, not reprs:
         #   wave 0 ‹postgresql 20 features…›: no winner — 5 empty; mojeek conn-error
@@ -3681,6 +3685,14 @@ def search_failure_counts(stats: Optional[Dict]) -> Tuple[int, int, int]:
     return refused, transport, empty
 
 
+def engines_not_heard(stats: Optional[Dict]) -> List[str]:
+    """§5BD m2: the engines that refused or gave no answer in every wave of a search — what they hold
+    for the query is unknown. Wikipedia rides along and is not a search of the web: not counted."""
+    seen = (stats or {}).get("engines") or {}
+    answered = {e for e, kinds in seen.items() if any(kinds.get(k) for k in _ANSWERED_KINDS | {"win"})}
+    return sorted((set(seen) | set((stats or {}).get("unfinished") or ())) - answered - {"wikipedia"})
+
+
 async def tool_search_ddgs(query: str, tor_proxy: str):
     """web_search's engine side (see `_tool_search_ddgs`)."""
     return await _tool_search_ddgs(query, tor_proxy)
@@ -3897,6 +3909,15 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
             + " — sites this agent does not read over Tor — so nothing is shown. Search again "
             "with the site's name as a plain keyword, or tell the user which site holds it.",
             "search_only_unreadable_hosts")
+    _unheard = engines_not_heard(_stats)
+    if _unheard:
+        return _search_failed(
+            f"ERROR: web search returned ZERO results, but this is a {WEAK_NEGATIVE_MARK}: {', '.join(_unheard)} "
+            "refused or did not answer, so only the other engines were heard, with nothing for this query"
+            + (" or its reworded form" if _reworded else "") + ". It does not show that nothing exists. Search with "
+            "2-4 PLAIN keywords (no quotes/operators/years), or ask the SAME query once more; if that finds nothing "
+            "either, say that the search found nothing and that not every engine could be asked.",
+            "search_zero_results")
     return _search_failed(
         "ERROR: web search returned ZERO results — the engines answered, with nothing for this "
         "query" + (" or its reworded form" if _reworded else "") + ". DO NOT "
@@ -3904,6 +3925,9 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
         "quotes/operators/years), or (b) if you already have enough context, "
         "answer from what you know, labelled as your own knowledge, and say "
         "that the search found nothing for it, rather than looping on more searches.", "search_zero_results")
+
+
+from ..core.fetch_memo import WEAK_NEGATIVE_MARK  # noqa: E402  (its one repeat is let through there)
 
 
 def _search_failed(text: str, reason_code: str):
@@ -4347,7 +4371,8 @@ async def read_top_pages(query: str, rows: List[Dict], tor_proxy: Optional[str],
             host = _result_host(r)
             ms = int(took * 1000)
             if not isinstance(res, str) or isinstance(res, _FetchError):
-                _not_read.append((url, "the fetch failed"))
+                _why = str(getattr(res, "reason", "") or "")          # §5BD m8: which failure it was
+                _not_read.append((url, "the fetch failed" + (f": {_why}" if _why else "")))
                 _bump_read("failed")
                 pretty_log("Search Page Read", f"failed {host} in {ms} ms — {str(res)[:90]}",
                            level="INFO", icon=Icons.TOOL_PAGE_READ)
@@ -4358,7 +4383,7 @@ async def read_top_pages(query: str, rows: List[Dict], tor_proxy: Optional[str],
                 note_reach(url, True)
             except Exception:  # noqa: BLE001
                 pass
-            if len(text.strip()) < RESEARCH_THIN_PAGE_CHARS or is_bot_check_page(text):
+            if len(flat_text(text)) < RESEARCH_THIN_PAGE_CHARS or is_bot_check_page(text):
                 _not_read.append((url, "a stub, consent or bot-check page, not the document"))
                 _bump_read("thin")
                 pretty_log("Search Page Read", f"thin {host} in {ms} ms — {len(text.strip())} chars "
@@ -4837,6 +4862,13 @@ def page_meta_line(title: str = "", meta: Optional[dict] = None) -> str:
     else:
         date = "undated"
     kind = " (PDF)" if m.get("pdf") else ""
+    # §5BD: what the reader must know of the read itself — a PDF's pages, a cut, the page a redirect led to
+    if m.get("pages"):
+        kind += f" (pages read: {m['pages']})"
+    if m.get("cut"):
+        kind += f" ({m['cut']})"
+    if m.get("served_from"):
+        kind += f" (redirected: this is the text of {m['served_from']})"
     return f'{PAGE_META_MARK} Date: {date}{kind} | Title: ' + (f'"{t}"' if t else "(none)")
 
 
@@ -5810,7 +5842,7 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
                 # §4PD: a failure is the fetcher's TYPE (`FetchError`), never the
                 # page's first word — "Error handling in Python" is a page
                 if isinstance(res, str) and not isinstance(res, _FetchError):
-                    _thin = len(res.strip())
+                    _thin = len(flat_text(res))
                     if _thin < RESEARCH_THIN_PAGE_CHARS:
                         # §4UN-deep m8: a script-only shell, a consent wall or a
                         # stub is not the document — a failed fetch, so the slot

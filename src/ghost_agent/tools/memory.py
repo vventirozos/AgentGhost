@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import List
 from .file_system import _get_safe_path
 from ..utils.logging import Icons, pretty_log, spawn_bg
-from ..utils.helpers import get_utc_timestamp, helper_fetch_url_content, recursive_split_text, semantic_split_text
+from ..utils.helpers import CUT_AT_TIME_MARK, get_utc_timestamp, helper_fetch_url_content, recursive_split_text, semantic_split_text
 from ..memory.scratchpad import Scratchpad
 from ..memory.temporal import anchor as _anchor_temporal
 from .outcome import ToolOutcome
@@ -2345,6 +2345,9 @@ async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, langu
         # say so — the PDF path always did (§4LT minor)
         return (f"SUCCESS (PARTIAL): Ingested the first 5 MB of '{filename}' — the rest "
                 f"was NOT stored; answers cannot come from beyond that point.")
+    if is_web and full_text.rstrip().endswith(CUT_AT_TIME_MARK):                 # §5BD m5
+        return (f"SUCCESS (PARTIAL): Ingested only the first part of '{filename}' — the server was still sending "
+                f"when the read time ended; the rest was NOT stored.")
     return f"SUCCESS: Ingested '{filename}'."
 
 def _binary_content_reason(path, sandbox_dir=None) -> str:

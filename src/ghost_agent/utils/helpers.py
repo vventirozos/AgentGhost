@@ -273,12 +273,20 @@ class FetchError(str):
     """§4PD: a fetch FAILURE from `helper_fetch_url_content` — still the
     "Error: …" string every reader shows, but a TYPE the research path can
     test, so a page whose first words are "Error handling best practices"
-    is never booked as a failed fetch."""
+    is never booked as a failed fetch. ``reason`` says why in a few words ("HTTP 403")."""
+    reason = ""
+
+    def __new__(cls, text="", reason: str = ""):
+        out = super().__new__(cls, text)
+        out.reason = " ".join(str(reason or "").split())[:120]
+        return out
 
 
 class PageText(str):
     """§4UN-deep: the text of a fetched page, with what the page says about itself in ``meta``
-    ({"title", "published", "modified", "date"}, ISO dates, "" when not stated; a PDF has ``"pdf": "1"``).
+    ({"title", "published", "modified", "date"}, ISO dates, "" when not stated; a PDF has ``"pdf": "1"``), and
+    what a reader must know of the read (§5BD): ``"pages"`` ("20 of 400", a PDF), ``"cut"`` (only a part of the
+    page was read, and why) and ``"served_from"`` (host and path, when a redirect led to another page).
     Returned only to a caller that asks (``with_meta=True``); it is still the plain page text to every reader."""
     meta: dict = {}
 
@@ -317,7 +325,7 @@ def _pdf_job(cur: Dict[str, Any], data: bytes) -> str:
 
 
 async def _read_pdf(data: bytes, url: str):
-    """The PDF's text (``content_check.pdf_text``: its first pages, capped in chars), or a FetchError when
+    """The PDF's text (``content_check.pdf_text``: capped in chars and in time), or a FetchError when
     the parse does not finish within PDF_PARSE_TIMEOUT_S or the reader is unavailable."""
     from .aio import wait_for as _wait_for
     cur = _PDF_STATE["cur"]
@@ -353,7 +361,8 @@ async def _read_pdf(data: bytes, url: str):
     try:
         return await _wait_for(fut, PDF_PARSE_TIMEOUT_S)
     except asyncio.TimeoutError:
-        return FetchError(f"Error: PDF parse timed out after {PDF_PARSE_TIMEOUT_S:.0f}s for {url}.")
+        return FetchError(f"Error: PDF parse timed out after {PDF_PARSE_TIMEOUT_S:.0f}s for {url}.",
+                          "the PDF parse timed out")
     finally:
         job.cancel()               # a read that never started is dropped (a running parse cannot be stopped)
 
@@ -362,6 +371,54 @@ def _page_text(text: str, meta: Optional[dict]) -> "PageText":
     out = PageText(text)
     out.meta = dict(meta or {})
     return out
+
+
+#: §5BD m5: the longest a page may take to send its body — then what arrived is kept, and the result says so.
+#: (The client's own timeout only measures silence: 5 bytes every 0.25 s were read for ever.)
+BODY_READ_S = 45.0
+#: …and the longest one whole fetch lasts, every attempt together
+FETCH_TOTAL_S = 90.0
+CUT_AT_SIZE_MARK = "[... TRUNCATED at 5 MB ceiling ...]"
+CUT_AT_TIME_MARK = "[... TRUNCATED: the server was still sending when the read time ended ...]"
+
+
+async def _drain(chunks, limit: int, until: float) -> tuple:
+    """(the bytes of an async stream, did it end) — up to ``limit`` bytes or the ``until`` instant (monotonic).
+    Raises TimeoutError when nothing arrived by then."""
+    from .aio import wait_for as _wait_for
+    buf, it = bytearray(), chunks.__aiter__()
+    while len(buf) < limit:
+        try:
+            chunk = await _wait_for(it.__anext__(), max(0.01, until - time.monotonic()))
+        except StopAsyncIteration:
+            break
+        except asyncio.TimeoutError:
+            if not buf:
+                raise
+            return bytes(buf), False
+        if chunk:
+            buf.extend(chunk)
+            if time.monotonic() >= until:
+                return bytes(buf), False
+    return bytes(buf), True
+
+
+def served_from(url: str, final_url: str) -> str:
+    """Host and path of the page a redirect led to, "" when it is the page that was asked for (another scheme,
+    a ``www.``, a trailing slash or other query words are the same page)."""
+    from urllib.parse import urlsplit
+
+    def _place(u: str) -> tuple:
+        p = urlsplit(str(u or ""))
+        host = (p.hostname or "").lower()
+        return host[4:] if host.startswith("www.") else host, p.path.rstrip("/")
+    try:
+        asked, got = _place(url), _place(final_url)
+    except ValueError:
+        return ""
+    if not got[0] or asked == got:
+        return ""
+    return "".join(c for c in f"{got[0]}{got[1] or '/'}" if c.isprintable() and c not in ' |"')[:200]
 
 
 async def helper_fetch_url_content(
@@ -382,11 +439,21 @@ async def helper_fetch_url_content(
     fetch rides the same isolated circuit as the search, instead of the bare
     env proxy (which dropped the per-query circuit isolation).
 
-    ``renew_identity=False`` — do NOT fire a global Tor NEWNYM on 503 / error.
-    A global identity renewal from one fetch re-circuits Tor for every
-    concurrently-running sibling fetch (deep_research runs several at once),
-    sabotaging them; callers that fan out should pass False.
+    ``renew_identity=False`` — no retry here after a 503 or a transport error:
+    the caller does its own (deep_research, one circuit per attempt). The one
+    retry with the plain curl identity after a 403 or 429 is made either way
+    (§5BD M2: it hung on this flag, and research gave up on pages web_search read).
+
+    One call never lasts longer than FETCH_TOTAL_S.
     """
+    _t0 = time.monotonic()
+    from .aio import wait_for as _wait_for
+
+    def _left(cap: float) -> float:
+        return max(0.01, min(cap, _t0 + FETCH_TOTAL_S - time.monotonic()))
+
+    def _time_for_another() -> bool:
+        return time.monotonic() - _t0 < FETCH_TOTAL_S - 5.0
     # 1. Setup Tor Proxy (computed BEFORE the SSRF guard so the guard knows
     # whether to do a host-side DNS lookup — see below).
     from .egress_guard import socks5h
@@ -450,24 +517,10 @@ async def helper_fetch_url_content(
                 # iter_content() on the same object returns unawaited
                 # Queue.get() coroutines instead of bytes (every fetch died
                 # with "can't extend bytearray with coroutine").
-                buf = bytearray()
                 try:
-                    async for chunk in resp.aiter_content():
-                        if chunk:
-                            buf.extend(chunk)
-                            if len(buf) >= _STREAM_LIMIT:
-                                break
+                    return await _drain(resp.aiter_content(), _STREAM_LIMIT, time.monotonic() + _left(BODY_READ_S))
                 finally:
                     await aclose_curl_response(resp)
-                return bytes(buf)
-
-            async def _drain_async(resp):
-                buf = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    buf.extend(chunk)
-                    if len(buf) >= _STREAM_LIMIT:
-                        break
-                return bytes(buf)
 
             def _classify(status_code, content_type, _cl):
                 # §4UN-deep: a reader that asked for PDFs drains a PDF-looking body and decides by its bytes
@@ -491,15 +544,15 @@ async def helper_fetch_url_content(
                     is_binary = False            # decided by the bytes after the drain
                 return is_binary, oversize, want
 
-            _raw = b""
+            _raw, _whole = b"", True
             _final_url = url
             _last_mod = None
             if curl_cffi:
                 proxies = {"http": _attempt_proxy, "https": _attempt_proxy} if _attempt_proxy else None
                 async with curl_cffi.requests.AsyncSession(impersonate=(None if _plain else _FETCH_IMPERSONATE),
                                                            proxies=proxies, timeout=20.0) as client:
-                    resp = await (client.get(url, headers=headers, stream=True) if headers
-                                  else client.get(url, stream=True))
+                    resp = await _wait_for(client.get(url, headers=headers, stream=True) if headers
+                                           else client.get(url, stream=True), _left(BODY_READ_S))
                     content_type = resp.headers.get("content-type", "").lower()
                     status_code = resp.status_code
                     _cl = resp.headers.get("content-length")
@@ -508,7 +561,7 @@ async def helper_fetch_url_content(
                     _final_url = _fu if isinstance(_fu, str) and _fu else url
                     _is_binary, _oversize, _want = _classify(status_code, content_type, _cl)
                     if _want:
-                        _raw = await _drain_curl(resp)
+                        _raw, _whole = await _drain_curl(resp)
                     else:
                         await aclose_curl_response(resp)
             else:
@@ -520,27 +573,30 @@ async def helper_fetch_url_content(
                         status_code = resp.status_code
                         _cl = resp.headers.get("content-length")
                         _last_mod = resp.headers.get("last-modified")
+                        _final_url = str(getattr(resp, "url", None) or url)
                         _is_binary, _oversize, _want = _classify(status_code, content_type, _cl)
                         if _want:
-                            _raw = await _drain_async(resp)
+                            _raw, _whole = await _drain(resp.aiter_bytes(), _STREAM_LIMIT,
+                                                        time.monotonic() + _left(BODY_READ_S))
 
             # Header-only short-circuits (no body was read for these).
             if _is_binary:
-                return FetchError("Error: URL points to a binary file. To read PDFs, download them using file_system and ingest them using knowledge_base.")
+                return FetchError(_BINARY_FILE_TEXT, "a binary file, not a page")
             if _oversize:
                 _clen = int(_cl or "0")
-                return FetchError(f"Error: response from {url} is {_clen // (1024*1024)} MB; refusing to read more than {MAX_BODY_BYTES // (1024*1024)} MB.")
+                return FetchError(f"Error: response from {url} is {_clen // (1024*1024)} MB; refusing to read more than {MAX_BODY_BYTES // (1024*1024)} MB.",
+                                  f"larger than {MAX_BODY_BYTES // (1024*1024)} MB")
             if status_code != 200:
                 # §4UN-fetch: 429 (rate limit per exit) and 503 (exit filtered) rotate the circuit; a 403
                 # or 429 also gets the plain-curl identity once (the site refused the FINGERPRINT). 401
                 # is the application's own answer — no retry.
-                if status_code in (403, 429) and not _plain and attempt < 2 and proxy_url and renew_identity:
+                if status_code in (403, 429) and not _plain and attempt < 2 and proxy_url and _time_for_another():
                     _plain, _refused = True, status_code
                     _log_fetch_kind(url, f"HTTP {status_code}", "retrying once with a plain curl identity "
                                     "on a fresh circuit")
                     await asyncio.sleep(0.5)
                     continue
-                if status_code in (429, 503) and proxy_url and attempt < 2 and renew_identity:
+                if status_code in (429, 503) and proxy_url and attempt < 2 and renew_identity and _time_for_another():
                     # Rotate via a fresh SOCKS-isolated CIRCUIT on the next
                     # attempt (handled at the top of the loop), NOT via
                     # request_new_tor_identity: on this box the control
@@ -552,80 +608,106 @@ async def helper_fetch_url_content(
                     continue
                 _log_fetch_kind(url, f"HTTP {status_code}", "gave up")
                 if status_code == 503 and proxy_url:
-                    return FetchError(f"Error: Access Denied (503) via Tor. The site {url} likely blocks Tor exit nodes. Try a different source.")
+                    return FetchError(f"Error: Access Denied (503) via Tor. The site {url} likely blocks Tor exit nodes. Try a different source.",
+                                      "HTTP 503")
                 if status_code == 429:
                     return FetchError(f"Error: Rate limited (429) by {url} on every Tor circuit tried"
-                                      f"{' and with a plain curl identity' if _plain else ''}. Try a different source.")
+                                      f"{' and with a plain curl identity' if _plain else ''}. Try a different source.",
+                                      "HTTP 429, too many requests")
                 if status_code in (401, 403):
                     _how = (" (a browser and a plain curl identity, on two circuits)" if _plain else "")
-                    return FetchError(f"Error: Access Denied ({status_code}) from {url}{_how}. Application-level forbidden — Tor rotation will not help.")
-                return FetchError(f"Error: Received status {status_code} from {url}")
+                    return FetchError(f"Error: Access Denied ({status_code}) from {url}{_how}. Application-level forbidden — Tor rotation will not help.",
+                                      f"HTTP {status_code}, access denied")
+                return FetchError(f"Error: Received status {status_code} from {url}", f"HTTP {status_code}")
             _hdrs = {"last-modified": _last_mod} if isinstance(_last_mod, str) and _last_mod else None
+            # §5BD m4: by the BYTES read (the limit was compared with the characters: a Greek page of twice the
+            # limit was cut in half without a word)
+            _too_big = len(_raw) > MAX_BODY_BYTES
+            _about = {"served_from": served_from(url, _final_url),       # §5BD m1
+                      "cut": (f"only its first {MAX_BODY_BYTES // (1024*1024)} MB read" if _too_big else
+                              "" if _whole else "only a part read, the server was still sending")}
+            _about = {k: v for k, v in _about.items() if v}
             if read_pdf and bytes(_raw[:5]).startswith(b"%PDF-"):
                 # §4UN-deep: a PDF is read whole or not at all (a cut PDF does not parse)
-                if len(_raw) > MAX_BODY_BYTES:
+                if _too_big:
                     return FetchError(f"Error: the PDF at {url} is larger than "
-                                      f"{MAX_BODY_BYTES // (1024*1024)} MB; refusing to read it.")
+                                      f"{MAX_BODY_BYTES // (1024*1024)} MB; refusing to read it.",
+                                      f"a PDF larger than {MAX_BODY_BYTES // (1024*1024)} MB")
+                if not _whole:
+                    return FetchError(f"Error: the PDF at {url} timed out: the server was still sending it.",
+                                      "the PDF was not sent in time")
                 from .content_check import page_meta
                 _pdf = await _read_pdf(_raw, url)
                 if isinstance(_pdf, FetchError):
                     return _pdf
+                _read, _total = getattr(_pdf, "pages_read", 0), getattr(_pdf, "pages_total", 0)
                 if not _pdf.strip():
                     return FetchError(f"Error: the PDF at {url} has no extractable text "
-                                      f"(a scanned or password-protected PDF).")
+                                      f"(a scanned or password-protected PDF"
+                                      + (f"; {_read} of {_total} pages looked at" if _read < _total else "") + ").",
+                                      "a PDF without extractable text")
                 if not with_meta:
                     return _pdf
                 _m = page_meta("", _hdrs)
                 _m["pdf"] = "1"
+                _m.update(_about)
+                if _total:
+                    _m["pages"] = f"{_read} of {_total}"
                 return _page_text(_pdf, _m)
             if read_pdf and ("application/pdf" in content_type or "octet-stream" in content_type):
                 # asked for as a PDF and it is not one: some other binary file
-                return FetchError("Error: URL points to a binary file. To read PDFs, download them using "
-                                  "file_system and ingest them using knowledge_base.")
+                return FetchError(_BINARY_FILE_TEXT, "a binary file, not a page")
             # 200 — decode the drained body and cap. §4UN-fetch: with no charset in the header the BYTES go to
             # the parser, which honours the page's own <meta charset> (windows-1253 / iso-8859-7 Greek pages
             # came out as mojibake when decoded as utf-8).
-            _charset = page_charset(content_type, _raw)
-            try:
-                _parse_input = _raw.decode(_charset, errors="replace")
-            except (LookupError, TypeError):
-                _parse_input = _raw.decode("utf-8", errors="replace")
-            if len(_parse_input) > MAX_BODY_BYTES:
-                _parse_input = _parse_input[:MAX_BODY_BYTES] + "\n[... TRUNCATED at 5 MB ceiling ...]"
+            def _parse():
+                from .content_check import body_form, plain_text
+                body = decode_page(content_type, _raw[:MAX_BODY_BYTES])
+                form = body_form(content_type, body)
+                if form == "binary":                 # §5BD m3: a .docx came back as 3,000 characters of "PK…"
+                    return FetchError(_BINARY_FILE_TEXT, "a binary file, not a page")
+                return _parse_html(body) if form == "html" else _finish(plain_text(content_type, body), "", "")
 
-            def _parse_html(html_content):
-                from bs4 import BeautifulSoup
-                from .content_check import challenge_reason, extract_main_text
-                text_content = extract_main_text(html_content)           # §4UN-fetch: menus/banners/forms out
-                try:
-                    _t = BeautifulSoup(html_content, "html.parser").title
-                    _title = _t.get_text(" ", strip=True) if _t is not None else ""
-                except Exception:  # noqa: BLE001
-                    _title = ""
-                _wall = challenge_reason(200, _title, text_content or "", _final_url)
+            def _finish(text_content, _title, html_content):
+                from .content_check import challenge_reason, flat_text, page_meta
+                _wall = challenge_reason(200, _title, flat_text(text_content), _final_url)
                 if _wall:
                     return FetchError(f"Error: BLOCKED — {url} answered with {_wall}, not the page's content. "
-                                      f"Nothing was read; do not cite it. Use a different source.")
+                                      f"Nothing was read; do not cite it. Use a different source.", _wall)
                 if not text_content:
-                    return FetchError("Error: No text content extracted from page.")   # §4PE r3: a failure is a TYPE
+                    return FetchError("Error: No text content extracted from page.",   # §4PE r3: a failure is a TYPE
+                                      "no text on the page")
+                if _too_big or not _whole:
+                    text_content += "\n" + (CUT_AT_SIZE_MARK if _too_big else CUT_AT_TIME_MARK)
                 if with_meta:
-                    from .content_check import page_meta
                     try:
                         _m = page_meta(html_content, _hdrs)
                     except Exception:  # noqa: BLE001 — the meta never costs the page
                         _m = {}
                     if _title and not (_m or {}).get("title"):
                         _m["title"] = " ".join(_title.split())[:200]
+                    _m.update(_about)
                     return _page_text(text_content, _m)
                 return text_content
 
-            _parsed = await asyncio.to_thread(_parse_html, _parse_input)
+            def _parse_html(html_content):
+                from bs4 import BeautifulSoup
+                from .content_check import extract_main_text
+                text_content = extract_main_text(html_content)           # §4UN-fetch: menus/banners/forms out
+                try:
+                    _t = BeautifulSoup(html_content, "html.parser").title
+                    _title = _t.get_text(" ", strip=True) if _t is not None else ""
+                except Exception:  # noqa: BLE001
+                    _title = ""
+                return _finish(text_content, _title, html_content)
+
+            _parsed = await asyncio.to_thread(_parse)
             if isinstance(_parsed, FetchError) and _parsed.startswith("Error: BLOCKED"):
                 _log_fetch_kind(url, "challenge page", "not read")
             return _parsed
 
         except Exception as e:
-            if attempt < 2 and proxy_url and renew_identity:
+            if attempt < 2 and proxy_url and renew_identity and _time_for_another():
                 # Retry on a fresh circuit (rotated at the top of the loop
                 # via socks_url_with_identity), NOT a global NEWNYM/daemon
                 # restart — see the 503 branch above.
@@ -633,8 +715,22 @@ async def helper_fetch_url_content(
                 await asyncio.sleep(2)
                 continue
             _log_fetch_kind(url, type(e).__name__, "gave up")
-            return FetchError(f"Error reading {url}: {str(e)}")
+            if isinstance(e, asyncio.TimeoutError) and not str(e):
+                return FetchError(f"Error reading {url}: timed out, the server sent nothing in time", "timed out")
+            return FetchError(f"Error reading {url}: {str(e)}", f"the connection failed: {type(e).__name__}")
     return FetchError(f"Error fetching {url} after 3 retries.")
+
+
+_BINARY_FILE_TEXT = ("Error: URL points to a binary file. To read PDFs, download them using file_system and ingest "
+                     "them using knowledge_base.")
+
+
+def decode_page(content_type: Optional[str], raw: bytes) -> str:
+    """A body as text, by `page_charset`. A charset name that decodes no text (``hex``, ``undefined``) is utf-8."""
+    try:
+        return bytes(raw).decode(page_charset(content_type, raw), errors="replace")
+    except Exception:  # noqa: BLE001
+        return bytes(raw).decode("utf-8", errors="replace")
 
 
 _META_CHARSET_RE = re.compile(rb"""<meta[^>]+charset\s*=\s*["']?\s*([A-Za-z0-9_.:-]+)""", re.I)

@@ -64,7 +64,7 @@ from ..core.node_throughput import (
 # engine returning nothing was the intended outcome anyway. The
 # breaker 'worked' by accident, with its only observability dead.
 logger = logging.getLogger("GhostAgent")
-from ..utils.helpers import url_ssrf_reason, aclose_curl_response
+from ..utils.helpers import url_ssrf_reason, aclose_curl_response, served_from
 from ..utils.helpers import FetchError as _FetchErrorBase   # §4UN-darkres r1: `_FetchTimeout` subclasses it
 from . import search as _search      # §4NK: the shared slot/backfill/no-facts helpers
 from .search import (
@@ -1370,24 +1370,12 @@ async def _fetch_raw_html(url: str, proxy: Optional[str], timeout: float,
     # `_cap_body` could truncate it OOMs the host. Stream and stop at the cap.
     _STREAM_LIMIT = _MAX_ONION_BODY_BYTES + 4096
 
+    # §5BD m6: the clearnet reader's decoding — a charset named only in the page's own <meta> counts too
+    # (a windows-1251 page was all replacement characters)
+    from ..utils.helpers import decode_page
+
     def _decode(buf: bytes, content_type: Optional[str] = None) -> str:
-        # Honour the declared charset before falling back to utf-8. Onion
-        # sites carry a large fraction of Cyrillic/CJK content; force-utf-8
-        # decoding turned those bodies into mojibake (and BeautifulSoup,
-        # handed an already-decoded str, could no longer sniff the real
-        # charset from the meta/Content-Type). Try declared → utf-8 →
-        # latin-1 (never raises).
-        _charset = None
-        if content_type and "charset=" in content_type.lower():
-            _charset = content_type.lower().split("charset=", 1)[1].split(";")[0].strip() or None
-        for _enc in (_charset, "utf-8"):
-            if not _enc:
-                continue
-            try:
-                return buf.decode(_enc)
-            except (LookupError, UnicodeDecodeError):
-                continue
-        return buf.decode("utf-8", errors="replace")
+        return decode_page(content_type, buf)
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -1500,18 +1488,13 @@ async def _read_until(chunks: Any, buf: bytearray, limit: int, deadline: float,
             buf.extend(chunk)
 
 
-def _strip_html(html: str) -> str:
-    """Reduce raw HTML to readable text (research phase), dropping chrome."""
-    try:
-        from bs4 import BeautifulSoup
-
-        soup = BeautifulSoup(html, "html.parser")
-        for tag in soup(["script", "style", "nav", "footer", "iframe", "svg"]):
-            tag.decompose()
-        txt = soup.get_text(separator=" ", strip=True)
-        return " ".join(txt.split()) if txt else ""
-    except Exception:
-        return html
+def _strip_html(html: str, content_type: str = "") -> str:
+    """The readable text of a fetched onion page, by the clearnet reader's own rules (§5BD: table columns, lines
+    and code kept; a file that is not markup returned as written)."""
+    from ..utils.content_check import body_form, extract_main_text, plain_text
+    if body_form(content_type, html) == "html":
+        return extract_main_text(html)
+    return plain_text(content_type, html)
 
 
 class _FetchTimeout(_FetchErrorBase):
@@ -1531,8 +1514,11 @@ class _CutPage(str):
 class _RawPage(str):
     """§4UN-darkres r2: the HTML of a research page fetch, returned UNSTRIPPED so the
     caller strips it outside the fetch's timeout (a 2 MB page took 1.35 s);
-    ``cut`` says the body was cut at its read time."""
+    ``cut`` says the body was cut at its read time, ``content_type`` what the server
+    called it, ``served_from`` the page a redirect on the same onion led to."""
     cut = False
+    content_type = ""
+    served_from = ""
 
 
 #: (first-byte seconds, body deadline as a monotonic instant) for the onion page
@@ -1592,16 +1578,24 @@ async def _fetch_onion_text(url: str, tor_proxy: str) -> str:
     if status != 200 or not html:
         return _FetchError(f"Error: received status {status} from {url}")
     _final = str(_meta.get("final_url") or "")
-    if _final and _redirected_away(url, _final):
+    # §5BD M6: by HOST. `_redirected_away` compares the path too, which is right for a search engine's result
+    # page; an onion whose "/" leads to its own "/index.php" was refused as "a page on another host"
+    if _final and _onion_host(_final) != _onion_host(url):
         # §4PD: the page came from ANOTHER host (an onion bouncing to the
         # clearnet, or to a different onion) — not this source; say so
         return _FetchError(f"Error: {url} redirected to {_display_target(_final)} — a page on another "
                            "host is not this onion; not read")
+    _ctype = str(_meta.get("content_type") or "")
+    from ..utils.content_check import body_form
+    if body_form(_ctype, html) == "binary":                                  # §5BD m3, as the clearnet reader
+        return _FetchError(f"Error: {url} — it is a binary file, not a page this tool reads; not read")
     if _limits:                 # research path: the caller strips it, outside its timeout (r2)
         raw = _RawPage(html)
         raw.cut = bool(_meta.get("cut"))
+        raw.content_type = _ctype
+        raw.served_from = served_from(url, _final) if _final else ""
         return raw
-    text = await asyncio.to_thread(_strip_html, html)
+    text = await asyncio.to_thread(_strip_html, html, _ctype)
     return _CutPage(text) if _meta.get("cut") else text
 
 
@@ -2129,6 +2123,10 @@ def _query_set(query: str, extra_queries: Any) -> List[str]:
     return out
 
 
+#: §5BD m7: an answer from the cache says so, as web_search's does — it read as a second look
+_CACHED_NOTE = ("\n\n[cached: the same request ran within the last 5 minutes — these are its results again, "
+                "not a new look]")
+
 from ..utils.helpers import FetchError as _FetchError  # noqa: E402  (§4PD)
 from .search import neutralise_report_grammar as _neutralise  # noqa: E402  (§4PD: page text is content)
 
@@ -2187,7 +2185,7 @@ async def _darkweb_search_core(
     cache_key = f"onion::{max_results}::" + "||".join(_norm_cache_key(q) for q in queries)   # §4UN-dark: size too
     cached = _cache_get(cache_key)
     if cached is not None:
-        return cached
+        return cached + _CACHED_NOTE
     _BREAKER_CALL.set(set())                     # §4UN-dark: one breaker failure per engine for this call
 
     # Each phrasing gets its OWN identity-tagged circuit in anonymous mode —
@@ -2550,6 +2548,7 @@ async def _darkweb_research_core(
     workspace_model=None,
     max_sources: int = 6,
     urls: Any = None,
+    question: Optional[str] = None,
     **kwargs: Any,
 ) -> str:
     """Search .onion services, then fetch + distill the top results into a
@@ -2557,7 +2556,10 @@ async def _darkweb_research_core(
 
     §4UN-darkres: ``urls`` (optional, ≤ 8) are onion pages the caller already
     chose (e.g. darkweb_search's results) — read FIRST, in order; a query's
-    results fill the remaining slots, and without a query only they are read."""
+    results fill the remaining slots, and without a query only they are read.
+
+    ``question`` (§5BD, as deep_research): the question in plain words. It is never sent to a search engine; it
+    picks the parts of a long page that are read and tells the extractor what is asked."""
     try:                                               # §4PD: a model-passed 'max_sources' as a string or a negative
         max_sources = max(1, min(12, int(max_sources)))          #       raised inside gather() and read as 'zero results'
     except (TypeError, ValueError):
@@ -2590,7 +2592,9 @@ async def _darkweb_research_core(
 
     query = _sanitize_query(query) if query else ""
     # what the extractor is asked about when the caller gave pages but no query
-    _topic = query or "the main facts and news this page reports"
+    question = " ".join(str(question or "").split())[:2000]
+    _topic = query or question or "the main facts and news this page reports"
+    _focus = _search.focus_terms(query, question)       # §5BD m6: what picks the parts of a long page
     tor_proxy = _normalize_tor_proxy(tor_proxy)
     pretty_log("Darkweb Research", (query + (f" + {len(_given)} given page(s)" if _given else ""))
                if query else f"{len(_given)} given page(s)", icon=Icons.TOOL_DARKWEB)
@@ -2601,8 +2605,11 @@ async def _darkweb_research_core(
     cache_key = f"onion-research::{max_sources}::" + (query or "").strip().lower()   # r1: the size too
     if _given or _given_skipped:
         cache_key += "::urls::" + "|".join(_given) + "::skip::" + "|".join(u for u, _ in _given_skipped)
+    if question:
+        cache_key += "::question::" + question.lower()
     cached = _cache_get(cache_key)
     if cached is not None:
+        cached += _CACHED_NOTE                      # §5BD m7
         # ⚠ A CACHE HIT MUST CARRY THE SAME STATUS AS THE RUN IT CACHED
         # (§4GK round 4). This returned the raw report string, so the
         # `darkweb_research_sources_partial` reason_code was dropped and
@@ -2745,7 +2752,9 @@ async def _darkweb_research_core(
                 # r2: stripped here, outside the fetch's timeout
                 _cut = bool(getattr(_res, "cut", False))
                 _page_meta[url] = await asyncio.to_thread(_dark_page_meta, str(_res))   # §4UY N14: its date
-                _res = await asyncio.to_thread(_strip_html, str(_res))
+                if _res.served_from:                                                    # §5BD M6
+                    _page_meta[url] = {**_page_meta[url], "served_from": _res.served_from}
+                _res = await asyncio.to_thread(_strip_html, str(_res), _res.content_type)
                 _res = _CutPage(_res) if _cut else _res
             if isinstance(_res, _FetchError):
                 # the fetcher's own error text (never page text): a timeout or another failure
@@ -2830,8 +2839,11 @@ async def _darkweb_research_core(
         # from an onion page can crash the downstream C++ JSON parser (what
         # _clean_for_cpp prevents). Built once — both degradation routes
         # below return it.
-        raw_preview = (_clean_for_cpp(text[:_RAW_FALLBACK_CHARS])
-                       + "\n[...truncated...]\n")
+        # §5BD m6: the parts of the page that carry the query, as deep_research (it was the first N characters,
+        # and a page that fitted was called truncated)
+        raw_preview = (_clean_for_cpp(await asyncio.to_thread(
+            _search.focus_page_text, text, _focus, _RAW_FALLBACK_CHARS))
+            + ("\n[...truncated...]\n" if len(text) > _RAW_FALLBACK_CHARS else "\n"))
         raw_preview = _neutralise(raw_preview)        # §4PD: page text is content (every return site)
         if isinstance(text, _CutPage):
             # r1 M3: what arrived before the read time ran out — kept as raw text, said so
@@ -2922,11 +2934,11 @@ async def _darkweb_research_core(
                        f"page text", level="WARNING", icon=Icons.WARN)
             return f"### SOURCE: {url}\n{raw_preview}\n"
 
-        safe_text = _clean_for_cpp(text[:_chars])
+        safe_text = _clean_for_cpp(await asyncio.to_thread(_search.focus_page_text, text, _focus, _chars))
         _page_texts[url] = (safe_text, _tokens, getattr(plan, "predicted_s", 0.0))   # §4NK recheck
         payload = {
             "model": model_name,
-            "messages": [{"role": "user", "content": _search.extract_prompt(_topic, safe_text)}],
+            "messages": [{"role": "user", "content": _search.extract_prompt(_topic, safe_text, question)}],
             "temperature": 0.0,
             "max_tokens": _tokens,
         }
@@ -3110,7 +3122,8 @@ async def _darkweb_research_core(
         _recheck = await _search.recheck_all_none(
             page_contents, urls, _page_texts, _topic, llm_client, model_name,
             deadline=_phase_deadline, slot_wait=_QUEUE_ALLOWANCE_S,
-            per_call_s=_WEB_SUMMARY_TIMEOUT_S, label="onion summary recheck")
+            per_call_s=_WEB_SUMMARY_TIMEOUT_S, label="onion summary recheck",
+            prompt_fn=lambda q, t: _search.extract_prompt(q, t, question))
         page_contents = _recheck.contents
         # §4UN-dark: the recheck's summaries pass the same verbatim-address filter as the first ones
         page_contents = [_filter_block_onions(c, u, _page_texts) for c, u in zip(page_contents, urls)] + \
