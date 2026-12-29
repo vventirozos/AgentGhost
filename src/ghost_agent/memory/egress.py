@@ -973,10 +973,11 @@ def _said_and_meant(pattern: str, said: str) -> tuple:
 
 
 def _uploaded_without_a_word(call, said: str, context=None) -> str:
-    """§5BD: the file of a browser `upload` step the owner's CURRENT message does not call for, else "". It calls for it
-    when it names the file (a word of its name: "send my CV", cv.pdf; a file sent with the message is named in it), or
-    when it says "upload it" and the workspace holds no other file. Earlier messages do not count: a page read now
-    could ask for the file of last week."""
+    """§5BD: the file of a browser `upload` step the owner did not ask for, else "". It is asked for when the CURRENT
+    message names it (a word of its name: "send my CV", cv.pdf; a file sent with the message is named in it), or says
+    "upload it" and the file was made for this message or is the only one of the workspace. A short answer without an
+    address ("yes, try again") stands for the message before it, if that one asked to upload this very file. Nothing
+    else earlier counts: a page read now could ask for the file of last week."""
     if isinstance(call, str):
         try:
             call = json.loads(call)
@@ -985,19 +986,53 @@ def _uploaded_without_a_word(call, said: str, context=None) -> str:
     if not isinstance(call, dict):
         return ""
     from ..tools.browser_support import browser_effective_call
-    plain = fold(said)[0]
     for step in browser_effective_call(call)[1]:
         if str(step.get("action") or "").strip().lower() != "upload":
             continue
-        name = re.split(r"[/\\]", str(step.get("path") or ""))[-1]
-        full = fold(name)[0]
-        words = [w for w in re.findall(r"[^\W_]+", full.rsplit(".", 1)[0]) if len(w) > 1 and not w.isdigit()]
-        words = [w for w in words if w not in _NO_NAME] or words
-        named, not_this = _said_and_meant("|".join(rf"(?<![^\W_]){re.escape(w)}s?(?![^\W_])" for w in [full, *words]),
-                                          plain) if full else (False, False)
-        if not named and (not_this or not _said_and_meant(_ASKS_UPLOAD, said)[0] or not _only_file(name, context)):
-            return name or "a file"
+        path = str(step.get("path") or "")
+        name = re.split(r"[/\\]", path)[-1]
+        named, not_this = _names_the_file(name, said)
+        if named or (not not_this and _said_and_meant(_ASKS_UPLOAD, said)[0]
+                     and (_made_for_this(path, context) or _only_file(name, context))):
+            continue
+        if not not_this and _answers_an_upload(name, said):
+            continue
+        return name or "a file"
     return ""
+
+
+def _names_the_file(name: str, said: str) -> tuple:
+    """(is a word of the file's name said, is it refused)"""
+    full = fold(name)[0]
+    if not full:
+        return False, False
+    words = [w for w in re.findall(r"[^\W_]+", full.rsplit(".", 1)[0]) if len(w) > 1 and not w.isdigit()]
+    words = [w for w in words if w not in _NO_NAME] or words
+    return _said_and_meant("|".join(rf"(?<![^\W_]){re.escape(w)}s?(?![^\W_])" for w in [full, *words]), fold(said)[0])
+
+
+def _answers_an_upload(name: str, said: str) -> bool:
+    """Is the message a short answer to go on, after one that asked to upload or send this file?"""
+    if not said.strip() or len(said) > 60 or re.search(r"://|www\.|\w\.[a-z]{2,}\b", said, re.IGNORECASE) \
+            or _REFUSES.search(said):
+        return False
+    from ..utils.provenance import recent_user_messages
+    before = [m for m in recent_user_messages() if m != said][-1:]
+    return bool(before and _names_the_file(name, before[0])[0]
+                and _said_and_meant(r"\b(?:upload|attach|send|submit)\b", before[0])[0])
+
+
+def _made_for_this(path: str, context) -> bool:
+    """Was the file written since the owner's message came ("make a chart and upload it")?"""
+    from ..utils.provenance import file_changed_at, user_message_at
+    box, came = getattr(context, "sandbox_dir", None), user_message_at()
+    if box is None or not came:
+        return False
+    try:
+        from ..tools.file_system import _get_safe_path
+        return file_changed_at(os.lstat(_get_safe_path(box, path))) >= came
+    except Exception:  # noqa: BLE001 — not known to be new
+        return False
 
 
 def _only_file(name: str, context) -> bool:
