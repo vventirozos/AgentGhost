@@ -555,28 +555,57 @@ def test_what_is_taken_back_is_not_sent_also_with_its_answer_on_the_way(page, by
 
 def test_the_stop_button_drops_what_waits(page):
     """Fails where the request ends and the sentence kept before it goes out as the next one."""
-    _lost(page, times=4)
+    _lost(page, times=99)
     page.fill("#ask", "Plan a trip.")
     page.press("#ask", "Enter")
     _until(page, lambda: page.agent.chats)
+    held = _hang(page)
+    _until(page, lambda: held, 1000)
     page.click("#go")
-    page.wait_for_timeout(6000)
+    _give(held[0], "Delete the old backups.")
+    page.wait_for_timeout(2500)
     assert _sent(page) == ["Plan a trip."] and page.agent.inbox == [] and page.text_content("#queue") == ""
 
 
-def test_a_late_stop_does_not_end_what_was_asked_after_it(page):
+def test_the_button_that_closes_the_conversation_drops_what_waited(page):
+    """Fails where a sentence that waits since before goes out after the owner closed the microphone."""
+    _down(page, 99, "")
+    _start(page)
+    page.evaluate("__sound(900, .1)")
+    for _ in range(12):
+        page.evaluate("__sound(320, .001)")
+        page.wait_for_timeout(40)
+    _note(page, "Ghost keeps it")
+    held = _hang(page)
+    _until(page, lambda: held, 1000)
+    page.click("#mic")
+    _give(held[0], "Delete the old backups.")
+    page.wait_for_timeout(1000)
+    assert page.agent.chats == [] and page.text_content("#queue") == ""
+
+
+@pytest.mark.parametrize("text, after", [("Stop.", True), ("Stop.", False), ("Thanks.", True)])
+def test_a_late_stop_does_not_end_what_was_asked_after_it(page, text, after):
     """Fails where "Stop." waits for the transcriber and then cancels a request that did not exist when it was said."""
-    page.unroute("**/api/stt")
-    _lost(page, "Stop.", times=4)
-    page.fill("#ask", "Plan a trip.")
-    page.press("#ask", "Enter")
-    _until(page, lambda: page.agent.chats)
-    n = len(page.agent.heard)
-    _until(page, lambda: len(page.agent.heard) > n, 500)
-    page.wait_for_timeout(800)
-    assert "Stopping" not in page.text_content("#note") and page.agent.inbox == []
-    page.agent.answer("By train.")
-    page.wait_for_function("document.querySelector('#log').textContent.includes('By train.')")
+    cancels = []
+    page.on("request", lambda r: cancels.append(r.url) if "cancel" in r.url else None)
+    page.evaluate(STREAM)
+
+    def ask():
+        page.fill("#ask", "Plan a trip.")
+        page.press("#ask", "Enter")
+        page.wait_for_function("window.__chats === 1")
+    if not after:
+        ask()
+        page.wait_for_timeout(300)
+    _lost(page, times=99)
+    if after:
+        ask()
+    held = _hang(page)
+    _until(page, lambda: held, 1000)
+    _give(held[0], text)
+    page.wait_for_timeout(1000)
+    assert bool(cancels) is not after and page.agent.inbox == []
 
 
 @pytest.mark.parametrize("escape", [True, False])
@@ -606,12 +635,14 @@ def test_the_tone_of_a_failure_waits_for_the_end_of_the_voice(page, escape):
 def test_a_request_the_owner_stopped_did_not_fail(page):
     """Fails where Stop answers with the tone of a failure."""
     page.evaluate(TONES)
+    page.evaluate(STREAM)
     _start(page)
     _say(page, "Check the disks.")
-    _until(page, lambda: page.agent.chats)
-    page.evaluate("window.__tones.length = 0")
+    page.wait_for_function("window.__chats === 1")
+    page.wait_for_timeout(300)
     page.click("#go")
-    page.wait_for_timeout(3000)
+    page.wait_for_function("document.querySelector('#go').title === 'Send'")
+    page.wait_for_timeout(1000)
     assert not set(FELL[1:]) & set(page.evaluate("__tones"))
 
 
