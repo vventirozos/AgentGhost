@@ -50,7 +50,7 @@ def in_projects(sandbox_dir, name, most: int = 6) -> list:
     root = outer_root(sandbox_dir)
     try:
         found = [p for p, _st in regular_files_named(root, Path(root) / "projects", glob.escape(base))
-                 if not any(part.startswith(".") for part in p.relative_to(root).parts)]
+                 if not any(part.startswith(".") for part in os.path.relpath(p, root).split(os.sep))]
     except Exception:  # noqa: BLE001 — nothing to list
         return []
     return sorted(found)[:most]

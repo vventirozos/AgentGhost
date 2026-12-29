@@ -794,9 +794,9 @@ async def _fetch_target(target, tor_proxy):
 
 async def _read_target(target, sandbox_dir):
     """The same for a file of the sandbox. ``how``: the command that converts it, should it need one."""
-    note = ""
     from ..utils.host_paths import outer_root
     from ..utils.logging import requester_is_member
+    note = how = mime_type = ""
     path = _get_safe_path(sandbox_dir, target)
     # Root fallback: when a project is active, sandbox_dir is scoped to
     # <root>/projects/<id>/, but the image may have been written by a
@@ -861,8 +861,7 @@ async def _read_target(target, sandbox_dir):
                     f"use file_system(operation='read') instead."
                 )
         how = "" if mime_type in _NODE_SAFE_MIMES else _convert_command(sandbox_dir, path)
-    return {"data": file_bytes, "mime": "" if is_pdf else mime_type, "is_pdf": is_pdf,
-            "how": "" if is_pdf else how, "note": note}
+    return {"data": file_bytes, "mime": mime_type, "is_pdf": is_pdf, "how": how, "note": note}
 
 
 def _strip_prefix(target) -> str:
