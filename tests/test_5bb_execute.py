@@ -127,6 +127,14 @@ def test_a_wholly_fenced_script_is_unwrapped(box):
     assert "```" not in (box.host_workspace / "a.sh").read_text()
 
 
+def test_two_fenced_blocks_are_not_one():
+    """Fails where the first fence and the last one are taken for a pair and the text between runs as code."""
+    from ghost_agent.utils.sanitizer import extract_code_from_markdown
+    for lang in ("bash", ""):
+        two = f"```{lang}\necho a\n```\nthen\n```{lang}\necho b\n```"
+        assert extract_code_from_markdown(two, "t.sh") == two
+
+
 def test_a_repair_of_the_code_is_told(box):
     """Fails where an unmatched `)` leaves the saved file without a word to the model."""
     res = run(box, filename="r.py", content="print('a'))\nprint('b')\n")
@@ -203,7 +211,8 @@ def test_a_failed_build_before_grep_is_a_failure(box):
 
 
 @pytest.mark.parametrize("cmd", ["grep zzz a.txt", "cd /workspace && grep zzz a.txt", "true && grep zzz a.txt",
-                                 "echo hi > b.txt; grep zzz a.txt", "cat a.txt | grep zzz", "grep -c zzz a.txt"])
+                                 "echo hi > b.txt; grep zzz a.txt", "cat a.txt | grep zzz", "grep -c zzz a.txt",
+                                 "bash -c 'grep zzz a.txt'"])
 def test_a_search_that_ran_and_found_nothing(box, cmd):
     """Fails where the honest empty search counts as a failure again."""
     (box.host_workspace / "a.txt").write_text("abc\n")
@@ -226,7 +235,7 @@ def test_unknown_is_not_no_matches():
     ("make 2> err.log", ["err.log"]), ("make >& out.log", ["out.log"]), ("echo x > $'a b.txt'", ["a b.txt"]),
     ('cat > "app.py" <<EOF\nx > y\nEOF', ["app.py"]), ("cat <<EOF > a.txt\nq\nEOF", ["a.txt"]),
     ("echo x | tee \"a b.txt\"", ["a b.txt"]), ("echo x > $OUT", ["$OUT"]),
-    ("grep '>' f", []), ("make 2>&1", []), ("make > /dev/null", []), ("echo \"a > b\"", []),
+    ("grep '>' f", []), ("make 2>&1", []), ("make > /dev/null", []), ("echo x > /dev/../workspace/a", ["/dev/../workspace/a"]), ("echo \"a > b\"", []),
     ("[[ a > b ]]", []), ("echo $((3 > 2))", []), ("sort < in.txt", []),
     ("git checkout -- app.py", ["app.py"]), ("git restore app.py", ["app.py"]),
 ])
@@ -287,6 +296,7 @@ def test_white_space_that_bash_keeps_in_a_word():
     ("yes | sh -c 'read x; exit 0'", 0),
     ("yes | python3 -c 'print(input())'", 0),
     ("yes | python3 -c 'raise SystemExit(3)'", 3),
+    ("python3 app/t.py | tee l.txt; echo x", 4),
     ("(cd app && python3 t.py); echo x", 4),
     ("python3 ok.py; (cd app && python3 t.py); echo x", 4),
     ("(cd app && python3 t.py) || echo x", 0),
@@ -347,6 +357,7 @@ def test_reads_of_the_run_records_pass(cmd):
 @pytest.mark.parametrize("cmd", [
     "cp /dev/null /workspace/.services/web.log", "cd .services && rm x", "rm -rf .services/*mc-*",
     "for f in .services/a .services/b; do rm $f; done", "find .services -name '*mc*' | xargs rm",
+    "for f in .services/a .services/b; do echo x > $f; done",
     'D=.services; echo x > "$D/registry.json"', "python3 -c \"import shutil; shutil.rmtree('/workspace/.services')\"",
     "ls .services | xargs rm", "mv .services/a.log /tmp/", "echo x > \".services/web.log\"",
 ])

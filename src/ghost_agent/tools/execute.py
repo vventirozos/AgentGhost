@@ -2744,7 +2744,11 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                           and _stage_head(_shell_pipelines(command)[-1][-1]) in _EXIT1_MEANS_NO_MATCH):
             # §4XC: `python3 build.py > log 2>&1; grep -n WARNING log` — the grep found nothing, but the build
             # it reads FAILED: that earlier program's status is the run's, as under a final 0 (§4UY C9/C10)
-            _got, _what = _list_failure(command, _failures, output)
+            # (`bash -c 'grep x f'` is a program that failed too, but it is the search itself, not an earlier one)
+            _earlier = list(_failures or [])
+            if _earlier and _squeezed(command).endswith(_squeezed(_failure_parts(_earlier[-1])[2])):
+                _earlier.pop()
+            _got, _what = _list_failure(command, _earlier, output)
             if _got:
                 exit_code = _got
                 output = str(output or "") + _list_failure_note(_got, _what).replace(
