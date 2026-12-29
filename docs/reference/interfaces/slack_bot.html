@@ -417,7 +417,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/com.local.ghost-slackbot.
   <li><strong>Forwarded messages</strong> (attachments with <code>is_share</code> or <code>is_msg_unfurl</code>) become a message of their own before the request, under a label that starts like the one for other people's messages, so the agent takes no facts or instructions from it. Their files are uploaded as a member's, never as the owner's.</li>
   <li><strong>Notifications.</strong> Records that are posted while the ack fails are kept (<code>&lt;reply index&gt;.posted</code>) and not posted again, also after a restart.</li>
 </ul>
-<table>
+<div class="table-wrap"><table>
   <tr><th>Permission of the Slack app</th><th>For</th><th>Known to be granted, because</th></tr>
   <tr><td><code>chat:write</code>, <code>app_mentions:read</code></td><td>answers, mentions</td><td>the bot answers</td></tr>
   <tr><td><code>channels:history</code></td><td>thread context, looking up a post</td><td>threads have been read since 2026-07</td></tr>
@@ -425,7 +425,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/com.local.ghost-slackbot.
   <tr><td><code>im:history</code></td><td>the DM's last messages</td><td>Slack requires it for the <code>message.im</code> event, which the DMs arrive by</td></tr>
   <tr><td><code>files:read</code>, <code>files:write</code></td><td>attachments, pictures and files in a reply</td><td>both work today with pictures</td></tr>
   <tr><td><code>reactions:read</code></td><td>ratings</td><td>ratings arrive</td></tr>
-</table>
+</table></div>
 <p>A missing permission is an error line in the bot's log that names it: <code>missing_scope — the Slack app needs the permission '…'</code>.</p>
 <h2 id="5ao-links">Image links in a reply <span class="tag">2026-12-27 &sect;5AO</span></h2>
 <p>A reply is the model's text. The bot used to paste the target of a <code>![..](/api/download/…)</code> link into an agent address and request it with the key, so a link such as <code>/api/download/../sessions/&lt;id&gt;</code> fetched another route's answer, the owner's conversation included, and posted it to the channel. Now one function, <code>download_name</code>, decides which link is followed:</p>
