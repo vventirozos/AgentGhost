@@ -223,8 +223,7 @@ MAX_VRAM_GIB = "4.5"          # sd-cli managed budget; measured at 1152×768 wit
 # render measured: a single-reference edit 375 s, a 2-subject render 369 s,
 # T2I 245 s — 750 s keeps the same ~2× margin. ⚠ A CFG > 1 render at the
 # full budget does NOT fit (cfg 4 measured 1,066 s, 80 s/step): MAX_GUIDANCE
-# clamps every request to 1, and the agent's cfg-4 collage leg is off
-# (image_gen.py COLLAGE_CFG_LEG).
+# clamps every request to 1.
 GEN_TIMEOUT_S = 750.0
 # How long a queued request waits for the single GPU before 503. Sized against
 # the CLIENT's own ceiling, not by feel: the agent's image pool uses httpx
@@ -280,11 +279,9 @@ PREFLIGHT_STEPS = TURBO_STEPS
 # render size, not optimism.
 MAX_REFERENCES = 1
 MAX_REFERENCE_BYTES = 12 * 1024 * 1024
-# A prompt is an argv entry and a parser input, so it needs a ceiling on both
-# counts: Linux caps a single argument at 128 KiB (MAX_ARG_STRLEN) — past that
-# Popen fails with E2BIG, a 500 where a 400 belongs — and the A1111 attention
-# parser is quadratic in bracket depth, so a pathological prompt burns CPU on
-# the GPU thread while `_gpu_lock` is held. No real prompt is near this.
+# A prompt is an argv entry, so it needs a ceiling: Linux caps a single argument
+# at 128 KiB (MAX_ARG_STRLEN) — past that Popen fails with E2BIG, a 500 where a
+# 400 belongs. No real prompt is near this.
 MAX_PROMPT_CHARS = 8000
 # The model's own RGBA recipe (model card): the prompt is wrapped, nothing else.
 RGBA_PROMPT_PREFIX = "This is an RGBA image with transparency. "
@@ -368,63 +365,11 @@ async def _run_on_gpu(fn):
 
 
 # --- prompt handling ---------------------------------------------------------
-# The previous (CLIP) backend parsed A1111 attention syntax — "(x:1.3)",
-# "((x))", "[x]" — into per-token weights. Qwen-Image's encoder is an LLM
-# that reads the prompt as prose: the parens and ":1.3" would enter it as
-# literal text. The agent no longer emits the syntax, but a user-typed
-# prompt still might, so the node flattens it to plain words. The parser is
-# kept verbatim (it is the A1111 grammar; only the consumer changed).
-_ATTN_RE = _re.compile(
-    r"\\\(|\\\)|\\\[|\\\]|\\\\|\(|\[|:\s*([+-]?[\d.]+)\s*\)|\)|\]|[^\\()\[\]:]+|:"
-)
-
-
-def parse_prompt_attention(text):
-    """A1111 attention parser: (x)=1.1, ((x))=1.21, [x]=0.9, (x:1.4)=1.4.
-    Returns [[text, weight], ...] with same-weight runs merged."""
-    res, round_b, square_b = [], [], []
-
-    def mul(start, m):
-        for p in range(start, len(res)):
-            res[p][1] *= m
-
-    for match in _ATTN_RE.finditer(text):
-        tok, w = match.group(0), match.group(1)
-        if tok.startswith("\\"):
-            res.append([tok[1:], 1.0])
-        elif tok == "(":
-            round_b.append(len(res))
-        elif tok == "[":
-            square_b.append(len(res))
-        elif w is not None and round_b:
-            mul(round_b.pop(), float(w))
-        elif tok == ")" and round_b:
-            mul(round_b.pop(), 1.1)
-        elif tok == "]" and square_b:
-            mul(square_b.pop(), 1 / 1.1)
-        else:
-            res.append([tok, 1.0])
-    for pos in round_b:
-        mul(pos, 1.1)
-    for pos in square_b:
-        mul(pos, 1 / 1.1)
-    if not res:
-        res = [["", 1.0]]
-    i = 0
-    while i + 1 < len(res):
-        if res[i][1] == res[i + 1][1]:
-            res[i][0] += res[i + 1][0]
-            del res[i + 1]
-        else:
-            i += 1
-    return res
-
-
-def strip_attention_syntax(text: str) -> str:
-    """'(sharp focus:1.2), [background]' → 'sharp focus, background'.
-    Weights are dropped, the words stay in order; whitespace is tidied."""
-    flat = "".join(chunk for chunk, _w in parse_prompt_attention(text or ""))
-    return _re.sub(r"\s+", " ", flat).strip()
+def clean_prompt(text: str) -> str:
+    """The prompt as it was written, with white space collapsed. Nothing else is
+    touched: brackets, colons and numbers belong to the words the picture must
+    show ("Party (Saturday 20:00)"). The text encoder is an LLM and reads prose."""
+    return " ".join((text or "").split())
 
 
 def resolve_seed(requested) -> int:
@@ -836,13 +781,13 @@ def build_sd_cli_args(prompt: str, width: int, height: int, steps: int,
           if int(steps) == TURBO_STEPS else ()),
         "-W", str(int(width)),
         "-H", str(int(height)),
-        "-p", strip_attention_syntax(prompt),
+        "-p", clean_prompt(prompt),
         "-o", str(out_path),
     ]
     if seed is not None:
         args += ["--seed", str(int(seed))]
     if float(guidance) > 1.0 and negative_prompt:
-        args += ["--negative-prompt", strip_attention_syntax(negative_prompt)]
+        args += ["--negative-prompt", clean_prompt(negative_prompt)]
     if ref_paths:
         args += ["--llm_vision", MMPROJ_PATH]
         for rp in ref_paths:
@@ -1470,15 +1415,13 @@ async def generate_image(req: ImageRequest, request: Request):
     if len(req.prompt or "") > MAX_PROMPT_CHARS:
         raise HTTPException(status_code=400,
                             detail=f"prompt exceeds {MAX_PROMPT_CHARS} characters")
-    # §4KD: the SAME cap on negative_prompt — under CFG (every edit) it goes
-    # through the quadratic attention-syntax parser on the GPU thread WITH THE
-    # LOCK HELD and no timeout (36 s at 100 KB, hours at the 24 MB body cap)
+    # §4KD: the SAME cap on negative_prompt (it is an argv entry too)
     if len(req.negative_prompt or "") > MAX_PROMPT_CHARS:
         raise HTTPException(status_code=400,
                             detail=f"negative_prompt exceeds {MAX_PROMPT_CHARS} characters")
     if "\x00" in (req.prompt or "") or "\x00" in (req.negative_prompt or ""):
         raise HTTPException(status_code=400, detail="prompt contains a NUL byte")
-    if not strip_attention_syntax(req.prompt or "").strip():
+    if not clean_prompt(req.prompt):
         raise HTTPException(status_code=400, detail="prompt is empty")
     try:
         width, height = _resolve_size(req, fallback)

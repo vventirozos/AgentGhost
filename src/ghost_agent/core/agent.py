@@ -11764,29 +11764,57 @@ def _foreign_image_note(text, tools_run_this_turn, sandbox_root=None, include_mi
         return ""
 
 
+#: a render's file name, in the tool's own lines about what a picture was made from
+_RENDER_NAME_RE = re.compile(r"\bgen_[\w-]+\.(?:png|jpe?g|webp)\b")
+
+
+def _renders_started_from(tools_run_this_turn) -> set:
+    """Basenames of the renders another render of this request started from (named in its result before
+    the picture's own line): the steps on the way, not results of their own."""
+    out: set = set()
+    for t in (tools_run_this_turn or []):
+        if not isinstance(t, dict) or t.get("_synthetic"):
+            continue
+        body = str(t.get("content") or "")
+        if body.lstrip().startswith("SUCCESS: Image generated"):
+            out.update(_RENDER_NAME_RE.findall(body.split("![generated image](", 1)[0]))
+    return out
+
+
 def _unshown_image_note(text, tools_run_this_turn, sandbox_root=None) -> str:
     """The markdown line for the LAST image generated this request when the
-    reply DISPLAYS none of them, else "" (§4MG). Live 2026-10-07: the time
-    budget ran out after two ~10-minute renders; the forced report linked
-    no image, so the user saw prose about three pictures and none of them.
+    reply DISPLAYS none of them (§4MG), and a line naming the others it left
+    out (§5BG: three made, one shown, not a word about two). "" when nothing
+    is missing. Live 2026-10-07: the time budget ran out after two ~10-minute
+    renders; the forced report linked no image, so the user saw prose about
+    three pictures and none of them.
 
     Displayed = an `/api/download/…<name>` link, not the bare name: "saved
     as gen_a.png" shows nothing, and on the streamed path the raw text still
     holds tool-call markup the user never saw (review) — callers pass the
-    VISIBLE text. A file that no longer exists is not linked."""
+    VISIBLE text. A file that no longer exists is not linked. A picture
+    another render started from, or one the reply names, is not listed."""
     try:
+        body = str(text or "")
+
+        def _exists(note: str) -> bool:
+            return sandbox_root is None or not _drop_missing_download_links(note, sandbox_root)[1]
         gen = _turn_generated_images(tools_run_this_turn)
         if not gen:
             return ""
-        shown = {os.path.basename(m.group(2).split("?", 1)[0])
-                 for m in _DOWNLOAD_LINK_RE.finditer(str(text or ""))}
-        if any(os.path.basename(g) in shown for g in gen):
-            return ""
-        note = f"\n\n![generated image](/api/download/{gen[-1]})"
-        if sandbox_root is not None:
-            _, dropped = _drop_missing_download_links(note, sandbox_root)
-            if dropped:
-                return ""
+        shown = {os.path.basename(m.group(2).split("?", 1)[0]) for m in _DOWNLOAD_LINK_RE.finditer(body)}
+        note = ""
+        if not any(os.path.basename(g) in shown for g in gen):
+            note = f"\n\n![generated image](/api/download/{gen[-1]})"
+            if not _exists(note):
+                note = ""
+            shown.add(os.path.basename(gen[-1]))
+        steps = _renders_started_from(tools_run_this_turn)
+        left = [f"[{os.path.basename(g)}](/api/download/{g})" for g in gen
+                if os.path.basename(g) not in shown | steps and os.path.basename(g) not in body]
+        left = [x for x in left if _exists(x)]
+        if left:
+            note += "\n\nℹ️ Also made in this request and not shown: " + ", ".join(left) + "."
         return note
     except Exception:  # noqa: BLE001
         return ""
@@ -12156,8 +12184,6 @@ _SUBJECT_REFERENCE_RE = re.compile(r"^REFERENCE PHOTO: (\S+) — (?:left to righ
                                    re.MULTILINE)
 #: §4PB: a plain edit's record of the picture it started from — "EDITED FROM: <file>"
 _EDIT_REFERENCE_RE = re.compile(r"^EDITED FROM: (\S+)\s*$", re.MULTILINE)
-_JOINED_EDIT_RE = re.compile(r"^REFERENCE: the model saw these pictures (?:joined left to right|as separate "
-                             r"references, the first one the picture it edited): ", re.MULTILINE)
 
 
 def pivot_steer_message(pivot_num: int, failures: int, last_error, tool_names,
@@ -12286,23 +12312,6 @@ def _turn_edit_reference(tools_run_this_turn):
                 continue
             m = _EDIT_REFERENCE_RE.search(body)
             last = m.group(1).strip() if m else None
-        except Exception:  # noqa: BLE001
-            continue
-    return last
-
-
-def _turn_edit_was_joined(tools_run_this_turn) -> bool:
-    """The LAST image generated this request was a `keep_first` edit. The user
-    names several pictures then, so the first one named may be the face and
-    not the picture that was changed: its own record says which it was."""
-    last = False
-    for t in (tools_run_this_turn or []):
-        try:
-            if not isinstance(t, dict) or t.get("_synthetic"):
-                continue
-            body = str(t.get("content") or "")
-            if body.lstrip().startswith("SUCCESS: Image generated"):
-                last = bool(_JOINED_EDIT_RE.search(body))
         except Exception:  # noqa: BLE001
             continue
     return last
@@ -29914,7 +29923,7 @@ class GhostAgent:
             pass
         if _img_note:
             final_ai_content = (final_ai_content or "").rstrip() + _img_note
-            pretty_log("Unshown Image", "the reply showed no generated image — appended the last one",
+            pretty_log("Unshown Image", f"the reply left out generated images — appended: {_img_note.strip()[:160]}",
                        icon=Icons.IMAGE_GEN)
         # §4QX: the system shows what the picture shows (after the unshown-image
         # link, which decides which picture is shown) — §4UY image-1: DIRECTLY
@@ -36955,12 +36964,13 @@ class GhostAgent:
             if ref_path:
                 return ref_path, ref[1]
         # §4PB: a plain edit is judged before/after against the picture it
-        # started from (a user's screenshot still wins when one was given,
-        # except over a joined edit: see _turn_edit_was_joined)
-        if not before or _turn_edit_was_joined(tools_run):
-            edited_from = _turn_edit_reference(tools_run)
-            if edited_from:
-                ref_path = _resolve_image_path(edited_from, sbx)
+        # started from. §5BG: the tool's own record before any name found in the
+        # message — "photo.jpg" is read out of "my photo.jpg", and may exist
+        edited_from = _turn_edit_reference(tools_run)
+        if edited_from:
+            from urllib.parse import unquote
+            for name in dict.fromkeys((edited_from, unquote(edited_from))):      # written percent-encoded
+                ref_path = _resolve_image_path(name, sbx)
                 if ref_path:
                     return ref_path, None
         return before, None
@@ -38390,7 +38400,7 @@ class GhostAgent:
                     full_content = (full_content or "") + _img_note_s
                     if locals().get("_stream_effective_content"):
                         _stream_effective_content = _stream_effective_content + _img_note_s
-                    pretty_log("Unshown Image", "the streamed reply showed no generated image — appended the last one",
+                    pretty_log("Unshown Image", f"the streamed reply left out generated images — appended: {_img_note_s.strip()[:160]}",
                                icon=Icons.IMAGE_GEN)
             except Exception as _ui_exc:  # noqa: BLE001
                 logger.debug("streamed unshown-image check skipped: %s", _ui_exc)

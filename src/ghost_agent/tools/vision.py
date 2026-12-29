@@ -510,6 +510,14 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
                 root_path = _get_safe_path(Path(sandbox_dir).parent.parent, target)
                 if root_path.exists():
                     path = root_path
+            if not path.exists() and sandbox_dir is not None:
+                # §5BG: the other spellings the image tool accepts (a macOS screenshot's no-break space, a
+                # render's bare name after its project was closed) — the same file must open here too
+                from .image_gen import _resolve_reference
+                try:
+                    path = await asyncio.to_thread(_resolve_reference, target, sandbox_dir)
+                except (ValueError, OSError):
+                    pass
             if not path.exists():
                 pretty_log("Vision Error", f"not found: {str(target)[:72]}", level="WARNING", icon=Icons.WARN)
                 return f"Error: File '{target}' not found. Use the `file_system` tool with operation='list_files' to check the sandbox directory."

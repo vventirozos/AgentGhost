@@ -524,9 +524,9 @@ def image_node_slot_wait_s(payload=None) -> float:
 
 
 #: §4QG: appended to the error the TOOL returns, so the model stops instead
-#: of calling generate_image again with the same request.
+#: of calling image_generation again with the same request.
 _IMAGE_NO_RETRY_HINT = {
-    "deterministic": (" — this failure would repeat: do NOT call generate_image "
+    "deterministic": (" — this failure would repeat: do NOT call image_generation "
                       "again with the same request (change the reference — the size only "
                       "sets the shape — or tell the user it failed)."),
     "busy": (" — the image node is busy with another render: do NOT retry "
