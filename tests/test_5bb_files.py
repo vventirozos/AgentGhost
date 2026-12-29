@@ -930,3 +930,31 @@ def test_an_edit_of_a_read_only_file_says_what_write_says(box, op):
     r = str(_do(box, "edit" if op == "edit" else "replace", path="ro.txt", **kw))
     assert "read-only" in r and "chmod u+w /workspace/ro.txt" in r and str(box) not in r
     assert p.read_text() == "keep this\n"
+
+
+def test_a_file_named_twice_by_one_delete_comes_back_as_it_was(box):
+    """Fails where `rm -f d/*.txt; rm -rf d` makes the folder's record name the text from before the request, and
+    the restore says that the newer one was not kept."""
+    d = box / "d"
+    d.mkdir()
+    (d / "b.txt").write_text("owner\n")
+    _do(box, "write", path="d/b.txt", content="request\n")
+    kept, skipped = FV.keep_previous([d / "b.txt", d], box, removes=True)
+    assert len(kept) == 1 and not skipped
+    (d / "b.txt").unlink()
+    d.rmdir()
+    r = str(_do(box, "restore", path="d"))
+    assert (d / "b.txt").read_text() == "request\n" and "NOT restored" not in r
+
+
+def test_after_delete_restore_and_write_the_owners_text_is_what_restore_finds(box):
+    """Fails where the write after a restore keeps the request's own text as a new version from before it."""
+    p = box / "a.txt"
+    p.write_text("owner\n")
+    _do(box, "write", path="a.txt", content="one\n")
+    _do(box, "delete", path="a.txt")
+    _do(box, "restore", path="a.txt")
+    assert p.read_text() == "one\n"
+    _do(box, "write", path="a.txt", content="two\n")
+    _do(box, "restore", path="a.txt")
+    assert p.read_text() == "owner\n"

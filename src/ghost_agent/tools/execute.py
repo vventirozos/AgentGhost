@@ -2226,7 +2226,7 @@ def _named_paths(command: str, cwd: str, script: str = ""):
         got = _script_of(head, args, raw) if script else None
         for a in ([got[1]] if got else [] if script else args):
             if a and len(a) < 500 and not a.startswith("-") and not re.search(r"[$~*?<>\n]", a):
-                paths.append(os.path.normpath(os.path.join(cwd, a)))
+                paths.append(os.path.normpath(os.path.join(cwd, a.split("::")[0])))      # pytest's file::test
                 words.append(a)
     return paths, folders, words
 
@@ -2247,8 +2247,8 @@ def _found_elsewhere(command: str, out, sandbox_dir, cwd: str, retry: str, retry
     the root although game.py stood in the project's own top, and the rerun's `cd` error replaced the true one).
 
     "" as well when the first run may have had an effect or a folder the command enters does not exist there. A
-    command that only reads needs two things more: its own error names that file, and no other file it names stands
-    here (`ls | grep main.py` and `grep main.py README.md` answered with the files of the other folder). Blocking file work: call it in a thread."""
+    command that only reads needs two things more: its own error names every file it would find there, and no other file it names
+    stands here (`ls | grep main.py` and `grep main.py README.md` answered with the files of the other folder). Blocking file work: call it in a thread."""
     from ..utils.host_paths import outer_root, stat_agent_path
     root = outer_root(sandbox_dir)
 
@@ -2273,7 +2273,8 @@ def _found_elsewhere(command: str, out, sandbox_dir, cwd: str, retry: str, retry
             return next((p for a, b, p in pairs if b and not a), "")
         if any(a for a, _b, _p in pairs):
             return ""
-        return next((p for (_a, b, p), w in zip(pairs, now[2]) if b and _said_missing(w, out)), "")
+        there = [(p, _said_missing(w, out)) for (_a, b, p), w in zip(pairs, now[2]) if b]
+        return there[0][0] if there and all(said for _p, said in there) else ""
     except Exception:  # noqa: BLE001 — no evidence, no second run
         logging.getLogger("GhostAgent").debug("retry check skipped", exc_info=True)
         return ""

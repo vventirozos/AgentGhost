@@ -670,6 +670,8 @@ def keep_previous(paths: Iterable, root, *, scope: Optional[str] = None,
         mark = (store.name, rel.as_posix())
         mine = _first_keep[mark] if who and _already_kept(mark, who, window_s) else None
         before = f"{rel.as_posix()}@{mine[5]}" if mine and mine[5] else ""
+        if mine and removes and mine[6] == stamp + _AT_DELETE:
+            before = f"{rel.as_posix()}@{mine[6]}"     # `rm -f d/*.txt; rm -rf d` names it twice in one call
         if before and st.st_mode & 0o111:
             _carry_exec_bits(before, st.st_mode, root)
         if mine and (not removes or (before and _holds_now(before, root))):
@@ -1041,6 +1043,8 @@ def _put_version_back(pick: str, root: Path) -> Tuple[bool, str, str]:
     _lost = (f" (the content it replaced was NOT kept: {'; '.join(_sk[:3])})" if _sk and not kept else
              " (the content it replaced was this request's own change and was not kept)" if _exists and not kept
              and _file_sig(target) and os.lstat(target).st_size else "")
+    if not _exists:
+        writes_missing(target, root)                    # what this restore makes is the request's own
     try:
         # §4XC r2: the workspace side — folders made, the version written and renamed — goes through the
         # pinned walk from the workspace's real root (by-path mkdir/os.replace followed a swapped folder)

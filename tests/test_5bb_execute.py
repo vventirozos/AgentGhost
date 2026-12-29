@@ -218,7 +218,7 @@ def test_a_script_that_is_not_at_the_retry_place_runs_once(box):
 
 
 HEALS = ["sed -n 1,5p /workspace/game.py", "wc -l /workspace/game.py", "cd /workspace && cat game.py", "ls /workspace/src",
-         "python3 -m pytest -q /workspace/tests/test_g.py", "python3 -m py_compile /workspace/game.py"]
+         "python3 -m pytest -q /workspace/tests/test_g.py", "python3 -m pytest -q /workspace/tests/test_g.py::test_a", "python3 -m py_compile /workspace/game.py"]
 
 
 @pytest.mark.parametrize("cmd", HEALS)
@@ -251,13 +251,14 @@ def test_no_second_run_without_evidence(box, cmd):
 @pytest.mark.parametrize("cmd", [
     "ls | grep main.py", "ls -la | grep -q main.py && echo yes", "grep main.py README.md", "cat README.md | grep main.py",
     "test -f main.py && echo yes", "[ -f main.py ]", "[[ -f main.py ]]", "cat main.py 2>/dev/null",
-    "cat README.md main.py", "ls xmain.py; test -f main.py",
+    "cat README.md main.py", "ls xmain.py; test -f main.py", "cat conf.json; ls | grep main.py",
 ])
 def test_a_true_no_is_not_answered_from_another_folder(box, cmd):
     """Fails where the root's main.py or README.md answers a question about the project, which has none / another."""
     (box.host_workspace / "projects" / PID / "README.md").write_text("project\n")
     (box.host_workspace / "README.md").write_text("root: run main.py\n")
     (box.host_workspace / "main.py").write_text("print('root')\n")
+    (box.host_workspace / "conf.json").write_text("{}\n")
     res = run(box, project=True, command=cmd)
     assert len(box.calls) == 1 and "ran again" not in res and "root: run" not in res
 
