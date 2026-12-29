@@ -174,7 +174,7 @@ _REDIR_OP_RE = re.compile(r"(?:\{\w+\}|\d+|&)?(?:>>|>\||>&|<<<|<<-?|<>|<&|>|<)")
 
 
 def split_redirects(seg: str):
-    """THE reader of redirections (§5BB): ``(the simple command without them, [files they WRITE])``.
+    """THE reader of redirections (§5BB): ``(the simple command without the writing ones, [files they WRITE])``.
 
     Quote-aware, so `> "my notes.txt"`, `>'a b'`, `> my\\ notes.txt`, `>|f`, `&>f`, `2>f` and `>&f` name their
     file and the `>` of `grep '>' f`, `$((a > b))` or `[[ a > b ]]` names none. A copy onto a descriptor
@@ -186,7 +186,7 @@ def split_redirects(seg: str):
     if re.match(r"\s*\[\[(?=\s)", seg):
         return seg, []
     while i < n:
-        j = _span_end(seg, i)
+        j = i + len(_UNKNOWN) if seg.startswith(_UNKNOWN, i) else _span_end(seg, i)   # our own marker is a word
         if j > i:
             out.append(seg[i:j])
             i = j
@@ -203,12 +203,15 @@ def split_redirects(seg: str):
         while i < n and seg[i] in " \t":
             i += 1
         start = i
-        while i < n and not seg[i].isspace() and seg[i] not in "<>;|&()":
-            i = max(i + 1, _span_end(seg, i))
+        while i < n and not seg[i].isspace() and (seg[i] not in "<>;|&()" or seg.startswith(_UNKNOWN, i)):
+            i = i + len(_UNKNOWN) if seg.startswith(_UNKNOWN, i) else max(i + 1, _span_end(seg, i))
         raw = seg[start:i]
-        out.append(" ")
         word = i
-        if op.startswith("<") or not raw:
+        if op.startswith("<"):
+            out.append(f" {op} {raw}")                       # an input stays among the words (`tar xz < a.tgz`)
+            continue
+        out.append(" ")
+        if not raw:
             continue
         try:
             name = "".join(shlex.split(raw))

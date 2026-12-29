@@ -869,7 +869,7 @@ SHIPPED = [('rm', 'rm -rf projects', '/workspace', True),
  ('rm', 'cd /tmp && eval "$(cat <<\'E\'\ncd /workspace\nE\n)" && rm -rf *', '/workspace', False),
  ('rm', 'cd /tmp; exec 3<&0; cd /workspace; rm -rf *', '/workspace', True),
  ('rm', 'cd /tmp && rm -rf * # ; cd /workspace && rm -rf *', '/workspace', False),
- ('rm', "cd /tmp && echo $'\\'' ; cd /workspace; rm -rf * #'", '/workspace', False),
+ ('rm', "cd /tmp && echo $'\\'' ; cd /workspace; rm -rf * #'", '/workspace', True),       # §5BB: `$'…'` is read as bash reads it — this wipes the workspace
  ('rm', 'cd /tmp && echo "$(cd /workspace)" && rm -rf *', '/workspace', True),
  ('rm', 'cd /tmp && x=$(cd /workspace && rm -rf *)', '/workspace', True),
  ('rm', 'cd /tmp && echo `cd /workspace; rm -rf *`', '/workspace', False),
