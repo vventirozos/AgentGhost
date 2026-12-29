@@ -22,7 +22,7 @@ def parse_python(source, *, too_deep_is_fine: bool = True) -> ast.AST:
     """``ast.parse`` by the sandbox's rules; raises what ``ast.parse`` raises."""
     try:
         return ast.parse(source, feature_version=SANDBOX_PYTHON)
-    except RecursionError:
+    except (RecursionError, MemoryError):            # MemoryError: "Parser stack overflowed", thousands of brackets
         # 3.13 gives up on an expression of some 10,000 terms that older ones read: no verdict is not a refusal.
         # (An outline needs the tree itself, so it asks for the error.)
         if not too_deep_is_fine:

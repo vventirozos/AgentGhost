@@ -78,6 +78,7 @@ async def test_ran_then_missing_data_file_is_not_re_run(tmp_path):
 async def test_genuine_wrong_cwd_still_heals(tmp_path):
     """The legitimate case still works: a startup 'can't open file' (no
     traceback, non-timeout code) DOES trigger the root-cwd retry."""
+    (tmp_path / "chart.py").write_text("x\n")      # a second run needs the file there (§5BB)
     miss = ("python3: can't open file 'chart.py': "
             "[Errno 2] No such file or directory")
     mgr = _mock_mgr(returns=[(miss, 2), ("chart drawn", 0)])

@@ -80,7 +80,7 @@ def _repair_line(line: str) -> str:
     """
     # 0. Strip unexpected trailing backslash (causes: SyntaxError: unexpected character after line continuation)
     # Matches backslashes followed by optional whitespace and optional comments
-    match = re.search(r'(\\+)(\s*(?:#.*)?)$', line)
+    match = re.search(r'(?<!\\)(\\+)(\s*(?:#.*)?)$', line)
     if match:
         num_slashes = len(match.group(1))
         if num_slashes % 2 != 0:
@@ -375,6 +375,13 @@ def _try_html_unescape_rescue(content: str, ext: str) -> str:
         return decoded
     except SyntaxError:
         return content  # decode didn't help — leave original
+
+
+def cleaned_only(sent: str, saved: str, filename: str) -> bool:
+    """``saved`` is ``sent`` without its wrapper (a fence, a CDATA envelope) and control characters: no syntax was
+    repaired."""
+    text = extract_code_from_markdown(_strip_cdata_envelope(sent), filename=filename)
+    return "".join(ch for ch in text if ord(ch) >= 32 or ch in "\n\r\t").strip() == saved.strip()
 
 
 def sanitize_code(content: str, filename: str) -> Tuple[str, Optional[str]]:

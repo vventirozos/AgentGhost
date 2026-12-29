@@ -87,6 +87,7 @@ async def test_scoped_file_still_runs_by_bare_relative_path(tmp_path):
 
 async def test_workspace_remap_retry_keeps_spill(tmp_path):
     sb, root = _scoped(tmp_path)
+    (sb / "foo.py").write_text("x\n")            # a second run needs the file there (§5BB)
     m = _manager([
         ("python3: can't open file '/workspace/foo.py'", 2),
         ("ran remapped", 0),
@@ -102,6 +103,7 @@ async def test_workspace_remap_retry_keeps_spill(tmp_path):
 
 async def test_root_cwd_retry_keeps_spill_and_announces_root(tmp_path):
     sb, root = _scoped(tmp_path)
+    (root / "chart.py").write_text("x\n")        # a second run needs the file there (§5BB)
     m = _manager([
         ("python3: can't open file 'chart.py'", 2),
         ("chart drawn", 0),

@@ -47,7 +47,7 @@ def test_d1_inline_code_reaches_the_guards_as_sent(tmp_path, cmd):
 
 #: every guard tool_execute consults before (or instead of) running the command
 _GUARDS = {"validate_shell", "_released_shell_block", "_youtube_download_block", "_daemonized_server_block",
-           "_foreground_server_block", "_keep_versions_before_run", "_bg_detached", "_never_started"}
+           "_foreground_server_block", "_keep_versions_before_run", "_bg_detached", "_found_elsewhere"}
 
 
 def _guard_calls():
@@ -71,7 +71,7 @@ def test_d1_enumeration_every_guard_takes_the_sent_command():
     rebinds it after the parameter healing."""
     fn, calls = _guard_calls()
     assert {c[0] for c in calls} == _GUARDS, "a guard was renamed/removed: update _GUARDS"
-    assert all(names & {"command", "_retry"} for _n, _ln, names in calls)
+    assert all("command" in names for _n, _ln, names in calls)
     rebinds = [n for n in ast.walk(fn) if isinstance(n, ast.Assign) and not isinstance(n.value, ast.BoolOp)
                and any(isinstance(t, ast.Name) and t.id == "command" for t in n.targets)]
     assert not rebinds

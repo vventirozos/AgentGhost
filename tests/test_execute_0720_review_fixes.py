@@ -143,6 +143,7 @@ async def test_root_retry_keeps_real_fnf_traceback_from_existing_script(tmp_path
 
 
 async def test_root_retry_success_still_adopted_with_note(tmp_path):
+    (tmp_path / "chart.py").write_text("x\n")          # a second run needs the file there (§5BB)
     fnf = ("python3: can't open file 'chart.py': "
            "[Errno 2] No such file or directory", 2)
     mgr = _mock_mgr(returns=[fnf, ("chart drawn", 0)])
@@ -159,6 +160,7 @@ async def test_root_retry_success_still_adopted_with_note(tmp_path):
 async def test_root_retry_distinct_failure_adopted_with_note(tmp_path):
     """The root run got FURTHER (a non-fnf crash): adopt it, and say where
     it ran — the lesson is about the path, not the outcome."""
+    (tmp_path / "parse.py").write_text("x\n")          # a second run needs the file there (§5BB)
     fnf = ("python3: can't open file 'parse.py': "
            "[Errno 2] No such file or directory", 2)
     crash = ("Traceback (most recent call last):\nValueError: bad literal", 1)

@@ -319,7 +319,7 @@ class TwoCallSandbox:
 
 
 @pytest.mark.asyncio
-async def test_the_remap_RETRY_also_forgives_a_broken_pipe():
+async def test_the_remap_RETRY_also_forgives_a_broken_pipe(tmp_path):
     """The retry is a SECOND shell call with its own exit code, and it is
     the path a confused model reaches most often. It normalised the code
     without the output, so in the container every remapped `… | head` came
@@ -330,9 +330,12 @@ async def test_the_remap_RETRY_also_forgives_a_broken_pipe():
     original blindness on the very path that ran because something already
     went wrong."""
     mgr = TwoCallSandbox()
+    d = tmp_path / "projects" / "abc123def456"
+    d.mkdir(parents=True)
+    (d / "probe.py").write_text("x\n")            # a second run needs the file there (§5BB)
     out = await tool_execute(
         command='python3 /workspace/probe.py | head -3',
-        sandbox_manager=mgr,
+        sandbox_manager=mgr, sandbox_dir=d,
         container_workdir="/workspace/projects/abc123def456")
     assert len(mgr.calls) == 2, mgr.calls
     assert all("set -o pipefail;" in c for c in mgr.calls), mgr.calls
