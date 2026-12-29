@@ -14,8 +14,9 @@ Entries before 2026-12-08 were written afterwards from that journal.
 - **Searches.** The same question with another page is a new search. When engines refused, Ghost names them instead of saying that there is nothing. A page that turns down one way of asking gets a second try in deep research too.
 - **Logins last.** Once Ghost is logged in on a site it stays so between steps, until you say close the browser or erase everything.
 - **Clicks.** Ghost follows a tab that its click opened, saves a file that its click started (up to 50 MB each) and says when a page answered with an error. When a site asks "Delete order 7?" because of Ghost's own click, Ghost says yes and tells you. A question the page brings up by itself gets no.
-- **New steps.** Keys, lists, frames inside a page, and uploads. Ghost uploads only files of its own workspace, and only when you name the file, sent it yourself or ask for an upload.
-- **One refused page** no longer closes a site that works. (§5BD)
+- **New steps.** Keys, lists, frames inside a page, and uploads. Ghost uploads only files of its own workspace, and only when your message asks for it: you name the file, send it along, or ask for something to be made and sent. "Yes, try again" works for the same file and site.
+- **One refused page** no longer closes a site that works.
+- **Ready for the next model server.** Splash 1.9.3 let the model think a little even when Ghost asked for none, and short answers came back empty. Ghost now asks in a way that both versions follow. (§5BD, §5BF)
 
 ## 2026-12-29 — Slack, reviewed: finished answers arrive, direct messages have a memory, files come through
 
