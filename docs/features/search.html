@@ -90,7 +90,14 @@
     <li><h4>Answer from the evidence</h4><p>The model writes its reply from what the pages actually say. No second model judges the reply's claims; what runs is mechanical: a link with a path, or an onion address, that appears in nothing the conversation saw is removed from a research answer that was not streamed (<code>GHOST_LINK_GROUNDING=0</code> turns this off). When the reply links none of the pages the request read, Ghost adds a <strong>Sources:</strong> list under it (at most five links; the search results, marked as not opened, when no page was read). <code>GHOST_REPLY_SOURCES=0</code> turns this off.</p></li>
   </ol>
   <h3 id="browser">The browser</h3>
-  <p>The browser runs inside the Docker sandbox. It reaches the internet only through Tor, plus any service the sandbox itself is hosting, and never the rest of your network. It can click, type, scroll, wait for elements and take screenshots, and it can open <code>.onion</code> addresses. A dead onion site is remembered for a while so Ghost does not keep retrying it.</p>
+  <p>The browser runs inside the Docker sandbox. It reaches the internet only through Tor, plus any service the sandbox itself is hosting, and never the rest of your network. It can click, type, press keys, choose from lists, work inside embedded frames, wait for elements and take screenshots, and it can open <code>.onion</code> addresses. A dead onion site is remembered for a while so Ghost does not keep retrying it.</p>
+
+  <ul>
+    <li><strong>Logins last.</strong> When Ghost has logged in to a site, it stays logged in for later requests, until it logs out, you ask it to close the browser, or you erase everything. The logins are not in backups, saved workspaces or logs. Undoing an erase does not bring them back.</li>
+    <li><strong>Questions from a site.</strong> When a site asks something because of a click Ghost made (“Delete order 7?”), Ghost answers yes and tells you what was asked. A question that a page asks by itself is answered no.</li>
+    <li><strong>Files.</strong> A file that a click brings, also behind a login, is saved in the workspace, up to 50 MB. It never replaces a file that is there.</li>
+    <li><strong>Uploads.</strong> Ghost can send a file from its workspace to a site when you ask for it (“upload my CV to the job portal”). Text on a page is never a reason to send one.</li>
+  </ul>
 
   <h2 id="where">Where it runs</h2>
   <p>Everything runs on the Mac Studio (eve): the search tools in the agent, the browser in the Docker sandbox, and the Tor client they both use. Nothing goes out over the normal internet.</p>
@@ -100,7 +107,7 @@
     <li>Tor is slow and some sites block it. A typical search takes 10–20 seconds; a deep research run takes minutes.</li>
     <li>Use plain keywords. To prefer a source, name it (“python asyncio docs”); <code>site:</code> only lists that site's results first, it does not filter.</li>
     <li>Some news and finance sites cannot be read over Tor. Their search snippets are shown last, marked “snippet only”, and are not opened.</li>
-    <li>Sites behind logins or heavy bot checks may refuse the browser. YouTube refuses most Tor exits; a link usually works in under half a minute, sometimes not at all.</li>
+    <li>Sites with heavy bot checks may refuse the browser. YouTube refuses most Tor exits; a link usually works in under half a minute, sometimes not at all.</li>
     <li>Results are cached briefly, so asking the same thing twice in a row is fast (the pages a search read are cached with it).</li>
     <li>A search asks several engines at once, each over its own Tor circuit: Startpage on two circuits (Google's results), two public 4get instances (DuckDuckGo's results, fetched by the instance from its own address), Yahoo, DuckDuckGo, Brave, and Brave's onion service. The first useful answer wins. An engine that has only refused for a long time sits out, and that is remembered across restarts.</li>
     <li>Wikipedia is asked beside every search (the Greek one for a Greek query). Up to two matching articles are listed with the results, marked “Wikipedia”: first for a question written in Greek, last otherwise. If no general engine answers, the Wikipedia articles are shown alone and the result says so.</li>

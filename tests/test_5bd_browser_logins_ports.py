@@ -10,11 +10,11 @@ import subprocess
 import sys
 import time
 import zlib
-from pathlib import Path
 
 import pytest
 
 from ghost_agent.tools import browser_runner as BR
+from ghost_agent.tools.browser import _runner_script
 from tests import _5bd_web as W
 from tests._5bd_web import page
 
@@ -41,7 +41,7 @@ def net():
 def run(net, tmp_path):
     """The runner itself, one call: its result and everything it printed."""
     box = W.Box(tmp_path)
-    (tmp_path / ".browser_runner.py").write_text(Path(BR.__file__).read_text())
+    (tmp_path / ".browser_runner.py").write_text(_runner_script())
 
     def _op(op, path="", **kw):
         d = {"op": op, "profile_dir": f"{tmp_path}/.browser_profile", "proxy": net.tor, "timeout_ms": 6000,
@@ -111,13 +111,14 @@ def test_the_browsers_own_folder_is_no_page(run):
 
 def test_a_killed_runner_keeps_the_login_and_the_next_call_works(run):
     """Fails where a call killed at its time limit loses the login it made, or leaves half a file."""
-    op = run.op("interact", "/login", actions=[{"action": "sleep", "ms": 5000}], total_timeout_ms=20000)
+    op = run.op("interact", "/login", actions=[{"action": "sleep", "ms": 8000}], total_timeout_ms=20000)
     p = subprocess.Popen([sys.executable, "-u", ".browser_runner.py", json.dumps(op)], cwd=run.ws,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
     end = time.time() + 15
     while not run.file.exists() and time.time() < end:
         time.sleep(0.05)
+    assert p.poll() is None and run.file.exists()            # still in its call: not the save at the end
     p.send_signal(signal.SIGKILL)
     p.wait()
     time.sleep(2)                                            # its Chromium goes with it
