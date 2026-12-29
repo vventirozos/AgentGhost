@@ -138,7 +138,9 @@ def _split_blocks(text: str) -> List[str]:
 #: two results, not a restatement. Cost, accepted: a stale count ("7 passed")
 #: under a later one ("10 passed") now stays; it reads in order, a deleted
 #: result cannot be read at all.
-_FACT_RE = re.compile(r"https?://\S+|`[^`\n]+`|\d+(?:[.,:]\d+)*")
+# §5BI: a file name and a lone capital letter ("Option A …" / "Option B …") too: `_words` drops short words, so
+# the answer "a.txt", "c.txt" was one statement said twice and lost its first line
+_FACT_RE = re.compile(r"https?://\S+|`[^`\n]+`|[\w\-/]*\w\.[A-Za-z][A-Za-z0-9]{0,5}\b|(?<=\w )[A-HJ-Z]\b|\d+(?:[.,:]\d+)*")
 
 
 def _facts(text: str) -> set:
