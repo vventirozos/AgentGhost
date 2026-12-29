@@ -2405,8 +2405,8 @@ TOOL_WRITER_MODULES: Dict[str, tuple] = {
     "report_charts": ("elsewhere", "writes nothing: reads a data file for a chart"),
     "probe_model": ("watched", ("probe_model",)),          # save_to: the transcript, written by the system
     "runs": ("watched", ("run",)),                         # a job / server started in the project folder
-    "browser": ("elsewhere", "a screenshot is a check, never a change (§4UM round 2); downloads go through "
-                             "file_system"),
+    "browser": ("elsewhere", "a screenshot is a check, never a change (§4UM round 2); the files of a "
+                             "click are noted by browser_events (§5BD)"),
     "browser_runner": ("elsewhere", "the browser's own profile and temp files"),
     "browser_support": ("elsewhere", "the browser's own state files"),
     "checklist": ("elsewhere", "the system dir (checklists/<scope>.json)"),

@@ -356,6 +356,24 @@ def test_the_file_made_for_the_message_and_a_retry(tmp_path, monkeypatch):
     assert refused(again, "taxes.pdf")
 
 
+@pytest.mark.asyncio
+async def test_a_file_a_click_put_into_a_project_is_noted(tmp_path, monkeypatch):
+    """Fails where the file is missing from the project's change log; a refused one is no change."""
+    from ghost_agent.tools import browser_events as EV, file_system as FS
+    noted, seen = [], []
+    monkeypatch.setattr(FS, "note_project_write_hook", lambda box, path, *a: noted.append((str(box), str(path))) or "")
+    folder = tmp_path / ".browser_profile" / ".downloads"
+    folder.mkdir(parents=True)
+    for n, url in (("1", "https://example.org/a.csv"), ("2", "http://" + "a" * 56 + ".onion/b.csv")):
+        (folder / n).write_text("a,b\n1,2\n")
+        ev = {"kind": "file", "state": "here", "staged": f"/workspace/.browser_profile/.downloads/{n}", "url": url,
+              "name": f"file{n}.csv"}
+        await EV._land(ev, tmp_path, "https://example.org/")
+        seen.append(ev["state"])
+    assert seen == ["saved", "darkweb"]
+    assert noted == [(str(tmp_path), str(tmp_path / "file1.csv"))]
+
+
 # ── the browser's own folder ──
 
 def test_no_file_operation_reaches_the_logins(tmp_path):
