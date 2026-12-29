@@ -23,7 +23,7 @@ async def test_memory_scratchpad_removed():
 @pytest.mark.asyncio
 async def test_file_system_write_missing_content():
     res = await tool_file_system("write", Path("/tmp"), path="test.txt", content=None)
-    assert "mandatory for write operations" in res.lower()
+    assert "missing 'content'" in res
 
 @pytest.mark.asyncio
 async def test_download_file_size_limit():

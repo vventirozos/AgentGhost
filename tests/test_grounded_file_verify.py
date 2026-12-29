@@ -1774,7 +1774,6 @@ class TestProducerParserParity:
         "Fuzzy match (",
         "Renamed/Moved",
         "Restored",                       # §4UY C21 file_system restore (a whole-file write)
-        "Streaming replace applied to",
         "Wrote",
         "auto-promoted operation=",
         "edited — replaced",
@@ -1798,8 +1797,6 @@ class TestProducerParserParity:
         ("SUCCESS: auto-promoted operation='replace' to 'write' for 'b.py' "
          "because your 'content' was a complete Python module and "
          "'replace_with' was missing.", ["b.py"]),
-        ("SUCCESS: Streaming replace applied to 'c.py' (3 line(s) modified).",
-         ["c.py"]),
         ("SUCCESS: Applied 2 SEARCH/REPLACE blocks to 'd.py'.", ["d.py"]),
         ("SUCCESS: Exact match found and replaced in 'e.py'.", ["e.py"]),
         ("SUCCESS: Exact match found and replaced in 'e2.py'. WARNING: "

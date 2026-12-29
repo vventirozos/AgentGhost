@@ -197,9 +197,6 @@ ALLOWED = {
         "write bound to the guard-cleared identity stamp (dev/ino/size/mtime/ctime)",
     ("tools/file_system.py", "_replace_text_impl._inode_check", "os.open (as a callable)"):
         "the guard's own open: its fd's canonical path is checked against the outer root",
-    ("tools/file_system.py", "_replace_text_impl._streaming_replace", "os.open"):
-        "source re-open bound to the guard-cleared (st_dev, st_ino); staging is dir_fd-relative",
-    ("tools/file_system.py", "_replace_text_impl._streaming_replace", "open"): "open() on an fd already verified",
     ("tools/file_system.py", "_syntax_feedback._private_copy", "open"): "a private host temp copy (mkdtemp)",
     ("tools/file_system.py", "copytree_nofollow", "os.makedirs"):
         "no dest_root: only the fork/memory copies whose destination is a host temp dir",

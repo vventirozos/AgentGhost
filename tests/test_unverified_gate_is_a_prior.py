@@ -88,7 +88,6 @@ import pytest
     ("SUCCESS: Fuzzy match (95% similar) found and replaced in 'app.py'.", False),
     ("SUCCESS: Anchor match — replaced the block spanning lines 3–9 in 'app.py' (x).", False),
     ("SUCCESS: Applied 2 SEARCH/REPLACE blocks to 'app.py'.", False),
-    ("SUCCESS: Streaming replace applied to 'app.py' (1 line(s) modified).", False),
     ("SUCCESS: edited — replaced 1 occurrence of old_string (line 3) in 'app.py'.", False),
     ("SUCCESS: wrote the thing (some future wording)", True),     # unparseable stays guarded
 ])

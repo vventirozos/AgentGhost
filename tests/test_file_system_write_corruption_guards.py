@@ -48,16 +48,16 @@ def sandbox(tmp_path):
 
 def _big_body(marker_line: str, ext_comment: str = "# pad") -> str:
     """> 1 MB of single-line filler with one unique target line embedded,
-    so the streaming (line-by-line) replace path is taken."""
+    (§5BB: such a file has no path of its own any more)."""
     pad = (ext_comment + " " + "x" * 90 + "\n") * 12000  # ~1.15 MB
     return pad + marker_line + "\n" + pad
 
 
 # ---------------------------------------------------------------------------
-# H7 — streaming replace routed through the guard chain
+# H7 — a replace over 1 MB goes through the guard chain
 # ---------------------------------------------------------------------------
 
-async def test_streaming_replace_marker_leak_rejected(sandbox):
+async def test_big_replace_marker_leak_rejected(sandbox):
     # Merged-args corruption shape: replace_with carries literal envelope
     # markers. The streaming path used to write them verbatim with SUCCESS.
     target = sandbox / "big.txt"
@@ -74,7 +74,7 @@ async def test_streaming_replace_marker_leak_rejected(sandbox):
     assert not list(sandbox.glob("*.tmp")), "no orphan tmp files"
 
 
-async def test_streaming_replace_syntax_regression_rejected(sandbox):
+async def test_big_replace_syntax_regression_rejected(sandbox):
     target = sandbox / "big.py"
     original = _big_body("VALUE = 1")
     target.write_text(original)
@@ -86,12 +86,12 @@ async def test_streaming_replace_syntax_regression_rejected(sandbox):
     assert not list(sandbox.glob("*.tmp"))
 
 
-async def test_streaming_replace_clean_edit_still_works(sandbox):
+async def test_big_replace_clean_edit_still_works(sandbox):
     target = sandbox / "big.py"
     target.write_text(_big_body("VALUE = 1"))
 
     res = await tool_replace_text("big.py", "VALUE = 1", "VALUE = 2", sandbox)
-    assert res.startswith("SUCCESS") and "Streaming replace" in res
+    assert res.startswith("SUCCESS")
     body = target.read_text()
     assert "VALUE = 2" in body and "VALUE = 1" not in body
     assert not list(sandbox.glob("*.tmp"))

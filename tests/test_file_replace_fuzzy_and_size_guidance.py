@@ -30,7 +30,8 @@ def test_fuzzy_matches_single_char_drift():
     target = "let spawnpoint = new Vector3(0, 30, 0);"
     res = _fuzzy_block_match(content, target)
     assert res is not None
-    matched, ratio = res
+    matched, ratio, start = res
+    assert content[start:start + len(matched)] == matched
     assert "spawnPoint" in matched and ratio >= 0.92
 
 

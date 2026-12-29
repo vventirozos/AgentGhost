@@ -168,7 +168,9 @@ def test_the_loop_lets_the_empty_finish_reach_the_tool_and_still_blocks_an_empty
     agent.available_tools = {"file_system": fs}
     for args, reaches in (({"operation": "write", "path": "a.html", "content": "", "append": True}, True),
                           ({"operation": "write", "path": "b.html", "content": "", "append": "true"}, True),
-                          ({"operation": "write", "path": "c.html", "content": ""}, False),
+                          ({"operation": "write", "path": "c.html", "content": ""}, True),   # §5BB: empty on purpose
+                          ({"operation": "write", "path": "c.html", "content": "", "more_parts": True}, False),
+                          ({"operation": "write", "path": "c.html"}, False),
                           ({"operation": "write", "path": "d.html", "append": True}, False)):
         seen.clear()
         ts = H._ts([("file_system", args)], StrikeLedger(), set())
@@ -187,7 +189,7 @@ def test_the_finish_needs_exactly_empty_content(tmp_path):
     with _Req("req-4sh-r1-none"):
         _fs(tmp_path, operation="write", path="p.html", content=PART1, more_parts=True)
         r = _fs(tmp_path, operation="write", path="p.html", append=True)
-        assert "MANDATORY" in str(r) and FS.files_left_in_progress("req-4sh-r1-none")
+        assert "missing 'content'" in str(r) and FS.files_left_in_progress("req-4sh-r1-none")
         r = _fs(tmp_path, operation="write", path="p.html", content="", append=True, more_parts=True)
         assert "SUCCESS: Finished" in str(r) and not FS.files_left_in_progress("req-4sh-r1-none")
     r = _fs(tmp_path, operation="write", path="notes.txt", content="", append=True)
@@ -511,7 +513,7 @@ def test_the_block_texts_say_how_to_finish_when_append_was_meant(tmp_path):
     asyncio.run(agent._dispatch_and_process_tool_batch(ts))
     assert "FINISH" not in " ".join(str(m.get("content")) for m in ts.messages)
     r = _fs(tmp_path, operation="write", path="x.md", append=True)
-    assert "MANDATORY" in str(r) and "content='' (an empty string) with append=true" in str(r)
+    assert "missing 'content'" in str(r) and "content='' (an empty string) with append=true" in str(r)
 
 
 # ── r4 (fresh-eye review) ────────────────────────────────────────────────────

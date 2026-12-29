@@ -68,14 +68,14 @@ def _read_only_refusal(root: Path, path: Path, filename: str, sandbox_dir) -> st
     from ..utils.host_paths import pinned_parent
     try:
         with pinned_parent(root, path) as (dfd, name):
-            os.close(os.open(name, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
-                             dir_fd=dfd))
-    except (OSError, ValueError) as e:
-        if getattr(e, "errno", None) in (_errno.EACCES, _errno.EPERM):
-            cmd = "chmod u+w " + shlex.quote(_to_container_path(sandbox_dir, path))
-            return (f"Error: '{filename}' is read-only, so nothing was written. If it should change, make it "
-                    f"writable first: execute with command={json.dumps(cmd)}.")
-    return ""
+            os.stat(name, dir_fd=dfd, follow_symlinks=False)         # a new file is the write's own business
+            if os.access(name, os.W_OK, dir_fd=dfd):
+                return ""
+    except (OSError, ValueError):
+        return ""
+    cmd = "chmod u+w " + shlex.quote(_to_container_path(sandbox_dir, path))
+    return (f"Error: '{filename}' is read-only, so nothing was written. If it should change, make it "
+            f"writable first: execute with command={json.dumps(cmd)}.")
 
 
 def _pinned_write(root: Path, path: Path, payload: bytes):

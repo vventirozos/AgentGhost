@@ -181,15 +181,15 @@ class TestAiderBlockLadder:
 
 class TestLocateBlock:
     def test_exact(self):
-        assert _locate_block(PY_FILE, "def render_board(fen):") == (
-            "def render_board(fen):", "exact")
+        hit = _locate_block(PY_FILE, "def render_board(fen):")
+        assert (PY_FILE[hit.start:hit.end], hit.strategy) == ("def render_board(fen):", "exact")
 
     def test_flexible_whitespace(self):
         got = _locate_block(
             PY_FILE, "def  render_board(fen):\n     rows = "
                      'fen.split()[0].split("/")')
         assert got is not None
-        assert got[1] == "flexible"
+        assert got.strategy == "flexible"
 
     def test_fuzzy_strategy_labelled(self):
         drifted = ('    payload = json.dumps({"fen": fen, "move": user_move})\n'
@@ -197,8 +197,7 @@ class TestLocateBlock:
                    '    req = urllib.request.Request(API_URL, data=data)')
         got = _locate_block(PY_FILE, drifted)
         assert got is not None
-        assert got[1].startswith("fuzzy:")
-        assert got[0] in PY_FILE               # real bytes from the file
+        assert got.strategy.startswith("fuzzy:")
 
     def test_no_match_returns_none(self):
         assert _locate_block(PY_FILE, "completely unrelated text zzz") is None

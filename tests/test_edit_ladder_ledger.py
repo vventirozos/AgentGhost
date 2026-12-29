@@ -207,12 +207,14 @@ RETURN_PATHS = [
     "file_not_found",
     "binary_file",
     "syntax_rollback",
-    "streaming_success",
+    "big_file_success",
     "auto_promote_write",
     "too_large",
     "inode_denied",
     "guard_inode_mismatch",
-    "streaming_source_swapped",
+    "nothing_to_change",         # §5BB: the file already holds what the call would write
+    "nothing_to_change_block",
+    "ambiguous_two_argument",    # §5BB: a tolerant rung with two places, as in the block form
     "read_changed_underneath",
     "not_a_regular_file",
     "write_failed",              # §5AT M3: the in-place write failed — FAILED, with what the file holds now
@@ -305,10 +307,18 @@ async def _drive(label, sandbox):
         (sandbox / "m.py").write_text("def f():\n    return 1\n")
         return await tool_replace_text(
             "m.py", "    return 1", "    return (1", sandbox)
-    if label == "streaming_success":
+    if label == "big_file_success":
         big = sandbox / "big.txt"
         big.write_text("HEAD\n" + ("pad\n" * 200_000) + "TARGET\n")
         return await tool_replace_text("big.txt", "TARGET", "HIT", sandbox)
+    if label.startswith("nothing_to_change"):
+        (sandbox / "t.txt").write_bytes(b"alpha\r\nbeta\r\n")
+        if label.endswith("_block"):
+            return await tool_replace_text("t.txt", "<<<< SEARCH\nalpha  \n====\nalpha\n>>>>", None, sandbox)
+        return await tool_replace_text("t.txt", "alpha\nbeta", "alpha\r\nbeta", sandbox)
+    if label == "ambiguous_two_argument":
+        (sandbox / "t.txt").write_text("keep   this\nx\nkeep  this\n")
+        return await tool_replace_text("t.txt", "keep this", "X", sandbox)
     if label == "auto_promote_write":
         (sandbox / "mod.py").write_text("OLD = 1\n")
         return await tool_replace_text(
@@ -349,32 +359,6 @@ async def _drive(label, sandbox):
         _fsmod.os.open = _swap_for_reader
         try:
             return await tool_replace_text("d/t.txt", "beta", "BETA", sandbox)
-        finally:
-            _fsmod.os.open = real_open
-    if label == "streaming_source_swapped":
-        # r4: the streaming reader opens its own fd; a name swapped to a
-        # different inode between the guard and that open is refused.
-        import os as _os
-        import ghost_agent.tools.file_system as _fsmod
-        (sandbox / "d").mkdir()
-        (sandbox / "d2").mkdir()
-        body = "HEAD\n" + ("pad\n" * 200_000) + "TARGET\n"
-        (sandbox / "d" / "big.txt").write_text(body)
-        (sandbox / "d2" / "big.txt").write_text(body)
-        import sys as _sys
-        real_open = _os.open
-        state = {"swapped": False}
-
-        def _swap_for_streaming(p, flags, *a, **k):   # by the caller's frame
-            if (not state["swapped"] and str(p).endswith("big.txt")
-                    and _sys._getframe(1).f_code.co_name == "_streaming_replace"):
-                state["swapped"] = True
-                _os.rename(sandbox / "d", sandbox / "tmp")
-                _os.rename(sandbox / "d2", sandbox / "d")
-            return real_open(p, flags, *a, **k)
-        _fsmod.os.open = _swap_for_streaming
-        try:
-            return await tool_replace_text("d/big.txt", "TARGET", "HIT", sandbox)
         finally:
             _fsmod.os.open = real_open
     if label == "guard_inode_mismatch":
@@ -451,11 +435,10 @@ def test_the_return_path_table_is_not_a_sample():
     tree = ast.parse(inspect.getsource(fsmod._replace_text_impl))
     fn = tree.body[0]
     returns = [n for n in ast.walk(fn) if isinstance(n, ast.Return)]
-    # 37 = 36 ledger paths + the `return` inside the nested `_inode_check`
-    # helper (§4KC r3), which `ast.walk` also visits.
-    assert len(returns) == 41, (                 # §5AT M3: + the failed in-place write ("write_failed")
+    # §5BB: 41 → 33, the branch for files over 1 MB is gone, two "already holds that" and one ambiguity are new
+    assert len(returns) == 33, (
         f"`_replace_text_impl` now has {len(returns)} return statements, not "
-        f"41. A new return is a new ledger path: give it a RETURN_PATHS label "
+        f"33. A new return is a new ledger path: give it a RETURN_PATHS label "
         f"and a `_drive` case, then update this number.")
 
 

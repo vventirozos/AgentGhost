@@ -3723,7 +3723,6 @@ _TARGETED_EDIT_RES = (
     re.compile(r"^SUCCESS: Fuzzy match \("),
     re.compile(r"^SUCCESS: Anchor match — replaced the block spanning"),
     re.compile(r"^SUCCESS: Applied \d+ SEARCH/REPLACE blocks to '"),
-    re.compile(r"^SUCCESS: Streaming replace applied to '"),
     re.compile(r"^SUCCESS: edited — replaced \d+ occurrence"),
 )
 
@@ -4555,8 +4554,6 @@ _FS_PRODUCE_RES = (
                r"\(line[^)]*\) in '(.+?)'\. \(This call's old_string [^\n]*\.\)$"),
     re.compile(r"^SUCCESS: auto-promoted operation='replace' to 'write' "
                r"for '(.+?)' because"),
-    re.compile(r"^SUCCESS: Streaming replace applied to '(.+?)' "
-               r"\(\d+ line\(s\) modified\)\."),
     re.compile(r"^SUCCESS: Applied \d+ SEARCH/REPLACE blocks to '(.+?)'\."),
     re.compile(r"^SUCCESS: (?:Exact|Flexible) match found and replaced "
                r"in '(.+?)'\."),

@@ -124,7 +124,7 @@ async def test_ambiguous_verdict_survives_rewording_the_message(sandbox, home,
     """
     monkeypatch.setattr(
         fs, "_ambiguous_block_error",
-        lambda content, search, n: "totally different wording, no prefix")
+        lambda search, hit: "totally different wording, no prefix")
 
     f = sandbox / "m.py"
     f.write_text("DUP = 0\nPAD = 1\nDUP = 0\n")

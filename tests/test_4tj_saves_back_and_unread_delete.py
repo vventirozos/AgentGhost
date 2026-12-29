@@ -326,12 +326,11 @@ async def test_an_append_in_progress_does_not_unlock_the_delete(req, tmp_path):
     assert _refused(await FS.tool_delete_file("owner.txt", tmp_path)) and _kept(p, tmp_path)
 
 
-async def test_a_finished_append_replaces_the_inode_and_still_does_not_unlock(req, tmp_path):
+async def test_a_finished_append_does_not_unlock_the_file(req, tmp_path):
     p = _old(tmp_path / "owner.txt", "x" * 500)
     out = await FS.tool_file_system(operation="write", path="owner.txt", content="hello", append=True,
                                     sandbox_dir=tmp_path)
     assert str(out).startswith("SUCCESS") and FS._progress_key(p) not in FS._IN_PROGRESS
-    assert p.stat().st_birthtime > time.time() - 60                      # reads as just born
     assert _refused(await FS.tool_delete_file("owner.txt", tmp_path)) and _kept(p, tmp_path)
 
 

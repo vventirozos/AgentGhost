@@ -76,14 +76,14 @@ def test_exact_rung_reports_ambiguity_not_a_match():
     two-occurrence search.
     """
     got = _locate_block(DUP, "    value = compute()")
-    assert got == (None, "ambiguous:2")
+    assert got.start is None and got.strategy == "ambiguous:2" and got.lines == (2, 6)
 
 
 def test_unique_exact_still_matches():
     """Fails in the world where the uniqueness check rejects everything —
     a guard that never passes is as broken as one that never fires."""
-    matched, strategy = _locate_block(DUP, "def b():")
-    assert matched == "def b():" and strategy == "exact"
+    hit = _locate_block(DUP, "def b():")
+    assert DUP[hit.start:hit.end] == "def b():" and hit.strategy == "exact"
 
 
 def test_every_rung_refuses_an_ambiguous_input():
@@ -107,9 +107,8 @@ def test_every_rung_refuses_an_ambiguous_input():
         got = _locate_block(DUP, needle)
         if got is None:
             continue                       # refused by finding nothing
-        matched, strategy = got
-        if matched is not None:
-            resolved.append((label, strategy))
+        if got.start is not None:
+            resolved.append((label, got.strategy))
     assert resolved == [], (
         f"a rung resolved an ambiguous search instead of refusing it: "
         f"{resolved}")
@@ -128,7 +127,7 @@ def test_ambiguity_message_names_the_lines_and_the_repair():
     Fails in the world where the message says only "matched 2 times" — the
     model's next move would be a blind retry of the same envelope.
     """
-    msg = _ambiguous_block_error(DUP, "    value = compute()", 2)
+    msg = _ambiguous_block_error("    value = compute()", _locate_block(DUP, "    value = compute()"))
     assert "2 times" in msg
     assert "line(s) 2, 6" in msg
     # "THIS BLOCK was not applied", NOT "the file is UNCHANGED": in a MIXED
