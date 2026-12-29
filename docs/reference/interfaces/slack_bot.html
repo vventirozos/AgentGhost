@@ -417,7 +417,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/com.local.ghost-slackbot.
   <li><strong>Forwarded messages</strong> (attachments with <code>is_share</code> or <code>is_msg_unfurl</code>) become a message of their own before the request, under a label that starts like the one for other people's messages, so the agent takes no facts or instructions from it. Their files are uploaded as a member's, never as the owner's.</li>
   <li><strong>Notifications.</strong> Records that are posted while the ack fails are kept (<code>&lt;reply index&gt;.posted</code>) and not posted again, also after a restart.</li>
 </ul>
-<div class="table-wrap"><table>
+<div class="scroll"><table>
   <tr><th>Permission of the Slack app</th><th>For</th><th>Known to be granted, because</th></tr>
   <tr><td><code>chat:write</code>, <code>app_mentions:read</code></td><td>answers, mentions</td><td>the bot answers</td></tr>
   <tr><td><code>channels:history</code></td><td>thread context, looking up a post</td><td>threads have been read since 2026-07</td></tr>
