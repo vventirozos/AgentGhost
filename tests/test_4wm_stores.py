@@ -26,6 +26,8 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from ghost_agent.memory import store_watch
 from ghost_agent.memory.fact_ledger import FactLedger
 from ghost_agent.memory.graph import GraphMemory
