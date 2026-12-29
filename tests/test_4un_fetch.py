@@ -84,7 +84,7 @@ def test_the_main_text_drops_menus_banners_and_forms():
             + b"The real sentence of the story. " * 30 + b'</p></article><aside>Related links</aside>'
             b'<footer>Copyright</footer></body></html>')
     t = CC.extract_main_text(html)
-    assert t.startswith("Big news The real sentence")
+    assert t.startswith("Big news\nThe real sentence")
     for junk in ("SITE MENU", "Home News", "cookies", "Search", "Related links", "Copyright"):
         assert junk not in t
 
@@ -782,7 +782,7 @@ def test_r4_an_article_header_with_subtitle_and_time_is_kept():
             '<p class="subtitle">Repairs finished early</p><time datetime="2026-11-12">12 Nov 2026</time></header>'
             f'<p>{_LONG}</p><footer>Filed under: Transport</footer></article><footer>Copyright</footer></body></html>')
     t = CC.extract_main_text(html)
-    assert t.startswith("Bridge reopens Repairs finished early 12 Nov 2026")
+    assert t.startswith("Bridge reopens\nRepairs finished early\n12 Nov 2026")
     assert "Filed under: Transport" in t and "SITE MENU" not in t and "Copyright" not in t
 
 
@@ -855,7 +855,7 @@ def test_r5_a_header_with_the_title_and_byline_beside_a_div_body_is_kept():
             f'</time> By A. Writer</header><div class="body"><p>{_LONG}</p></div>'
             '<footer>Copyright</footer></body></html>')
     t = CC.extract_main_text(html)
-    assert t.startswith("Harbour plan approved 12 Nov By A. Writer") and "Home News" not in t, t[:80]
+    assert t.startswith("Harbour plan approved\n12 Nov By A. Writer") and "Home News" not in t, t[:80]
 
 
 def test_r5_role_main_is_main_and_footnote_asides_stay():
@@ -887,7 +887,7 @@ def test_r7_a_title_header_before_main_survives_when_main_is_returned_alone():
             '<h1>Rates held at 2%</h1><time datetime="2026-11-12">12 Nov 2026</time></header><main><p>'
             + "The central bank kept its main rate unchanged on Thursday. " * 30 + "</p></main></body></html>")
     t = CC.extract_main_text(html)
-    assert t.startswith("Rates held at 2% 12 Nov 2026 The central bank kept"), t[:80]
+    assert t.startswith("Rates held at 2%\n12 Nov 2026\nThe central bank kept"), t[:80]
     assert "Home News Sport" not in t
 
 

@@ -606,9 +606,9 @@ async def test_r2_a_big_page_slow_to_strip_is_still_kept(monkeypatch, paced_base
     monkeypatch.setattr(S, "_RESEARCH_PHASE_TIMEOUT_S", 8.0)
     real_strip = D._strip_html
 
-    def _slow_strip(html):
+    def _slow_strip(html, *a):
         time.sleep(1.35)                                         # a 2 MB page, measured
-        return real_strip(html)
+        return real_strip(html, *a)
     monkeypatch.setattr(D, "_strip_html", _slow_strip)
     _route_to(monkeypatch, paced_base, lambda u: "/paced?first=0&total=600")
     text, out, _, _ = await _research_real(monkeypatch, [_row(_v("a"))])

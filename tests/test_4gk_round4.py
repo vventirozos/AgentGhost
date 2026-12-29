@@ -548,7 +548,7 @@ async def test_a_cached_research_report_keeps_the_status_of_the_run_it_cached(mo
               "### REPORT\nthe one that loaded said this")
     monkeypatch.setattr(dw, "_cache_get", lambda k: banner)
     out = await dw.tool_darkweb_research(query="anything", tor_proxy=None)
-    assert str(out) == banner
+    assert str(out).startswith(banner) and "[cached:" in str(out)          # §5BD m7: it says it is a repeat
     assert getattr(out, "reason_code", "") == "darkweb_research_sources_partial", (
         getattr(out, "reason_code", None))
     # a clean cached run stays a clean OK

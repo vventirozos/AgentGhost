@@ -677,7 +677,7 @@ def _table_lines(t: _Table) -> list:
         cells = {id(c) for text, c in shown if c is not None}
         # one cell over the whole row (a section title) is said once
         lines.append(shown[0][0] if len(cells) == 1 and len(shown) > 1 else
-                     " | ".join(text for text, _c in shown).rstrip())
+                     " | ".join(text for text, _c in shown).strip())
     return lines
 
 
@@ -814,33 +814,29 @@ def _consent_banners(soup, skip: set) -> None:
 
 
 def _regions(soup, skip, titles) -> tuple:
-    """(the outermost <main>s — else the outermost <article>s —, the ``titles`` that stand outside them)."""
-    mains, articles, inside, holds = [], [], set(), set()
-    title_ids = {id(t) for t in titles}
-    m = a = 0
-    open_titles: list = []
+    """(the outermost <main>s, else the outermost <article>s; what to show of the page when they are shown alone:
+    the ``titles`` and those regions, a region that stands inside a title only with it)."""
+    found: Dict[str, list] = {"main": [], "article": []}
+    alone: Dict[str, list] = {"main": [], "article": []}
+    depth = {"main": 0, "article": 0}
+    title_ids, seen, in_title = {id(t) for t in titles}, [], 0
     for what, t in _walk(soup, skip):
         if what == "text":
             continue
         step = 1 if what == "start" else -1
         if id(t) in title_ids:
-            if what == "start":
-                open_titles.append(id(t))
-                inside.add(id(t))
-            else:
-                open_titles.pop()
-        if _is_main(t):
-            if what == "start" and not m:
-                mains.append(t)
-                holds.update(("main", x) for x in open_titles)
-            m += step
-        if t.name == "article":
-            if what == "start" and not a:
-                articles.append(t)
-                holds.update(("article", x) for x in open_titles)
-            a += step
-    kind = "main" if mains else "article"
-    return mains or articles, [t for t in titles if id(t) in inside and (kind, id(t)) not in holds]
+            in_title += step
+            if step > 0:
+                seen.append(t)
+        for kind, is_one in (("main", _is_main(t)), ("article", t.name == "article")):
+            if is_one:
+                if step > 0 and not depth[kind]:
+                    found[kind].append(t)
+                    if not in_title:
+                        alone[kind].append(t)
+                depth[kind] += step
+    kind = "main" if found["main"] else "article"
+    return found[kind], seen + alone[kind]
 
 
 def extract_main_text(html: Any) -> str:
@@ -864,7 +860,7 @@ def extract_main_text(html: Any) -> str:
     if body_len < _CLEAN_MIN_SHARE * raw_len:
         return _layout_text(body, unseen)
     # r5: role="main" is <main>; several articles (a question and its answers) are read together, never alone
-    region, titles = _regions(soup, skip, titles)
+    region, shown = _regions(soup, skip, titles)
     sizes = _measure(soup, skip)
     inside = _Size()
     for n in region:
@@ -873,7 +869,7 @@ def extract_main_text(html: Any) -> str:
     # r6: ONE rule for both — the region alone only when what lies OUTSIDE it is under a fifth of the page
     if inside.chars and body_len - inside.length < _OUTSIDE_MAX_SHARE * body_len:
         # r7: the page's title/date furniture outside the region goes in front of it
-        return "\n".join(x for x in (_layout_text(n, skip) for n in titles + region) if x)
+        return "\n".join(x for x in (_layout_text(n, skip) for n in shown) if x)
     return _layout_text(body, skip)
 
 
