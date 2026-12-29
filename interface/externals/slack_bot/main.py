@@ -282,8 +282,9 @@ _DOWNLOAD_NAME_MAX = 512
 # (`_DOWNLOAD_LINK_RE` in core/agent.py) ends a name
 _DOWNLOAD_FORBIDDEN = frozenset("?#\\)\"'>")
 #: a link's label may itself hold a pair of brackets ("Kos [draft]")
-_LABEL = r"\[((?:[^\[\]\n]|\[[^\[\]\n]*\]){0,300})\]"
-_REPLY_IMAGE_RE = re.compile("!" + _LABEL + r"\((/api/download/[^)]*)\)")
+_LABEL = r"\[((?:[^\[\]\n]|\[[^\[\]\n]*\]){0,1000})\]"
+# (a picture's label may be its whole prompt, line breaks included)
+_REPLY_IMAGE_RE = re.compile(r"!\[(?:[^\[\]]*\[[^\[\]]*\][^\[\]]*|[^\]]*)\]\((/api/download/[^)]*)\)")
 # what the bot uploads as a picture; SVG is markup, not pixels
 _IMAGE_CONTENT_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"})
 _httpx_url = httpx.URL
@@ -355,7 +356,7 @@ def reply_image_links(text) -> tuple:
     label is what the "could not be retrieved" note may show."""
     links = []
     for m in _REPLY_IMAGE_RE.finditer(text or ""):
-        target = m.group(2)
+        target = m.group(1)
         label = "".join(ch for ch in os.path.basename(target.rstrip("/"))
                         if unicodedata.category(ch)[0] != "C")[:80].strip()
         links.append((download_name(target), label or "image"))

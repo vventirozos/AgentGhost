@@ -899,6 +899,8 @@ def test_links_with_marks_in_their_label_work(tmp_path, link, shown):
         w.agent.reply = lambda n, b: (200, link)
         await w.ask(OWNER, "x", ch="D1")
         assert w.slack.texts("D1") == [shown] and w.slack.files == ["c.svg" if "svg" in link else "kos.pdf"]
+        long = "Kos at dusk,\na [wide] view " + "x" * 2000                    # a picture's label may be its whole prompt
+        assert w.bot.reply_image_links(f"![{long}](/api/download/{GEN})") == ("", [(GEN, GEN)])
         await w.ask(ELENA, "x")                                             # a member: pictures only, still
         assert len(w.slack.files) == 1 or "svg" not in link
     run(tmp_path, s)
