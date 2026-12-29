@@ -64580,7 +64580,7 @@ Rerun by me: e2e_mark (stream refuted), led2 (20/54 false, 16/16 caught). (copie
 
 **Known limits.** A project whose `.git` holds a file over 50 MB has an incomplete history in the backup (named in the manifest). Nothing bounds `autonomous_activity.jsonl`; its readers keep byte offsets, so it cannot simply be cut. A nearly full disk gets no backup until space is freed (logged as an error). A model server that is healthy but busy for over 30 s reads as down (15 minutes of waiting). A project restored to another path keeps the old `workspace_dir`.
 
-**Verification.** @@V@@
+**Verification.** Mutants 161 of 164 killed (three without effect), the unchanged control passes. With the real model on an empty throwaway home: one-time tasks fired once at their minute, a task cut by a shutdown ran after the start, two of the same minute ran one after the other; a sandbox job outlives a killed agent and is taken over. This run found two faults no test had: the clock line of a turn had no offset, so 2 of 6 one-time tasks were set two hours late, and the answer to `create` did not say that the result comes by itself, so one turn slept until its task was due. After the fix 14 of 14 at the right time. The full suite ran with §5BA, below.
 
 ## §5BA — Mechanical faults found in the logs of a second machine (operator 12-28: "yes to both, fix them all, push and deploy when ready"; 12-29: "double check everything")
 
@@ -64596,6 +64596,6 @@ Only faults that do not depend on the model were taken.
 - **Project calls left their database file open** (found by the full run, older than this round). From Python 3.13 on a connection sits in a reference cycle, so `with self._connect()` stayed open until the collector ran: 263 open files after 600 calls beside a large heap, limit 256. Closed at the end of its `with` now, as the other stores since §5AS; 4 files. `fact_ledger` and `lab_inventory` still do it, a few calls per request. The same in the test workers (over 1,024 files) made `select()` fail and the terminal tests spin: the likely cause of the Ctrl-C test switched off in §5AW.
 - **Left:** words missing where the model put a value inside a source marker: no structural rule tells such a sentence from a complete one.
 
-**Review.** Four fresh readers and one confirming reader: 4 + 2 + 1 MAJOR inside the fixes, all closed. @@V@@
+**Review.** Four fresh readers and one confirming reader: 4 + 2 + 1 MAJOR inside the fixes, all closed. Mutants: all killed but one of 60 + 71 + 55 + 33 + 96. With the real model, "delete this conversation" in five wordings: five times that conversation only, no erase asked for. Full suite twice, 8 workers, in a worktree: 53,994 passed (four new failures, fixed: the `backup` phase missing in the liveness report, two page versions, open files), then 53,996 passed, 9 min 1 s, lint OK; left were the three that need the real checkout, a recorder in a test (fixed) and `test_deep_research_truncation_warning`, which uses the live search engines and fails when they give nothing (open).
 
 **Rollback.** The older version never deletes `erased_copies/`. Do not roll back between an erase request and the next start: the older version then deletes without a copy.

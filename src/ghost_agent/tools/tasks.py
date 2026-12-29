@@ -332,6 +332,13 @@ def _utc_text(ts: float) -> str:
     return _dt.datetime.fromtimestamp(float(ts), tz=_dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
+def _from_now(ts: float) -> str:
+    """How far off a moment is: a time given in the wrong zone shows here."""
+    m = max(0, round((float(ts) - time.time()) / 60))
+    d, h, m = m // 1440, m % 1440 // 60, m % 60
+    return "in " + (" ".join(f"{n} {u}" for n, u in ((d, "d"), (h, "h"), (m, "min")) if n) or "less than a minute")
+
+
 def make_scheduler():
     """The AsyncIOScheduler the tasks run on. It looks at the wall clock at least once a minute: its one timer is
     asyncio's, which stands still while the machine sleeps, so after a night's sleep a 09:00 task fired hours late
@@ -838,7 +845,7 @@ async def tool_schedule_task(task_name: str, prompt: str, cron_expression: str, 
                            level="WARNING", icon=Icons.WARN)
 
         if is_one_time(cron_expression):
-            _note = f" It runs once, at {_utc_text(_when)}, and is then removed."
+            _note = f" It runs once, at {_utc_text(_when)}, {_from_now(_when)}, and is then removed."
         else:
             _note = ""
         if not _saved:
@@ -848,6 +855,8 @@ async def tool_schedule_task(task_name: str, prompt: str, cron_expression: str, 
                 f"be saved — it will be lost at the next restart. Tell the user.",
                 reason_code="task_not_persisted")
         return (f"SUCCESS: Task '{task_name}' scheduled (ID: {job_id}).{_note}"
+                " It starts by itself and its result reaches the owner on its own: do not wait for it or do it now, "
+                "just say when it will come."
                 + (f" It belongs to {owner}: listed with it, removed when it is deleted." if owner else ""))
     except Exception as e:
         pretty_log("Schedule Error", str(e), level="ERROR", icon=Icons.FAIL)

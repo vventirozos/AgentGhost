@@ -1088,3 +1088,34 @@ async def test_a_watch_that_meets_another_run_is_tried_again_soon(world):
     await _fire(w, jid)
     assert len(w.agent.calls) == 1
     assert w.s.get_job(jid).next_run_time > dt.datetime.now(UTC) + dt.timedelta(seconds=40)      # its own rhythm again
+
+
+def test_the_answer_says_the_result_comes_by_itself(monkeypatch):
+    """Fails where the model learns only that a task exists: it waited in the turn (``sleep 200``) for its own task."""
+    sch = object()
+    monkeypatch.setattr(T, "run_proactive_task_fn", object())
+    monkeypatch.setattr(T, "_add_job", lambda *a, **k: "")
+    monkeypatch.setattr(T, "_persist_task", lambda *a, **k: True)
+    out = str(asyncio.run(T.tool_schedule_task("word", "say it", "0 6 * * *", sch, None)))
+    assert out.startswith("SUCCESS") and "by itself" in out and "do not wait" in out
+
+
+def test_a_one_time_task_says_how_far_off_it_is(monkeypatch):
+    """Fails where a local time taken for UTC looks like any other answer: the reminder came two hours late."""
+    monkeypatch.setattr(T, "run_proactive_task_fn", object())
+    monkeypatch.setattr(T, "_add_job", lambda *a, **k: "")
+    monkeypatch.setattr(T, "_persist_task", lambda *a, **k: True)
+    at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=2, minutes=10, seconds=5)
+    out = str(asyncio.run(T.tool_schedule_task("word", "say it", "at:" + at.isoformat(), object(), None)))
+    assert "UTC, in 2 h 10 min, and is then removed" in out
+    now = time.time()
+    assert [T._from_now(now + s) for s in (5, 3600, 86400 * 2 + 60)] == ["in less than a minute", "in 1 h", "in 2 d 1 min"]
+
+
+@pytest.mark.parametrize("hours,want", [(2, "UTC+02:00"), (-3.5, "UTC-03:30"), (0, "UTC+00:00")])
+def test_the_clock_of_a_turn_names_its_offset(hours, want):
+    """Fails where the model has to guess whether the clock it reads is local or UTC."""
+    from ghost_agent.core.agent import _clock_text
+    now = dt.datetime(2027, 3, 1, 17, 5, tzinfo=dt.timezone(dt.timedelta(hours=hours)))
+    assert _clock_text(now) == f"2027-03-01 17:05 (Day: Monday, local time, {want})"
+    assert _clock_text().startswith(dt.datetime.now().strftime("%Y-%m-%d "))

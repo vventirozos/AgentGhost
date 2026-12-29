@@ -155,7 +155,10 @@ closure is not reachable by a test (its helper is pinned).</p>
 <h2 id="5az">Runs, stops and checks reviewed <span class="tag">2026-12-28 &sect;5AZ</span></h2>
 <ul>
   <li><strong>Once.</strong> <code>at:&lt;ISO date and time&gt;</code> is a task that runs one time
-  (<code>at:2027-03-01T17:00+02:00</code>; with no offset it is UTC, like cron). A past time is refused and the reply says
+  (<code>at:2027-03-01T17:00+02:00</code>; with no offset it is UTC, like cron). The answer to <code>create</code> says how far off the time
+  is and that the result comes by itself, and the turn's <code>CURRENT TIME</code> names its offset
+  (<code>UTC+02:00</code>): without them 2 of 6 live one-time tasks were set two hours late, and one turn slept until its own
+  task was due. A past time is refused and the reply says
   what time it is now. The record leaves the store only after the run's result is recorded. Missed while the agent was
   down or the machine slept: it runs once if it was due in the last 6 hours, else the owner is told that it did not run.
   Before, the only way to say "today at 17:00" was a cron line that came back every year.</li>

@@ -14737,6 +14737,14 @@ def _page_folder(path) -> str:
     return p.as_posix()
 
 
+def _clock_text(now=None) -> str:
+    """The clock line of a turn: local time WITH its offset (§5AZ: without one, the model wrote local times as UTC and
+    one-time tasks ran hours late)."""
+    now = now or datetime.datetime.now().astimezone()
+    off = now.strftime("%z")
+    return now.strftime("%Y-%m-%d %H:%M") + f" (Day: {now.strftime('%A')}, local time, UTC{off[:3]}:{off[3:5]})"
+
+
 class GhostAgent:
     def _rebuild_available_tools(self):
         """Rebuild the dispatch dict from the registry after a lookup miss
@@ -35118,7 +35126,7 @@ class GhostAgent:
                     # follows this block. The model never needs sub-minute
                     # resolution; minute precision keeps the block byte-stable
                     # across the turns of a single request so the cache holds.
-                    _ds_parts.append(("time", f"### DYNAMIC SYSTEM STATE\nCURRENT TIME: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')} (Day: {datetime.datetime.now().strftime('%A')})\n\n"))
+                    _ds_parts.append(("time", f"### DYNAMIC SYSTEM STATE\nCURRENT TIME: {_clock_text()}\n\n"))
                     if _rows_left_out:
                         _ds_parts.append(("earlier_messages", EARLIER_MESSAGES_NOTE))     # §5AU (B-2, B-7)
                     _ds_parts.append(("scrapbook", f"SCRAPBOOK:\n{scratch_data}\n\n"))
