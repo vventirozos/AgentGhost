@@ -64599,3 +64599,95 @@ Only faults that do not depend on the model were taken.
 **Review.** Four fresh readers and one confirming reader: 4 + 2 + 1 MAJOR inside the fixes, all closed. Mutants: all killed but one of 60 + 71 + 55 + 33 + 96. With the real model, "delete this conversation" in five wordings: five times that conversation only, no erase asked for. Full suite twice, 8 workers, in a worktree: 53,994 passed (four new failures, fixed: the `backup` phase missing in the liveness report, two page versions, open files), then 53,996 passed, 9 min 1 s, lint OK; left were the three that need the real checkout, a recorder in a test (fixed) and `test_deep_research_truncation_warning`, which uses the live search engines and fails when they give nothing (open).
 
 **Rollback.** The older version never deletes `erased_copies/`. Do not roll back between an erase request and the next start: the older version then deletes without a copy.
+
+## §5BB — The sandbox and the file tools, reviewed (operator 12-29: "proceed" → "1 yes, 2 yes, fix them all, push and deploy when ready")
+
+Four parts, each read by one reader and fixed by one author in its own worktree: running commands (a), reading and finding (b), writing and editing (c), the container and its services (d). Round 1: 20 major, about 45 smaller. Round 2, by readers who had not seen the code: 3 + 3 + 2 + 2 major, nearly all INSIDE the fixes of round 1.
+
+**Decided by the operator.** (1) The block and the rewriting of inline `-c` commands go away: a command runs exactly as it was written. Do not add them again. (2) The log of a service is capped at 200 MB, the newest part is kept.
+
+**Running commands (author a).** Seven major and the small findings of the review, except the 10 MB log file (author d).
+
+- **A command runs exactly as written.** The block and the rewrite of inline `python -c` / `bash -c` are gone, with their hints and tests. They came from 2026-04 to 2026-08: long one-liners whose nested quotes bash broke cost the model many turns ("SyntaxError" loops, 2026-07-14j/k), and skills wrapped in `-c` (2026-04-24). The cure guessed from length, `;` and quotes. It then needed three repairs of its own (lost import path, a stale module in `/tmp`, two programs merged into one), hid commands from the guards (§4XC D1), and changed what ran: `$NAME` in double quotes was not expanded. Run as written, a broken quote gives bash's or Python's own error, which the model reads. The skill case keeps one line, added after a real ImportError.
+- **One retry rule, on evidence.** A command runs a second time, from another folder, only when the first run changed nothing (its script never started, or all its programs only read) and the missing file is seen on the host at the second place. The first attempt's words stay in the result. Before, a failed `make` was rerun elsewhere and its error replaced, and a payment script ran twice. The first version of the new rule had no host check: `cd src && python3 game.py` was rerun from the root and its `cd` error replaced the true one.
+- **"No matches"** needs proof that the search ran. `build && grep` with a failed build reports the build.
+- **Redirections** have one quote-aware reader, with known variables, loop values, continued lines and a nested shell's own redirect. Such a target was invisible to the version store and to the released-project wall. `git checkout -- f`, `git restore f` and `cp f dir/` now keep a version. Two rows of the regression bar changed from allowed to refused for this.
+- **Saved code is the sent code.** Only a content that is one whole fence is unwrapped (also in `file_system`), a white-space change is a change, a repair is shown as a diff. Prose with a code block in it, sent as `.sh`, is refused.
+- **Time.** The pattern for `grep -c` zeros doubled its work per `:0`: 28 of them on one line of JSON held the event loop for 11 s, on any command's output. Every pattern that sees output or a whole command was timed on hostile text; about ten were quadratic. One test covers them all.
+- **Guards** (supervisor records, YouTube, agent port, servers, tool imports) read each simple command's own program instead of a word anywhere.
+- **Exit codes.** Failures in `( … )` and behind `wait $!` count; `yes | cmd` that succeeded is 0. Each failure is written to the status file at once. Ctrl-C works in a supervised run.
+- **Learned.** Skipping `if`/`while` as a lead word in the shared command reader opened a hole in the bulk-removal guard (`if cd x; then …; fi; rm -rf *`): the regression rows caught it. It is skipped now except before a `cd`, which may fail.
+- **Open.** A bare `wait` hides a background job's failure (bash returns 0). `services.py` still starts services with Ctrl-C ignored. `npm start` without a `package.json` is no longer retried from the root. Status files written after the host has read them stay until the 24 h prune; at most 32 short records per command.
+
+### Reading, finding and fetching files (b)
+
+- **Search** ran a pattern the schema calls "exact text" as a regular expression only: `f(3)`, `items[0]`, `a + b`, `$5` were "NOT FOUND". Both readings now go to one ripgrep run. Invalid expressions, and those with an empty alternative (`| Name |`, `foo|`; ripgrep is asked whether it matches every line), are searched as text. Quotes stay in the pattern; an outer pair is dropped only after no hit, and that is said.
+- **An empty search** looks once more (`rg -l --no-ignore --text`, 10 s) and names git-ignored or binary files that hold the text. A PDF named by path is reported as not searched.
+- **Find**: hidden folders and `node_modules` are left out only below the named folder, and not when the pattern names them; patterns with folders, `**` and braces work; the true count is given past 100 names; a missing folder is an error.
+- **Exit 124/137/143** in both: partial hits are marked INCOMPLETE; with none, the answer is "not known", as an error.
+- **A line ends at `\n`** (`utils/text_lines.py`), as ripgrep counts, in ranged read, inspect, outline, symbols and read coverage. The §4TJ rule "a CR-only file is many lines to the reader" is overturned with it.
+- **Memory**: lines are read block by block. inspect has the 96 KB cap and is charged to the read budget. Long runs of NUL bytes are named by length.
+- **read_chunked** shows bytes that are not UTF-8 as U+FFFD (they were dropped), refuses binaries, and no longer says "you have read the whole file" after the last section. Scans, locked PDFs and over-long pages name the way that works.
+- **UTF-16 with a byte-order mark** is decoded by every read. ESC and backspace no longer count as binary.
+- **Links to `/workspace/…`** resolve inside the sandbox (`host_paths.resolve_in_sandbox`); the containment check runs on the result. Checked by a random comparison with the real resolver.
+- **Smaller**: names with an outer space open; `~/x` is answered as a home folder; the listing names what it leaves out; outline serves the root copy; downloads are 0644; the look for a missing name is bounded and off the event loop; errors no longer carry the host path.
+- **Round 2** (a second reader): ripgrep 13 joins several `-e` with a bare `|`, so a pattern ending in `\` was NOT FOUND; the exact text now goes first. `\n` typed in a pattern, `$` and blocks of lines work in CRLF files. A long line shows the text around the match. Text in windows-1252/1253 is found. A kill for memory is not called a timeout; the look at binary files stops at 50 MB per file and names larger ones. `[slug]` and `a{1,2}.txt` are also names. Pages of binary data do not count as read. append, edit and replace give one answer for UTF-16.
+- **Tests**: `tests/test_5bb_reading.py`, with the machine's own `rg` and `find`; search and find also ran against the container's (ripgrep 13, GNU find) with random patterns and trees.
+
+### Writing and editing files (c)
+
+Reader c: 5 major, 12 minor. All fixed.
+- Matching gives places (`_Hit`, `_LfView`), not texts. The callers looked the matched text up again and changed its first occurrence. Edit, both replace forms and all rungs splice at the place; a file with mixed line endings can be edited now (it was refused).
+- §4NZ narrowed: the last of several matches is taken only when the added text starts on a new line after the file's end. `timeout = 3` → `30` with two matches is ambiguous.
+- Kept on purpose (§4KB): the two-argument `replace` changes every exact occurrence and says how many.
+- The line-by-line replace for files over 1 MB is removed: it replaced the inode, looked only at the inode and not at the stamp. Files of any size take the in-place writer.
+- One fence rule (`_fence_body`) for write, replace and continuation rounds: only a text that is ONE fenced block as a whole is unwrapped, and the result says so. The extractor (longest fence) is not used on file text any more.
+- One rule for a write without its text (`write_text_lost`), asked by the turn loop and the tool. Missing content is refused as before (six in a row still end the request); from the second miss the text offers `execute` with a heredoc. `content=''` now makes an empty NEW file; an existing file with content is never emptied by it, the refusal names `: > file`.
+- Append is in place with O_APPEND. A failed append takes its bytes back or says how many are there. Binary and UTF-16 refused; 0444 respected by write and append.
+- Syntax checks: JSX, Flow, template marks and JSON with comments are told in a NOTE, never refused, and are no failure of the write.
+- Versions keep the mode. Old ones (all 0600) cannot say theirs: they get the mode of the file they replace, else 0755 for `#!`, 0644 otherwise, and the result says so. A real 0600 is stored as 0602.
+- Deleting a folder writes `<folder>/.ghost_folder@<stamp>` in the store (ids, empty files, what was not kept). `versions <folder>` / `restore <folder>` read it. Older deletes: newest version of each file that is not there now.
+- Line numbers in refusals and anchor matches use author b's `text_lines.split_lines`, as search and read do.
+- Lesson: a fuzz whose reference only looks at the text cannot see a wrong place with the same text; compare the lines before and after the place byte for byte.
+Second reading (2 major, 7 minor), all fixed:
+- Delete: a request that changed a file and then deleted it lost its own text, though the delete promised a restore. The rule of §5AT (one version per request, the content from before it) stays: without it seven edits push the owner's text out. But a delete is the last moment the text exists, so it is kept too, as `<stamp>Zd`: one per request, own five places, also for `rm`. `restore` takes it while the file is gone; once the file stands, `restore` means "before the request". An overwrite of the request's own text (tool or shell) still keeps nothing: that is what §5AT decided.
+- `restore <folder>` writes only what is missing; with `version=` all of that delete. It names what was not kept (build/, .git) and makes empty folders again.
+- `edit` and the refusal's append hint ask one condition (`_adds_after_end`).
+- Comments in JSON are excused by file name only. JSX and template marks need evidence. The NOTE says "does not parse" first.
+- A fence line left at an end of a non-Markdown file is told; a continuation round loses its outer fence even with bare fences inside.
+- `content=''` on a file that is empty already is a refusal and a strike. `edit`/`replace` on 0444 answer like `write`, without the host path.
+
+### The container and its services (d)
+
+- A failed readiness probe removed a healthy container (process limit, full disk, docker refusing twice). The probe has three
+  answers now: usable, certainly not, unknown. Unknown keeps the container and is an infrastructure error. After 3 failed tries
+  over 300 s (45 s when docker confirms the process limit) it is restarted, at most once in 30 min, and replaced if that does not
+  help. In the first version a pause of more than 300 s started the count again, so it could stay stuck for ever.
+- The same mistake sat in the network sidecar code: one inspect that timed out read as "not joined" and restarted the sandbox.
+  Now only docker's "there is none", confirmed by a lookup, counts. The docs list every restart and removal with what it needs.
+- The next command after a restart or replacement starts with a [SANDBOX NOTE] that says what ended.
+- Each docker call has its own deadline. A docker that accepts and never answers cost 12 s for two commands on the real one.
+- A command is started once. Output that broke off is an error that says so, with the exit code when it is known.
+- Service logs keep the newest 200 MB (owner's decision). A perl writer inside the container does it, no agent needed. A service
+  started before this update has no limit until it is restarted; `logs` says so when its log is larger. If the writer is
+  killed, `status`, `logs` and the sweep say so.
+- `stop` ends the workers of a service whose main process had ended. They are found by the service token, not by number.
+  The pid file holds the start time, so a reused pid is not signalled.
+- `start`, `adopt` and the port map say when the sandbox did not answer. A full disk no longer blocks `stop`.
+- Without a sidecar image the sandbox is kept. Two agents that create at once adopt the same container.
+- Project deletion counts only services that ended and keeps the state of the others. The memory watchdog stops the container in
+  a thread.
+- Saved output over 10 MB keeps start and end; "Full output" is said only when it is true.
+- Not solved: two agents that start a service of the same name in one workspace at the same time still overwrite each other's row.
+
+### Found on the way
+
+- **The tests used the internet.** A deep-research test asked the live search engines. `tests/conftest.py` now refuses every request of the HTTP libraries to an address outside the machine (`no_internet_from_the_http_libraries`).
+- **Two authors, one number.** The refusal for UTF-16 (b) made one more way out of the functions whose ways are counted in c's tests. Only the merged tree showed it: run the related files again after each merge.
+- **The live trial found one more.** A script written, made executable, overwritten and restored in ONE request came back without its execute bit: the version was kept just before the `chmod +x`. A version now takes the execute bits of its file when the request overwrites the same text (a private file stays private).
+- **Seen, not fixed:** "It contains 3 files, listed as,, and." The model had put the file names inside `[src: …]` markers; that is the limit §5BA left open, and it happens in ordinary file work.
+- **ripgrep 13 with `--crlf`** ends its own lines, and the file names of `-l`, with `\r\n`. The driver against the real container showed it, no test did.
+
+**Verification.** @@VERIFY@@
+
+**Rollback.** Nothing stored changes its form in a way the older version cannot read. It ignores the `…Zd` copies and `.ghost_folder@` records of the version store.

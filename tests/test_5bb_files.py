@@ -376,6 +376,39 @@ def test_a_restored_file_has_its_mode(box, mode):
     assert str(r).startswith("SUCCESS") and _mode(p) == mode and p.read_text() == "#!/bin/sh\necho hi\n"
 
 
+def _own_chmod(p, box, mode):
+    """`chmod` in a command of this request: the change is the request's own."""
+    p.chmod(mode)
+    FV.note_own_write(p, box, request_id_context.get())
+
+
+@pytest.mark.parametrize("first,then,back", [(0o644, 0o755, 0o755), (0o600, 0o755, 0o700), (0o644, 0o600, 0o644),
+                                             (0o600, 0o644, 0o600)])
+def test_a_script_made_executable_after_its_version_was_kept_starts_again(box, first, then, back):
+    """Fails where a restore brings back the text of before the `chmod +x` of the same request (live check, 12-29:
+    "Permission denied"), or where it makes a private file readable for others."""
+    p = box / "run.sh"
+    p.write_text("#!/bin/sh\necho hi\n")
+    p.chmod(first)
+    FV.keep_previous([p], box)                     # the look before `chmod +x run.sh && ./run.sh`
+    _own_chmod(p, box, then)
+    _do(box, "write", path="run.sh", content="#!/bin/sh\necho bye\n")
+    _do(box, "restore", path="run.sh")
+    assert p.read_text() == "#!/bin/sh\necho hi\n" and _mode(p) == back
+
+
+def test_the_execute_bit_of_another_text_is_not_carried(box):
+    """Fails where a version gets the bits of a text it does not hold."""
+    p = box / "notes"
+    p.write_text("owner\n")
+    p.chmod(0o644)
+    _do(box, "write", path="notes", content="#!/bin/sh\n")
+    _own_chmod(p, box, 0o755)
+    _do(box, "write", path="notes", content="#!/bin/sh\nls\n")
+    _do(box, "restore", path="notes")
+    assert p.read_text() == "owner\n" and _mode(p) == 0o644
+
+
 @pytest.mark.parametrize("text,mode", [("#!/bin/sh\n", 0o755), ("a: 1\n", 0o644)])
 def test_a_version_from_before_modes_says_what_it_got(box, text, mode):
     """Fails where a version without a recorded mode comes back 0600, or its mode is a guess nobody is told."""

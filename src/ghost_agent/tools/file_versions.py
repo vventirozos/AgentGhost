@@ -482,6 +482,21 @@ def discard_kept(kept: Iterable[str], root, *, scope: Optional[str] = None) -> i
     return n
 
 
+def _carry_exec_bits(version_id: str, mode: int, root: Path) -> None:
+    """§5BB: `chmod +x run.sh` after this request's version was kept, then an overwrite of the same text: the version
+    gets the execute bits too, or a restore brings back a script that does not start. Only for the same text, and
+    only where the version may be read (a private file stays private). Never raises."""
+    try:
+        src = version_path(version_id, root)
+        stored = stat.S_IMODE(os.lstat(src).st_mode) if src is not None else _MODE_NOT_RECORDED
+        have = 0o600 if stored == _MODE_PRIVATE else stored
+        bits = have | (mode & 0o111 & ((have & 0o444) >> 2))
+        if stored != _MODE_NOT_RECORDED and bits != have and _holds_now(version_id, root):
+            os.chmod(src, bits, follow_symlinks=False)
+    except (OSError, ValueError, NotImplementedError):
+        pass
+
+
 def _drop_version(store: Path, version_id: str) -> None:
     """Remove one version of ``store``. Never raises."""
     from ..utils.host_paths import unlink_under
@@ -655,6 +670,8 @@ def keep_previous(paths: Iterable, root, *, scope: Optional[str] = None,
         mark = (store.name, rel.as_posix())
         mine = _first_keep[mark] if who and _already_kept(mark, who, window_s) else None
         before = f"{rel.as_posix()}@{mine[5]}" if mine and mine[5] else ""
+        if before and st.st_mode & 0o111:
+            _carry_exec_bits(before, st.st_mode, root)
         if mine and (not removes or (before and _holds_now(before, root))):
             if folder_took is not None and before:
                 folder_took["files"].append(before)
