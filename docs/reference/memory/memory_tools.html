@@ -932,7 +932,7 @@
   <li><strong>Told again.</strong> When the profile holds the value again, or a new note states it, the rule ends.</li>
   <li><strong>reset_all</strong> also removes the history of the wiped facts and the messages waiting to be learned, and says what it keeps.</li>
 </ul>
-<p><strong>What stays.</strong> The text of this conversation and of earlier ones, until each is cleared or deleted: <code>recall</code> leaves it out, but the conversation itself, when opened again, still holds it. Also the 30-day undo files, the backups, the raw turn records and the log until they expire. Only the owner's own request does any of this; a scheduled or test turn that empties a key removes the entry only.</p>
+<p><strong>What stays.</strong> The text of this conversation and of earlier ones, until each is cleared or deleted: <code>recall</code> leaves it out, but the conversation itself, when opened again, still holds it. Also the 30-day undo files, the backups, the raw turn records and the log until they expire. Only the owner's own request does any of this; an entry emptied outside such a request loses the entry only.</p>
 <p>Pins: <code>tests/test_5bi_deleted_is_deleted.py</code>.</p>
 
 <h2 id="4yz">§4YZ (2026-12-22): requests kept out of the notes, the newest ones when nothing matches</h2>
