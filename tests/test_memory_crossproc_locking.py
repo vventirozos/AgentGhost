@@ -57,15 +57,14 @@ def test_metadata_rmw_uses_begin_immediate(tmp_path, monkeypatch):
 
     executed = []
 
-    class _RecConn(sqlite3.Connection):
-        def execute(self, sql, *a, **k):
-            executed.append(sql)
-            return super().execute(sql, *a, **k)
-
     orig_connect = sqlite3.connect
 
     def _patched(path, *a, **k):
-        k.setdefault("factory", _RecConn)
+        class _RecConn(k.pop("factory", sqlite3.Connection)):     # whatever the store asks for, recorded
+            def execute(self, sql, *a, **k):
+                executed.append(sql)
+                return super().execute(sql, *a, **k)
+        k["factory"] = _RecConn
         return orig_connect(path, *a, **k)
 
     monkeypatch.setattr(
