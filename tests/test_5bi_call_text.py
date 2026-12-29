@@ -363,3 +363,21 @@ async def test_a_written_call_runs_in_the_loop(muse, monkeypatch, tmp_path):
                               ["Looking it up.\n\n" + call("web_search", query="tank"), "In 2 hours."], False)
     assert ran and ran[0]["query"] == "tank"
     assert "In 2 hours." in got and "atem" not in got and "tool_call" not in got
+
+
+@pytest.mark.parametrize("profile, want", [(MUSE, "A title"), (None, MIXED)])
+async def test_the_generate_route_gives_text_only(profile, want):
+    """Fails where a client of `/api/generate`, whose request is posted past the model client, is shown the format, or
+    where another model's text changes there."""
+    from types import SimpleNamespace
+    from ghost_agent.api import routes as R
+    from tests.test_4gj_round4_routes import _Req
+    llm, _ = _client([MIXED])
+    request = _Req({"prompt": "hi"})
+    request.app = SimpleNamespace(state=SimpleNamespace(agent=SimpleNamespace(context=SimpleNamespace(llm_client=llm))))
+    M.set_main(profile)
+    try:
+        got = await R.api_generate(request)
+    finally:
+        M.set_main(None)
+    assert (got if isinstance(got, dict) else json.loads(got.body))["response"].strip() == want

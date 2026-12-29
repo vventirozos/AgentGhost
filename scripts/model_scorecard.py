@@ -53,7 +53,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))   # scripts/, for live_
 from live_agent import probe_headers  # noqa: E402
 ROOT = "scorecard_run"
 #: Markup that must never reach a reply: a think tag, a text-format call, a control token.
-LEAKS = re.compile(r"</?think>|</?tool_call>|<\|[a-z_0-9]+\|>|/no_think|<function=|content_invoke_tool", re.I)
+LEAKS = re.compile(r"</?think>|</?tool_call>|<\|[a-z_0-9]+\|>|/no_think|<function=|content_invoke_tool|</?atem:[a-z_]+|</commentary>", re.I)
 TEXT_CALL_LOG = "Extracting XML tool call"
 
 
