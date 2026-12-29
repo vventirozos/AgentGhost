@@ -20,7 +20,7 @@ async def test_deep_research_truncation_warning():
         
         # Ensure 'ddgs' is installed/importable for the test to work, or mock it
         with patch("src.ghost_agent.tools.search.importlib.util.find_spec", return_value=True):
-            with patch("src.ghost_agent.tools.search.DDGS", create=True) as MockDDGS:
+            with patch("ddgs.DDGS") as MockDDGS:
                 mock_ddgs_instance = MockDDGS.return_value.__enter__.return_value
                 mock_ddgs_instance.text.return_value = [
                     {"href": "https://example.com/1", "title": "Test 1", "body": "Body 1"}
@@ -46,7 +46,7 @@ async def test_deep_research_truncation_warning():
         mock_fetch.return_value = raw_text
         
         with patch("src.ghost_agent.tools.search.importlib.util.find_spec", return_value=True):
-            with patch("src.ghost_agent.tools.search.DDGS", create=True) as MockDDGS:
+            with patch("ddgs.DDGS") as MockDDGS:
                 mock_ddgs_instance = MockDDGS.return_value.__enter__.return_value
                 mock_ddgs_instance.text.return_value = [
                     {"href": "https://example.com/2", "title": "Test 2", "body": "Body 2"}

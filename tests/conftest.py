@@ -607,6 +607,39 @@ def no_search_page_reads(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_internet_from_the_http_libraries(monkeypatch):
+    """§5BB: a test never leaves this computer. ddgs and curl_cffi do not use Python's sockets, so the guard sits on
+    their request methods; a test's own local server stays reachable. Before, a deep-research test asked the real
+    search engines on every run (its stub patched a name the code no longer reads) and failed when they gave nothing."""
+    from urllib.parse import urlsplit
+
+    def _local(url) -> bool:
+        return (urlsplit(str(url)).hostname or "") in ("127.0.0.1", "localhost", "::1")
+    try:
+        from ddgs import http_client as _h
+        _real = _h.HttpClient.request
+
+        def _ddgs(self, method, url, *a, **k):
+            if not _local(url):
+                raise RuntimeError(f"a test tried to reach the internet: {url}")
+            return _real(self, method, url, *a, **k)
+        monkeypatch.setattr(_h.HttpClient, "request", _ddgs)
+    except ImportError:
+        pass
+    try:
+        import curl_cffi.requests as _c
+        for _cls in (_c.AsyncSession, _c.Session):
+            def _req(self, method, url, *a, _real=_cls.request, **k):
+                if not _local(url):
+                    raise RuntimeError(f"a test tried to reach the internet: {url}")
+                return _real(self, method, url, *a, **k)
+            monkeypatch.setattr(_cls, "request", _req)
+    except ImportError:
+        pass
+    yield
+
+
+@pytest.fixture(autouse=True)
 def clear_search_cache():
     """Reset the in-process web-search TTL cache between tests.
 
