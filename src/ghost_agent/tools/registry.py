@@ -1032,7 +1032,7 @@ def get_active_tool_definitions(context, query: str = None, *,
                         },
                         "page": {
                             "type": "integer",
-                            "description": "PDF only: the first page to read (default 1). A look reads a few pages; its answer names the next call."
+                            "description": "PDF or TIFF of several pages: the first page to read (default 1). A look reads a few pages; its answer names the next call."
                         },
                         "pages": {
                             "type": "integer",

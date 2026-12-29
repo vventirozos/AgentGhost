@@ -173,6 +173,21 @@ async def test_a_page_with_real_text_points_at_the_exact_reader(tmp_path):
     assert "read_chunked" not in out and "page=6" in out
 
 
+async def test_a_scan_in_one_tiff_is_read_page_by_page(tmp_path):
+    """Fails where a scanner's TIFF of three pages is read as its first page and nothing says there are more."""
+    pages = [Image.new("1" if i == 2 else "RGB", (60 + i, 40), 1 if i == 2 else "white") for i in (1, 2, 3)]
+    (tmp_path / "scan.tif").write_bytes(_bytes(pages[0], "TIFF", save_all=True, append_images=pages[1:]))
+    args, seen = {"action": "extract_text_picture", "target": "scan.tif"}, []
+    while args:
+        out, node = await _look(tmp_path, args.pop("target"), **args)
+        seen.append(node.pictures()[0].size[0])
+        assert len(seen) < 9, "a loop"
+        args = _call_in(str(out))
+    assert seen == [61, 62, 63] and "last page" in out
+    out, node = await _look(tmp_path, "scan.tif", page=4)
+    assert "only 3 page" in out and not node.payloads
+
+
 async def test_a_one_page_pdf_and_a_plain_picture_are_asked_as_before(tmp_path):
     """Fails where the ordinary call grows labels or notes."""
     (tmp_path / "one.pdf").write_bytes(_pdf(1))

@@ -661,6 +661,20 @@ def _pdf_note(action, target, first, last, total, *, cut, answer, region, text_l
     return note
 
 
+def _tiff_page(mime, data, page: int) -> tuple:
+    """(mime, data, pages): one page of a TIFF that holds several (a scanner's file); a TIFF of one page as it is."""
+    try:
+        with _BIG_PICTURE, _open_picture(data) as img:
+            total = int(getattr(img, "n_frames", 1))
+            if page == 1 or page > total:
+                return mime, data, total
+            img.seek(page - 1)
+            img.load()
+            return (*_encoded(img), total)
+    except Exception:  # noqa: BLE001 — damaged: told where the picture is prepared
+        return mime, data, 1
+
+
 def _picture_note(target, got, region, box) -> str:
     """What the model did not see of a picture as it is: strips, or a scale at which small text is lost."""
     if not got.get("size"):
@@ -953,6 +967,15 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
                 sent = [(f"[Page {first + i}]" if pdf["total"] > 1 else "", *piece)
                         for i, piece in enumerate(pdf["pieces"])]
                 continue
+            if got["mime"] == "image/tiff" and not several:
+                got["mime"], got["data"], total = await asyncio.to_thread(_tiff_page, got["mime"], got["data"], first)
+                if first > total:
+                    return (f"Error: '{name}' has only {total} page(s); page {first} does not exist. Do NOT ask for a higher "
+                            "page.")
+                if total > 1:
+                    picture_note += f"\nNOTE: this file has {total} pages; this look was page {first} (give page={first} with a region of it)." + (
+                        f" For the next one: vision_analysis(action='{action}', target={_said(name)}, page={first + 1})."
+                        if first < total else " That was the last page.")
             try:
                 pic = await asyncio.to_thread(_prepare_picture, got["mime"], got["data"], box, not several,
                                               min(_NODE_MAX_BYTES, _REQUEST_BYTES // len(targets)))
