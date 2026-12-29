@@ -260,13 +260,25 @@ def _fit(w: int, h: int, pixels: int) -> tuple:
     return max(1, int(w * scale)), max(1, int(h * scale))
 
 
+def _plain(img):
+    """A mode that can be made smaller without loss of sense: PIL resizes black-and-white and palette pictures by
+    dropping pixels (a fax loses its strokes), and cuts 16-bit grey off at 255 (all white)."""
+    if img.mode == "1":
+        return img.convert("L")
+    if img.mode in ("P", "PA"):
+        return img.convert("RGBA" if _has_alpha(img) else "RGB")
+    if img.mode.startswith("I;16"):
+        return img.point(lambda v: v / 256).convert("L")
+    return img
+
+
 def _encoded(img) -> tuple:
     """(mime, bytes): PNG, opaque. A picture whose PNG is heavy (a large photo) goes as JPEG, or eight of them would
     not fit into one request."""
     if _has_alpha(img):
         img = _flatten_alpha(img)
     elif img.mode not in ("RGB", "L", "1"):
-        img = img.convert("RGB")                     # PNG cannot hold CMYK/YCbCr; palette and exotic modes too
+        img = _plain(img).convert("RGB")             # PNG cannot hold CMYK/YCbCr; palette and exotic modes too
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     if buf.tell() <= 6 * 1024 * 1024:
@@ -321,7 +333,7 @@ def _normalize_for_node(mime_type, file_bytes, max_bytes: int = _NODE_MAX_BYTES)
                     pass
             img.load()
             turn = _orientation(img)
-            out = _encoded(_turned(img if size == img.size else img.resize(size), turn))
+            out = _encoded(_turned(img if size == img.size else _plain(img).resize(size), turn))
         pretty_log("Vision Transcode", f"{mime_type} → {out[0]} (node-safe, opaque)", icon=Icons.TOOL_DEEP)
         return out
     except Exception as e:
@@ -449,7 +461,7 @@ def _prepare_picture(mime, data, box=None, strips: bool = True, max_bytes: int =
                 size = _fit(c[2] - c[0], c[3] - c[1], _SEEN_PIXELS if len(cuts) > 1 else _MAX_PDF_PAGE_PIXELS)
                 # (`crop` refuses a part above the process-wide cap; a part to be shrunk is cut by `resize`)
                 part = (up.crop(c) if size == (c[2] - c[0], c[3] - c[1])
-                        else (up.convert("RGB") if up.mode == "P" else up).resize(size, box=c))
+                        else _plain(up).resize(size, box=c))
                 pieces.append(_encoded(part))
     except Exception as e:
         if box:

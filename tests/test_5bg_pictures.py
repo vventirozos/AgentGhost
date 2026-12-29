@@ -302,6 +302,23 @@ def test_a_photo_too_heavy_as_png_goes_as_jpeg():
     assert V._encoded(_quadrants())[0] == "image/png"
 
 
+@pytest.mark.parametrize("region", [None, "0,0,100,99"])
+async def test_a_black_and_white_scan_keeps_its_thin_lines(tmp_path, region):
+    """Fails where a fax-like TIFF is made smaller by dropping pixels: one-pixel lines vanish; or 16-bit grey turns white."""
+    img = Image.new("1", (4000, 3000), 1)
+    d = ImageDraw.Draw(img)
+    for x in range(0, 4000, 10):
+        d.line((x, 0, x, 2999), fill=0)
+    (tmp_path / "fax.tif").write_bytes(_bytes(img, "TIFF", compression="group4"))
+    _out, node = await _look(tmp_path, "fax.tif", region=region)
+    got = node.pictures()[0].convert("L")
+    row = got.crop((0, 500, got.size[0], 501)).tobytes()
+    assert got.size[0] < 4000 and all(min(row[i:i + 7]) < 215 for i in range(0, len(row) - 7, 7)), "a line in every ten pixels"
+    (tmp_path / "grey.tif").write_bytes(_bytes(Image.new("I;16", (60, 40), 64 * 256), "TIFF"))
+    _out, node = await _look(tmp_path, "grey.tif", region=region)
+    assert 60 <= node.pictures()[0].convert("L").getpixel((5, 5)) <= 68
+
+
 @pytest.mark.parametrize("fmt", ["WEBP", "PNG", "TIFF"])
 async def test_a_turned_photo_is_upright_after_the_conversion(tmp_path, fmt):
     """Fails where the conversion to PNG drops the "turn me" tag and the model gets the photo sideways."""
