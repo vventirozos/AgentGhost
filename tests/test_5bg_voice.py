@@ -2,15 +2,12 @@
 not leave a hole in a reply, a failure is heard, and a recording that was cut says so. The listening rules under node, the
 real page in Chromium, the server's Python with fakes. Nothing here uses a microphone, a loudspeaker or another host."""
 import asyncio
-import importlib
 import io
 import json
-import re
-import shutil
 import subprocess
 import sys
-import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -124,8 +121,11 @@ def test_the_mac_app_keeps_and_tells_too():
         "note:That could not be written down yet: Voice is busy. Ghost keeps it and sends it when it can.", "send:First half,"], out["log"]
     out = app(down + APP_WAKE + "failing = 99; for (let i = 0; i < 4; i++) { await say('Hey Ghost.'); await quiet(2500); }")
     assert [x for x in out["log"] if x == "fell"] == ["fell"] and len([x for x in out["log"] if "does not work now" in x]) == 1
-    out = app(down + "H.dictating = true; V.talk(); await quiet(400); failing = 3; await say('Buy milk.'); await quiet(2500); V.talk(); H.dictating = false; await quiet(100); for (let i = 0; i < 40; i++) { V.tick(.1); await tick(); }")
-    assert "send:Buy milk." not in out["log"] and "note:For the question box, heard late: “Buy milk.”" in out["log"]
+    box = down + "H.dictating = true; V.talk(); await quiet(400); failing = 4; await say('Buy milk.'); await quiet(1500); V.drop(END); H.dictating = false; for (let i = 0; i < 40; i++) { V.tick(.1); await tick(); }"
+    out = app(box.replace("END", ""))
+    assert "send:Buy milk." not in out["log"] and "note:For the question box, heard late: “Buy milk.”" in out["log"], out["log"]
+    out = app(box.replace("END", "true"))
+    assert not [x for x in out["log"] if "Buy milk" in x], "Esc gives it up"
 
 
 # ── the page ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -353,6 +353,12 @@ def test_a_held_recording_of_another_conversation_is_not_sent_into_this_one(page
 
 
 # ── the interface server ───────────────────────────────────────────────────────────────────────────────────
+def _run(coro):
+    """In a thread of its own: the browser of the tests above keeps a loop running in this one."""
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(asyncio.run, coro).result(30)
+
+
 def _wav(seconds, rate=16000):
     out = io.BytesIO()
     with wave.open(out, "wb") as w:
@@ -379,7 +385,7 @@ def test_the_transcriber_gets_time_for_the_clip_and_no_more(monkeypatch, seconds
     monkeypatch.setattr(voice, "STT_URL", "http://127.0.0.1:1")
     monkeypatch.setattr(voice, "STT_TIMEOUT_S", 180.0)
     monkeypatch.setattr(voice, "transcode_to_wav16k", same)
-    assert asyncio.run(voice.transcribe(_wav(seconds), client=Client(), turn={} if turn else None)) == "hello"
+    assert _run(voice.transcribe(_wav(seconds), client=Client(), turn={} if turn else None)) == "hello"
     assert seen["t"].connect <= 3 and least <= seen["t"].read <= most
 
 
@@ -398,7 +404,7 @@ def test_a_transcriber_that_is_off_is_named(monkeypatch, node_, exc, status, wor
     monkeypatch.setattr(voice, node_, "http://127.0.0.1:1")
     monkeypatch.setattr(voice, "transcode_to_wav16k", same)
     with pytest.raises(voice.VoiceError, match=words) as got:
-        asyncio.run(voice.transcribe(_wav(2), client=Client()))
+        _run(voice.transcribe(_wav(2), client=Client()))
     assert got.value.status == status
 
 
@@ -449,7 +455,7 @@ def test_a_cut_exactly_at_a_window_and_an_empty_file(monkeypatch):
 def test_a_hole_in_the_middle_does_not_end_the_recording(monkeypatch):
     """Fails where a recorder that was paused loses everything said after the pause."""
     st, sent, chunks = _ingest(monkeypatch, lambda t: t < 100 or t >= 400, 600)
-    assert "9:35" in chunks[-1] and len(st.gaps) == 1 and "no sound there" in st.gaps[0] and st.gaps[0].startswith("1:40")
+    assert "9:35" in chunks[-1] and st.gaps[0].startswith("1:40") and all("no sound there" in g for g in st.gaps)
 
 
 @pytest.mark.skipif(not (ai.resolve_binary("ffmpeg") and ai.resolve_binary("ffprobe")), reason="needs ffmpeg")

@@ -258,7 +258,7 @@ final class Voice: ObservableObject {
     /// through loudspeakers does Ghost listen afterwards, as before: there Esc is the way to say something else.
     func esc() {
         let busy = working
-        if state == .listening || state == .hearing { dictate = nil; dictating = false; rules?.call("drop") }
+        if state == .listening || state == .hearing { dictate = nil; dictating = false; rules?.call("drop", true) }
         interrupt()
         if busy, working { cancel() }
         refresh()
@@ -404,7 +404,7 @@ final class Voice: ObservableObject {
     func stopNow() {
         dictate = nil; dictating = false
         if idle { recent = false; note = ""; open = false; refresh(); return }      // only the bar is left: it goes
-        if speaking { voiced = false; hush() } else if state == .listening || state == .hearing { rules?.call("drop") } else if working { cancel() }
+        if speaking { voiced = false; hush() } else if state == .listening || state == .hearing { rules?.call("drop", true) } else if working { cancel() }
         note = ""; refresh()
     }
     func newConversation() { cancel(); hush(); history = []; session = UUID().uuidString; said = ""; reply = ""; lastReply = ""; answer = ""; past = []; open = false; recent = false }

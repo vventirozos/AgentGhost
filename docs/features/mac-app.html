@@ -109,6 +109,7 @@
     <li>The same listening rules as the dashboard decide when you started, when you finished, and whether you said “Hey Ghost”. The app runs the dashboard's own rule file, so both behave alike.</li>
     <li>What you said is turned into text by the speech-to-text service and sent to the agent as a request.</li>
     <li>The reply comes back as it is written. Whole sentences are sent to the speech service and played on the speaker you chose.</li>
+    <li>If your words cannot be written down, Ghost keeps them, tries again and sends them when it works. Esc drops them. Three quiet falling notes mean that a spoken request failed.</li>
     <li>After a reply Ghost listens for your next words without the phrase: 10 seconds after a reply it read aloud, 20 after one it only showed.</li>
   </ol>
   <p>For a screen question the app takes a picture of the front window when you ask, adds up to three earlier pictures of the last five minutes, and sends them with your question. Pictures live in the app's memory only and are never written to disk. Password managers are never captured, and a window whose title holds a word like “bank” or “incognito” is left out.</p>
