@@ -15,7 +15,6 @@ import pytest
 from PIL import Image
 
 from ghost_agent.core import agent as A
-from ghost_agent.core.llm import LLMClient  # noqa: F401  (the error text's home)
 from ghost_agent.tools import image_gen as IG
 from ghost_agent.tools import subject_photos as SP
 from ghost_agent.tools.image_gen import tool_generate_image
@@ -130,6 +129,15 @@ async def test_a_looked_up_person_added_to_an_earlier_picture_keeps_the_name(tmp
     assert len(sent["reference_images"]) == 3
 
 
+async def test_two_uploads_added_at_once_are_not_numbered_twice(tmp_path, nova):
+    """Fails where the model reads "image 2 shows uploaded picture 1": two numberings of the same pictures."""
+    (tmp_path / "gen_0a1b2c3d.png").write_bytes(_flat(600, 400, GREEN, "PNG"))
+    (tmp_path / "dog.jpg").write_bytes(_flat(300, 400, RED))
+    (tmp_path / "kite.jpg").write_bytes(_flat(300, 400, BLUE))
+    _, sent = await _go(tmp_path, prompt="add both", reference_images=["gen_0a1b2c3d.png", "dog.jpg", "kite.jpg"])
+    assert "Image 2 shows the main subject of its photo, image 3 shows the main subject of its photo. Draw" in sent["prompt"]
+
+
 async def test_a_node_that_refuses_them_gets_the_strip_with_its_own_wording(tmp_path, nova):
     """Fails where the pool moved to a one-reference node and the addition is an error, or the strip goes
     out with the words written for separate pictures."""
@@ -233,6 +241,22 @@ def test_a_face_edit_of_a_48_megapixel_photo_reads_its_full_working_size(tmp_pat
     f.write_bytes(_phone_photo(8064, 6048))
     im, full = face_region._open(f, sandbox_dir=tmp_path)
     assert full == (6048, 8064) and max(im.size) == face_region.MAX_SIDE and im.height > im.width
+
+
+async def test_a_face_edit_takes_a_photo_over_the_nodes_limit_from_its_own_file(tmp_path, nova, monkeypatch):
+    """Fails where the face edit of a 13 MB photo is refused, or where it is given the copy made small for
+    the node instead of the owner's file. (Plain pictures: no face is in them, and the result says so.)"""
+    from ghost_agent.tools import face_region
+    seen = []
+    real = face_region._open
+    monkeypatch.setattr(face_region, "_open", lambda p, *a, **k: (seen.append((Path(p).name, Path(p).stat().st_size)), real(p, *a, **k))[1])
+    big = _phone_photo(4000, 3000, over_mb=13)
+    (tmp_path / "big.jpg").write_bytes(big)
+    (tmp_path / "other.jpg").write_bytes(_flat(300, 400))
+    out, sent = await _go(tmp_path, prompt="the hat stays", reference_images=["big.jpg", "other.jpg"], face_only=True)
+    assert out.startswith("SUCCESS") and "no face was found" in out, out
+    assert ("big.jpg", len(big)) in seen
+    assert all(len(base64.b64decode(r)) <= IG.MAX_REFERENCE_BYTES for r in sent["reference_images"])
 
 
 async def test_a_photo_past_the_read_limit_or_damaged_is_an_error(tmp_path, nova, monkeypatch):

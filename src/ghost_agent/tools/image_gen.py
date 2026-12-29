@@ -1387,10 +1387,14 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                 # "exactly as in the photo", which made it copy the photos side by side)
                 _strip_prompt = (lead + prompt)[:MAX_PROMPT_CHARS]
                 _more = "image 2" if len(names) == 2 else "images 2 and 3"
+                # ("uploaded picture 1" beside "image 1" would be two numberings)
+                _shown = [re.sub(r"^(?:uploaded|(generated)) picture \d$",
+                                 lambda m: "the main subject of its photo" if not m[1] else "a generated picture", n)
+                          for n in names[1:]]
                 lead = "Edit image 1. The change to image 1: "
                 _tail = (". Image 1 is the scene to keep: its framing, its background and everything in it that "
                          "the change does not name. "
-                         + ", ".join(f"image {i} shows {n}" for i, n in enumerate(names[1:], 2)).replace("i", "I", 1)
+                         + ", ".join(f"image {i} shows {n}" for i, n in enumerate(_shown, 2)).replace("i", "I", 1)
                          + f". Draw what {_more} show{'s' if len(names) == 2 else ''} inside image 1, still "
                          "recognisable, in the light and scale of the scene: ONE continuous picture. Do not copy "
                          f"the background, framing or borders of {_more}.")
