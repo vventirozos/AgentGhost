@@ -1401,7 +1401,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                          "the change does not name. "
                          + ", ".join(f"image {i} {n}" for i, n in enumerate(_shown, 2)).replace("i", "I", 1)
                          + f". Take from {_more} what the change asks for, be it a thing, a place or a style, and draw "
-                         "it inside image 1, still recognisable, in the light and scale of the scene: ONE continuous "
+                         "it inside image 1 the way the change describes it (pose, size, place), still recognisable, in the light and scale of the scene: ONE continuous "
                          "picture. When a thing is added, do not copy the background around it, nor the framing or "
                          f"borders of {_more}.")
         elif _separate:
