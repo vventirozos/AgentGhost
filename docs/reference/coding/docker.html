@@ -101,7 +101,7 @@
     <thead><tr><th>Step</th><th>Behaviour</th></tr></thead>
     <tbody>
       <tr><td>__init__ (line 13-54)</td><td>Container name suffix = md5(workspace)[:8] for parallel-session isolation. Auto-detects Docker/OrbStack socket on macOS.</td></tr>
-      <tr><td>ensure_running</td><td><strong>Single-exec probe + success TTL (2026-07-07):</strong> <code>execute()</code> calls this before EVERY command, so the probe was a fixed 3-round-trip tax (<code>reload</code> + host <code>stat</code> + <code>echo</code> ≈ 100-400 ms under the lock). The reload was redundant (a dead container fails the exec anyway) and the two execs collapse into one <code>sh -c 'stat &lt;sync&gt; &amp;&amp; echo OK'</code>. A confirmed-good command stamps <code>_last_ready_ok</code>; a probe within <code>_READY_TTL_S</code> (8 s) is skipped entirely. Any exec exception or exit 126/127/128 (the OCI codes a deleted/recreated mount inode produces) calls <code>invalidate_ready()</code>, forcing a full reprobe — so a broken container/mount still triggers the recreate path promptly. A transient daemon error still gets <em>one retry</em> before the container is treated as dead (a false negative force-removes and reprovisions). Removes stale containers; raises loudly if a fresh container isn't ready within 10&nbsp;s. Recreates the host workspace dir before <code>containers.run</code> (otherwise the daemon auto-creates the bind source root-owned, permanently failing the host-side probe). <code>bridge</code> on every platform by default since &sect;4KF (the in-container Tor and its egress rules need the container's own network namespace); <code>GHOST_SANDBOX_NETWORK=host|none</code> overrides (the old Linux <code>host</code> default predates &sect;4FU). Memory cap from <code>GHOST_SANDBOX_MEM</code> (default 4 g). CPU quota from <code>GHOST_SANDBOX_CPU_QUOTA</code> (default 200000 µs ≈ 2 vCPU; <code>&le;0</code> = no cap, mirroring <code>GHOST_SANDBOX_PIDS=0</code>). Lazy provisioning: commits the provisioned container as <code>ghost-agent-base:latest</code> after <em>every</em> successful provision (2026-07-03: previously a container booted from a stale cached image never refreshed the cache, so each recreation re-paid the full install). <code>self.image</code> always stays the pullable base image — deleting the cache mid-process falls back to the real base pull. Marker/chromium probes and the in-container tor attempt run <em>once per container generation</em>, not per command. A failed provision sets a 5-minute backoff instead of re-running the full install on every subsequent command; installs themselves are wrapped in the in-container <code>timeout</code> binary because they block a worker thread while holding the provision lock.</td></tr>
+      <tr><td>ensure_running</td><td><strong>Single-exec probe + success TTL (2026-07-07):</strong> <code>execute()</code> calls this before EVERY command, so the probe was a fixed 3-round-trip tax (<code>reload</code> + host <code>stat</code> + <code>echo</code> ≈ 100-400 ms under the lock). The reload was redundant (a dead container fails the exec anyway) and the two execs collapse into one. A confirmed-good command stamps <code>_last_ready_ok</code>; a probe within <code>_READY_TTL_S</code> (8 s) is skipped entirely. Any exec exception or exit 126/127/128 (the OCI codes a deleted/recreated mount inode produces) calls <code>invalidate_ready()</code>, forcing a full reprobe — so a broken container/mount still triggers the recreate path promptly. The probe has <a href="#5bb-states">three answers</a> since &sect;5BB: only a certain "no" replaces the container. Removes stale containers; raises loudly if a fresh container isn't ready within 10&nbsp;s. Recreates the host workspace dir before <code>containers.run</code> (otherwise the daemon auto-creates the bind source root-owned, permanently failing the host-side probe). <code>bridge</code> on every platform by default since &sect;4KF (the in-container Tor and its egress rules need the container's own network namespace); <code>GHOST_SANDBOX_NETWORK=host|none</code> overrides (the old Linux <code>host</code> default predates &sect;4FU). Memory cap from <code>GHOST_SANDBOX_MEM</code> (default 4 g). CPU quota from <code>GHOST_SANDBOX_CPU_QUOTA</code> (default 200000 µs ≈ 2 vCPU; <code>&le;0</code> = no cap, mirroring <code>GHOST_SANDBOX_PIDS=0</code>). Lazy provisioning: commits the provisioned container as <code>ghost-agent-base:latest</code> after <em>every</em> successful provision (2026-07-03: previously a container booted from a stale cached image never refreshed the cache, so each recreation re-paid the full install). <code>self.image</code> always stays the pullable base image — deleting the cache mid-process falls back to the real base pull. Marker/chromium probes and the in-container tor attempt run <em>once per container generation</em>, not per command. A failed provision sets a 5-minute backoff instead of re-running the full install on every subsequent command; installs themselves are wrapped in the in-container <code>timeout</code> binary because they block a worker thread while holding the provision lock.</td></tr>
       <tr><td>execute(cmd, timeout=600, workdir=None)</td><td>Wraps with <code>timeout -k 5s {timeout}s</code>. Output cap 256 KB (head + tail; middle dropped). Returns <code>(output_string, exit_code)</code>. Runs as host uid:gid on Linux, root on macOS. Trusts <code>ensure_running</code>'s readiness probe (no duplicate per-command probe). <strong>A budget overrun is KILLED</strong> (exit 124/137/143) — every internal caller (rg/find, the browser runner, the service supervisor's probes) keeps this contract.</td></tr>
       <tr><td>execute_promotable(cmd, …) <span class="tag">2026-08-11</span></td><td>Same run, one difference: a command still ALIVE and still PROGRESSING at the budget is detached as a supervised job instead of killed (see <a href="jobs.html">sandbox.jobs</a>). Returns a 3-tuple <code>(output, exit_code, job_entry_or_None)</code>; a non-None job means the command has NOT finished and the exit code is 0 by convention. Used ONLY by the <a href="execute.html">execute tool</a>'s own runs — internal callers stay on <code>execute</code>. Both share one <code>_execute_impl</code>, so output spilling and readiness bookkeeping cannot diverge. Callers detect support via the class flag <code>supports_job_promotion</code>, not <code>hasattr</code> (a MagicMock stub answers hasattr for anything).</td></tr>
       <tr><td>close(remove=False) (349-391)</td><td>Stop (fast resume) by default; <code>remove=True</code> deletes. Idempotent and exception-safe. The lifespan shutdown calls with <code>remove=False</code>.</td></tr>
@@ -185,10 +185,10 @@
     thread and <code>join</code>s with a deadline: on expiry it abandons the blocked
     worker and raises <code>SandboxDaemonTimeout</code>, so the lock releases and the
     agent surfaces a clear error. The per-command exec passes
-    <code>timeout&nbsp;+&nbsp;60&nbsp;s</code> (the command self-limits via the
-    in-container <code>timeout</code>); everything else uses a generous
-    <code>GHOST_EXEC_DAEMON_DEADLINE</code> (1200&nbsp;s) that only fires on a true
-    wedge, never on a slow install.</li>
+    its own limit plus 20&nbsp;s, or 60&nbsp;s past a limit of 60&nbsp;s (the command self-limits
+    via the in-container <code>timeout</code>); installs keep the generous
+    <code>GHOST_EXEC_DAEMON_DEADLINE</code> (1200&nbsp;s); every other exec gets 45&nbsp;s
+    (<a href="#5bb-deadlines">&sect;5BB</a>).</li>
     <li><strong>Infra failures are marked, not blamed on the model.</strong> An exec
     that fails for an infrastructure reason (wedged daemon, remove-while-exec race,
     provision-backoff refusal) previously returned a bare <code>exit&nbsp;1</code>,
@@ -474,6 +474,44 @@
   <p>The structural fix is to run Tor outside the sandbox container (a sidecar or separate network namespace), so no uid inside the sandbox is exempt. That is an operator decision.</p>
   <p>Proven on offline (<code>--network none</code>) scratch containers from the live image: the setuid is refused, Tor runs as <code>debian-tor</code>, and the egress check passes. Capabilities apply at container CREATE: the running sandbox keeps the old set until it is recreated (the privilege-drift warning names it).</p>
   <p><strong>The drift warning is printed whole (&sect;4LP follow-up).</strong> The privilege-drift log line (the container predates the current defaults) used to be cut at 240 characters, which dropped the fix (<code>docker rm -f …</code>) and the "Tor-only egress is NOT guaranteed" warning. It is now logged with <code>no_truncate=True</code>.</p>
+  <h2 id="5bb-states">Is the container usable? Three answers <span class="tag">2026-12-29 &sect;5BB</span></h2>
+  <p>Two failed probes used to mean "not ready", and "not ready" removes the container with every service, job and runtime
+  package in it. A full process table, a full host disk or a docker that refused two calls were enough. Now
+  <code>_is_container_ready()</code> answers <strong>yes</strong>, <strong>no, for certain</strong>, or raises
+  <code>SandboxStateUnknown</code>, and nothing is removed for an unknown.</p>
+  <div class="scroll"><table>
+    <thead><tr><th>Found</th><th>What happens</th></tr></thead>
+    <tbody>
+      <tr><td>Container removed, or <code>dead</code></td><td>made again</td></tr>
+      <tr><td><code>exited</code>, <code>created</code>, <code>paused</code></td><td>started again; a start docker refuses twice: replaced; a start docker does not answer: unknown</td></tr>
+      <tr><td>Its workspace is another folder than the host's (asked twice, about 2&nbsp;s each)</td><td>replaced</td></tr>
+      <tr><td>No shell can be run in it (exit 126/127 with docker's "executable file not found", "no such file or directory" &hellip;)</td><td>replaced</td></tr>
+      <tr><td>Docker does not answer</td><td>unknown; never counts against the container</td></tr>
+      <tr><td>Container runs, but no command can be started (process limit reached, no answer within 12&nbsp;s, any other error)</td><td>unknown; when every try of 300&nbsp;s failed (a longer pause starts the count anew) it is restarted, at most once in 30&nbsp;min; if that does not help, replaced</td></tr>
+    </tbody>
+  </table></div>
+  <p>An unknown answers the command with <code>[SANDBOX INFRA ERROR &mdash; not your code]</code>: what is wrong, that nothing ran, that the
+  container is kept, and when it would be restarted. When a container in use was restarted or replaced, the next command of
+  the model starts with <code>[SANDBOX NOTE: &hellip;]</code>, which says what went with it. The probe runs in <code>/</code> with shell
+  built-ins only. When its own file cannot be written on the host (disk full), it looks for files that are there already.</p>
+  <h3 id="5bb-deadlines">Deadlines</h3>
+  <p><code>_fit_docker_deadlines</code> gives each HTTP call to docker the time that fits it: reads 10&nbsp;s, creating an exec 15&nbsp;s, starting it
+  30&nbsp;s, saving the image 900&nbsp;s, the rest docker-py's 60&nbsp;s. Docker is asked for the container's state first, so a silent docker
+  costs one deadline; commands that waited for the lock meanwhile take the same answer. Measured with a docker that accepts and
+  never answers: 12&nbsp;s for two waiting commands (it could take about 40&nbsp;minutes).</p>
+  <h3 id="5bb-once">A command is started once</h3>
+  <p>Once docker was told to start a command, no failure starts it again. If only the exit code was lost, it is asked for again. If
+  the output broke off (also when docker just closed the stream while the command ran), the agent waits for the end of the
+  command and reports: the connection was lost, the exit code or "may still be running", not started a second time, and what
+  output had arrived. It is an infrastructure error, not a success.</p>
+  <h3 id="5bb-saved">The saved output</h3>
+  <p>A saved run output holds at most 10&nbsp;MB: its start and its end. The pointer line then says
+  <code>Start and end of the output, the middle is missing</code>; <code>Full output</code> stands there only when the file has all of it.</p>
+  <h3 id="5bb-two">Two agents, and a missing sidecar image</h3>
+  <p>A container or sidecar that another agent on the same workspace creates at the same moment is adopted, for the sandbox also in
+  the short time in which its name is taken but docker does not show it yet. A sandbox without a network is replaced only once a
+  sidecar can be made; with the sidecar image missing it keeps running without a network (it used to be replaced every
+  300&nbsp;s, for another one without a network).</p>
 </main>
 </body>
 </html>

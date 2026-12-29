@@ -2276,6 +2276,9 @@ is.</p>
 re-render, the read-only control, an edit and a render in one batch, a web page in a writing batch (control), notify then
 edit, a cancel and a crash mid-request, a caller inside its own <code>except</code>, portfolio data reaching
 <code>manage_projects</code>).</p>
+  <h2 id="5bb-rss">The memory watchdog does not stop the event loop <span class="tag">2026-12-29 &sect;5BB</span></h2>
+  <p>Before its restart the watchdog (<code>GHOST_MAX_RSS_MB</code>, off by default) stops the sandbox container, which takes 10&nbsp;s and more. That now
+  runs in a thread (<code>_rss_watchdog_step</code>), and the restart is put off when a request came in meanwhile.</p>
 </main>
 
 <h2 id="4mm">§4MM (2026-10-08): image provenance, the disclaimer guard, the promotion footer</h2>

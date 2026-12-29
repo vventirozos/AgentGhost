@@ -653,6 +653,37 @@ bin/remote.sh --help</code></pre>
   (<code>agent._service_url_for_page</code>) uses it: live (probe 89) a server started from the workspace with
   <code>--directory probe_mod</code> was checked at <code>/probe_mod/index.html</code>, which it does not serve, and the
   verified page read "inconclusive".</p>
+  <h2 id="5bb-log">The log keeps its newest 200 MB <span class="tag">2026-12-29 &sect;5BB</span></h2>
+  <p>A service's log had no limit; a program that printed in a loop filled the disk. Now <code>_LOG_KEEPER_PL</code>, a small perl launcher in the
+  container, puts the output into a pipe, and a process named <code>ghost-service-log</code> writes it to the log. It needs nothing from
+  the agent, so it goes on over agent restarts.</p>
+  <ul>
+    <li>At <code>SERVICE_LOG_MAX_BYTES</code> (200&nbsp;MB) the newest half moves to the start of the same file and the rest is cut off. The file never
+      takes more, and an open reader keeps the same file. Its first line then says "older lines were dropped"; <code>logs</code> shows that
+      line first. Measured with <code>yes</code>: 199.99&nbsp;MB at most, and with 30 million numbered lines none missing between the oldest
+      kept one and the end.</li>
+    <li>The service keeps its pid and exit code. The writer is not its child, ignores the signals of a stop, and ends when the last
+      process that holds the pipe has ended, with everything written.</li>
+    <li>With a full disk the service runs on; the lost output is counted in the log once there is room.</li>
+    <li>A service started by an older version has no limit until it is restarted; <code>logs</code> says so when its log is larger.</li>
+  </ul>
+  <h3 id="5bb-stop">Stop ends what the service started, and nothing else</h3>
+  <p>When the main process had ended, <code>stop</code> said "was already dead" and its workers ran on, holding the port. Every process of a
+  service carries its <code>GHOST_SERVICE_TOKEN</code>. <code>registry_guard.leftovers</code> finds the processes with that token, their descendants,
+  and the members of the recorded session if one of them has the token; it ends them with TERM, then KILL after 3&nbsp;s. It is used by
+  <code>stop</code>, by a start over a dead row, by <code>forget</code>, and for a program that puts itself into the background at its start (that is
+  "exited immediately", and its background processes are ended). <code>status</code> names living workers of a dead service, and its
+  row does not age away.</p>
+  <p>The pid file holds the start time of the process as well. Another process that got the same number later reads as dead and is never
+  signalled. For a row of an older version the token in the process's environment decides.</p>
+  <h3 id="5bb-silent">No answer is not an answer</h3>
+  <ul>
+    <li><strong>Sandbox silent.</strong> <code>start</code>, <code>adopt</code> and the port map say that the sandbox did not answer. They used to say "workdir does not
+      exist", "nothing is listening" and "free". If the launch itself got no answer, the row is kept, so <code>stop</code> can end what may run.</li>
+    <li><strong>Disk full.</strong> <code>start</code> launches nothing when the registry cannot be saved, and stops the service again when the disk fills
+      during the start. <code>stop</code> stops first; if the registry cannot be saved then, it says that the service is still listed, as dead.</li>
+    <li><strong>Project deletion</strong> counts only services that ended, and keeps the saved state of one that did not.</li>
+  </ul>
 </main>
 </body>
 </html>

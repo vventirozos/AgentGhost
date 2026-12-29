@@ -1356,7 +1356,7 @@ _PIPESTATUS_TRAILER = (
 _PIPESTATUS_LINE_RE = re.compile(r"\n?" + re.escape(_PIPESTATUS_MARK) + r"([0-9 ]*)\n?\s*"
                                  # §4XC: the sandbox appends its spill pointer AFTER the run's tail when the
                                  # output was truncated (sandbox/docker.py) — the marker is then not last
-                                 r"(\n?\[(?:Full output|Shown whole above; a copy) \(\d+ KB\) saved to '[^'\n]*'[^\n]*\])?\s*\Z")
+                                 r"(\n?\[(?:Full output|Shown whole above; a copy|Start and end of the output, the middle is missing) \(\d+ KB\) saved to '[^'\n]*'[^\n]*\])?\s*\Z")
 
 
 def _grep_tail_after_pipe(command: str) -> bool:

@@ -145,19 +145,33 @@ def probe_inconclusive(out, code) -> bool:
     return bool(text) and not _RAN_SILENT_RE.match(text)
 
 
-def pid_state_cmd(pid: int) -> str:
+def valid_start(value) -> str:
+    """A process start time as the kernel counts it (field 22 of ``/proc/<pid>/stat``), digits only, else ''."""
+    v = str(value if value is not None else "")
+    return v if v.isascii() and v.isdigit() and len(v) <= 20 else ""
+
+
+def pid_state_cmd(pid: int, started=None) -> str:
     """Liveness probe: ``kill -0`` AND not a zombie. State is the first field
     after the LAST ``)`` in ``/proc/<pid>/stat`` (comm may contain spaces
     and parens).
 
     EPERM (a pid owned by another uid) also fails ``kill -0`` and reads dead;
-    left as is (§4XD r2): every sandbox process runs as the one exec user."""
+    left as is (§4XD r2): every sandbox process runs as the one exec user.
+
+    ``started`` (§5BB): the start time recorded for this pid — a process with the number and another start time is
+    not the recorded one, it only got its number."""
+    began = valid_start(started)
+    if began:
+        return (f"sh -c 'kill -0 {int(pid)} 2>/dev/null && "
+                f"set -- $(sed \"s/^.*) //\" /proc/{int(pid)}/stat 2>/dev/null) && "
+                f"[ \"$1\" != Z ] && [ \"${{20}}\" = {began} ]'")
     return (f"sh -c 'kill -0 {int(pid)} 2>/dev/null && "
             f"[ \"$(sed \"s/^.*) //\" /proc/{int(pid)}/stat 2>/dev/null "
             f"| cut -d\" \" -f1)\" != Z ]'")
 
 
-def pid_state(exec_fn: Exec, pid, *, timeout: int = 15) -> Optional[bool]:
+def pid_state(exec_fn: Exec, pid, *, timeout: int = 15, started=None) -> Optional[bool]:
     """``True`` alive, ``False`` dead (or not a valid target — nothing to
     signal), ``None`` when the probe itself failed (infra fault, probe
     timeout). Anything that would KILL, DISCARD a row, or RE-ISSUE a port
@@ -165,10 +179,76 @@ def pid_state(exec_fn: Exec, pid, *, timeout: int = 15) -> Optional[bool]:
     p = valid_pid(pid)
     if p is None:
         return False
-    out, code = exec_fn(pid_state_cmd(p), timeout=timeout)
+    out, code = exec_fn(pid_state_cmd(p, started), timeout=timeout)
     if code != 0 and probe_inconclusive(out, code):
         return None
     return code == 0
+
+
+#: §5BB: what a service started and what still runs of it. `kill_tree_script` starts from the recorded pid, so it has
+#: nothing to start from once that process has ended while its workers live on. Every process of a service carries the
+#: token its launch script exported; that, and what descends from such a process or shares the recorded session with
+#: one, is the service. A process that only got a freed number carries another environment and is never touched.
+#: One python process (no fork per pid): it also works when the process table is nearly full.
+_LEFTOVERS_PY = r"""
+import os,sys,time
+tok=b"GHOST_SERVICE_TOKEN="+sys.argv[1].encode(); lead=int(sys.argv[2]); end=sys.argv[3]=="end"
+P=sys.argv[4] if len(sys.argv)>4 else "/proc"
+def look():
+    ps={}; own=set(); who="gone"
+    for n in os.listdir(P):
+        if not n.isdigit(): continue
+        p=int(n)
+        try:
+            with open(P+"/"+n+"/stat","rb") as f: st=f.read().rsplit(b")",1)[1].split()
+            if st[0] in (b"Z",b"X"): continue
+            ps[p]=(int(st[1]),int(st[3]))
+            if p==lead: who="unknown"
+            with open(P+"/"+n+"/environ","rb") as f: env=f.read().split(b"\0")
+        except (OSError,ValueError,IndexError): continue
+        if tok in env: own.add(p)
+        if p==lead: who="ours" if tok in env else "other" if any(e.startswith(b"PATH=") for e in env) else "unknown"
+    keep={1}; q=os.getpid()
+    while q in ps and q not in keep: keep.add(q); q=ps[q][0]
+    keep.add(q)
+    ses=lead if any(ps[p][1]==lead for p in own) else None
+    while True:
+        more={p for p,(up,sid) in ps.items() if p not in own and (up in own or sid==ses)}
+        if not more: break
+        own|=more
+    return sorted(own-keep),who
+left,who=look(); found=set(left)
+if end:
+    for sig,most in ((15,3.0),(9,3.0)):
+        sent=set(); t=time.monotonic()
+        while left and time.monotonic()-t<most:
+            for p in left:
+                if p in sent and sig==15: continue
+                sent.add(p)
+                try: os.kill(p,sig)
+                except OSError: pass
+            time.sleep(0.1); left=look()[0]; found|=set(left)
+f=lambda x: ",".join(map(str,sorted(x))) or "-"
+print("GHOST_LEFTOVERS lead=%s found=%s left=%s"%(who,f(found),f(left)))
+"""
+_TOKEN_RE = re.compile(r"[0-9a-f]{32}")
+_LEFTOVERS_RE = re.compile(r"GHOST_LEFTOVERS lead=(ours|other|unknown|gone) found=([0-9,]+|-) left=([0-9,]+|-)")
+
+
+def leftovers(exec_fn: Exec, pid, token, *, end: bool = False, timeout: int = 20) -> Optional[dict]:
+    """``{"lead", "found", "left"}`` for the service started with ``token``: ``found`` its processes (pids),
+    ``left`` those that still run afterwards (all of them without ``end``); ``lead``: whose the process with the
+    recorded number is now (``ours`` / ``other`` / ``unknown`` / ``gone``). None: no usable token, or no answer."""
+    if not _TOKEN_RE.fullmatch(str(token or "")):
+        return None
+    out, _code = exec_fn(f"python3 -I -S -c {shlex.quote(_LEFTOVERS_PY)} {token} {valid_pid(pid) or 0} "
+                         f"{'end' if end else 'look'}", timeout=timeout)
+    text = out.decode("utf-8", "replace") if isinstance(out, bytes) else str(out or "")
+    m = _LEFTOVERS_RE.search(text)
+    if m is None:
+        return None
+    pids = [[int(x) for x in g.split(",")] if g != "-" else [] for g in m.group(2, 3)]
+    return {"lead": m.group(1), "found": pids[0], "left": pids[1]}
 
 
 def kill_tree_script(pid: int) -> str:
@@ -340,7 +420,7 @@ def validate_row(entry, *, require_pid: bool, port_range=None) -> Optional[str]:
 __all__ = [
     "PID_MAX", "NAME_RE", "valid_pid", "valid_port", "valid_name",
     "probe_inconclusive", "sandbox_refused", "SANDBOX_REFUSAL_MARKERS", "pid_state_cmd", "pid_state", "kill_tree_script",
-    "kill_tree", "validate_row",
+    "kill_tree", "validate_row", "valid_start", "leftovers",
 ]
 
 

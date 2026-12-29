@@ -270,11 +270,13 @@ class TestProbeRetry:
             assert sb._is_container_ready() is True
         assert sb._probe_container_ready.call_count == 2
 
-    def test_two_failures_conclude_not_ready(self, tmp_path):
+    def test_two_failures_are_unknown_never_not_ready(self, tmp_path):
+        """§5BB overturned "two failures = not ready": the container was removed for it, with its services."""
+        from ghost_agent.sandbox.docker import SandboxStateUnknown
         sb = _stub(tmp_path)
         sb._probe_container_ready = MagicMock(side_effect=RuntimeError("down"))
-        with patch("ghost_agent.sandbox.docker.time.sleep"):
-            assert sb._is_container_ready() is False
+        with patch("ghost_agent.sandbox.docker.time.sleep"), pytest.raises(SandboxStateUnknown):
+            sb._is_container_ready()
         assert sb._probe_container_ready.call_count == 2
 
     def test_notfound_is_definitive_no_retry(self, tmp_path):
