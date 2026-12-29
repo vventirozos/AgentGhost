@@ -2417,6 +2417,7 @@ TOOL_WRITER_MODULES: Dict[str, tuple] = {
     "search": ("elsewhere", "its own cache and stats files"),
     "introspect": ("elsewhere", "the system dir"),
     "memory": ("elsewhere", "the memory stores"),
+    "forget_said": ("elsewhere", "the workspace model's own change logs in the system dir (§5BH)"),
     "quarantine": ("elsewhere", "the quarantine outside the workspace"),
     "subject_photos": ("elsewhere", "the photo cache folder (subject photos), never a project's"),
     "system": ("elsewhere", "the system dir"),
