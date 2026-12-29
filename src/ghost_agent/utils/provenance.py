@@ -1111,9 +1111,18 @@ def _owner_files_path():
 _OWNER_CACHE: dict = {"key": None, "data": {}}
 
 
+def _owner_lists(p) -> dict:
+    import json
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    return {k: dict.fromkeys(data.get(k) or ()) for k in ("files", "documents")}
+
+
 def _owner_files() -> dict:
     """{"files": {hash: None}, "documents": {name: None}}, the oldest first; read again only when the file changed."""
-    import json
     p = _owner_files_path()
     try:
         st = os.stat(p)
@@ -1121,12 +1130,7 @@ def _owner_files() -> dict:
     except OSError:
         return {"files": {}, "documents": {}}
     if _OWNER_CACHE["key"] != key:
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-        data = data if isinstance(data, dict) else {}
-        _OWNER_CACHE.update(data={k: dict.fromkeys(data.get(k) or ()) for k in ("files", "documents")}, key=key)
+        _OWNER_CACHE.update(data=_owner_lists(p), key=key)
     return _OWNER_CACHE["data"]
 
 
@@ -1152,6 +1156,16 @@ def _change_owner_files(kind: str, keys, present: bool) -> None:
         p = _owner_files_path()
         p.parent.mkdir(parents=True, exist_ok=True)
         write_json_atomic(p, {k: list(v) for k, v in data.items()}, indent=None)
+
+
+def join_owner_files(live, newer) -> None:
+    """An undone erase: the record of before (``live``) and the one written since become one, the newest kept."""
+    from .json_store import write_json_atomic
+    with _OF_LOCK:
+        old, new = _owner_lists(live), _owner_lists(newer)
+        write_json_atomic(live, {k: list({**{x: None for x in old[k] if x not in new[k]}, **new[k]})[-_OWNER_FILES_KEPT:]
+                                 for k in old}, indent=None)
+    newer.unlink()
 
 
 #: an uploaded archive is read up to here: members, and unpacked bytes (streamed, nothing is written or kept)
@@ -1257,17 +1271,23 @@ def note_owner_file(data: bytes, path=None) -> None:
 #: uploads whose content is still being read (`note_owner_upload`), and the one thread that reads them
 _READING: set = set()
 _READ_QUEUE: "queue.Queue" = queue.Queue()
-_READER: list = []
 #: how long a save, or an ingest, waits for them
 UPLOADS_WAIT_S = 60.0
 
 
+def _file_state(f) -> tuple:
+    st = os.fstat(f.fileno())
+    return st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 def _read_uploads() -> None:
     while True:
-        f, done = _READ_QUEUE.get()
+        f, as_uploaded, done = _READ_QUEUE.get()
         try:
             with f:
-                _change_owner_files("files", [_hash_stream(f)] + _archive_hashes(f), True)
+                keys = [_hash_stream(f)] + _archive_hashes(f)
+                if _file_state(f) == as_uploaded:       # written in place meanwhile: these are not the owner's bytes
+                    _change_owner_files("files", keys, True)
         except Exception:  # noqa: BLE001 — not recorded: the file counts as of unknown origin
             pass
         finally:
@@ -1277,20 +1297,20 @@ def _read_uploads() -> None:
 
 def note_owner_upload(root, path) -> None:
     """The owner uploaded the file at ``path``. Only opens it: its content, and an archive's members, are read by a
-    thread of their own, which neither the upload's answer nor the end of the process waits for. The open file is what
-    was uploaded, whatever happens to the name meanwhile. Never raises."""
+    thread of their own, which neither the upload's answer nor the end of the process waits for. A file that is
+    written, moved or removed before it is read is not recorded. Never raises."""
     from concurrent.futures import Future
     from .host_paths import open_regular_in_sandbox
     try:
         f = os.fdopen(open_regular_in_sandbox(root, path), "rb")
+        as_uploaded = _file_state(f)
         _forget_ledger_row(path)
         done: Future = Future()
         with _LOCK:
             _READING.add(done)
-            if not _READER or not _READER[0].is_alive():
-                _READER[:] = [threading.Thread(target=_read_uploads, name="owner-uploads", daemon=True)]
-                _READER[0].start()
-        _READ_QUEUE.put((f, done))
+            if not any(t.name == "owner-uploads" for t in threading.enumerate()):
+                threading.Thread(target=_read_uploads, name="owner-uploads", daemon=True).start()
+        _READ_QUEUE.put((f, as_uploaded, done))
     except Exception:  # noqa: BLE001
         pass
 

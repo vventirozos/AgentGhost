@@ -328,8 +328,10 @@ def test_a_state_that_cannot_be_written_does_not_repeat_the_notice(home, monkeyp
 # ── 2: the owner's own files do not stop the owner's save ────────────────────
 
 @pytest.fixture
-def box(tmp_path):
-    """An owner's request with a sandbox, as the dispatcher sees it."""
+def box(tmp_path, monkeypatch):
+    """An owner's request with a sandbox, as the dispatcher sees it, and a record of its own (test workers share one
+    GHOST_HOME)."""
+    monkeypatch.setenv("GHOST_HOME", str(tmp_path))
     P._reset_for_tests()
     (tmp_path / "box").mkdir()
     tok = install(RequestScope(context=SimpleNamespace(sandbox_dir=tmp_path / "box")))
@@ -646,7 +648,6 @@ def test_a_save_waits_for_an_upload_that_is_still_being_read(box, tmp_path, slow
     t = time.time()
     P.note_owner_upload(box, box / "pics.zip")
     assert time.time() - t < 1
-    (box / "pics.zip").unlink()                                        # unpacked and removed: the open file counts
     _file(box, "scan.jpg", b"\xff\xd8 lab", owner=False)
     P.note_user_message(ASK)
     P.note_tool_result("vision_analysis", {"action": "describe_picture", "target": "scan.jpg"})
@@ -1106,3 +1107,41 @@ def test_the_stored_conversation_names_the_save_however_the_stream_ends(ending, 
     stored = asyncio.run(go())
     assert stored[0] == ("user", ASK)
     assert stored[-1][0] == "assistant" and stored[-1][1].count("Saved from your file to your profile: ") == 1, stored
+
+
+def test_an_undone_erase_joins_the_records_of_uploads(tmp_path, monkeypatch):
+    """Fails where the undo of an erase that kept the files brings the old record back and leaves the newer one aside:
+    what was uploaded in between is then of unknown origin."""
+    from ghost_agent.core import erase_all, erased_copies
+    monkeypatch.setenv("GHOST_HOME", str(tmp_path))
+    monkeypatch.setattr(erase_all, "_discard_container", lambda b: None)
+    monkeypatch.setattr(P, "_OWNER_FILES_KEPT", 3)
+    box = tmp_path / "sandbox"
+    box.mkdir()
+    (tmp_path / "system" / "memory").mkdir(parents=True)
+    P._reset_for_tests()
+    first, old = _file(box, "first.csv", b"1"), _file(box, "old.csv", b"dentist,Dr Example")
+    P.note_document_origin("old.pdf", True)
+    erase_all.request(tmp_path, False)
+    erase_all.run_if_requested(tmp_path)
+    assert not P.is_owner_file(old, box)
+    new = [_file(box, f"new{i}.csv", b"new %d" % i) for i in range(2)]
+    P.note_document_origin("new.pdf", True)
+    erased_copies.request_restore(tmp_path, erased_copies.choose(tmp_path)[0]["id"])
+    erase_all.run_if_requested(tmp_path)
+    assert all(P.is_owner_file(p, box) for p in [old, *new]) and not P.is_owner_file(first, box)
+    assert set(P._owner_files()["documents"]) == {"old.pdf", "new.pdf"}
+    assert not list((tmp_path / "erased_copies").rglob("owner_files.json"))
+
+
+def test_bytes_written_while_an_upload_waits_are_not_the_owners(box, slow_reader):
+    """Fails where a download over an upload that waits behind a large archive is recorded as the owner's upload."""
+    (box / "big.zip").write_bytes(_archive("zip", {"a.txt": b"a"}))
+    P.note_owner_upload(box, box / "big.zip")
+    (box / "letter.txt").write_bytes(b"mine")
+    P.note_owner_upload(box, box / "letter.txt")
+    (box / "letter.txt").write_bytes(b"page")                          # the same size, in place
+    slow_reader.set()
+    asyncio.run(P.uploads_read())
+    assert P.is_owner_file(_file(box, "a.txt", b"a", owner=False), box)
+    assert not P.is_owner_file(box / "letter.txt", box)

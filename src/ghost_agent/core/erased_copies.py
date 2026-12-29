@@ -837,6 +837,7 @@ class _Restore:
 
     def join(self, src: Path, rel: str = "") -> None:
         """3: what is new and has a place of its own."""
+        from ..utils.provenance import OWNER_FILES_REL, join_owner_files
         units = self.req.get("units") or []
         for child in sorted(src.iterdir()):
             r = f"{rel}/{child.name}".lstrip("/")
@@ -856,6 +857,8 @@ class _Restore:
                         child.rmdir()
                 elif r.endswith(ROWS) and d.is_file() and child.is_file():
                     join_rows(d, child, live=d)
+                elif r == OWNER_FILES_REL and d.is_file() and child.is_file():
+                    join_owner_files(d, child)
                 elif r.startswith("system/sessions/") and r.endswith(".json"):
                     self._join_conversation(d, child)
             except OSError as exc:
