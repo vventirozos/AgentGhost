@@ -245,19 +245,14 @@ def _build_owner_value_gate(profile_memory):
         unreadable = True
         logger.warning("introspect: the profile could not be read (%s: %s); diary lines that could hold a street "
                        "address are left out", type(e).__name__, e)
-    from ..memory.forgotten import standing
-    gone = standing(profile_memory)                          # §5BI: a reply written after a deletion may repeat it
 
     def hidden(text) -> bool:
-        if gone.says(text):
-            return True
         if unreadable:
             return _rr.street_like(text)
         return bool(_holds_hidden_value(profile_memory, text) or (idx is not None and idx.hidden_hits(text)))
 
     def past(text) -> str:
         return idx.past_note(text) if idx is not None else ""
-    hidden.gone = gone
     return hidden, past, unreadable
 
 
@@ -270,14 +265,7 @@ def _shown_experiences(pairs, profile_memory, *, indent: str = ""):
     A row that holds an on-request value is left out and COUNTED in the footer ("" when none was)."""
     hidden, past, unreadable = _owner_value_gate(profile_memory)
     lines, held = [], 0
-    gone = getattr(hidden, "gone", None)
     for exp, n in pairs:
-        asked = str(getattr(exp, "user_first_words", "") or "")
-        if gone and gone.says(asked):                    # §5BI: deleted by the owner: not shown, and not counted as held back
-            continue
-        if gone and gone.says(getattr(exp, "answer_gist", ""), asked):
-            lines.append(indent + _format_experience(exp, count=n, answer=False))
-            continue
         text = _experience_text(exp)
         if hidden(text):
             held += 1

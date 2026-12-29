@@ -248,25 +248,16 @@ class FactLedger:
         with self._lock, self._conn() as c:
             return c.execute("DELETE FROM ledger WHERE store = 'graph'").rowcount
 
-    def forget_entries(self, entries, says) -> int:
-        """§5BI: the rows of deleted entries. ``entries``: ``(category, key, values or None)``; None: the whole entry,
-        so every value it ever had; a list: only the rows of those values. ``says(text)``: a row of another fact that
-        says it (its graph copy) goes too, and one that only quotes the owner's sentence loses the quote. How many went.
-        Raises what sqlite raises."""
-        def of_entry(r) -> bool:
-            for cat, key, values in entries:
-                if (r["category"], r["key"]) == (str(cat).lower(), str(key).lower()) and (
-                        values is None or _plain(r["value"]) in values):
-                    return True
-            return False
+    def forget_entry(self, goes, quotes, archive) -> int:
+        """§5BI: remove the rows ``goes(row)`` is true for; a row that stays and whose quote ``quotes(row)`` loses the quote.
+        ``archive(rows)`` is called with all of them first. How many went. Raises what sqlite or the archive raises."""
         with self._lock, self._conn() as c:
-            rows = [dict(r) for r in c.execute("SELECT id, store, category, key, value, prev_value, said FROM ledger")]
-            gone = [r["id"] for r in rows if of_entry(r) or any(
-                v and says(f"{r['category']} {r['key']} {v}".replace("_", " ")) for v in (r["value"], r["prev_value"]))]
-            c.executemany("DELETE FROM ledger WHERE id = ?", [(i,) for i in gone])
-            left = set(gone)
-            c.executemany("UPDATE ledger SET said = '' WHERE id = ?",
-                          [(r["id"],) for r in rows if r["id"] not in left and r["said"] and says(r["said"])])
+            rows = [dict(r) for r in c.execute("SELECT * FROM ledger")]
+            gone = [r for r in rows if goes(r)]
+            quoting = [r for r in rows if r not in gone and r["said"] and quotes(r)]
+            archive(gone + quoting)
+            c.executemany("DELETE FROM ledger WHERE id = ?", [(r["id"],) for r in gone])
+            c.executemany("UPDATE ledger SET said = '' WHERE id = ?", [(r["id"],) for r in quoting])
         return len(gone)
 
     # -- reads ----------------------------------------------------------------

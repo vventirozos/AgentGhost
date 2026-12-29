@@ -373,6 +373,11 @@ class Dreamer:
             out["profile"] = purge_removed_archive(mdir / "profile_removed.jsonl", self.ARCHIVE_RETENTION_DAYS)
         except Exception as e:  # noqa: BLE001
             logger.debug("profile archive purge skipped: %s", e)
+        try:                                    # §5BI: what a deleted profile entry took out of the other stores
+            from ..memory.origins import ARCHIVE
+            purge_removed_archive(mdir / ARCHIVE, self.ARCHIVE_RETENTION_DAYS)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("deleted rows purge skipped: %s", e)
         em = getattr(self.context, "episodic_memory", None)
         if em is not None and hasattr(em, "_purge_forgotten_archive"):
             try:

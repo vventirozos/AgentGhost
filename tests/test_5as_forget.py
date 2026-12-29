@@ -1386,7 +1386,7 @@ class _Asks:
     def names(self, text):
         return "python" in str(text or "").lower()
 
-    def retells(self, text, about=""):         # §5BI: with the question a reply answers
+    def retells(self, text):
         return False
 
     def says(self, text):

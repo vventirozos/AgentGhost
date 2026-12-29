@@ -743,12 +743,9 @@ class MemoryJournal:
         for at, edit in forgets:
             if item is not None and float(item.get("ts") or 0) <= at:
                 item = edit(item)[0]
-        data = item.get("data") if isinstance(item, dict) else None
-        if isinstance(data, dict) and data.get("req_id"):       # §5BI: a streamed turn is queued after its own deletion
-            from .forgotten import deleted_in
-            if deleted_in(self.file_path.parent, data["req_id"], str(data.get("user") or "")):
-                return None
-        return item
+        # §5BI: the sentence a deleted profile value came from; asked of the disk, so it holds after a restart too
+        from .origins import strip_item
+        return strip_item(self.file_path.parent, item) if isinstance(item, dict) else item
 
     def push_front(self, items: list):
         """Return ``items`` to the FRONT of the logical queue — the drain

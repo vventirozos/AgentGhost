@@ -26,8 +26,6 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 from ghost_agent.memory import store_watch
 from ghost_agent.memory.fact_ledger import FactLedger
 from ghost_agent.memory.graph import GraphMemory
@@ -1182,20 +1180,17 @@ def test_the_store_maintenance_keeps_the_mirror_edges_of_held_fields(tmp_path):
     assert "HAS_SKILLS" in left and "HAS_TEST_COLOUR" not in left
 
 
-@pytest.mark.parametrize("rid, gone", [("req-1", True), ("", False)])
-def test_deleting_a_field_takes_or_marks_its_own_auto_rows(tmp_path, rid, gone):
-    """Battery M26: a removed value supersedes the `auto` rows written with that field. §5BI: in the owner's own request
-    they are removed: a marked one came back as "a past value"."""
+def test_deleting_a_field_marks_its_own_auto_rows_superseded(tmp_path):
+    """Battery M26: a removed value supersedes the `auto` rows written with that field."""
     pm, gm, vm = ProfileMemory(tmp_path), GraphMemory(tmp_path), _vm()
     pm.update("root", "location", "Athens")
     vm.collection.add(ids=["a1", "a2"], documents=["The user lives in Athens near the port.",
                                                    "The user likes the ferry to Patras."],
                       metadatas=[{"type": "auto", "field": "root.location"}, {"type": "auto"}])
-    out = _update(pm, gm, vm, "root", "location", "", rid=rid)
+    out = _update(pm, gm, vm, "root", "location", "")
     assert "location" not in pm.load()["root"], out
     metas = dict(zip(*(lambda g: (g["ids"], g["metadatas"]))(vm.collection.get(ids=["a1", "a2"], include=["metadatas"]))))
-    assert ("a1" not in metas) if gone else metas["a1"].get("superseded")
-    assert not metas["a2"].get("superseded")
+    assert metas["a1"].get("superseded") and not metas["a2"].get("superseded")
 
 
 def test_a_replacement_through_the_memory_bus_marks_the_fields_auto_rows(tmp_path):

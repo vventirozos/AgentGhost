@@ -2755,6 +2755,11 @@ async def lifespan(app):
     # the chat handler without needing access to the FastAPI app object.
     context.agent = agent
 
+    # §5BI: a deleted profile entry whose cleaning a crash or a failing store cut short
+    from .tools.forget_entry import finish_open
+    from .utils.logging import spawn_bg as _spawn_fo
+    _spawn_fo(finish_open(context), name="forget-entry", service=True)
+
     # Pre-warm the MAIN node's prompt cache with the byte-stable request head
     # (system slot + native tool schemas ≈ 20k+ tokens ≈ ~50s of prefill at
     # the measured ~450 tok/s) so the FIRST user request only pays its unique

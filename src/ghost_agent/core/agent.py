@@ -17464,8 +17464,18 @@ class GhostAgent:
             # stored values — `update` refined the son's anchored birth date
             # from the owner's own age and replaced a stored rent amount.
             groups.setdefault((cat, key), []).append((raw, value))
+        from ..memory import origins as _origins
+        _said_at = _origins.message_read.get()[2]
         for (cat, key), _vals in groups.items():
             field = f"{cat}.{key}"
+            # §5BI: the owner deleted this value after saying it
+            _late = [p for p in _vals if _origins.deleted_since(pm, req_id, _said_at, p[1], field)]
+            if _late:
+                _not_written(field, "the owner deleted it")
+                refused.extend(str(r) for r, _v in _late)
+                _vals = [p for p in _vals if p not in _late]
+                if not _vals:
+                    continue
             # §4YU: "mother: is home from the hospital" would stand in the profile for good. The value is not
             # `refused`: it is true, and is kept as a remembered fact with its date (the score bar is lowered for it)
             _passing = await self._passing_values(field, _vals, _stored_profile_values(pm, cat, key), claims, episode,
@@ -17513,6 +17523,11 @@ class GhostAgent:
                 reasons.append(f"{_w} — only the owner's update_profile replaces it"
                                if _w.startswith("differs") else _w)
             _wrote = list(getattr(_res, "written", []))
+            for _v in [w for w in _wrote if _origins.deleted_since(pm, req_id, _said_at, w, field)]:
+                await asyncio.to_thread(pm.remove_item, cat, key, _v)       # deleted while it was being written
+                _not_written(field, "the owner deleted it")
+                refused.append(str(_v))
+                _wrote.remove(_v)
             if _wrote:
                 # §4WM r4: additive — the sync adds the written values' mirrors and
                 # deletes nothing (an item add_only refused lost its live edge)
@@ -17650,6 +17665,8 @@ class GhostAgent:
         # cut ("Which city do you live in?" — "Athens")
         _asked = _asked_before(interaction_context)
         _item = {"ts": as_of or time.time(), "data": {"text": interaction_context, "user": owner_text}}     # §4YV
+        from ..memory import origins as _origins
+        _origins.message_read.set((str(req_id or "")[:64], owner_text or interaction_context, float(_item["ts"])))
         interaction_context = _latest_ep(interaction_context)
         if not interaction_context.strip():
             return _MemorySkip("empty")
@@ -18366,14 +18383,21 @@ class GhostAgent:
                     _meta.update(await self._matter_tag(fact, as_of, model_name))
                     if _after_forgets(getattr(self.context, "journal", None), _item) is None:       # §4YV
                         return _MemorySkip("the owner had it forgotten")
+                    if req_id:
+                        _meta["req_id"] = str(req_id)[:64]             # §5BI: which request said it
+                    _gone = lambda: _origins.deleted_since(self.context.profile_memory, req_id, _item["ts"], fact,     # noqa: E731
+                                                           _meta.get("field", ""))
+                    if _gone():
+                        return _MemorySkip("the owner had it forgotten")
                     _res = await asyncio.to_thread(self.context.memory_system.add, fact, _meta)
+                    if _gone():                                        # deleted while it was being written
+                        await asyncio.to_thread(self.context.memory_system.delete_fragment, fact)
+                        return _MemorySkip("the owner had it forgotten")
                     if isinstance(_res, str) and _res.startswith("refused"):
                         _why_nothing.append(f"fact: the store {_res}")
                         pretty_log("Auto Memory Skip", f"{_res}: {_shown(fact)}", icon=Icons.SKIP)
                     else:
                         _stored_any = True
-                        from ..memory.forgotten import told_again as _told_again      # §5BI
-                        await asyncio.to_thread(_told_again, getattr(self.context, "profile_memory", None), fact)
                         pretty_log("Auto Memory Store", f"[{score:.2f}] {_shown(fact, 400)}", icon=Icons.MEM_SAVE)
                 if not _stored_any:
                     # ONE line for a read item that stored nothing (§4WM, D4:
@@ -39657,6 +39681,9 @@ class GhostAgent:
                 if not _topic:
                     _topic = prior_owner_topic(history, user_text, scrub=_scrub_t)
 
+            from ..memory.origins import without_deleted as _wd          # §5BI
+            _pm_d = getattr(self.context, "profile_memory", None)
+            user_text, ai_text = _wd(_pm_d, req_id, user_text), _wd(_pm_d, req_id, ai_text)
             await asyncio.to_thread(
                 em.record_episode,
                 # r4: the store masks the owner's hidden values and THEN cuts to
@@ -40824,12 +40851,14 @@ class GhostAgent:
                             user_handle = str(root.get("name") or "")
                 except Exception:
                     user_handle = ""
+                from ..memory.origins import without_deleted as _wd      # §5BI
+                _pm_d, _rid_d = getattr(self.context, "profile_memory", None), str(request_id_context.get() or "")
                 self_model.capture_turn(
                     trajectory_id=traj.id,
-                    user_request=traj.user_request,
+                    user_request=_wd(_pm_d, _rid_d, traj.user_request),
                     tool_names=[tc.name for tc in traj.tool_calls],
                     outcome=traj.outcome,
-                    final_response=traj.final_response,
+                    final_response=_wd(_pm_d, _rid_d, traj.final_response),
                     failure_reason=traj.failure_reason,
                     cluster=traj.cluster,
                     user_handle=user_handle,

@@ -331,8 +331,9 @@ def forget_texts(root, match) -> int:
                 continue
             rows, hits = read_jsonl_rows(path, what="the tone log"), 0
             for row in rows:
-                if row.get("text") and match(str(row["text"])):
-                    row["text"], hits = "", hits + 1
+                got = match(str(row["text"])) if row.get("text") else False
+                if got is not False and got is not None and got != row["text"]:      # §5BI: a text = what stays of it
+                    row["text"], hits = got if isinstance(got, str) else "", hits + 1
             if hits:
                 tmp = path.with_name(path.name + ".tmp")
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

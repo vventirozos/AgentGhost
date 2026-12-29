@@ -1542,16 +1542,51 @@ class EpisodicMemory:
                                    "it until the next reconcile", i, e)
         return len(found)
 
-    def ids_that_say(self, says) -> list:
-        """§5BI: the episodes of which one text ``says(text, about)`` a deleted thing (an outcome is about its request)."""
-        with closing(sqlite3.connect(self.db_path)) as conn:
-            rows = conn.execute("SELECT id, trigger, context, outcome, lesson, topic FROM episodes").fetchall()
-            acts = conn.execute("SELECT episode_id, tool_args, result FROM episode_actions").fetchall()
-        asked = {r[0]: str(r[1] or "") for r in rows}
-        out = {r[0] for r in rows if any(says(str(x or ""), asked[r[0]]) for x in r[1:])}
-        out |= {eid for eid, args, result in acts if eid in asked and eid not in out and any(
-            says(_decoded_view(str(x or "")).replace("_", " "), asked[eid]) for x in (args, result))}
-        return sorted(out)
+    def every_row(self) -> List[dict]:
+        """§5BI: every past request, whole, without its actions. Raises what sqlite raises."""
+        with self._lock, closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            return [{**dict(r), "actions": []} for r in conn.execute("SELECT * FROM episodes ORDER BY id")]
+
+    def rewrite_episodes(self, edit, vector_memory=None, reason: str = "") -> int:
+        """§5BI: ``edit(row)`` gives a changed copy of the row (with its ``actions``), None to delete it, or the row itself.
+        A changed row is archived as a deleted one is, and its search copy is written again. How many changed or went."""
+        with self._lock, closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            acts: Dict[int, list] = {}
+            for a in conn.execute("SELECT rowid AS row_number, * FROM episode_actions ORDER BY action_order"):
+                acts.setdefault(a["episode_id"], []).append(dict(a))
+            gone, changed = [], []
+            for r in conn.execute("SELECT * FROM episodes").fetchall():
+                old = {**dict(r), "actions": acts.get(r["id"], [])}
+                new = edit(old)
+                if new is None:
+                    gone.append(old["id"])
+                elif new != old:
+                    changed.append((old, new))
+            if changed:
+                with open_append(self._archive_path()) as fh:            # before the change, like a delete
+                    for old, _new in changed:
+                        fh.write(json.dumps({**old, "forgot": reason, "forgot_at": time.time(), "cut": True},
+                                            ensure_ascii=False) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            for old, new in changed:
+                conn.execute("UPDATE episodes SET trigger = ?, context = ?, outcome = ?, lesson = ?, topic = ? WHERE id = ?",
+                             (new["trigger"], new["context"], new["outcome"], new["lesson"], new["topic"], old["id"]))
+                conn.executemany("UPDATE episode_actions SET tool_args = ?, result = ? WHERE rowid = ?",
+                                 [(a["tool_args"], a["result"], a["row_number"]) for a in new["actions"]])
+            conn.commit()
+        for old, new in changed:
+            if vector_memory is not None and (old["trigger"], old["lesson"], old["topic"]) != (
+                    new["trigger"], new["lesson"], new["topic"]):
+                vector_memory.forget_episode(old["id"])
+                self._ingest_episode_vector(old["id"], new["trigger"], new["lesson"], vector_memory, when=old["timestamp"],
+                                            topic=new["topic"])
+        n = self.delete_episodes(gone, vector_memory, reason=reason) if gone else 0
+        if gone and not n:
+            raise OSError("the past requests could not be archived")
+        return len(changed) + n
 
     def count_mentions(self, target: str) -> int:
         """How many episodes name ``target`` (trigger, outcome, context,

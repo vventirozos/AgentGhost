@@ -1,7 +1,9 @@
-"""§5BI — a deletion is a deletion, a replacement is a replacement. "Forget everything about the boat, its name and its
-berth" was answered with "forgotten", and a new conversation said "a past value: Vesper, berth 41". Everything invented."""
+"""§5BI — a deletion is a deletion, and it takes only what was written for the entry. "Forget everything about the boat, its
+name and its berth" was answered with "forgotten", and a new conversation said "a past value: Vesper, berth 41". A first
+repair went by words and took unrelated texts along; this one goes by origin. Everything here is invented."""
 import asyncio
 import json
+import re
 import sqlite3
 from types import SimpleNamespace
 
@@ -9,413 +11,443 @@ import pytest
 
 from ghost_agent.core.sessions import Session, SessionStore
 from ghost_agent.core.turns import TurnRegistry
-from ghost_agent.memory import forgotten as FG
+from ghost_agent.memory import origins as O
 from ghost_agent.memory.episodes import EpisodicMemory
 from ghost_agent.memory.fact_ledger import FactLedger
 from ghost_agent.memory.graph import GraphMemory
 from ghost_agent.memory.journal import MemoryJournal
 from ghost_agent.memory.profile import ProfileMemory
+from ghost_agent.memory.request_text import current_request
 from ghost_agent.memory.vector import VectorMemory
 from ghost_agent.selfhood.model import SelfModel
-from ghost_agent.tools import forget_said as FS
+from ghost_agent.tools import forget_entry as FE
 from ghost_agent.tools import memory as M
 from ghost_agent.tools.introspect import tool_introspect
 from ghost_agent.utils.logging import request_id_context
 
 SAID = "Remember: my sister's boat is called Vesper and lies in berth 41."
 ASKED = "Which berth is the boat in?"
-NOTE = "The user's sister has a boat called Vesper, in berth 41."
 FORGET = "Forget everything about the boat, its name and its berth."
-ASKED_AGAIN = "Search your memory: what is my sister's boat called, and where does it lie?"
-FIELDS = ("sister_boat_name", "sister_boat_berth")
+NAME, BERTH = ("relationships", "sister_boat_name"), ("relationships", "sister_boat_berth")
+
+
+def world(root):
+    pm, gm, led = ProfileMemory(root), GraphMemory(root), FactLedger(root)
+    pm.ledger = gm.ledger = led
+    x = SimpleNamespace(root=root, pm=pm, gm=gm, led=led, vm=VectorMemory(root / "v", "http://x"), sm=SelfModel(root=root / "self"),
+                        journal=MemoryJournal(root), ep=EpisodicMemory(root), ss=SessionStore(root / "sessions"))
+    x.agent = SimpleNamespace(turn_registry=TurnRegistry())
+    x.ctx = SimpleNamespace(profile_memory=pm, self_model=x.sm, journal=x.journal, session_store=x.ss, episodic_memory=x.ep,
+                            memory_system=x.vm, graph_memory=gm, experience_memory=None, agent=x.agent, memory_dir=root)
+    return x
 
 
 @pytest.fixture
 def w(tmp_path, monkeypatch):
     monkeypatch.setenv("GHOST_FACT_HISTORY", "1")
-    pm, gm, led = ProfileMemory(tmp_path), GraphMemory(tmp_path), FactLedger(tmp_path)
-    pm.ledger = gm.ledger = led
-    return SimpleNamespace(root=tmp_path, pm=pm, gm=gm, led=led, vm=VectorMemory(tmp_path / "v", "http://x"),
-                           sm=SelfModel(root=tmp_path / "self"), journal=MemoryJournal(tmp_path), ep=EpisodicMemory(tmp_path),
-                           ss=SessionStore(tmp_path / "sessions"))
+    return world(tmp_path)
 
 
-def _in(rid, make):
-    token = request_id_context.set(rid)
+def _in(rid, make, message=""):
+    a, b = request_id_context.set(rid), current_request.set(message)
     try:
         return asyncio.run(make())
     finally:
-        request_id_context.reset(token)
+        request_id_context.reset(a)
+        current_request.reset(b)
 
 
-def _agent(w):
-    context = SimpleNamespace(profile_memory=w.pm, self_model=w.sm, journal=w.journal, session_store=w.ss,
-                              episodic_memory=w.ep, memory_system=w.vm, graph_memory=w.gm)
-    return SimpleNamespace(context=context, turn_registry=TurnRegistry())
+def _put(w, entry, value, forget=None):
+    kw = {} if forget is None else {"forget": forget}
+    return M.tool_update_profile(*entry, value, profile_memory=w.pm, memory_system=w.vm, graph_memory=w.gm, owner_context=w.ctx, **kw)
 
 
-def _write(w, key, value, agent=None):
-    return M.tool_update_profile("relationships", key, value, profile_memory=w.pm, memory_system=w.vm, graph_memory=w.gm,
-                                 owner_agent=agent)
+def request(w, rid, message, *calls, meanwhile=None):
+    """One request of the owner to its end: ``calls`` are `update_profile` arguments. The results' text."""
+    async def go():
+        turn = w.agent.turn_registry.register(rid)
+        out = [str(await _put(w, *c)) for c in calls]
+        if meanwhile:
+            await meanwhile()
+        w.agent.turn_registry.unregister(rid, turn)
+        for _ in range(400):
+            if rid not in FE._WAITING and all(d["done"] == 1 or d["rid"] != rid for d in O.deletions(w.pm)):
+                return "\n".join(out)
+            await asyncio.sleep(0.02)
+        raise AssertionError("not finished")
+    return _in(rid, go, message)
 
 
-async def _over(w, agent, turn):
-    """The request ends, and what it deleted is taken out of the stores."""
-    agent.turn_registry.unregister("req-3", turn)
-    await _until(lambda: "req-3" not in FS._SETTLING and all(r["settled"] for r in FG.standing(w.pm).rules))
-
-
-async def _until(done, tries=200):
-    for _ in range(tries):
-        if done():
-            return
-        await asyncio.sleep(0.05)
-    raise AssertionError("not settled")
+def turn_rows(w, rid, message, reply, session=None):
+    """What a finished turn leaves behind it."""
+    w.sm.capture_turn(trajectory_id=rid, user_request=message, tool_names=[], outcome="unknown", final_response=reply)
+    w.ep.record_episode(trigger=message, context="", outcome=reply, success=True, vector_memory=w.vm, req_id=rid)
+    if session:
+        old = w.ss.get(session)
+        w.ss._write(Session(id=session, title=(old.title if old else message[:80]), messages=(old.messages if old else []) + [
+            {"role": "user", "content": message}, {"role": "assistant", "content": reply}]))
 
 
 def _tell(w):
-    """What steps 1 and 2 leave in the stores."""
-    w.pm.update("relationships", "sister_boat_name", "Vesper")
-    w.pm.update("relationships", "sister_boat_berth", "41")
-    for k, v in zip(FIELDS, ("Vesper", "41")):
-        _in("req-1", lambda k=k: M.sync_owner_mirrors("relationships", k, w.pm, w.gm, w.vm))
-    w.vm.add(NOTE, {"type": "auto", "timestamp": "2026-12-29T10:00:00Z", "field": "relationships.sister_boat_name"})
-    w.sm.capture_turn(trajectory_id="a", user_request=SAID, tool_names=[], outcome="unknown",
-                      final_response="Noted: Vesper, berth 41.")
-    w.sm.capture_turn(trajectory_id="b", user_request=ASKED, tool_names=[], outcome="unknown", final_response="Berth 41.")
-    w.ep.record_episode(trigger=SAID, context="", outcome="Noted Vesper, berth 41", success=True, vector_memory=w.vm)
-    w.ep.record_episode(trigger=ASKED, context="", outcome="Berth 41.", success=True, vector_memory=w.vm)
+    """Steps 1 and 2 of the boat."""
+    request(w, "req-1", SAID, (NAME, "Vesper"), (BERTH, "41"))
+    w.vm.add("The user's sister has a boat called Vesper, in berth 41.",
+             {"type": "auto", "timestamp": "2026-12-29T10:00:00Z", "req_id": "req-1"})
+    turn_rows(w, "req-1", SAID, "Noted: Vesper, berth 41.", "conv1")
+    turn_rows(w, "req-2", ASKED, "Berth 41.", "conv1")
     w.journal.append("smart_memory", {"text": f"USER: {SAID}\nAI: Noted", "model": "m", "user": SAID, "req_id": "req-1"})
-    w.ss._write(Session(id="conv1", title=SAID[:80], messages=[
-        {"role": "user", "content": SAID}, {"role": "assistant", "content": "Noted: Vesper, berth 41."},
-        {"role": "user", "content": ASKED}, {"role": "assistant", "content": "Berth 41."},
-        {"role": "user", "content": FORGET}, {"role": "assistant", "content": "Forgotten."},
-        {"role": "user", "content": ASKED_AGAIN},
-        {"role": "assistant", "content": "The name Vesper was stored, but it is now only a past value."}]))
 
 
-def _delete(w):
-    """The owner's request that empties both entries, to its end. The results' text."""
-    async def go():
-        agent = _agent(w)
-        turn = agent.turn_registry.register("req-3")
-        out = "\n".join([str(await _write(w, k, "", agent)) for k in FIELDS])
-        await _over(w, agent, turn)
-        return out
-    return _in("req-3", go)
+def _forget(w, target=None, message=FORGET, rid="req-3", **kw):
+    return str(_in(rid, lambda: M.tool_knowledge_base(
+        action="forget", target=target, sandbox_dir=w.root / "box", memory_system=w.vm, profile_memory=w.pm, graph_memory=w.gm,
+        self_model=w.sm, journal=w.journal, session_store=w.ss, episodic_memory=w.ep, **kw), message))
 
 
-def _forget_the_boat(w):
-    """`forget 'boat'`, then the listed profile entries (they are not the boat by name, so the model picks them)."""
-    import re
-    out = _forget(w, "boat")
-    items = ",".join(re.findall(r"(?m)^(\d+)\. profile", out))
-    return _forget(w, None, confirm=re.search(r"confirm='(\w+)'", out).group(1), items=items)
+def _take_the_offer(w, out, rid="req-3"):
+    """The model removes what the result named as still stored."""
+    for token in re.findall(r"confirm='(\w+)', items='1,…'", out):
+        _forget(w, confirm=token, items="all", rid=rid)
 
 
-def _forget(w, target, **kw):
-    return str(_in("req-3", lambda: M.tool_knowledge_base(
-        action="forget", target=target, sandbox_dir=w.root / "box", memory_system=w.vm, profile_memory=w.pm,
-        graph_memory=w.gm, self_model=w.sm, journal=w.journal, session_store=w.ss, episodic_memory=w.ep, **kw)))
-
-
-def _recall(w, query="what do I know about my sister's boat"):
-    return str(_in("req-5", lambda: M.tool_recall(query, memory_system=w.vm, graph_memory=w.gm, session_store=w.ss,
-                                                  fact_ledger=w.led, profile_memory=w.pm, episodic_memory=w.ep)))
+def _recall(w, query):
+    out = str(_in("req-9", lambda: M.tool_recall(query, memory_system=w.vm, graph_memory=w.gm, session_store=w.ss,
+                                                 fact_ledger=w.led, profile_memory=w.pm, episodic_memory=w.ep)))
+    return out.replace(query, "")
 
 
 def _diary(w, action="recall", **kw):
     ctx = SimpleNamespace(memory_dir=None, args=None, activity_log=None, profile_memory=w.pm, self_model=w.sm)
-    return str(_in("req-5", lambda: tool_introspect(self_model=w.sm, context=ctx, action=action, **kw)))
+    return str(_in("req-9", lambda: tool_introspect(self_model=w.sm, context=ctx, action=action, **kw)))
 
 
-def _stored(w):
-    """Every store that keeps facts or the owner's words, as one text (conversations and undo files are not in it)."""
-    got = w.vm.collection.get(include=["documents"])["documents"]
-    with sqlite3.connect(w.gm.db_path) as c:
-        got += [" ".join(map(str, r)) for r in c.execute("SELECT subject, predicate, object FROM triplets")]
-    with sqlite3.connect(w.led.path) as c:
-        got += [" ".join(map(str, r)) for r in c.execute("SELECT key, value, prev_value, said FROM ledger")]
-    with sqlite3.connect(w.ep.db_path) as c:
-        got += [" ".join(map(str, r)) for r in c.execute("SELECT trigger, context, outcome, lesson, topic FROM episodes")]
-    got += [json.dumps(w.pm.load()), w.sm.autobio.path.read_text(), json.dumps(w.journal.load())]
-    return "\n".join(got)
+def _rows(path, sql):
+    with sqlite3.connect(path) as c:
+        return [" ".join(map(str, r)) for r in c.execute(sql)]
 
 
-def _holds(text):
-    import re
-    # (not the 41 of a time of day: "21:41:07" in a diary row failed the test now and then)
-    return [v for v in ("Vesper", "41") if re.search(rf"(?<![\w:.\-+]){v}(?![\w:\-]|\.\d)", text)]
+def stores(w):
+    """Every text that is read later, by store."""
+    view = O.session_view(w.pm) or (lambda _s, m: m)
+    return {"notes": [t for t, m in _notes(w) if m.get("type") != "episode"],
+            "twins": [t for t, m in _notes(w) if m.get("type") == "episode"],
+            "graph": _rows(w.gm.db_path, "SELECT subject, predicate, object FROM triplets"),
+            "history": _rows(w.led.path, "SELECT key, value, prev_value, said FROM ledger"),
+            "episodes": _rows(w.ep.db_path, "SELECT trigger, context, outcome, lesson, topic FROM episodes"),
+            "diary": [f"{e.user_first_words} {e.summary} {e.answer_gist}" for e in w.sm.autobio.iter_experiences()],
+            "queue": [json.dumps(i["data"]) for i in w.journal.load()], "profile": [json.dumps(w.pm.load())],
+            "talks": [str(m["content"]) for s in w.ss.list(limit=99) for m in view(s["id"], w.ss.get(s["id"]).messages)]}
 
 
+def _notes(w):
+    got = w.vm.collection.get(include=["documents", "metadatas"])
+    return list(zip(got["documents"], got["metadatas"]))
+
+
+def _with(w, *values):
+    """``{store: texts}`` that hold one of the values."""
+    out = {s: [t for t in texts if any(re.search(rf"(?<!\w){re.escape(v)}(?!\w)", t, re.I) for v in values)] for s, texts in stores(w).items()}
+    return {s: t for s, t in out.items() if t}
+
+
+# ── the boat ─────────────────────────────────────────────────────────────────
 @pytest.mark.parametrize("way", ["update_profile", "forget"])
-def test_a_deleted_entry_is_in_no_store_that_is_read_later(w, way):
-    """Fails where the deletion took the profile entry only: the fact history, the notes, a past request and the diary
-    still held it."""
+def test_the_five_steps_of_the_boat(w, way):
+    """Fails where the deletion took the profile entry only: history, note, past request, diary and the earlier conversation
+    still held it, and a new conversation answered with "a past value"."""
     _tell(w)
-    assert _holds(_stored(w)) == ["Vesper", "41"]
-    _delete(w) if way == "update_profile" else _forget_the_boat(w)
-    assert _holds(_stored(w)) == [], _stored(w)
+    assert {"notes", "twins", "graph", "history", "episodes", "diary", "queue", "profile", "talks"} == set(_with(w, "Vesper", "41"))
+    if way == "update_profile":
+        out = request(w, "req-3", FORGET, (NAME, "", True), (BERTH, "", True))
+    else:
+        first = _forget(w, "boat")
+        assert "done:" not in first and "tored" in first.splitlines()[0], first
+        out = _forget(w, confirm=re.search(r"confirm='(\w+)'", first).group(1), items=",".join(re.findall(r"(?m)^(\d+)\. profile", first)))
+    assert "STILL STORED" in out and "Berth 41." in out, out          # step 2 came from another message: named, not taken
+    _take_the_offer(w, out)
+    turn_rows(w, "req-3", FORGET, "Forgotten.", "conv1")
+    assert _with(w, "Vesper", "41") == {}
+    for q in ("what is my sister's boat called and where does it lie", "what do I know about my sister's boat", "Vesper"):
+        assert not re.search(r"Vesper|berth 41", _recall(w, q), re.I), q
+    for text in (_diary(w, query="sister boat"), _diary(w, action="recent"),
+                 str(_in("req-9", lambda: M.tool_expand_evidence("session:conv1", w.ep, w.ss, w.pm)))):
+        assert not re.search(r"Vesper|berth 41", text, re.I), text
 
 
-@pytest.mark.parametrize("way", ["update_profile", "forget"])
-def test_a_new_conversation_does_not_find_it(w, way):
-    """Fails where recall quoted it from the earlier conversation as "a past value" (4 of 4 with the live model)."""
-    _tell(w)
-    assert _holds(_recall(w)) == ["Vesper", "41"]
-    _delete(w) if way == "update_profile" else _forget_the_boat(w)
-    for query in ("what do I know about my sister's boat", "which berth is the boat in", "Vesper"):
-        assert "Vesper" not in _recall(w, query).replace(query, "") and not _holds(_recall(w, query).replace(query, "")), query
-    for out in (_diary(w, query="sister boat"), _diary(w, action="recent"),
-                str(_in("req-5", lambda: M.tool_expand_evidence("session:conv1", w.ep, w.ss, w.pm)))):
-        assert _holds(out) == [], out
+def test_forget_with_nothing_picked_does_not_say_done(w):
+    """Fails where "forget 'boat' — done:" stood over a profile that still held the boat."""
+    request(w, "req-1", SAID, (NAME, "Vesper"), (BERTH, "41"))
+    head = _forget(w, "boat").splitlines()[0]
+    assert "done:" not in head and "nothing removed yet" in head and "Vesper" in head and "41" in head, head
+
+
+# ── only what was written for it ─────────────────────────────────────────────
+def test_other_texts_with_the_same_words_stay_and_are_named(w):
+    """Fails where likeness decides: "Paris is the largest city in France" went with ``city = Paris``."""
+    request(w, "req-1", "I live in Paris.", (("root", "city"), "Paris"))
+    turn_rows(w, "req-1", "I live in Paris.", "Noted.", "c1")
+    other = "Paris is the largest city in France."
+    w.vm.add(other, {"type": "auto", "timestamp": "2026-12-01T10:00:00Z", "req_id": "req-0"})
+    turn_rows(w, "req-0", other, "Yes.", "c2")
+    out = request(w, "req-3", "Forget the city I live in.", (("root", "city"), "", True))
+    assert _with(w, "Paris") == {"notes": [other], "talks": [other],
+                                 "episodes": [t for t in stores(w)["episodes"] if other in t],
+                                 "diary": [t for t in stores(w)["diary"] if other in t]}
+    assert other in out and "tell the owner" in out, out
+
+
+def test_a_long_message_loses_only_its_sentence(w):
+    """Fails where the whole message went: "Danae's birthday is 5 May" was lost with the employer."""
+    long = "Danae's birthday is 5 May. I work at Acme. My new boss is Kosmas."
+    request(w, "req-1", long, (("work", "employer"), "Acme"))
+    turn_rows(w, "req-1", long, "All noted: Acme it is.", "c1")
+    w.journal.append("smart_memory", {"text": f"AI: hello\nUSER: {long}", "model": "m", "user": long, "req_id": "req-1"})
+    request(w, "req-3", "Forget where I work.", (("work", "employer"), "", True))
+    assert _with(w, "Acme") == {}
+    left = "Danae's birthday is 5 May. My new boss is Kosmas."
+    got = stores(w)
+    assert got["talks"][0] == left and got["twins"][0].startswith(left) and got["episodes"][0].startswith(left)
+    assert "Danae's birthday is 5 May." in got["diary"][0]
+    item = json.loads(got["queue"][0])
+    assert item["user"] == left and item["text"] == f"AI: hello\nUSER: {left}"
+
+
+def test_two_people_of_one_name(w):
+    """Fails where "Markos" the boss took Markos the son with him."""
+    request(w, "req-1", "My son is Markos.", (("relationships", "son_name"), "Markos"))
+    request(w, "req-2", "My boss is Markos.", (("work", "boss_name"), "Markos"))
+    for rid, said in (("req-1", "My son is Markos."), ("req-2", "My boss is Markos.")):
+        turn_rows(w, rid, said, "Noted.", f"c-{rid}")
+        w.vm.add(f"The user said: {said}", {"type": "auto", "timestamp": "2026-12-01T10:00:00Z", "req_id": rid})
+    request(w, "req-3", "Forget my boss.", (("work", "boss_name"), "", True))
+    got = _with(w, "Markos")
+    assert w.pm.load()["relationships"]["son_name"] == "Markos"
+    assert not [t for texts in got.values() for t in texts if "boss" in t.lower()], got
+    assert {"notes", "twins", "graph", "history", "episodes", "diary", "talks", "profile"} == set(got)
+
+
+def test_a_sentence_that_backs_another_entry_stays(w):
+    """Fails where one sentence gave two entries and deleting one took the other's words."""
+    said = "My daughter is called Paris and we live in Paris."
+    request(w, "req-1", said, (("relationships", "daughter_name"), "Paris"), (("root", "city"), "Paris"))
+    turn_rows(w, "req-1", said, "Noted.", "c1")
+    request(w, "req-3", "Forget the city.", (("root", "city"), "", True))
+    assert stores(w)["talks"] == [said, "Noted."] and said in stores(w)["episodes"][0]
+    assert w.pm.load()["relationships"]["daughter_name"] == "Paris"
+
+
+def test_a_value_that_is_a_common_word(w):
+    """Fails where ``has_garage = yes`` took every "yes" from the diary."""
+    request(w, "req-1", "Do I have a garage? yes", (("assets", "has_garage"), "yes"))
+    turn_rows(w, "req-1", "Do I have a garage? yes", "Noted.")
+    turn_rows(w, "req-2", "yes, send the letter", "Sent.")
+    out = request(w, "req-3", "Forget the garage.", (("assets", "has_garage"), "", True))
+    assert [t for t in stores(w)["episodes"] if "yes" in t] == [t for t in stores(w)["episodes"] if "letter" in t] != []
+    assert "send the letter" not in out and "1 other text" in out, out
+
+
+def test_the_sentence_is_found_when_the_value_is_put_in_other_words(w):
+    """Fails where a value the message does not say word for word took the whole message, or a wrong sentence."""
+    said = "I was born on the fifth of May 1980. Danae likes jazz."
+    request(w, "req-1", said, (("root", "birthdate"), "1980-05-05"))
+    turn_rows(w, "req-1", said, "Noted.", "c1")
+    request(w, "req-3", "Forget my birth date.", (("root", "birthdate"), "", True))
+    assert "Danae likes jazz." in stores(w)["talks"][0]
+
+
+# ── changes and moves ────────────────────────────────────────────────────────
+def test_no_longer_true_is_a_change_not_a_deletion(w):
+    """Fails where "I no longer work at Acme" counted as a request to forget."""
+    request(w, "req-1", "I work at Acme.", (("work", "employer"), "Acme"))
+    turn_rows(w, "req-1", "I work at Acme.", "Noted.", "c1")
+    out = request(w, "req-3", "I no longer work at Acme.", (("work", "employer"), ""))
+    assert "past value" in out and "Acme" in " ".join(stores(w)["history"]) and "I work at Acme." in stores(w)["talks"]
+    assert O.deletions(w.pm) == []
+    # …and when the owner then does want it forgotten, the entry is already gone
+    out = request(w, "req-4", "Forget it altogether.", (("work", "employer"), "", True))
+    assert "Acme" not in " ".join(stores(w)["history"] + stores(w)["talks"][:1]), out
+
+
+@pytest.mark.parametrize("message, forget, gone", [
+    ("Forget where I work.", None, True), ("Don't forget the milk. I left Acme.", None, False),
+    ("I left Acme.", None, False), ("Forget where I work.", False, False), ("Βγάλ' το.", True, True)])
+def test_who_decides_that_it_is_forgotten(w, message, forget, gone):
+    """Fails where a missing ``forget`` flag means the same for both, or the flag is not obeyed."""
+    request(w, "req-1", "I work at Acme.", (("work", "employer"), "Acme"))
+    request(w, "req-3", message, (("work", "employer"), "", forget))
+    assert ("Acme" not in " ".join(stores(w)["history"])) is gone
+
+
+@pytest.mark.parametrize("order", ["new first", "old first"])
+def test_a_rename_is_a_move(w, order):
+    """Fails where the value under a better key was cleaned out of every store as deleted."""
+    request(w, "req-1", "The boat is called Vesper.", (("assets", "boat"), "Vesper"))
+    turn_rows(w, "req-1", "The boat is called Vesper.", "Noted.", "c1")
+    calls = [(NAME, "Vesper"), (("assets", "boat"), "", True)]
+    request(w, "req-3", "Forget 'boat', file Vesper as my sister's boat name.", *(calls if order == "new first" else calls[::-1]))
+    assert "The boat is called Vesper." in stores(w)["talks"] and w.pm.load()["relationships"]["sister_boat_name"] == "Vesper"
+    # its origin moved with it: deleting the new key later finds the first message
+    request(w, "req-4", "Forget the boat's name.", (NAME, "", True))
+    assert "The boat is called Vesper." not in stores(w)["talks"] and "Vesper" not in " ".join(stores(w)["episodes"])
+
+
+def test_the_same_key_written_again_is_a_replacement(w):
+    """Fails where delete-then-write, one way to correct a value, wiped the past value."""
+    request(w, "req-1", "Berth 41.", (BERTH, "41"))
+    request(w, "req-3", "Forget 41, it is berth 43.", (BERTH, "", True), (BERTH, "43"))
+    assert w.pm.load()["relationships"]["sister_boat_berth"] == "43" and "41" in " ".join(stores(w)["history"])
+    assert O.deletions(w.pm) == []
+
+
+def test_one_item_of_a_list(w):
+    """Fails where forgetting one hobby took the history of the others."""
+    request(w, "req-1", "I like sailing. I like chess.", (("interests", "hobbies"), "sailing"), (("interests", "hobbies"), "chess"))
+    turn_rows(w, "req-1", "I like sailing. I like chess.", "Noted.", "c1")
+    listed = _forget(w, "sailing", message="Forget sailing.", items="list")
+    n = re.search(r"(?m)^(\d+)\. profile", listed).group(1)
+    _forget(w, confirm=re.search(r"confirm='(\w+)'", listed).group(1), items=n, message="Forget sailing.")
+    assert "sailing" not in " ".join(stores(w)["history"] + stores(w)["talks"])
+    assert "chess" in " ".join(stores(w)["history"]) and stores(w)["talks"][0] == "I like chess."
 
 
 def test_the_value_it_had_before_goes_too(w):
-    """Fails where the berth of last year, 12, came back after the berth was forgotten."""
-    w.pm.update("relationships", "sister_boat_berth", "12")
-    w.pm.delete("relationships", "sister_boat_berth")
-    w.pm.update("relationships", "sister_boat_berth", "41")
-    w.vm.add("The berth of the sister's boat was 12 last year.", {"type": "auto", "timestamp": "2026-01-01T10:00:00Z"})
-    _in("req-3", lambda: _write(w, "sister_boat_berth", ""))
-    assert "12" not in w.vm.collection.get(include=["documents"])["documents"].__str__()
-    assert not w.led.history("relationships", "sister_boat_berth", limit=50)
+    """Fails where the berth of last year came back once the current one was forgotten."""
+    request(w, "req-0", "The boat lies in berth 12.", (BERTH, "12"))
+    turn_rows(w, "req-0", "The boat lies in berth 12.", "Noted.", "c1")
+    request(w, "req-1", "Not 12 any more, berth 41.", (BERTH, ""), (BERTH, "41"))
+    request(w, "req-3", FORGET, (BERTH, "", True))
+    assert not [t for s in ("history", "graph", "talks", "episodes", "diary") for t in stores(w)[s] if re.search(r"\b(12|41)\b", t)]
 
 
-def test_the_graphs_copy_of_a_replaced_value_goes_too(w):
-    """Fails where the graph dropped the current relation and kept the expired one with the berth before it."""
-    for v in ("12", "41"):
-        w.pm.update("relationships", "sister_boat_berth", v)
-        _in("req-1", lambda: M.sync_owner_mirrors("relationships", "sister_boat_berth", w.pm, w.gm, w.vm))
-    assert w.gm.add_triplets([{"subject": "Oslo", "predicate": "HAS_TRAM", "object": "12"}]) == 1
-    with sqlite3.connect(w.gm.db_path) as c:             # a relation that expired when the value was replaced
-        c.execute("INSERT INTO triplets (subject, predicate, object, valid_until) VALUES "
-                  "('user', 'HAS_RELATIONSHIPS_SISTER_BOAT_BERTH', '7', '2026-01-01 00:00:00')")
-    _in("req-3", lambda: _write(w, "sister_boat_berth", ""))
-    with sqlite3.connect(w.gm.db_path) as c:
-        assert [r[0].lower() for r in c.execute("SELECT subject FROM triplets")] == ["oslo"]
+def test_an_old_entry_without_an_origin(w):
+    """Fails where an entry from before this was recorded either kept its certain copies or lost more than those."""
+    w.pm.update("relationships", "sister_boat_name", "Vesper")
+    _in("req-1", lambda: M.sync_owner_mirrors(*NAME, w.pm, w.gm, w.vm))
+    w.vm.add("The boat Vesper is blue.", {"type": "auto", "timestamp": "2026-12-01T10:00:00Z", "field": ".".join(NAME)})
+    turn_rows(w, "req-1", "The boat is Vesper.", "Noted.", "c1")
+    (w.root / O.FILENAME).unlink(missing_ok=True)
+    out = request(w, "req-3", FORGET, (NAME, "", True))
+    got = _with(w, "Vesper")
+    assert set(got) == {"twins", "episodes", "diary", "talks"}, got
+    assert "not recorded" in out and "The boat is Vesper." in out, out
 
 
-def test_a_value_of_one_letter_goes_by_its_entry_and_the_rest_is_said(w):
-    """Fails where the blood type "A" could not be looked for in texts, so its history stayed too and nobody was told."""
-    for v in ("B", "A"):
-        w.pm.update("health", "blood_type", v)
-    out = str(_in("req-3", lambda: M.tool_update_profile("health", "blood_type", "", profile_memory=w.pm, memory_system=w.vm,
-                                                         graph_memory=w.gm)))
-    assert not w.led.history("health", "blood_type", limit=50)
-    assert "too short to be looked for" in out
+# ── later, and at the same time ──────────────────────────────────────────────
+def test_a_later_message_with_the_same_words_is_not_hidden(w):
+    """Fails where a rule of words hides what the owner says afterwards."""
+    request(w, "req-1", "I live in Paris.", (("root", "city"), "Paris"))
+    turn_rows(w, "req-1", "I live in Paris.", "Noted.", "c1")
+    request(w, "req-3", "Forget the city.", (("root", "city"), "", True))
+    later = "We are moving the meeting to Paris, room 7."
+    turn_rows(w, "req-4", later, "Noted, Paris.", "c2")
+    turn_rows(w, "req-5", "I live in Paris.", "Noted, in Paris.", "c3")
+    assert later in _recall(w, "where is the meeting, which room") and later in _diary(w, query="meeting room")
+    assert stores(w)["talks"].count("Noted, Paris.") == 1 and "Noted, in Paris." in stores(w)["talks"]
+    item = {"ts": 9e12, "data": {"user": "I live in Paris.", "text": "USER: I live in Paris.", "req_id": "req-5"}}
+    assert w.journal.after_forgets(item) == item
+    request(w, "req-5", "I live in Paris.", (("root", "city"), "Paris"))
+    assert w.pm.load()["root"]["city"] == "Paris"
 
 
-def test_a_diary_row_written_after_the_deletion_does_not_say_it_again(w):
-    """Fails where the answer of step 4 ("the name Vesper was stored, but …") is told by the diary the next day."""
+def test_a_waiting_message_does_not_write_it_back(w):
+    """Fails where the extraction that was already reading the message stored the berth again after the deletion."""
+    request(w, "req-1", SAID, (NAME, "Vesper"), (BERTH, "41"))
+    note = "The user's sister has a boat called Vesper."
+
+    async def reader_wins():                 # it was past its check when the owner's request began
+        w.pm.add_only(*NAME, "Vesper", source={"req_id": "req-1", "said": SAID, "via": "extractor"})
+        w.vm.add(note, {"type": "auto", "timestamp": "2026-12-29T11:00:00Z", "req_id": "req-1"})
+    token = O.message_read.set(("req-1", SAID, 1.0))
+    try:
+        request(w, "req-3", FORGET, (NAME, "", True), (BERTH, "", True), meanwhile=reader_wins)
+    finally:
+        O.message_read.reset(token)
+    assert _with(w, "Vesper", "41") == {}
+    assert O.deleted_since(w.pm, "req-1", 1.0, note) and not O.deleted_since(w.pm, "req-7", 9e12, note)
+    assert O.deleted_since(w.pm, "req-0", 1.0, "Vesper", ".".join(NAME))         # an older message, the same entry
+    assert not O.deleted_since(w.pm, "req-0", 1.0, "Vesper", "pet.cat_name")
+    item = {"ts": 1.0, "data": {"user": SAID, "text": f"USER: {SAID}", "req_id": "req-1"}}
+    assert w.journal.after_forgets(item) is None
+
+
+def test_the_rows_of_the_request_that_asked(w):
+    """Fails where "forget that the berth is 41" was itself remembered, with its number."""
+    request(w, "req-1", "The boat is in berth 41.", (BERTH, "41"))
+    ask = "Forget that it is berth 41. Then tell me the weather."
+    request(w, "req-3", ask, (BERTH, "", True))
+    assert O.without_deleted(w.pm, "req-3", ask) == "Then tell me the weather."
+    assert O.without_deleted(w.pm, "req-4", ask) == ask
+    item = {"ts": 9e12, "data": {"user": ask, "text": f"USER: {ask}", "req_id": "req-3"}}
+    assert w.journal.after_forgets(item)["data"]["text"] == "USER: Then tell me the weather."
+
+
+def test_a_crash_before_the_end_is_finished_at_the_next_start(w):
+    """Fails where the profile entry was gone, the rest was not, and nothing ever came back to it."""
     _tell(w)
-    _delete(w)
-    w.sm.capture_turn(trajectory_id="c", user_request=ASKED_AGAIN, tool_names=[], outcome="unknown",
-                      final_response="The name Vesper was stored, but it is now only a past value.")
-    w.sm.capture_turn(trajectory_id="d", user_request="So my sister's boat was called Vesper before?", tool_names=[],
-                      outcome="unknown", final_response="Yes.")
-    out = _diary(w, action="recent")
-    assert "what is my sister's boat called" in out and "Vesper" not in out
+
+    async def dies():
+        w.agent.turn_registry.register("req-3")
+        await _put(w, NAME, "", True)
+        await _put(w, BERTH, "", True)
+    _in("req-3", dies, FORGET)
+    FE._WAITING.clear()
+    assert "history" in _with(w, "Vesper", "41")
+    x = world(w.root)
+    assert asyncio.run(FE.finish_open(x.ctx)) == 2
+    assert set(_with(x, "Vesper", "41")) == {"episodes", "diary", "talks"}             # "Berth 41.", the other answer
+    assert not [t for texts in _with(x, "Vesper", "41").values() for t in texts if SAID in t]
+    assert asyncio.run(FE.finish_open(x.ctx)) == 0
 
 
-def test_a_stored_reply_is_read_with_the_question_before_it(w):
-    """Fails where the search quotes "In berth 41, as you said." because the line itself does not name the boat."""
+def test_a_store_that_fails_is_said_and_tried_again(w, monkeypatch):
+    """Fails where a locked database was reported as removed."""
     _tell(w)
-    w.ss._write(Session(id="conv2", title="Berths", messages=[
-        {"role": "user", "content": ASKED}, {"role": "assistant", "content": "It lies in berth 41 there."},
-        {"role": "user", "content": "Where is the bakery in Ostend?"}, {"role": "assistant", "content": "It lies in berth 41 there."}]))
-    _delete(w)
-    got = [h["text"] for h in w.ss.search_messages("lies berth", 20, skip=FG.standing(w.pm).says) if h["session_id"] == "conv2"]
-    assert got == ["It lies in berth 41 there."], "the bakery's stays"
+    monkeypatch.setattr(w.ep, "rewrite_episodes", lambda *a, **k: (_ for _ in ()).throw(OSError("locked")))
+    listed = _forget(w, "boat", items="list")
+    out = _forget(w, confirm=re.search(r"confirm='(\w+)'", listed).group(1), items=",".join(re.findall(r"(?m)^(\d+)\. profile", listed)))
+    assert "past requests: NOT cleaned" in out, out
+    monkeypatch.undo()
+    assert asyncio.run(FE.finish_open(w.ctx)) == 2
+    assert not [t for t in stores(w)["episodes"] if "Vesper" in t]
 
 
-def test_a_replaced_value_stays_a_past_value(w):
-    """Fails where a change is treated as a deletion: "what was it before" had no answer any more."""
+def test_every_row_can_be_brought_back(w):
+    """Fails where a row was changed or removed before its copy was written."""
     _tell(w)
-    _in("req-3", lambda: _write(w, "sister_boat_name", "Aurora"))
-    assert not FG.standing(w.pm)
-    assert "Vesper" in " ".join(str(r["value"]) + str(r["prev_value"])
-                                for r in w.led.history("relationships", "sister_boat_name", limit=50))
-    assert "Vesper" in _recall(w)
+    before = stores(w)
+    request(w, "req-3", FORGET, (NAME, "", True), (BERTH, "", True))
+    kept = [json.loads(x) for x in (w.root / O.ARCHIVE).read_text().splitlines()]
+    assert {"history", "notes", "diary", "waiting messages"} <= {r["store"] for r in kept} and all(r["removed_at"] for r in kept)
+    assert [r["row"]["text"] for r in kept if r["store"] == "notes"][0] in before["notes"]
+    assert SAID in w.ep._archive_path().read_text()
+    assert w.ss.get("conv1").messages[0]["content"] == SAID            # the stored conversation itself is not rewritten
 
 
-def test_deleted_and_written_anew_in_one_request_is_a_change(w):
-    """Fails where a model that corrects a value by deleting it first ("" and then 7) lost the past value for good."""
+# ── whose ────────────────────────────────────────────────────────────────────
+def test_a_member_cannot_delete_the_owners(w, monkeypatch):
+    """Fails where a member's "forget" reached the owner's entry or its traces."""
     _tell(w)
-    agent = _agent(w)
-
-    async def go():
-        turn = agent.turn_registry.register("req-3")
-        await _write(w, "sister_boat_berth", "", agent)
-        await _write(w, "sister_boat_berth", "7", agent)
-        await _over(w, agent, turn)
-        await asyncio.sleep(0.3)
-    _in("req-3", go)
-    assert not FG.standing(w.pm)
-    assert "41" in " ".join(str(r["value"]) for r in w.led.history("relationships", "sister_boat_berth", limit=50))
-    assert "41" in w.sm.autobio.path.read_text()
+    before = stores(w)
+    monkeypatch.setattr(M, "_owner_write_block", lambda: "Error: the owner's profile")
+    assert "owner's profile" in request(w, "req-3", FORGET, (NAME, "", True))
+    monkeypatch.undo()
+    monkeypatch.setattr(M, "_confirm_allowed", lambda *a, **k: "not the owner")
+    out = request(w, "req-4", FORGET, (("root", "nothing"), "", True))
+    assert "STILL STORED" not in out and O.deletions(w.pm) == [] and stores(w) == before
 
 
-def test_in_a_running_request_it_is_hidden_at_once_and_removed_when_it_ends(w):
-    """Fails where recall of the same request still quoted it, or where nothing removed it after the request."""
+def test_the_origin_file_holds_no_text(w):
+    """Fails where the record of what was deleted keeps the deleted text."""
     _tell(w)
-    agent = _agent(w)
-
-    async def go():
-        turn = agent.turn_registry.register("req-3")
-        out = "\n".join([str(await _write(w, k, "", agent)) for k in FIELDS])
-        during = str(await M.tool_recall("my sister's boat", memory_system=w.vm, graph_memory=w.gm, session_store=w.ss,
-                                         fact_ledger=w.led, profile_memory=w.pm, episodic_memory=w.ep))
-        kept = _holds(w.sm.autobio.path.read_text())
-        await _over(w, agent, turn)
-        assert not _holds(_stored(w))
-        return out, during, kept
-    out, during, kept = _in("req-3", go)
-    assert _holds(during) == [] and kept == ["Vesper", "41"]
-    assert "When this request ends" in out and "Still there: the text of this conversation" in out
+    request(w, "req-3", FORGET, (NAME, "", True))
+    raw = (w.root / O.FILENAME).read_bytes()
+    assert b"Vesper" not in raw and b"berth 41" not in raw
 
 
-def test_other_things_with_the_same_words_stay(w):
-    """Fails where "41" or "Vesper" alone was taken for the boat: a bakery, a neighbour's boat and a bus went with it."""
-    _tell(w)
-    others = ["The bakery in Ostend is at berth 41 of the old harbour.", "The neighbour's boat Vesper is painted red.",
-              "Bus 41 stops at the museum.", "The film Vesper runs for two hours."]
-    for t in others:
-        w.vm.add(t, {"type": "auto", "timestamp": "2026-12-29T10:00:00Z"})
-        w.ep.record_episode(trigger=t, context="", outcome="ok", success=True)
-    w.pm.update("work", "bus_line", "41")
-    _in("req-1", lambda: M.sync_owner_mirrors("work", "bus_line", w.pm, w.gm, w.vm))
-    out = _delete(w)
-    docs = w.vm.collection.get(include=["documents"])["documents"]
-    with sqlite3.connect(w.ep.db_path) as c:
-        asked = [r[0] for r in c.execute("SELECT trigger FROM episodes")]
-    for t in others:
-        assert t in docs and t in asked, t
-    assert w.pm.load()["work"]["bus_line"] == "41"
-    with sqlite3.connect(w.gm.db_path) as c:
-        assert c.execute("SELECT count(*) FROM triplets WHERE object = '41'").fetchone()[0] == 1
-    assert "not clear that this is the same thing" in out and "bakery" in out
-
-
-def test_a_value_the_profile_holds_under_another_key_is_no_deletion(w):
-    """Fails where moving a value to a better key ("boat_berth" to "sister_boat_berth") removed it everywhere."""
-    w.pm.update("relationships", "boat_berth", "41")
-    w.pm.update("relationships", "sister_boat_berth", "41")
-    w.vm.add("The berth of the sister's boat is 41.", {"type": "auto", "timestamp": "2026-12-29T10:00:00Z"})
-    out = str(_in("req-3", lambda: _write(w, "boat_berth", "")))
-    assert "still holds that value under another key" in out
-    assert "The berth of the sister's boat is 41." in w.vm.collection.get(include=["documents"])["documents"]
-
-
-def test_the_waiting_messages_of_that_conversation_teach_nothing_back(w):
-    """Fails where the background extraction read steps 1 to 4 after the deletion and stored the boat again."""
-    _tell(w)
-    items = [{"ts": 1.0, "data": {"user": t, "text": f"USER: {t}\nAI: ok", "req_id": r}}
-             for t, r in ((SAID, "req-1"), ("Forget that my sister's boat is called Vesper.", "req-3"))]
-    late = {"ts": 9e12, "data": dict(items[1]["data"])}
-    other = {"ts": 9e12, "data": {"user": "The dentist moved to Monday.", "text": "", "req_id": "req-3"}}
-    _delete(w)
-    assert w.journal.load() == []
-    assert [w.journal.after_forgets(i) for i in items] == [None, None]
-    assert w.journal.after_forgets(late) is None
-    assert w.journal.after_forgets(other) == other
-    anew = {"ts": 9e12, "data": {"user": "My sister's boat is called Vesper again.", "text": "", "req_id": "req-9"}}
-    assert w.journal.after_forgets(anew) == anew, "a later request may tell it again"
-
-
-@pytest.mark.parametrize("again", ["remember", "profile"])
-def test_told_again_later_it_is_known_again(w, again):
-    """Fails where a deletion was for ever: the owner tells the name anew and recall goes on hiding it."""
-    _tell(w)
-    _delete(w)
-    if again == "profile":
-        _in("req-6", lambda: _write(w, "sister_boat_name", "Vesper"))
-    else:
-        _in("req-6", lambda: M.tool_knowledge_base(action="insert_fact", content="The sister's boat is called Vesper.",
-                                                   memory_system=w.vm, profile_memory=w.pm, graph_memory=w.gm,
-                                                   sandbox_dir=w.root / "box"))
-    assert not FG.standing(w.pm).says("The sister's boat is called Vesper.")
-    assert "Vesper" in _recall(w)
-    assert "41" not in _recall(w)
-
-
-def test_only_the_owners_own_request_removes_more_than_the_entry(w):
-    """Fails where a program that empties a key outside any request of the owner wiped the owner's diary and notes."""
-    _tell(w)
-    _in("", lambda: _write(w, "sister_boat_name", ""))
-    assert "sister_boat_name" not in w.pm.load()["relationships"]
-    assert not FG.standing(w.pm) and "Vesper" in w.sm.autobio.path.read_text()
-
-
-def test_the_rules_hold_no_plain_text(w):
-    """Fails where the list of forgotten things was itself the place that still said it."""
-    _tell(w)
-    _delete(w)
-    text = (w.root / FG.FILENAME).read_text()
-    assert _holds(text) == [] and "boat" not in text and "berth" not in text
-
-
-def test_a_damaged_rules_file_is_set_aside(w):
-    """Fails where a cut-off file broke every recall."""
-    _tell(w)
-    (w.root / FG.FILENAME).write_text("{cut")
-    assert "Vesper" in _recall(w)
-    _delete(w)
-    assert _holds(_recall(w)) == []
-
-
-def test_a_store_that_fails_is_said(w, monkeypatch):
-    """Fails where the result said "gone" although the fact history could not be cleaned."""
-    _tell(w)
-    monkeypatch.setattr(w.led, "forget_entries", lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
-    out = str(_in("req-3", lambda: _write(w, "sister_boat_name", "")))
-    assert "Fact history: could not be cleaned" in out
-    _delete(w)
-    assert _holds(_recall(w)) == []
-
-
-def test_a_summary_loses_only_the_sentence(w):
-    """Fails where a summary that tells other things too was deleted whole, or kept whole."""
-    _tell(w)
-    w.vm.add("The user plants tomatoes in April. The sister's boat Vesper lies in berth 41. The dentist is on Monday.",
-             {"type": "synthesis", "timestamp": "2026-12-29T10:00:00Z"})
-    _delete(w)
-    docs = " ".join(w.vm.collection.get(include=["documents"])["documents"])
-    assert "tomatoes" in docs and "dentist" in docs and _holds(docs) == []
-
-
-def test_the_dashboards_delete_takes_what_was_said_of_that_note(w):
-    """Fails where the note was deleted on the page and the next answer quoted it from an earlier conversation."""
-    _tell(w)
-    w.pm.delete("relationships", "sister_boat_name")
-    ok, _ = w.vm.delete_fragment(NOTE)
-    assert ok
-    _in("req-3", lambda: FS.deleted_note(_agent(w).context, NOTE))
-    assert SAID not in w.sm.autobio.path.read_text() and w.journal.load() == []
-    assert "called Vesper and lies" not in _recall(w)
-
-
-def test_a_reset_leaves_no_history_and_no_waiting_message(w):
-    """Fails where "wipe everything" left the graph's history rows and a waiting message that taught it again."""
-    _tell(w)
-    assert w.gm.add_triplets([{"subject": "user", "predicate": "OWNS", "object": "a kayak"}]) == 1
-    with sqlite3.connect(w.led.path) as c:
-        assert c.execute("SELECT count(*) FROM ledger WHERE store = 'graph'").fetchone()[0]
-    out = str(_in("req-3", lambda: M.tool_knowledge_base(action="reset_all", memory_system=w.vm, profile_memory=w.pm,
-                                                         graph_memory=w.gm, journal=w.journal, sandbox_dir=w.root / "box")))
-    with sqlite3.connect(w.led.path) as c:
-        stores = {r[0] for r in c.execute("SELECT DISTINCT store FROM ledger")}
-    assert w.journal.load() == [] and "graph" not in stores
-    assert "KEPT: the profile, the diary and the conversations" in out
-
-
-@pytest.mark.parametrize("text, about, said", [
-    (SAID, "", True), ("Berth 41.", ASKED, True), ("My sister has a boat. It is called Vesper.", "", True),
-    ("The name Vesper was stored, but it is now only a past value.", ASKED_AGAIN, True),
-    ("Berth 41.", "", False), ("My neighbour's boat is called Vesper.", "", False), ("My sister's boat needs paint.", "", False),
-    ("Bus 41 is late.", "", False), ("Bus 41 to the museum was late again this morning.", ASKED, False),
-    ("Vesper sold 41 tickets.", "", False), ("Our cat Vesper sleeps.", "", False)])
-def test_what_says_a_deleted_entry(w, text, about, said):
-    """Fails where one word was enough, or where a short answer lost the question that says what it is about."""
-    FG.add(w.pm, [("relationships", "sister_boat_name", ["Vesper"]), ("relationships", "sister_boat_berth", ["41", "12"])])
-    assert FG.standing(w.pm).says(text, about) is said
+def test_a_hidden_value_is_not_quoted(w):
+    """Fails where the list of what is still stored printed the street the owner keeps hidden."""
+    said = "My home address is Kaledonias 83."
+    request(w, "req-1", said, (("root", "address"), "Kaledonias 83"))
+    w.vm.add("The parcel went to the address Kaledonias 83.", {"type": "auto", "timestamp": "2026-12-01T10:00:00Z", "req_id": "r"})
+    out = request(w, "req-3", "Forget my address.", (("root", "address"), "", True))
+    assert "STILL STORED" in out and "Kaledonias" not in out.split("STILL STORED")[1], out
