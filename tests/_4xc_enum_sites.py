@@ -830,6 +830,12 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/state.py', 'SelfStateThread._as_at', '.replace'):
         'dataclasses.replace on a Mood row — no path',
+    ('selfhood/state.py', 'SelfStateThread.forget_notes', '.replace'):
+        'the agent\'s own store, no container mount: forget rewrites the mood journal without the matching notes (§5BH)',
+    ('selfhood/state.py', 'SelfStateThread.forget_notes', '.write_text'):
+        'the agent\'s own store, no container mount: forget rewrites the mood journal without the matching notes (§5BH)',
+    ('selfhood/state.py', 'SelfStateThread.forget_notes', 'os.open'):
+        'the agent\'s own store, no container mount: forget rewrites the mood journal without the matching notes (§5BH)',
     ('selfhood/state.py', 'SelfStateThread._append_event_locked', '.mkdir'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/state.py', 'SelfStateThread._append_history_locked', '.mkdir'):

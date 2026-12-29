@@ -139,7 +139,7 @@
     "test_project_deliverable_honesty.py": 2,
     "test_project_readside_plumbing.py": 2,
     "test_project_research_offmain.py": 4,
-    "test_project_work_log.py": 18,
+    "test_project_work_log.py": 12,
     "test_promoted_result_graders.py": 5,
     "test_prompt_funnel_4n.py": 19,
     "test_prompts_extended.py": 1,
@@ -196,5 +196,5 @@
     "test_workspace_cleanup_deletion_guards.py": 1,
     "test_workspace_tidy.py": 3
   },
-  "total_textual": 750
+  "total_textual": 744
 }
