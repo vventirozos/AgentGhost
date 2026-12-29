@@ -39,9 +39,14 @@ enum VoiceWire {
         try await checked(request(base, "api/tts", key: key, json: ["text": text], timeout: 60))
     }
     /// A message for the request that runs. The agent says what it did with it: "queue" means "ask it afterwards".
-    static func add(_ text: String, session: String, base: URL, key: String) async throws -> String {
-        let o = (try? JSONSerialization.jsonObject(with: try await checked(request(base, "api/turn/inbox", key: key, json: ["session_id": session, "text": text], timeout: 35)))) as? [String: Any]
-        return o?["path"] as? String ?? ""
+    /// "status": it was a question about the work ("how is it going?"), and the answer is here.
+    static func add(_ text: String, session: String, base: URL, key: String) async throws -> (path: String, reply: String) {
+        taken(try await checked(request(base, "api/turn/inbox", key: key, json: ["session_id": session, "text": text], timeout: 35)))
+    }
+    static func taken(_ body: Data) -> (path: String, reply: String) {
+        let o = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any], path = o?["path"] as? String ?? ""
+        let r = (o?["reply"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (path, path == "status" ? (r.isEmpty ? "Still working." : r) : "")
     }
     /// The request that stops a running one. The interface knows it by the task id it gave in the reply's header
     /// (`X-Task-ID`); the id in the stream's lines is the agent's own, shorter one, and the task route answers 404 to
@@ -459,6 +464,7 @@ final class Voice: ObservableObject {
             "retry": on { [weak self] in self?.tryAgain() },
             "pause": set { [weak self] v in self?.speaker.pause(v) }, "duck": set { [weak self] v in self?.speaker.duck(v) },
             "chime": set { [weak self] up in if self?.speak == true { self?.speaker.chime(up: up) } },
+            "fell": on { [weak self] in if self?.speak == true { self?.speaker.fell() } },
         ]
     }
     /// A promise the rules wait for. A failure reaches them as an object with a `name` and a `message`.
@@ -550,6 +556,7 @@ final class Voice: ObservableObject {
         }
         if answer.isEmpty { if history.last?["role"] == "user" { history.removeLast() } } else { history.append(["role": "assistant", "content": answer]); lastReply = answer }
         trace?.append(failure.isEmpty ? "answer: " + answer : "failed: " + failure)
+        if speak, !failure.isEmpty || answer.isEmpty { speaker.fell() }
         if !failure.isEmpty { say(failure) } else if answer.isEmpty && !Task.isCancelled { say("The agent sent no answer.") }
         working = false; step = ""; job = nil; task = ""; turnID = ""
         let unread = added > 0; added = 0
@@ -570,8 +577,9 @@ final class Voice: ObservableObject {
         let id = session, turn = voiceTurn
         said = t; voiced = speak; added += 1
         Task {
-            let path = (try? await VoiceWire.add(t, session: id, base: base, key: Settings.key)) ?? "queue"
+            let (path, status) = (try? await VoiceWire.add(t, session: id, base: base, key: Settings.key)) ?? ("queue", "")
             guard session == id, voiceTurn == turn else { return }          // stopped meanwhile: it was for that request
+            if path == "status" { say(status); speakText(rules?.speech(status, first: false, final: true).chunks ?? []) }
             if path == "queue" || path.isEmpty { if working { later.append(t) } else { send(t) } }
         }
     }
@@ -604,10 +612,18 @@ final class Voice: ObservableObject {
             await before?.value
             for c in chunks {
                 guard speechTurn == mine else { return }
-                let wav = try? await VoiceWire.say(c, base: base, key: Settings.key)
+                var wav = try? await VoiceWire.say(c, base: base, key: Settings.key)
+                if wav == nil, speechTurn == mine {                    // once more; the reading does not go on with a step missing
+                    try? await Task.sleep(for: .milliseconds(400))
+                    if speechTurn == mine { wav = try? await VoiceWire.say(c, base: base, key: Settings.key) }
+                }
                 guard speechTurn == mine else { return }
                 fetching = max(0, fetching - 1)
-                if let wav, speaker.say(wav, text: c) { read = true; trace?.append("read: " + c) } else if wav == nil { say("The voice did not work."); fetching = 0; refresh(); return }
+                if let wav, speaker.say(wav, text: c) { read = true; trace?.append("read: " + c) } else if wav == nil {
+                    // what waits behind this one is not read either (a new number: no line in the queue is the current one)
+                    speechTurn += 1; voiced = false; pending = ""; fetching = 0
+                    say("The voice did not work, so the rest is not read."); refresh(); return
+                }
                 refresh()
             }
         }

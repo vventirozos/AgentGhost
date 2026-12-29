@@ -8,7 +8,7 @@
 //          send(text), add(text) (to the request that runs), cancel(), hush(), pause(on), duck(on),
 //          mute() (the rest of what is being written is not read; the agent's next step is), silence() (nothing more of
 //          this reply is read), dictating() (the words go to a text field: no rule reads them), refused() (no microphone
-//          permission: "Hey Ghost" goes off), chime(up), note(text), changed(), retry() }
+//          permission: "Hey Ghost" goes off), chime(up), fell() (the tone of something that failed), note(text), changed(), retry() }
 // "Nothing", "never mind": said when Ghost listens and nothing is wanted after all. Only when it is all that was said:
 // "never mind the weather, what time is it" is a request. No "forget it": Ghost can forget things, and that asks for it.
 const NO_MORE = /^(?:(?:no|nah|oh|ah|ok|okay|well|actually|sorry) )*(?:(?:nothing|never ?mind|it s nothing|it is nothing|leave it|not now)(?: (?:it|that|then|now|really|thanks|thank you|sorry))*(?: |$))+$/;
@@ -45,12 +45,15 @@ function createVoice(host) {
     // through loudspeakers the microphone hears the reply itself: while it is read, and for a moment after, no sound
     // starts anything. Not "stop", not "Hey Ghost": the owner's Esc does (interrupt, below)
     deaf: () => misses >= MISSES || on.loud(),
-    tag: () => ({ aloud: String(host.aloud() || '') }), speech() { host.pause(true); host.changed(); return on.tag(); },
+    // box: these words are for the question box, also when they are written down late
+    tag: () => ({ aloud: String(host.aloud() || ''), box: !!host.dictating() }), speech() { host.pause(true); host.changed(); return on.tag(); },
     nothing(i) { if (i.over && ++misses === MISSES) host.note('The microphone seems to hear the loudspeakers. Stop this reply with the button, and set “Ghost is heard through” to Speakers in Settings.'); host.pause(false); host.changed(); },
     words(t, i) {
       if (i.over && i.after < TALK.echoMs && !isStopWord(t) && !endsReading(t, i.tag.aloud) && isEcho(t, i.tag.aloud)) { host.note('That sounded like Ghost’s own voice, so it was not sent.'); on.nothing(i); return false; }
       host.pause(false);
-      if (host.dictating()) { host.send(t); chat = false; host.changed(); return; }       // "stop" too is only a word there
+      const box = !!(i.tag && i.tag.box);
+      if (box && !host.dictating()) { host.note('For the question box, heard late: “' + t + '”'); host.changed(); return; }
+      if (box || host.dictating() && !i.late) { host.send(t); chat = false; host.changed(); return; }       // "stop" too is only a word there
       chat = said(t) && i.once;
       // a conversation begun with the Talk button has no window that ends by itself: "never mind" ends it
       if (over) { over = false; if (!i.once && C.on()) C.close(false); }
@@ -63,6 +66,9 @@ function createVoice(host) {
       if (start && wakes && e && e.name !== 'NotAllowedError') { if (!told) host.note(String(e.message || e) + ' Ghost keeps trying.'); told = true; host.changed(); return; }
       host.note(start ? String(e && e.message || e) : 'That could not be written down: ' + String(e && e.message || e)); host.changed();
     },
+    // its sound is not lost: converse.js asks again, and `words` comes when it worked
+    kept(e, first) { host.pause(false); if (first) host.note('That could not be written down yet: ' + String(e && e.message || e).replace(/\.$/, '') + '. Ghost keeps it and sends it when it can.'); host.changed(); },
+    unheard(e) { host.note('“Hey Ghost” does not work now: ' + String(e && e.message || e).replace(/\.$/, '') + '. Ghost goes on trying.'); host.fell(); },
     standby: () => wakes, ignore: () => false,
     sounding: () => !!host.sounding(), mine: (t) => t.trim().split(/\s+/).length > 2 && isEcho(t, String(host.aloud() || '')), duck: (v) => host.duck(!!v),
     // talking over the reading needs no phrase. It ends the reading only: the work goes on, and nothing of it is sent.
@@ -106,7 +112,7 @@ function createVoice(host) {
      *  wanted instead, as after "stop" said over it. Whatever the agent works on goes on. */
     interrupt() { if (!host.speaking()) return; if (C.asleep()) cutIn = true; chat = false; host.silence(); host.hush(); host.changed(); },
     /** Esc: stop listening without sending. */
-    drop() { if (C.on()) C.close(false); },
+    drop() { C.forget(); if (C.on()) C.close(false); },
     /** 'off', 'waiting' (for the phrase), 'listening', 'hearing' */
     state: () => C.capturing() ? 'hearing' : C.live() ? 'listening' : C.asleep() ? 'waiting' : 'off',
     left: () => C.left(), level: () => C.level(), mic: () => C.name(),

@@ -16,16 +16,16 @@ from test_interface_dash_sessions import Agent, STATIC, browser, page as _page  
 
 HARNESS = """
 import { createConversation, isEcho, to16k, TALK } from %s;
-const log = [], asked = []; let ignore = false, speaking = false, working = false, deaf = false, win = 0, echo = false, sounding = false, aparts = [], answers = [], pending = null, onFrame, onLost, closed = 0, tag = 0; const infos = [];
+const log = [], asked = []; let failing = 0, ignore = false, speaking = false, working = false, deaf = false, win = 0, echo = false, sounding = false, aparts = [], answers = [], pending = null, onFrame, onLost, closed = 0, tag = 0; const infos = [];
 const c = createConversation({
   openMic: async (f, l) => { onFrame = f; onLost = l; return { name: 'Desk Mic', close() { closed++; } }; },
-  hear: (wav) => { asked.push((wav.byteLength - 44) / 32); return pending ? new Promise((y, n) => { pending = { y, n }; }) : Promise.resolve(answers.length ? answers.shift() : { text: 'hello there.', ended: true }); },
+  hear: (wav) => { asked.push((wav.byteLength - 44) / 32); if (failing > 0) { failing--; return Promise.reject(new Error('down')); } return pending ? new Promise((y, n) => { pending = { y, n }; }) : Promise.resolve(answers.length ? answers.shift() : { text: 'hello there.', ended: true }); },
   speaking: () => speaking, working: () => working, deaf: () => deaf,
   speech: () => { log.push('speech'); return ++tag; }, nothing: () => log.push('nothing'), words: (t, i) => { log.push('words:' + t); infos.push(i); return !echo; },
   window: () => win, opened: (early) => { win = 0; log.push(early ? 'opened!' : 'opened'); },
   standby: () => !!globalThis.OPT.wake, ignore: () => ignore, woke: (b) => log.push(b ? 'woke!' : 'woke'),
   sounding: () => sounding, quiet: (t, stayed, apart) => { log.push('quiet:' + t); infos.push(stayed); aparts.push(apart); return t.startsWith('No wait'); }, tag: () => ({ aloud: globalThis.OPT.aloud || '' }), duck: (v) => log.push(v ? 'low' : 'back'), mine: (t) => t.startsWith('The old'),
-  dead: (n) => log.push('dead:' + n),
+  dead: (n) => log.push('dead:' + n), kept: (e, first) => log.push('kept:' + e.message + (first ? '!' : '')), unheard: () => log.push('unheard'),
   error: (e, s, sofar) => log.push('error:' + e.message + (s ? ':start' : '') + (sofar ? ':' + sofar : '')), closed: (w, a, timed) => log.push('closed:' + w + (timed && w === 'idle' ? ':window' : '')) }, globalThis.OPT || {});
 const tick = () => new Promise((r) => setTimeout(r));
 const sound = async (ms, level) => { for (let t = 0; t < ms; t += 32) { onFrame(new Float32Array(512).fill(level), 16000); await tick(); } };
@@ -114,9 +114,11 @@ def test_words_in_flight_do_not_arrive_after_it_ended():
     assert out["log"] == ["speech", "closed:owner"]
 
 
-def test_a_transcriber_that_fails_says_so_and_the_next_sentence_works():
-    out = node("pending = true; await talk(800); await quiet(400); const p = pending; pending = null; p.n(new Error('down')); await quiet(300); await talk(800); await quiet(900);")
-    assert out["log"] == ["speech", "error:down", "speech", "words:hello there."]
+def test_a_transcriber_that_fails_says_so_once_and_what_was_said_arrives_with_the_next_sentence():
+    """§5BG: it used to say "error" and drop the sentence. One stretch of sound now holds both."""
+    out = node("failing = 3; await talk(800); await quiet(2500); await talk(800); await quiet(900);")
+    assert out["log"] == ["speech", "kept:down!", "speech", "words:hello there."]
+    assert out["asked"][-1] > 800 + 800, "the first sentence is in it"
 
 
 def test_it_closes_by_itself_only_when_nobody_needs_it():
@@ -147,9 +149,9 @@ def test_a_microphone_that_gives_only_zeros_is_named_once_and_a_quiet_room_is_no
 
 
 def test_a_long_talk_survives_a_transcriber_that_fails_late():
-    out = node("answers = [{text: 'part one', ended: false}]; await talk(1300); await quiet(500); await talk(300); pending = true; await quiet(500); pending.n(new Error('down')); await tick();",
+    out = node("answers = [{text: 'part one', ended: false}, {text: 'part two.', ended: true}]; await talk(1300); await quiet(500); await talk(300); failing = 1; await quiet(1500);",
                {"partMs": 1000})
-    assert out["log"] == ["speech", "error:down:part one"]
+    assert out["log"] == ["speech", "words:part one part two."]
 
 
 def test_a_microphone_that_goes_away_still_sends_what_was_said():
@@ -247,7 +249,7 @@ def test_asleep_a_click_wakes_it_and_a_recording_is_not_listened_to():
 
 
 def test_a_transcriber_that_is_down_does_not_complain_while_asleep_and_works_again_later():
-    out = node("pending = true; await talk(700); await quiet(400); const p = pending; pending = null; p.n(new Error('down')); await quiet(400);"
+    out = node("failing = 3; await talk(700); await quiet(3000);"
                "answers = [{text: 'Hey Ghost, hello.', ended: true}]; await talk(900); await quiet(900);", WAKE)
     assert out["log"] == ["speech", "woke", "words:Hello.", "closed:sent"]
 
@@ -475,7 +477,7 @@ def test_the_window_gives_way_to_a_reading_and_counts_from_its_end():
 
 
 def test_a_transcriber_that_fails_does_not_keep_the_window_open():
-    out = node("win = 4000; for (let i = 0; i < 4; i++) { await quiet(500); pending = true; await talk(600); await quiet(330); if (pending?.n) pending.n(new Error('down')); await tick(); pending = null; }", WAKE)
+    out = node("win = 4000; failing = 99; for (let i = 0; i < 4; i++) { await quiet(500); await talk(600); await quiet(330); } await quiet(3000);", WAKE)
     assert "closed:idle:window" in out["log"]
 
 

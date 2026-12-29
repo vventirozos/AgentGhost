@@ -1,6 +1,6 @@
 // A hands-free conversation: when someone starts to talk, when they paused, and when what they said is a message.
 // No page and no browser audio here: ui.js hands in the microphone and the transcriber; tests/test_dash_converse.py runs this under node.
-import { rms, encodeWav } from '../bargein.js?v=1.5';
+import { rms, encodeWav, isWordless } from '../bargein.js?v=1.6';
 
 export const TALK = {
   roomMs: 320,        // the first look at the room: long enough for a gap between two syllables, short enough for prerollMs
@@ -33,6 +33,11 @@ export const TALK = {
   keepMs: 10000,      // and stays the room's level this long, unless it is quiet for longer than music pauses (gapMs)
   gapMs: 400,
   loudFloor: .1,      // how loud a room that never pauses may be; it is forgotten at the first real quiet
+  tries: 3,           // so often one stretch is asked about while its speaker is silent, before it is put aside
+  againMs: 500,       // the pause before the second time, twice that before the third
+  lateMs: 3000,       // silent for this long and it failed: put aside at once, the transcriber hangs
+  laterMs: 15000,     // what was put aside is asked about again after 1, 2, 4 … seconds, at most this many
+  giveUpMs: 600000,    // and given up after this long
   headMs: 2200,       // while it waits: only this much of what is said is looked at, for the phrase at its start
 };
 
@@ -76,7 +81,7 @@ export function endsReading(text, reply) {
   for (let i = 1; i < parts.length; i++) { const tail = parts.slice(i).join(''); if (is(tail)) return !own(tail) && isEcho(parts.slice(0, i).join(' '), reply); }
   return false;
 }
-// What the transcriber writes for a cough, a cleared throat or a laugh. "Yeah" is the usual one, and somebody who does say it is listening, not interrupting.
+// What the transcriber writes for a cough, a cleared throat or a laugh, over a reading (`isWordless` is the shorter list: what is never sent). "Yeah" is the usual one, and somebody who does say it is listening, not interrupting.
 const SOUNDS = new Set(['mm', 'mmm', 'hm', 'hmm', 'mhm', 'uh', 'um', 'ah', 'eh', 'oh', 'er', 'ha', 'haha', 'huh', 'hah', 'ugh', 'yeah']);
 // It also writes them in Japanese or Chinese ("はい。", "ハハハ!"): over a reply that is not written in such letters that is a noise too.
 const EAST = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}ー]/gu, eastern = (t) => (t.match(EAST) || []).length > (t.match(/\p{L}/gu) || []).length / 4;      // a name in a reply does not make it one
@@ -108,6 +113,8 @@ const wakeOver = (t) => { const i = [...t.matchAll(/(?<![\p{L}\p{N}])(?:hey|hay|
  *        window(): ms to listen without the phrase, asked while it waits for it; opened(talking): that began, and someone talks already. words() gives false when it was no message
  *        quiet(text, stayed, apart): what was said over a reply without the phrase, or the start of it
  *        sounding(): does the reply make a sound at this moment? A gap between two sentences says nothing about headphones
+ *        kept(e, first): what was said could not be written down. Its sound is kept and asked about again; words() comes later. first: of this outage
+ *        unheard(e): three times in a row something was said while it waits for the phrase and could not be written down. Once per outage
  *        mine(text): are these words of the reply being read?
  *        duck(on): lower the reply's voice while somebody may be talking over it
  *  info = {tag, over, after, once}: what speech() gave, whether it began over a reply, how long the voice went on after that. */
@@ -117,28 +124,47 @@ export function createConversation(on, options = {}) {
   let state = 'off', asleep = false, once = 0, mic = null, rate = 16000, session = 0, level = 0;
   let floor = null, room = 0, lowest = 1, run = 0, runOver = false, pre = [], quietFor = 0, sinceOver = 1e9, stalled = 0, dead = 0, hold = 0, gap = 0, before = 0, own = 0, empty = 0, apartFor = 0, near = 0, burst = 0, ducked = false, endless = 0;      // own: how loud the reply is in the microphone
   const duck = (v) => { if (v !== ducked) { ducked = v; on.duck?.(v); } };      // endless: how often in a row one stretch had to be made the room's level
-  let u = null;      // the message being said: {frames, ms, voiced, silence, blip, bar, low, lowFor, info, parts, checking, moved, result}
+  let u = null;      // the message being said: {frames, ms, voiced, silence, blip, bar, low, lowFor, info, parts, checking, moved, result, tries, wait, old}
+  let kept = [], told = false, unheard = 0;      // kept: what was said and could not be written down yet, {m, rate, info, wait, n, age, busy}. It outlives the microphone
+  /** Every question to the transcriber. An answer, whatever it is, ends the outage. */
+  async function ask(frames, r) { const a = to16k(frames, r), got = await on.hear(encodeWav([a.samples], a.rate)); told = false; unheard = 0; return got; }
+  function park(m, r, info, e) { kept.push({ m, rate: r, info, wait: 1000, n: 0, age: 0, busy: false }); const first = !told; told = true; on.kept?.(e, first); }
+  // words of one conversation, and for one place
+  const together = (a, b) => a?.room === b?.room && a?.box === b?.box;
+  /** The page's clock: ask again about what was put aside. Not while somebody talks: then it is part of what they say (frame). */
+  function again(ms) {
+    const k = kept[0]; if (!k) return; k.age += ms; k.wait -= ms; if (k.busy || k.wait > 0 || state === 'speech' && !asleep) return;
+    k.busy = true; ask(k.m.frames, k.rate).then((r) => {
+      if (kept[0] !== k) return; kept.shift(); if (kept[0]) kept[0].wait = 0;
+      const text = said(k.m, String(r?.text || '').trim()); if (!text || isWordless(text)) return;
+      if (on.words(text, { ...k.info, late: true }) !== false && once && state === 'listening') { if (on.standby?.()) nap('sent'); else shut('sent'); }
+    }, (e) => { if (kept[0] !== k) return; k.busy = false; k.wait = Math.min(o.laterMs, 1000 * 2 ** ++k.n); if (k.age >= o.giveUpMs) { kept.shift(); on.error(e, false, said(k.m, ''), k.info); } });
+  }
   const len = (fs) => fs.reduce((n, f) => n + f.length, 0) / rate * 1000;
   const listen = () => { duck(false); u = null; pre = []; run = 0; quietFor = 0; state = 'listening'; };
   const shut = (why) => { duck(false); session++; state = 'off'; u = null; pre = []; level = 0; const m = mic, awake = !asleep; mic = null; try { m?.close(); } catch { /* already gone */ } on.closed(why, awake); };
 
+  const spent = () => quietFor + u.ms - (u.old || 0);
   // the room was louder than thought: what was just heard as speech is its new level
-  function nothing() { const l = u.frames.map(rms).sort((a, b) => a - b); floor = Math.min(o.maxFloor, Math.max(floor, l[Math.floor(l.length * .2)] || 0)); const i = u.info, q = quietFor + u.ms; listen(); if (once) quietFor = q; on.nothing(i); }
+  function nothing() { const l = u.frames.map(rms).sort((a, b) => a - b); floor = Math.min(o.maxFloor, Math.max(floor, l[Math.floor(l.length * .2)] || 0)); const i = u.info, q = spent(); listen(); if (once) quietFor = q; on.nothing(i); }
   const said = (m, last) => { const t = [...m.parts, last].filter(Boolean).join(' '); return m.woke || on.standby?.() ? afterWake(t) ?? (m.behind ? wakeOver(t) : null) ?? t : t; };
-  function deliver() { const text = said(u, u.result?.text || ''); const i = u.info; if (!text && (u.result?.text || u.parts.length)) { listen(); on.woke(true); on.nothing({ ...i, over: false }); return; } if (!text) return nothing(); const q = quietFor + u.ms; listen(); const kept = on.words(text, { ...i, once: once > 0 }) === false; if (once) { if (kept) quietFor = q; else if (on.standby?.()) nap('sent'); else shut('sent'); } }      // one message: what is said after it is not for Ghost
+  function deliver() { const text = said(u, u.result?.text || ''); const i = u.info; if (!text && (u.result?.text || u.parts.length)) { listen(); on.woke(true); on.nothing({ ...i, over: false }); return; } if (!text) return nothing(); const q = spent(); listen(); if (isWordless(text)) { if (once) quietFor = q; on.nothing({ ...i, over: false }); return; } const none = on.words(text, { ...i, once: once > 0 }) === false; if (once) { if (none) quietFor = q; else if (on.standby?.()) nap('sent'); else shut('sent'); } }      // one message: what is said after it is not for Ghost
   const keep = (n, text) => { if (text) u.parts.push(text); u.frames = u.frames.slice(n); u.ms = len(u.frames); u.result = null; };
 
   // asleep: does it start with the phrase? What does not is dropped here, and the rest of it is not even kept
   const cut = (m, n) => { m.frames = m.frames.slice(n); m.ms = len(m.frames); m.voiced = len(m.frames.filter((f) => rms(f) > m.bar)); };
   async function checkWake() {
-    const m = u, n = m.frames.length, atPause = m.silence >= o.checkMs, mine = session, a = to16k(m.frames, rate); m.checking = true; m.moved = false; let r = null;
-    try { r = await on.hear(encodeWav([a.samples], a.rate)); } catch { /* nobody asked for anything: no complaint. The next thing said tries again */ }
+    const m = u, n = m.frames.length, atPause = m.silence >= o.checkMs, mine = session; m.checking = true; m.moved = false; let r = null, failed = null;
+    try { r = await ask(m.frames, rate); } catch (e) { failed = e; }
     if (mine !== session || u !== m) return;
-    m.checking = false; const text = String(r?.text || '').trim(), rest = afterWake(text) ?? (m.info.over && wakeOver(String(m.info.tag?.aloud || '')) === null ? wakeOver(text) : null), paused = !m.moved && m.silence >= o.checkMs;
+    m.checking = false;
+    if (failed && asleep) { duck(false);      // it may have been the phrase: the same sound is asked about again, with whatever was said since
+      if (retry(m)) return; if (++unheard === 3) on.unheard?.(failed); }
+    const text = String(r?.text || '').trim(), rest = afterWake(text) ?? (m.info.over && wakeOver(String(m.info.tag?.aloud || '')) === null ? wakeOver(text) : null), paused = !m.moved && m.silence >= o.checkMs;
     if (rest === null) {
-      empty = text ? 0 : empty + 1; if (m.loud && !m.apart) apartFor = 0; if (asleep && m.loud) { if (on.mine?.(text)) own = Math.max(own, m.loud); else if (empty > 1) own = Math.max(own, Math.min(m.loud, o.maxFloor)); }      // music is learned too, but no louder than a person: coughs must not make it deaf
+      if (!failed) { empty = text ? 0 : empty + 1; if (m.loud && !m.apart) apartFor = 0; if (asleep && m.loud) { if (on.mine?.(text)) own = Math.max(own, m.loud); else if (empty > 1) own = Math.max(own, Math.min(m.loud, o.maxFloor)); } }      // music is learned too, but no louder than a person: coughs must not make it deaf
       if (!asleep) { cut(m, m.from ?? n); m.from = undefined; if (m.voiced < o.minVoicedMs && m.silence >= o.checkMs) return listen(); m.info.tag = on.speech(); return; }      // a click woke it meanwhile: only what was said after the click is for Ghost
-      const ended = m.info.over && on.quiet?.(text, m.stayed >= 100, m.apart) === true; if (!ended && spokenWords(text, String(m.info.tag?.aloud || '')).length) apartFor = 0;
+      const ended = !failed && m.info.over && on.quiet?.(text, m.stayed >= 100, m.apart) === true; if (!failed && !ended && spokenWords(text, String(m.info.tag?.aloud || '')).length) apartFor = 0;
       if (paused) return listen();
       if (atPause && !ended) cut(m, n);      // a cough, and then something new: that is looked at by itself
       else { duck(false); m.skip = 1; m.frames = []; m.levels = []; }
@@ -149,11 +175,19 @@ export function createConversation(on, options = {}) {
     if (!rest) { const i = m.info; listen(); pre = m.frames.slice(-Math.ceil(200 / (1000 * m.frames[0].length / rate))); on.nothing(i); return; }      // the next word may have begun in these last frames
     m.result = { text, ended: r?.ended === true, n: m.frames.length, ms: m.ms }; settle();
   }
+  /** It failed. True: the same sound is asked about once more, after a moment. */
+  function retry(m) { m.tries = (m.tries || 0) + 1; if (m.tries >= o.tries || m.silence >= o.lateMs) return false; m.wait = o.againMs * m.tries; return true; }
+  /** Talk without a pause is cut where it is quietest near its end, not inside a word. */
+  function calm(fs) { let n = fs.length, low = Infinity; const from = Math.max(1, fs.length - Math.ceil(1500 / (len(fs) / fs.length))); for (let i = from; i < fs.length; i++) { const v = rms(fs[i]); if (v <= low) { low = v; n = i + 1; } } return n; }
   async function check(forced = false) {
-    const m = u, n = m.frames.length, ms = m.ms, mine = session, a = to16k(m.frames, rate); m.checking = true; m.moved = false;
-    let r; try { r = await on.hear(encodeWav([a.samples], a.rate)); } catch (e) { if (mine === session && u === m) { const q = quietFor + m.ms; listen(); if (once) quietFor = q; on.error(e, false, said(m, ''), m.info); } return; }
+    const m = u, n = forced ? calm(m.frames) : m.frames.length, ms = m.ms, mine = session; m.checking = true; m.moved = false;
+    let r; try { r = await ask(m.frames.slice(0, n), rate); } catch (e) {
+      if (mine !== session || u !== m) return; m.checking = false; duck(false);
+      if (m.moved || m.silence < o.checkMs) { m.wait = forced ? 2000 : 0; return; }      // they talk on: the next pause asks about all of it
+      if (retry(m)) return;
+      const q = spent(), i = { ...m.info, once: once > 0 }; listen(); if (once) quietFor = q; park(m, rate, i, e); return; }
     if (mine !== session || u !== m) return;
-    m.checking = false; const text = String(r?.text || '').trim();
+    m.checking = false; m.tries = 0; const text = String(r?.text || '').trim();
     if (forced) { if (!text) return m.parts.length ? deliver() : nothing(); keep(n, text); return; }
     if (m.moved) { if (ms > o.partMs) keep(n, text); return; }        // they went on talking meanwhile: the next pause asks again
     m.result = { text, ended: r?.ended === true, n, ms }; settle();
@@ -173,7 +207,8 @@ export function createConversation(on, options = {}) {
       sinceOver = on.speaking() ? 0 : sinceOver + ms; const over = sinceOver < o.prerollMs, low = asleep && over; if (low) own *= .5 ** (ms / o.ownMs);      /* near: the loudest that did not count as a sound while the reply is read */ const bar = Math.max(over ? o.overRms : o.minRms, floor * o.ratio, low ? own * o.ownRatio : 0);
       if (v > bar && !(over && on.deaf())) { if (!run) runOver = false; if (sinceOver < 200) runOver = true; run += ms; if (low) burst = Math.max(burst, v);
         if (run >= (low ? o.duckMs : over ? o.overMs : o.startMs)) { const apart = low && apartFor >= o.apartMs && Math.max(...pre.map(rms)) > o.jump * near;      // with headphones the reply does not cover the person: lowering it at every breath only makes it sound broken
-          if (low) { if (empty < 2 && !apart) duck(true);      /* twice nothing but noise: music. The next words bring it back */ while (pre.length > 1 && len(pre) - pre[0].length / rate * 1000 >= o.duckPreMs) pre.shift(); } u = { apart, stayed: 0, since: 0, loud: low ? Math.max(...pre.map(rms)) : 0, frames: pre, ms: len(pre), voiced: run, silence: 0, blip: 0, bar: Math.max(Math.min(bar * .5, .02), floor * 1.5), low: 1, lowFor: 0, info: { tag: null, over: runOver, after: 0 }, parts: [], checking: false, moved: false, result: null }; pre = []; run = burst = 0; state = 'speech'; u.info.tag = asleep ? on.tag?.() ?? null : on.speech(); }
+          if (low) { if (empty < 2 && !apart) duck(true);      /* twice nothing but noise: music. The next words bring it back */ while (pre.length > 1 && len(pre) - pre[0].length / rate * 1000 >= o.duckPreMs) pre.shift(); } u = { apart, stayed: 0, since: 0, loud: low ? Math.max(...pre.map(rms)) : 0, frames: pre, ms: len(pre), voiced: run, silence: 0, blip: 0, bar: Math.max(Math.min(bar * .5, .02), floor * 1.5), low: 1, lowFor: 0, info: { tag: null, over: runOver, after: 0 }, parts: [], checking: false, moved: false, result: null }; pre = []; run = burst = 0; state = 'speech'; u.info.tag = asleep ? on.tag?.() ?? null : on.speech();
+          if (!asleep && !runOver && kept.length === 1 && kept[0].rate === rate && together(kept[0].info.tag, u.info.tag)) { const k = kept.pop().m; u.old = k.ms; u.frames = [...k.frames, ...u.frames]; u.ms += k.ms; u.voiced += k.voiced; u.parts = k.parts; u.woke = k.woke; u.behind = k.behind; } }
       } else { if (low && on.sounding?.()) { apartFor += ms; near = Math.max(v, burst, near * .5 ** (ms / 3000)); } burst = 0; run = Math.max(0, run - ms); if (v <= bar && !(hold > 0 && v < floor) && !(low && v > floor)) floor = Math.min(hold > 0 ? o.loudFloor : o.maxFloor, floor + (v - floor) * Math.min(1, ms / (v > floor ? 5000 : 800))); }
       if (once && state === 'listening' && on.speaking() && on.standby?.()) return nap('reading');      // the time to answer counts from the end of the reading: window() opens it again then
       quietFor = !once && (over || on.working()) ? 0 : quietFor + ms; if (state === 'listening' && !asleep && quietFor >= (once || (on.standby?.() ? o.napMs : o.idleMs))) { if (on.standby?.()) nap('idle'); else shut(once ? 'sent' : 'idle'); }
@@ -185,10 +220,11 @@ export function createConversation(on, options = {}) {
     if (u.blip >= 60) { u.silence = 0; u.moved = true; if (u.result) { if (u.result.ms > o.partMs) keep(u.result.n, u.result.text); u.result = null; } }
     if (u.skip) { u.levels.push(v); u.skip += ms; if (u.silence >= o.checkMs) listen(); else if (u.skip >= o.skipMs) { const l = u.levels.sort((a, b) => a - b); if (u.info.over && on.speaking()) return listen(); if (!endless) before = floor; floor = Math.min(o.loudFloor, Math.max(floor, l[l.length >> 1])); hold = o.keepMs * 2 ** Math.min(3, endless++); listen(); } return; }
     if (u.checking) { if (u.silence >= 1000) duck(false);      /* the transcriber hangs */ return; }
-    if (asleep) { if (u.silence >= o.checkMs && !u.apart && u.voiced < o.minVoicedMs) listen();      /* where it can only be a person even a very short sound is looked at */ else if (u.silence >= o.checkMs || u.ms >= o.headMs) checkWake(); return; }
+    if (u.wait > 0) u.wait -= ms;
+    if (asleep) { if (u.silence >= o.checkMs && !u.apart && u.voiced < o.minVoicedMs) listen();      /* where it can only be a person even a very short sound is looked at */ else if (!(u.wait > 0) && (u.silence >= o.checkMs || u.ms >= o.headMs)) checkWake(); return; }
     if (u.result) return settle();
-    if (u.silence >= o.checkMs) { if (u.voiced < o.minVoicedMs && !u.parts.length) return nothing(); check(); }
-    else if (u.ms >= o.maxMs) check(true);
+    if (u.silence >= o.checkMs) { if (u.voiced < o.minVoicedMs && !u.parts.length) return nothing(); if (!(u.wait > 0)) check(); }
+    else if (u.ms >= o.maxMs && !(u.wait > 0)) check(true);
   }
 
   // back to waiting for the phrase, with the microphone open
@@ -203,9 +239,8 @@ export function createConversation(on, options = {}) {
   }
   async function end(why, keepWords) {
     if (state === 'off') return; if (u?.from !== undefined) cut(u, u.from); const m = state === 'speech' && keepWords && !asleep && (u.voiced >= o.minVoicedMs || u.parts.length) ? u : null, r = rate; if (why === 'owner' && on.standby?.() && mic) nap(why); else shut(why); if (!m) return;
-    const a = to16k(m.frames, r);
-    try { const last = m.result?.text ?? String((await on.hear(encodeWav([a.samples], a.rate)))?.text || '').trim(), text = said(m, last); if (text) on.words(text, m.info); else on.nothing(m.info); }
-    catch (e) { on.error(e, false, said(m, ''), m.info); }
+    let last; try { last = m.result?.text ?? String((await ask(m.frames, r))?.text || '').trim(); } catch (e) { park(m, r, m.info, e); return; }
+    const text = said(m, last); if (text && !isWordless(text)) on.words(text, m.info); else on.nothing(m.info);
   }
 
   return {
@@ -221,9 +256,11 @@ export function createConversation(on, options = {}) {
     },
     /** The owner ends it. With `keepWords`, what was said up to now still becomes a message; without, it is thrown away. */
     close: (keepWords = false) => { if (state !== 'off' && !asleep) return end('owner', keepWords); },
+    /** The owner gives up what they said: also what waits to be written down. */
+    forget() { kept = []; },
     /** Waiting for the phrase is switched off, or starts over with another microphone. */
     shut() { if (state !== 'off') shut('owner'); },
     /** Called with the page's clock: only it notices that no sound comes any more. A step is capped, so a page that was held up does not blame the microphone. */
-    tick(seconds) { if (state !== 'listening' && state !== 'speech') return; stalled += Math.min(1, seconds) * 1000; if (stalled >= o.stallMs) end('lost', true); },
+    tick(seconds) { again(Math.min(1, seconds) * 1000); if (state !== 'listening' && state !== 'speech') return; stalled += Math.min(1, seconds) * 1000; if (stalled >= o.stallMs) end('lost', true); },
   };
 }

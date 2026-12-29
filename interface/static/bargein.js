@@ -120,6 +120,14 @@ export function isStopWord(text) {
     return _STOP_RE.test(folded);
 }
 
+// A sound that is no word: "Mm.", "Uh.", "Hm.", "Mhm.". Alone it is not sent and does not stop a reading.
+// The one place that decides it, for both pages and the Mac app. "Yes", "yeah", "no", "ok" and "stop" are words.
+const _WORDLESS_RE = /^(?:m{2,}|h+m+|m+h+m+|u+h+(?:m+|u+h+)?|u+m+|e+r+m*|e+h+|a+h+|u+g+h+|h+u+h+)$/;
+export function isWordless(text) {
+    const said = String(text || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+    return said.length > 0 && said.every((w) => _WORDLESS_RE.test(w));
+}
+
 // One listening session at a time. Callbacks, all optional except where used:
 //   openMic(onFrame) -> Promise<{close()}>   onFrame(samples, sampleRate)
 //   onListening(bool)       the microphone opened or closed

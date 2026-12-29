@@ -325,6 +325,9 @@ enum SelfTest {
             check("a second of the microphone becomes frames of 512 at 16 kHz", (29...31).contains(frames.count) && frames.allSatisfy { $0.count == 512 } && loud > 0.05)
         } else { check("a sound buffer can be made", false) }
         check("a tone for listening exists", Speaker.tone([660, 990])?.frameLength ?? 0 > 10000)
+        check("the tone of a failure has room for its three notes", Speaker.tone([440, 349, 262], loud: 0.05)?.frameLength ?? 0 > 18000)
+        let status = VoiceWire.taken(Data(#"{"path":"status","reply":"Still checking the second disk."}"#.utf8)), queued = VoiceWire.taken(Data(#"{"path":"queue","reply":"later"}"#.utf8))
+        check("a question about the work gives its answer, and only that", status == ("status", "Still checking the second disk.") && queued == ("queue", "") && VoiceWire.taken(Data(#"{"path":"status"}"#.utf8)).reply == "Still working.")
         check("the Mac's devices are listed", !Devices.all().contains { $0.uid.isEmpty } && Devices.chosen("no-such-device", input: true, among: Devices.all()) == nil)
         let home = URL(string: "https://my-agent.example:8080/dash")!
         check("the dashboard window keeps to the dashboard", DashboardView.Guide.outside(URL(string: "https://example.org/x"), home: home) && DashboardView.Guide.outside(URL(string: "https://my-agent.example/x"), home: home)
@@ -369,7 +372,7 @@ enum SelfTest {
         let sendIt: @convention(block) (String) -> Void = { asked.append($0) }
         let noteIt: @convention(block) (String) -> Void = { notes.append($0) }
         if let rules = Rules(host: ["openMic": mic, "closeMic": nothing, "hear": heardNow, "speaking": no, "sounding": no, "working": no, "wasRead": no, "aloud": empty, "lastReply": empty,
-                                    "send": sendIt, "add": sendIt, "note": noteIt, "cancel": nothing, "hush": nothing, "changed": nothing, "retry": nothing, "pause": flag, "duck": flag, "chime": flag,
+                                    "send": sendIt, "add": sendIt, "note": noteIt, "cancel": nothing, "hush": nothing, "changed": nothing, "retry": nothing, "pause": flag, "duck": flag, "chime": flag, "fell": nothing,
                                     "silence": nothing, "mute": nothing, "refused": nothing, "dictating": no]) {
             rules.call("setWake", true)
             func feed(_ ms: Int, _ level: Float) { for _ in 0..<(ms / 32) { rules.frame([Float](repeating: level, count: 512)); rules.call("tick", 0.032) } }
@@ -379,6 +382,8 @@ enum SelfTest {
             check("the rules wait for the phrase and send what follows it", waiting == "waiting" && asked == ["What time is it?"] && rules.problem.isEmpty)
             let s = rules.speech("Here is **the plan**. First, open `a.py` and", first: false, final: false)
             check("a reply is cut into sentences to read", s.chunks == ["Here is the plan."] && s.rest.contains("First"))
+            check("what is shown is said: signs take no words along", rules.speech("Load is < 4 now, and memory is > 80% in max_load.", first: false, final: true).chunks == ["Load is less than 4 now, and memory is more than 80% in max load."])
+            check("a table is announced", rules.speech("| a | b |\n|---|---|\n| 1 | 2 |", first: false, final: true).chunks == ["The table is on the screen."])
             check("the end of a reply is read whole", rules.speech("Done. See you.", first: false, final: true).chunks == ["Done.", "See you."])
         } else { check("the listening rules load (GHOST_AI_RULES names them outside the app)", false) }
 
