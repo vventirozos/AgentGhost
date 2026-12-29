@@ -371,10 +371,39 @@ class SandboxExecCut(Exception):
         self.code = code
 
 
-#: docker's own words for "this program cannot be run in this container" (exit 126/127). With a program every image
-#: has (`sh`), the container is broken for good: something removed its shell or its libraries.
-_NO_SHELL_RE = re.compile(r"executable file not found|no such file or directory|permission denied|exec format error",
+#: docker's own words for "this container's shell cannot be run" (exit 126/127). Every image has one, so the container
+#: is broken for good. The message has to NAME the shell: "permission denied" or "no such file" alone can be anything.
+_NO_SHELL_RE = re.compile(r"(?:\bexec: \"?|\bstat |\bexec )(?:/[\w./-]*/)?(?:ba|da)?sh\"?: "
+                          r"(?:executable file not found|no such file or directory|permission denied|exec format error)",
                           re.IGNORECASE)
+
+
+class _Stuck:
+    """Evidence that something does not come back by itself: at least ``tries`` failures over at least ``over``
+    seconds, however far apart. Only a success clears it (§5BB: a pause between two tries used to, so an owner who
+    came back every ten minutes never got a working sandbox again)."""
+
+    def __init__(self, over: float, tries: int = 3):
+        self.over, self.tries = over, tries
+        self.clear()
+
+    def clear(self) -> None:
+        self.n, self.since = 0, 0.0
+
+    def failed(self, now: float) -> bool:
+        if not self.n:
+            self.since = now
+        self.n += 1
+        return self.n >= self.tries and now - self.since >= self.over
+
+    def left(self, now: float) -> tuple:
+        """``(failures, seconds)`` still missing before a further failure is enough."""
+        return max(0, self.tries - self.n - 1), max(0.0, self.over - (now - self.since))
+
+
+def _is_missing(exc) -> bool:
+    """Docker ANSWERED that the thing does not exist."""
+    return getattr(exc, "status_code", None) == 404 or type(exc).__name__ in ("NotFound", "ImageNotFound")
 
 
 def _docker_ts(value: str) -> float:
@@ -495,9 +524,12 @@ class SandboxUserRefused(RuntimeError):
     up in the sandbox's own /etc/passwd) or, under the sidecar, Tor's exempt uid/gid."""
 
 
-class SidecarProbeUnknown(RuntimeError):
+class SidecarProbeUnknown(SandboxStateUnknown):
     """The running sidecar's rules probe could not run (an exec deadline or a daemon
     error): UNKNOWN. Nothing is removed and nothing runs; the next command retries."""
+
+    def __init__(self, text: str, daemon: bool = True):
+        super().__init__(text, daemon=daemon)
 
 
 def _sandbox_exec_user_refusal(user, sidecar_mode: bool) -> str:
@@ -682,7 +714,7 @@ class DockerSandbox:
         if getattr(self, "container", None) is not None:
             try:
                 mode = self._container_network_mode()
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 — only read here, no decision about a container
                 mode = ""
             if mode in ("host", "bridge", "none"):
                 return mode == "host"
@@ -750,7 +782,7 @@ class DockerSandbox:
         """Stamp a confirmed-good moment (a command exited without an
         infrastructure error). Called by execute() after a successful run."""
         self._last_ready_ok = time.monotonic()
-        self._unknown_n = 0
+        self._stuck = self._full = None
         self._was_used = True
 
     def invalidate_ready(self):
@@ -766,6 +798,56 @@ class DockerSandbox:
         if not container: return None
         try: return container.stats(stream=False)
         except: return None
+
+    def _asked(self, what: str, call):
+        """``call()``, a docker call whose answer decides about a container. "There is none" passes as docker's own
+        exception; every other failure is `SandboxStateUnknown` — never an answer (§5BB)."""
+        try:
+            return call()
+        except SandboxStateUnknown:
+            raise
+        except Exception as e:  # noqa: BLE001
+            if isinstance(e, self.NotFound) or _is_missing(e):
+                raise
+            raise SandboxStateUnknown(f"docker does not answer ({what}: {type(e).__name__}: {str(e)[:200]})",
+                                      daemon=True) from e
+
+    def _by_name(self, name: str):
+        """The container called ``name``, None when docker says there is none."""
+        try:
+            return self._asked("container lookup", lambda: self.client.containers.get(name))
+        except SandboxStateUnknown:
+            raise
+        except Exception:  # noqa: BLE001 — `_asked` lets only "there is none" through
+            return None
+
+    def _started(self, call, c) -> bool:
+        """Start, unpause or restart ``c`` with ``call``. True: done. False, CERTAIN: docker refused it twice while
+        it answered about the container, and about a running sidecar for it to start in. Else unknown."""
+        for last in (False, True):
+            try:
+                call()
+                return True
+            except Exception as e:  # noqa: BLE001
+                if not self._docker_refused(e):
+                    raise SandboxStateUnknown(f"the sandbox container could not be started ({str(e)[:200]})",
+                                              daemon=True) from e
+                logger.warning("sandbox start refused%s: %s", " again" if last else "", e)
+                if not last:
+                    time.sleep(1.0)
+        try:
+            self._asked("sandbox inspect", c.reload)
+            if self._sidecar_mode():
+                sc = self._by_name(self._sidecar_name)
+                if sc is None or getattr(sc, "status", "") != "running":
+                    self._sidecar = None
+                    raise SandboxStateUnknown("the network sidecar stopped while the sandbox was being started",
+                                              daemon=True)
+        except SandboxStateUnknown:
+            raise
+        except Exception:  # noqa: BLE001 — gone
+            pass
+        return False
 
     def _docker_status(self) -> str:
         """Docker's word for the state of the container (``running``, ``exited`` …), ``gone`` when there is none.
@@ -801,6 +883,7 @@ class DockerSandbox:
             try:
                 if self._probe_container_ready():
                     self._not_ready_why = ""
+                    self._stuck = self._full = None
                     return True
                 sure += 1
                 continue                       # asked again: a file of the host can appear late in the container
@@ -821,7 +904,9 @@ class DockerSandbox:
         full = self._process_limit()
         if full:
             why = f"it is at its limit of {full} processes and threads; something in it starts too many"
-        raise SandboxStateUnknown(f"the sandbox container runs, but no command can be started in it ({why[:300]})")
+        unk = SandboxStateUnknown(f"the sandbox container runs, but no command can be started in it ({why[:300]})")
+        unk.full = bool(full)
+        raise unk
 
     def _process_limit(self) -> int:
         """The container's limit on processes when it has reached it, else 0. Never raises."""
@@ -833,14 +918,14 @@ class DockerSandbox:
             return 0
 
     # A container that runs and never lets a command start has to heal too, on evidence that lasts.
-    #: No command could be started for this long, tried again and again (a longer pause starts the count anew), while
-    #: docker itself answered: it is restarted (files and installed packages stay; services and jobs end).
+    #: No command could be started, at least 3 times over at least this long, while docker itself answered: it is
+    #: restarted (files and installed packages stay; services and jobs end).
     _UNKNOWN_RESTART_S = 300.0
+    #: The same when docker's own count says each time that its process table is full.
+    _FULL_RESTART_S = 45.0
     #: Never more often than this, whatever happens.
     _FORCED_RESTART_EVERY_S = 1800.0
-    _unknown_n = 0
-    _unknown_since = 0.0
-    _unknown_last = 0.0
+    _stuck = _full = _side_stuck = None
     _forced_restart_at = None
     #: (monotonic time, exception) of the last unknown answer: who waited for the lock meanwhile takes it
     _last_unknown = None
@@ -850,35 +935,43 @@ class DockerSandbox:
     def _settle_unknown(self, unk: SandboxStateUnknown) -> None:
         """Raise ``unk`` with what happens next, or — on the evidence above — stop the container and return: the
         caller's resume path starts it again, and replaces it when even a fresh start does not work."""
-        kept = "Nothing ran. The container, its services and its jobs are kept."
         if unk.daemon:
-            raise SandboxStateUnknown(f"{unk}. {kept} Try again once docker works.", daemon=True) from unk
+            raise unk                              # says nothing about the container
+        kept = "Nothing ran. The container, its services and its jobs are kept."
         now = time.monotonic()
-        if not self._unknown_n or now - self._unknown_last > self._UNKNOWN_RESTART_S:
-            self._unknown_n, self._unknown_since = 0, now
-        self._unknown_n += 1
-        self._unknown_last = now
-        lasted = now - self._unknown_since
-        if lasted < self._UNKNOWN_RESTART_S:
-            left = max(10, int(self._UNKNOWN_RESTART_S - lasted))
-            raise SandboxStateUnknown(
-                f"{unk}. {kept} Try again shortly; if this still goes on in about {left} s, the next command restarts "
-                "the container (its services and jobs end then, files and installed packages stay)") from unk
+        self._stuck = self._stuck or _Stuck(self._UNKNOWN_RESTART_S)
+        enough = self._stuck.failed(now)
+        nearest = self._stuck.left(now)
+        if getattr(unk, "full", False):
+            self._full = self._full or _Stuck(self._FULL_RESTART_S)
+            enough = self._full.failed(now) or enough
+            nearest = min(nearest, self._full.left(now), key=lambda t: (t[1], t[0]))
+        else:
+            self._full = None
         if self._forced_restart_at is not None and now - self._forced_restart_at < self._FORCED_RESTART_EVERY_S:
             again = int((self._FORCED_RESTART_EVERY_S - (now - self._forced_restart_at)) / 60) + 1
             raise SandboxStateUnknown(
                 f"{unk}. {kept} It was restarted for this {int((now - self._forced_restart_at) / 60)} min ago and is "
                 f"stuck again; the next restart is possible in {again} min. Tell the owner: a program in the sandbox "
                 "or the machine itself needs a look") from unk
-        self._forced_restart_at = now
-        self._unknown_n = 0
-        pretty_log("Sandbox Restart", f"{unk} — for {int(lasted)} s now. Restarting the container (services and jobs "
+        if not enough:
+            more, secs = nearest
+            when = (f"the {'second' if more == 1 else 'next'} failed command from now restarts the container"
+                    + (f", {int(secs) + 1} s from now at the earliest" if secs > 0 else ""))
+            raise SandboxStateUnknown(
+                f"{unk}. {kept} Try again shortly; if this goes on, {when} (its services and jobs end then, files and "
+                "installed packages stay)") from unk
+        lasted = int(now - self._stuck.since)
+        pretty_log("Sandbox Restart", f"{unk} — for {lasted} s now. Restarting the container (services and jobs "
                    "in it end; files and installed packages stay)", level="WARNING", icon=Icons.WARN)
         try:
             self.container.stop(timeout=5)
-        except Exception as e:  # noqa: BLE001 — not stopped: nothing changed
-            raise SandboxStateUnknown(f"{unk}. {kept} A restart was tried and failed: {str(e)[:200]}") from e
-        self._stopped_why = f"let no command start for {int(lasted / 60)} min"
+        except Exception as e:  # noqa: BLE001 — not stopped, as far as is known: the evidence stays
+            raise SandboxStateUnknown(f"{unk}. Nothing ran. A restart was tried and failed ({str(e)[:200]}); the next "
+                                      "command tries again") from e
+        self._forced_restart_at = now
+        self._stuck = self._full = None
+        self._stopped_why = "let no command start for " + (f"{lasted // 60} min" if lasted >= 120 else f"{lasted} s")
 
     #: Why this agent itself stopped the container ('' = it had stopped by itself)
     _stopped_why = ""
@@ -1075,6 +1168,9 @@ class DockerSandbox:
             self._lost_note = text
 
     _was_used = False
+    _RESTARTED_NOTE = ("the network sidecar had restarted, so the sandbox container was restarted into its network: the "
+                       "services and background jobs that ran in it ended (`run` restarts a service). Files and "
+                       "installed packages are kept.")
 
     def _try_resume_stopped(self) -> bool:
         """If ``self.container`` is merely stopped/paused (not gone), start it
@@ -1097,19 +1193,12 @@ class DockerSandbox:
             except Exception:  # noqa: BLE001
                 _mode = ""
             if _sc is None or _mode != f"container:{_sc.id}":
+                self._not_ready_why = "it had stopped and the network sidecar it belongs to is gone"
                 return False
         try:
-            if status == "paused":
-                c.unpause()
-            else:
-                try:
-                    c.start()
-                except Exception as e:  # noqa: BLE001
-                    if not self._docker_refused(e):
-                        raise
-                    logger.info("sandbox start refused (%s); once more", e)
-                    time.sleep(1.0)
-                    c.start()
+            if not self._started(c.unpause if status == "paused" else c.start, c):
+                self._not_ready_why = "it could not be started any more"
+                return False
             # ⚠ RELOAD AFTER START (§4BW R2 CRITICAL). docker-py's `start()`
             # does NOT refresh `.attrs`, and the reload above ran BEFORE it —
             # so without this, `attrs["State"]["StartedAt"]` keeps its
@@ -1121,7 +1210,7 @@ class DockerSandbox:
             # exists to prevent. One reload here, at the single event where
             # attrs go stale, keeps the discriminator honest without a
             # per-liveness-check reload.
-            c.reload()
+            self._asked("sandbox inspect", c.reload)
             if self._sidecar_mode() and not self._joined_current_sidecar():
                 # §4XC review r1: an UNPAUSED sandbox keeps the namespace it was frozen
                 # in — after a sidecar restart that is the old, dead one. Restart it into
@@ -1130,16 +1219,12 @@ class DockerSandbox:
                 pretty_log("Sandbox Egress", "the network sidecar restarted while the sandbox was paused — "
                            "restarting the sandbox into its current network (running services stop)",
                            level="WARNING", icon=Icons.WARN)
-                c.restart(timeout=5)
-                c.reload()
-                if not self._joined_current_sidecar():
+                self._note_lost(self._RESTARTED_NOTE)
+                if not self._started(lambda: c.restart(timeout=5), c) or not self._joined_current_sidecar():
+                    self._not_ready_why = "it could not be put into the network sidecar"
                     return False
-        except Exception as e:  # noqa: BLE001
-            if not self._docker_refused(e):
-                raise SandboxStateUnknown(f"the stopped sandbox container could not be started ({str(e)[:200]})",
-                                          daemon=True) from e
-            logger.warning("the sandbox container cannot be started (%s); replacing it", e)
-            self._not_ready_why = "it could not be started any more"
+        except self.NotFound:
+            self._not_ready_why = "it had been removed"
             return False
         if status == "exited":
             why, self._stopped_why = self._stopped_why or "had stopped", ""
@@ -1189,12 +1274,23 @@ class DockerSandbox:
             if known is not None and known[0] > came:
                 # found out while this one waited for the lock: asking again would make every waiter pay the
                 # deadline after the other (§5BB)
-                raise SandboxStateUnknown(str(known[1]), daemon=known[1].daemon)
+                raise type(known[1])(str(known[1]), daemon=known[1].daemon)
             try:
                 return self._ensure_running_impl()
             except SandboxStateUnknown as unk:
+                if unk.daemon:
+                    kept = " The container, its services and its jobs are kept." if self.container is not None else ""
+                    unk = type(unk)(f"{unk}. Nothing ran.{kept} Try again once docker works.", daemon=True)
                 self._last_unknown = (time.monotonic(), unk)
-                raise
+                raise unk
+
+    #: The container this agent let go to replace it (`self.container` is None by then)
+    _replace_id = None
+
+    @staticmethod
+    def _replaced_note(why: str) -> str:
+        return (f"the sandbox container was replaced ({why}): its running services and background jobs ended (`run` "
+                "restarts a service) and packages installed at run time are gone. Files in the workspace are kept.")
 
     def _ensure_running_impl(self, _meanwhile: bool = True):
         # Fast path: a command succeeded within the TTL, so the container +
@@ -1238,6 +1334,12 @@ class DockerSandbox:
         # silent — `execute()` calls `ensure_running` before every shell
         # command, so any unconditional logging here floods the agent log.
         did_work = False
+        if self.container is not None and self._docker_status() == "gone":
+            # §5BB: asked first, so a silent docker ends it within one deadline. What has the name now, if anything,
+            # is another container: it is looked at like any other that this agent did not make
+            self.container = None
+            self._env_verified = self._tor_attempted = self._privilege_checked = False
+            self._note_lost(self._replaced_note("it had been removed"))
         try:
             if not self.container:
                 self.container = self.client.containers.get(self.container_name)
@@ -1259,17 +1361,9 @@ class DockerSandbox:
             raise
         except Exception as e:  # noqa: BLE001
             if self.container is None and not isinstance(e, RuntimeError):
-                self._settle_unknown(SandboxStateUnknown(
-                    f"docker does not answer ({type(e).__name__}: {str(e)[:200]})", daemon=True))
+                raise SandboxStateUnknown(f"docker does not answer ({type(e).__name__}: {str(e)[:200]})",
+                                          daemon=True) from e
             raise
-        if self.container is not None:
-            # §5BB: docker silent ends it here, within one deadline — each of the looks below swallows a failure
-            # and would wait for its own
-            try:
-                if self._docker_status() == "gone":
-                    self._not_ready_why = "it had been removed"
-            except SandboxStateUnknown as unk:
-                self._settle_unknown(unk)
 
         # §4GI R3: a container that was cut off its network (this or a
         # previous generation) is recreated so enforcement can be retried —
@@ -1302,13 +1396,14 @@ class DockerSandbox:
             except SandboxStateUnknown as unk:
                 if unk.daemon or not forced:
                     self._settle_unknown(unk)
-                    raise
+                    raise SandboxStateUnknown(f"{unk}. Nothing ran; the next command tries again") from unk
                 self._not_ready_why = "no command could be started in it, not even after a restart"
             did_work = True
             pretty_log("Sandbox Provision", "Initializing high-performance environment…", icon=Icons.SANDBOX_BOX)
             try:
                 try:
-                    old = self.client.containers.get(self.container_name)
+                    old = self._asked("container lookup",
+                                      lambda: self.client.containers.get(self.container_name))
                     # ⚠ The name is md5(workspace)[:8] — 32 bits. A
                     # collision is ~1-in-4-billion, but the blast radius
                     # is force-removing the LIVE agent's sandbox mid-turn
@@ -1333,20 +1428,18 @@ class DockerSandbox:
                             f"container name {self.container_name} is held by "
                             f"a container mounting a DIFFERENT workspace — "
                             f"refusing to force-remove it")
-                    if (_meanwhile and self.container is None and not self._not_ready_why
-                            and abs(time.time() - _docker_ts(str((old.attrs or {}).get("Created") or ""))) < 60):
-                        # §5BB: there was none a moment ago — another agent has just made it and works in it
+                    if _meanwhile and self.container is None and getattr(old, "id", None) != self._replace_id:
+                        # §5BB: not the one this agent let go: another agent, or a create whose answer was lost, has
+                        # just made it
                         return self._ensure_running_impl(_meanwhile=False)
                     pretty_log("Sandbox Replaced", f"replacing the container: {self._not_ready_why or 'it cannot be used'}"
                                " — its services, jobs and packages installed at run time go; the workspace stays",
                                level="WARNING", icon=Icons.WARN)
-                    old.remove(force=True)
+                    self._note_lost(self._replaced_note(self._not_ready_why or "it could not be used any more"))
+                    self._asked("sandbox removal", lambda: old.remove(force=True))
                     time.sleep(1)
                 except self.NotFound: pass
-                self._note_lost(f"the sandbox container was replaced ({self._not_ready_why or 'it could not be used any more'}): "
-                                "its running services and background jobs ended (`run` restarts a service) and packages "
-                                "installed at run time are gone. Files in the workspace are kept.")
-                self._not_ready_why = ""
+                self.container, self._replace_id, self._not_ready_why = None, None, ""
 
                 # If the host workspace dir vanished, recreate it OURSELVES.
                 # Otherwise the docker daemon auto-creates the bind-mount
@@ -2241,16 +2334,22 @@ class DockerSandbox:
                 and (self._holder_cut_off()
                      or (self._sidecar_mode() and self._container_network_mode() == "none"))
                 and self._cut_off_recreate_due()):
-            made = False
             if self._sidecar_mode():
                 # §5BB: without a sidecar to go into, a new sandbox would be cut off just the same — and every
                 # retry ended the services and jobs of the old one for nothing
-                if self._container_network_mode() == "none":
-                    try:
-                        made = self._ensure_sidecar() is not None
-                    except SidecarProbeUnknown:
-                        made = False
-                if not made and (self._container_network_mode() == "none" or not self._sidecar_image_there()):
+                try:
+                    if self._container_network_mode() == "none":
+                        can = self._ensure_sidecar() is not None
+                    else:
+                        can = self._sidecar_image_there()
+                        if can:
+                            # §4XC: the cut-off is the SIDECAR's (it owns the namespace) — remove it, so the recreate
+                            # gets a fresh one with its rules loaded by its own entrypoint
+                            self._remove_sidecar()
+                except SandboxStateUnknown as unk:
+                    logger.warning("the sandbox stays without a network for now: %s", unk)
+                    can = False
+                if not can:
                     self._cut_off_at = time.time()
                     return False
             pretty_log("Sandbox Egress",
@@ -2267,10 +2366,7 @@ class DockerSandbox:
             # resets it; this one did not (§4GK round 4).
             self._tor_attempted = False
             self._privilege_checked = False
-            # §4XC: the cut-off is the SIDECAR's (it owns the namespace) — remove it too, so
-            # the recreate gets a fresh one with its rules loaded by its own entrypoint
-            if not made:
-                self._remove_sidecar()
+            self._replace_id = getattr(self.container, "id", None)
             self.container = None
             self._not_ready_why = "it had no network any more"
             # Belt: `_ready_is_fresh` also requires a container, but making the
@@ -2285,14 +2381,21 @@ class DockerSandbox:
         holder = self._network_holder()
         if holder is _OWNER_GONE:
             return True
-        return self._container_cut_off(holder or self._netns_owner())
+        return holder is not None and self._container_cut_off(holder)
 
     def _container_network_mode(self) -> str:
-        try:
-            self.container.reload()
-            return str(((self.container.attrs or {}).get("HostConfig") or {}).get("NetworkMode") or "")
-        except Exception:  # noqa: BLE001
+        """The sandbox's network mode, "" when it is gone. Raises `SandboxStateUnknown` when docker does not say."""
+        if self.container is None:
             return ""
+        try:
+            self._asked("sandbox inspect", self.container.reload)
+        except SandboxStateUnknown:
+            raise
+        except Exception:  # noqa: BLE001 — gone
+            return ""
+        attrs = self.container.attrs
+        hc = attrs.get("HostConfig") if isinstance(attrs, dict) else None
+        return str(hc.get("NetworkMode") or "") if isinstance(hc, dict) else ""
 
     # ── §4XC network sidecar ────────────────────────────────────────────────
     # The sandbox lives in the network namespace of a SIDECAR container that loads
@@ -2331,6 +2434,13 @@ class DockerSandbox:
         except Exception:  # noqa: BLE001 — NotFound or a daemon error: no sidecar known
             return None
         self._sidecar = sc
+        return sc
+
+    def _sidecar_for_sure(self):
+        """`_current_sidecar` for a decision: None only when docker says there is none (§5BB)."""
+        sc = getattr(self, "_sidecar", None)
+        if sc is None:
+            sc = self._sidecar = self._by_name(self._sidecar_name)
         return sc
 
     def _sidecar_network_mode(self) -> str:
@@ -2444,13 +2554,15 @@ class DockerSandbox:
         not in (it keeps a dead one with loopback only)."""
         c = getattr(self, "container", None)
         fresh = sc is not None
-        sc = sc if fresh else self._current_sidecar()
+        sc = sc if fresh else self._sidecar_for_sure()
         if c is None or sc is None:
             return False
         try:
-            c.reload()
-            sc.reload()
-        except Exception:  # noqa: BLE001 — cannot tell: not joined
+            self._asked("sandbox inspect", c.reload)
+            self._asked("sidecar inspect", sc.reload)
+        except SandboxStateUnknown:                # §5BB: it read as "not joined", which restarts the sandbox
+            raise
+        except Exception:  # noqa: BLE001 — one of the two is gone
             if not fresh:
                 self._sidecar = None
             return False
@@ -2469,7 +2581,10 @@ class DockerSandbox:
         try:
             self.client.images.get(_te.SIDECAR_IMAGE)
             return True
-        except Exception:  # noqa: BLE001 — ImageNotFound or the daemon: no image
+        except Exception as e:  # noqa: BLE001
+            if not _is_missing(e):
+                raise SandboxStateUnknown(f"docker does not answer (image lookup: {type(e).__name__}: {str(e)[:200]})",
+                                          daemon=True) from e
             if time.monotonic() - self._image_missing_said > self._CUT_OFF_RECREATE_BACKOFF_S:
                 self._image_missing_said = time.monotonic()
                 pretty_log(
@@ -2485,25 +2600,18 @@ class DockerSandbox:
     def _ensure_sidecar(self, _again: bool = True):
         """A RUNNING sidecar with its rules loaded, or None (the caller then runs the
         sandbox with no network at all — fail-closed). Starts a stopped one; replaces
-        one of another image; creates a missing one. Raises `SidecarProbeUnknown` only
-        when a running sidecar's rules probe could not run (unknown, §4XC review r3);
-        never anything else."""
+        one of another image; creates a missing one. None is CERTAIN (§5BB): no image, docker
+        refused the create twice, or the rules did not load. Raises `SandboxStateUnknown` when
+        docker did not answer one of the questions, `SidecarProbeUnknown` when a running
+        sidecar's rules probe could not run (§4XC review r3); nothing is removed for either."""
         from . import tor_egress as _te
-        sc = None
-        try:
-            sc = self.client.containers.get(self._sidecar_name)
-        except self.NotFound:
-            sc = None
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("network sidecar lookup failed: %s", exc)
-            return None
+        sc = self._by_name(self._sidecar_name)
         if sc is not None:
             try:
-                sc.reload()
+                self._asked("sidecar inspect", sc.reload)
                 image_ok = str(((sc.attrs or {}).get("Config") or {}).get("Image") or "") == _te.SIDECAR_IMAGE
-                if image_ok and sc.status != "running":
-                    sc.start()
-                    sc.reload()
+                if image_ok and sc.status != "running" and self._sidecar_started(sc):
+                    self._asked("sidecar inspect", sc.reload)
                     self._wait_sidecar_rules(sc)
                 if image_ok and sc.status == "running":
                     seen = self._sidecar_rules_probe(sc)
@@ -2516,6 +2624,7 @@ class DockerSandbox:
                     if seen is False and abs(time.time() - _born) < 2 * self._SIDECAR_RULES_WAIT_S:
                         seen = self._wait_sidecar_rules(sc)     # another agent has just started it (§5BB)
                     if seen is True:
+                        self._side_stuck = None
                         self._sidecar = sc
                         return sc
                     if seen is None:
@@ -2523,22 +2632,15 @@ class DockerSandbox:
                         # UNKNOWN is neither "rules absent" (keep the sidecar) nor "no
                         # sidecar" (a caller reading None removes a joined sandbox). Raised:
                         # nothing is removed, nothing runs, the next command retries.
-                        logger.warning("network sidecar rules probe did not answer; keeping the "
-                                       "sidecar and the sandbox, nothing runs until it answers")
-                        raise SidecarProbeUnknown(
-                            "the network sidecar did not answer its rules check (the docker daemon "
-                            "may be slow) — nothing ran; the next command retries")
+                        self._settle_stuck_sidecar(sc)
+                        raise SidecarProbeUnknown("the network sidecar runs and did not answer its rules check")
                 pretty_log("Sandbox Egress", "network sidecar is not usable (image, state or rules) — replacing it",
                            level="WARNING", icon=Icons.WARN)
-                sc.remove(force=True)
-            except SidecarProbeUnknown:
+                self._asked("sidecar removal", lambda: sc.remove(force=True))
+            except SandboxStateUnknown:
                 raise
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("network sidecar could not be started (%s); replacing it", exc)
-                try:
-                    sc.remove(force=True)
-                except Exception:  # noqa: BLE001
-                    pass
+            except Exception as exc:  # noqa: BLE001 — `_asked` lets only "there is none" through
+                logger.info("the network sidecar is gone: %s", exc)
             sc = None
             self._sidecar = None
         if not self._sidecar_image_there():
@@ -2584,24 +2686,34 @@ class DockerSandbox:
                                "service-port publish conflicted with another process — the network "
                                "sidecar was created WITHOUT published ports (in-sandbox services are "
                                "still reachable by browser/execute).", level="WARNING", icon=Icons.WARN)
-                    try:
-                        self.client.containers.get(self._sidecar_name).remove(force=True)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    left = self._by_name(self._sidecar_name)
+                    if left is not None:
+                        left.remove(force=True)
                     kwargs.pop("ports", None)
                     published = set()
                     sc = self.client.containers.run(**kwargs)
-                elif _again and (getattr(run_err, "status_code", None) == 409 or "already in use" in str(run_err).lower()):
-                    # §5BB: another agent on this workspace made it between the lookup and here — it is THE sidecar
-                    # (the name says whose), checked like any found one; it was read as "no sidecar", so no network
-                    return self._ensure_sidecar(_again=False)
                 else:
                     raise
+        except SandboxStateUnknown:
+            raise
         except Exception as exc:  # noqa: BLE001
+            taken = getattr(exc, "status_code", None) == 409 or "already in use" in str(exc).lower()
+            if _again and (taken or self._docker_refused(exc)):
+                # §5BB: another agent on this workspace made it between the lookup and here — it is THE sidecar
+                # (the name says whose), checked like any found one; it was read as "no sidecar", so no network.
+                # Any other refusal is asked a second time, from the start
+                time.sleep(1.0)
+                return self._ensure_sidecar(_again=False)
+            if taken or not self._docker_refused(exc):
+                raise SandboxStateUnknown(f"the network sidecar could not be created ({type(exc).__name__}: "
+                                          f"{str(exc)[:200]})", daemon=True) from exc
             pretty_log("Sandbox Egress", f"the network sidecar could not be created ({type(exc).__name__}: "
                        f"{exc}) — the sandbox runs with NO network", level="CRITICAL", icon=Icons.FAIL)
             return None
-        if self._wait_sidecar_rules(sc):
+        loaded = self._wait_sidecar_rules(sc)
+        if loaded is None:
+            raise SidecarProbeUnknown("the new network sidecar did not answer its rules check")
+        if loaded:
             self._sidecar = sc
             self._published_service_ports = published
             pretty_log("Sandbox Egress", "network sidecar started (Tor-only rules loaded by its own image)",
@@ -2615,21 +2727,54 @@ class DockerSandbox:
             pass
         return None
 
-    def _wait_sidecar_rules(self, sc) -> bool:
+    #: A sidecar that runs and cannot be asked, 3 times over this long, is restarted: its entrypoint loads the rules
+    #: anew, and the sandbox (which has a dead network by then) is restarted into it.
+    _SIDECAR_STUCK_S = 300.0
+
+    def _settle_stuck_sidecar(self, sc) -> None:
+        self._asked("sidecar inspect", sc.reload)          # docker silent: no evidence about the sidecar
+        self._side_stuck = self._side_stuck or _Stuck(self._SIDECAR_STUCK_S)
+        if self._side_stuck.failed(time.monotonic()):
+            self._side_stuck = None
+            pretty_log("Sandbox Egress", "the network sidecar runs and has not answered its rules check for "
+                       f"{int(self._SIDECAR_STUCK_S)} s or more — restarting it", level="WARNING", icon=Icons.WARN)
+            self._asked("sidecar restart", lambda: sc.restart(timeout=5))
+
+    def _sidecar_started(self, sc) -> bool:
+        """Start the stopped sidecar. False, certain: docker refused it twice."""
+        for last in (False, True):
+            try:
+                (sc.unpause if sc.status == "paused" else sc.start)()
+                return True
+            except Exception as e:  # noqa: BLE001
+                if not self._docker_refused(e):
+                    raise SandboxStateUnknown(f"the network sidecar could not be started ({str(e)[:200]})",
+                                              daemon=True) from e
+                if not last:
+                    time.sleep(1.0)
+        self._asked("sidecar inspect", sc.reload)
+        return False
+
+    def _wait_sidecar_rules(self, sc):
         """Poll until the sidecar's entrypoint has loaded its rules (True), it stopped,
-        or the wait ran out (False)."""
+        or the wait ran out (False); None: at the end it was docker or the probe that did not answer."""
         deadline = time.time() + self._SIDECAR_RULES_WAIT_S
+        seen = None
         while time.time() < deadline:
             try:
                 sc.reload()
-            except Exception:  # noqa: BLE001
-                return False
-            if sc.status != "running":
-                return False
-            if self._sidecar_rules_loaded(sc):
-                return True
+            except Exception as e:  # noqa: BLE001
+                if _is_missing(e) or isinstance(e, self.NotFound):
+                    return False
+                seen = None
+            else:
+                if sc.status != "running":
+                    return False
+                seen = self._sidecar_rules_probe(sc)
+                if seen is True:
+                    return True
             time.sleep(0.5)
-        return False
+        return seen
 
     def _sidecar_rules_loaded(self, sc) -> bool:
         return self._sidecar_rules_probe(sc) is True
@@ -2644,6 +2789,8 @@ class DockerSandbox:
                                  _target=sc, user="root")
         except Exception:  # noqa: BLE001
             return None
+        if res[0] is None or res[0] >= 125:
+            return None                              # it was not run, or was killed (§5BB): not an answer
         return res[0] == 0 and _te.rules_look_loaded(res[1])
 
     #: A running sidecar whose rules probe could not run is probed this many times
@@ -2653,98 +2800,70 @@ class DockerSandbox:
     _SIDECAR_PROBE_DEADLINE_S = 5.0
 
     def _remove_sidecar(self) -> None:
-        """Remove the sidecar (a cut-off is the sidecar's; a recreate gets a fresh one)."""
-        sc = self._current_sidecar()
+        """Remove the sidecar (a cut-off is the sidecar's; a recreate gets a fresh one). Raises
+        `SandboxStateUnknown` when that is not known to have happened: the cut-off one would be used again."""
+        sc = self._sidecar_for_sure()
         self._sidecar = None
         if sc is None:
             return
         try:
-            sc.remove(force=True)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("network sidecar remove failed: %s", exc)
+            self._asked("sidecar removal", lambda: sc.remove(force=True))
+        except SandboxStateUnknown:
+            raise
+        except Exception as exc:  # noqa: BLE001 — it was gone
+            logger.debug("network sidecar remove: %s", exc)
 
     def _rejoin_sidecar(self) -> None:
         """The adopted/running sandbox is not in the running sidecar's current
         namespace. Same sidecar, restarted → restart the sandbox into it. Anything
         else (a pre-§4XC bridge container that carries its own in-container rules, or
         one joined to a sidecar that is gone) → remove it; the create path makes a new
-        one inside the sidecar. Never raises."""
-        c = self.container
-        try:
-            c.reload()
-            mode = str(((c.attrs or {}).get("HostConfig") or {}).get("NetworkMode") or "")
-        except Exception:  # noqa: BLE001
-            # §4XC review r2: a failed reload is UNKNOWN, not "outside the sidecar" —
-            # never remove a container (and its state) on a transient daemon error.
-            # Enforcement re-runs: it cannot confirm the join, so network work is refused
-            # until the daemon answers.
-            logger.warning("sandbox rejoin skipped: its network mode could not be read")
-            self._tor_attempted = False
-            self._set_egress_state("")
-            self.invalidate_ready()
-            return
-        # Only a sandbox already joined to the CURRENT sidecar (same id) can be restarted
-        # into it; check that before touching the sidecar. Otherwise the old container is
-        # removed FIRST — a pre-§4XC container holds the published service ports, which a
-        # sidecar created before its removal could not publish.
-        sc = None
-        if mode.startswith("container:"):
-            cur = self._current_sidecar()
-            if cur is not None and mode == f"container:{cur.id}":
-                try:
-                    sc = self._ensure_sidecar()
-                except SidecarProbeUnknown:
-                    # §4XC review r3: unknown is not "outside the sidecar" — keep the
-                    # sandbox (it sits in the sidecar's old, loopback-only namespace),
-                    # enforcement re-runs, and nothing runs in it this call
-                    self._tor_attempted = False
-                    self._set_egress_state("")
-                    self.invalidate_ready()
-                    raise
-        if (sc is None and mode.startswith("container:") and self._current_sidecar() is None
-                and not self._sidecar_image_there()):
-            # §5BB: its sidecar is gone and no other can be made: it keeps what runs in it, without a network
-            # (enforcement books that), and is replaced once the image is there
-            if not self._cut_off:
-                self._tor_attempted = False
-                self._set_egress_state("")
-            return
-        try:
-            if sc is not None and mode == f"container:{sc.id}":
-                # A STOPPED sandbox loses nothing here: the routine case is every start after a
-                # clean shutdown (close() stops the sandbox AND the sidecar, so the sidecar comes
-                # back in a new namespace). Running, paused or unknown keeps the WARNING. Re-read
-                # first: `_ensure_sidecar` above can wait ~15 s for the sidecar's rules.
-                try:
-                    c.reload()
-                except Exception:  # noqa: BLE001 — the status stays as last read; restart decides below
-                    pass
-                if str(getattr(c, "status", "") or "") in ("exited", "created"):
-                    pretty_log("Sandbox Egress", "network sidecar is in a new namespace — moving the stopped "
-                               "sandbox into it", icon=Icons.TOOL_DOWN)
-                else:
-                    pretty_log("Sandbox Egress", "the network sidecar restarted — restarting the sandbox into "
-                               "its new network namespace (running services stop)", level="WARNING", icon=Icons.WARN)
-                c.restart(timeout=5)
-                c.reload()
-            else:
-                pretty_log("Sandbox Egress",
-                           "the sandbox is not inside the network sidecar (a container made before the sidecar existed, "
-                           "or its sidecar was replaced) — recreating it inside the sidecar",
-                           level="WARNING", icon=Icons.WARN)
-                c.remove(force=True)
-                self.container = None
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("sandbox rejoin failed (%s); recreating", exc)
-            try:
-                c.remove(force=True)
-            except Exception:  # noqa: BLE001
-                pass
-            self.container = None
+        one inside the sidecar. §5BB: each step needs docker's answer. Without it this raises
+        `SandboxStateUnknown`, enforcement re-runs, and nothing runs in the sandbox."""
         self._tor_attempted = False
-        self._privilege_checked = False
         self._set_egress_state("")
         self.invalidate_ready()
+        c = self.container
+        mode = self._container_network_mode()
+        if not mode:
+            return                                   # gone: the readiness check says so and it is made again
+        sc = None
+        if mode.startswith("container:"):
+            # its own network is dead already (its sidecar restarted, was replaced or is gone); it is given up only for
+            # a sidecar that is there. A pre-§4XC container is removed FIRST: it holds the published service
+            # ports, which a sidecar created before its removal could not publish.
+            sc = self._ensure_sidecar()
+            if sc is None:
+                return                               # keeps what runs in it, without a network (§5BB)
+        if sc is not None and mode == f"container:{sc.id}":
+            # A STOPPED sandbox loses nothing here: the routine case is every start after a
+            # clean shutdown (close() stops the sandbox AND the sidecar, so the sidecar comes
+            # back in a new namespace). Running, paused or unknown keeps the WARNING. Re-read
+            # first: `_ensure_sidecar` above can wait ~15 s for the sidecar's rules.
+            if self._docker_status() in ("exited", "created"):
+                pretty_log("Sandbox Egress", "network sidecar is in a new namespace — moving the stopped "
+                           "sandbox into it", icon=Icons.TOOL_DOWN)
+            else:
+                pretty_log("Sandbox Egress", "the network sidecar restarted — restarting the sandbox into "
+                           "its new network namespace (running services stop)", level="WARNING", icon=Icons.WARN)
+            self._note_lost(self._RESTARTED_NOTE)
+            self._privilege_checked = False
+            if self._started(lambda: c.restart(timeout=5), c):
+                return
+            self._not_ready_why = "it could not be restarted into the network sidecar"
+        else:
+            pretty_log("Sandbox Egress",
+                       "the sandbox is not inside the network sidecar (a container made before the sidecar existed, "
+                       "or its sidecar was replaced) — recreating it inside the sidecar",
+                       level="WARNING", icon=Icons.WARN)
+            self._not_ready_why = "it was not in the network sidecar"
+        self._note_lost(self._replaced_note(self._not_ready_why))
+        try:
+            self._asked("sandbox removal", lambda: c.remove(force=True))
+        except self.NotFound:
+            pass
+        self.container = None
+        self._privilege_checked = False
 
     def network_sidecar_state(self) -> str:
         """For the health check: ``""`` (not sidecar mode / no sandbox), ``"down"`` (the
@@ -2810,11 +2929,19 @@ class DockerSandbox:
                 self._privilege_checked = False
                 self._set_egress_state("")
             self._egress_generation = gen
+        elif self._sidecar_mode():
+            raise SandboxStateUnknown("docker does not answer (sandbox and sidecar inspect), so it is not known whether "
+                                      "the network is still the checked one", daemon=True)
         self._settle_privileges_once()
         if not self.tor_proxy or self._tor_attempted:
             return
         self._tor_attempted = True
-        self._enforce_tor_egress()
+        try:
+            self._enforce_tor_egress()
+        except SandboxStateUnknown:
+            self._tor_attempted = False              # checked again by the next command, before it runs
+            self._set_egress_state("")
+            raise
 
     #: (container id, StartedAt) egress was last enforced for (§4MD C1)
     _egress_generation = None
@@ -2834,14 +2961,16 @@ class DockerSandbox:
         # restarted (new namespace, rules reloaded by its entrypoint) is a new generation
         # too, and the sandbox must be restarted into it
         if self._sidecar_mode():
-            sc = self._current_sidecar()
-            if sc is None:
-                return gen + ("", "", "")
             try:
-                sc.reload()
+                sc = self._sidecar_for_sure()
+                if sc is None:
+                    return gen + ("", "", "")
+                self._asked("sidecar inspect", sc.reload)
                 _st = (sc.attrs or {}).get("State") or {}
                 return gen + (str(sc.id), str(_st.get("StartedAt") or ""), str(_st.get("Status") or ""))
-            except Exception:  # noqa: BLE001
+            except SandboxStateUnknown:
+                return None                          # §5BB: unreadable is not "changed"
+            except Exception:  # noqa: BLE001 — it is gone
                 self._sidecar = None
                 return gen + ("", "", "")
         return gen
@@ -2894,7 +3023,9 @@ class DockerSandbox:
                    f"the sandbox runs Python {have[0]}.{have[1]} and the image has "
                    f"{SANDBOX_PYTHON[0]}.{SANDBOX_PYTHON[1]} — replacing it (files in the workspace stay; "
                    "running services and packages installed by hand go)", icon=Icons.SANDBOX_BOX)
+        self._replace_id = getattr(self.container, "id", None)
         self.container = None
+        self._not_ready_why = "it ran another Python version"
         self.invalidate_ready()
         return True
 
@@ -2935,8 +3066,7 @@ class DockerSandbox:
         except Exception as exc:  # noqa: BLE001
             # un-adopted: the next command adopts it again and checks again
             self.container = None
-            raise RuntimeError(f"the adopted sandbox could not be inspected ({exc}) — nothing ran "
-                               "in it; the next command retries") from exc
+            raise SandboxStateUnknown(f"the adopted sandbox could not be inspected ({exc})", daemon=True) from exc
         why = self._sandbox_not_confined()
         if not why:
             return False
@@ -3092,8 +3222,13 @@ class DockerSandbox:
         method CHECKS, from inside the sidecar (trusted image), that the sandbox is in
         the sidecar's current namespace, that the rules are the ones the entrypoint
         loads, that Tor bootstrapped, and that a plain request is Tor — and closes the
-        network (disconnects the sidecar) when it is not. Never raises: a sandbox that
+        network (disconnects the sidecar) when it is not. A sandbox that
         cannot be confirmed logs at ERROR and stays blocked.
+
+        §5BB: cutting the network off ends in a new sandbox, so it needs a definite "no".
+        When docker did not answer one of the questions this raises `SandboxStateUnknown`:
+        no command runs. What already runs has only the network it was created in, the
+        sidecar's (rules loaded before it, out of the sandbox's reach) or none.
         """
         from . import tor_egress as _te
         if self._container_network_mode() == "host":
@@ -3136,8 +3271,7 @@ class DockerSandbox:
                        level="ERROR", icon=Icons.FAIL)
             return
         try:
-            sc = self._current_sidecar()
-            if sc is None or not self._joined_current_sidecar():
+            if not self._joined_current_sidecar():
                 self._block_egress_hard(
                     "the network sidecar is missing, not running, or the sandbox is not in its "
                     "network namespace — Tor-only egress NOT established")
@@ -3151,8 +3285,10 @@ class DockerSandbox:
                 return
             # §4XC: every probe runs IN THE SIDECAR, from its own read-only image — nothing
             # the sandbox's root can write decides what runs or what it answers
-            code, out = self._sidecar_exec(_te.rules_present_cmd())
-            if code != 0 or not _te.rules_look_loaded(out):
+            seen = self._sidecar_rules_probe(self._sidecar_for_sure())
+            if seen is None:
+                raise SidecarProbeUnknown("the network sidecar runs and did not answer its rules check")
+            if not seen:
                 self._block_egress_hard("the network sidecar's rules are not as loaded by its "
                                         "entrypoint — Tor-only egress NOT established")
                 return
@@ -3212,7 +3348,10 @@ class DockerSandbox:
                 # purpose is to preserve those services. A single re-probe costs
                 # one exec and removes the transient false positive; two
                 # independent requests both answering "not Tor" is a leak.
-                _code2, _out2 = self._sidecar_exec(_te.verify_cmd(), deadline_s=60.0)
+                try:
+                    _code2, _out2 = self._sidecar_exec(_te.verify_cmd(), deadline_s=60.0)
+                except Exception as _x2:  # noqa: BLE001 — §5BB: no answer does not clear a measured leak either
+                    _code2, _out2 = 1, str(_x2).encode()
                 _is_tor2, _ip2 = _te.parse_tor_check(
                     (_out2 or b"").decode("utf-8", "replace"))
                 # ⚠ ONLY AN EXPLICIT "YES, TOR" CLEARS A MEASURED LEAK
@@ -3268,6 +3407,8 @@ class DockerSandbox:
                     level="WARNING", icon=Icons.WARN, no_truncate=True,
                 )
                 self._set_egress_state("enforced")
+        except SandboxStateUnknown:
+            raise
         except Exception as exc:  # noqa: BLE001 — never take a turn down
             if self._egress_state in ("enforced", "blocked"):
                 pretty_log("Sandbox Egress", f"enforcement step raised ({type(exc).__name__}: {exc}) — "
