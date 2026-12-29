@@ -42,11 +42,13 @@ def _at(stamp) -> Optional[float]:
 
 class Matcher:
     """``target``: what the owner named ("" when they picked items by number: only what was removed counts then).
-    ``removed``: ``(text, timestamp)`` of the removed facts."""
+    ``removed``: ``(text, timestamp)`` of the removed facts. ``deleted``: the rules of the deleted profile entries
+    (`memory.forgotten.Forgotten`, §5BI)."""
 
-    def __init__(self, target: str = "", removed=(), profile_memory=None, document: bool = False):
+    def __init__(self, target: str = "", removed=(), profile_memory=None, document: bool = False, deleted=None):
         from . import memory as M
         self._word = M._word_matches
+        self.deleted = deleted
         self.times = [t for t in (_at(ts) for _x, ts in removed) if t is not None]
         self.facts = [w for w in (M._distinct_words(x) for x, _ts in removed) if len(w) >= 3]
         self.name, self.words, self.why_ask = "", set(), ""
@@ -104,9 +106,11 @@ class Matcher:
             return " " if low else w
         return self.names(re.sub(r"\w+", other, str(text or "")) if self._capital else text)
 
-    def retells(self, text) -> bool:
-        """``text`` says nearly all a removed fact says."""
+    def retells(self, text, about: str = "") -> bool:
+        """``text`` says nearly all a removed fact says, or a deleted entry (as the answer to ``about``)."""
         from . import memory as M
+        if self.deleted and self.deleted.says(text, about):
+            return True
         for part in self._parts(text) if self.facts else ():
             have = M._distinct_words(part)
             for f in self.facts:
@@ -126,7 +130,7 @@ class Matcher:
         return len(self.words) >= 2 and any(self._hits(p) for p in self._parts(text))
 
     def __bool__(self) -> bool:
-        return bool(self.times or self.facts or self.name or len(self.words) >= 2)
+        return bool(self.deleted or self.times or self.facts or self.name or len(self.words) >= 2)
 
 
 def _owner_said(exp) -> List[str]:
@@ -167,6 +171,173 @@ def strip_queue_item(item: dict, says: Callable[[str], bool]) -> Tuple[Optional[
 #: the note on a graded turn a forget took out of the experience index (`ExperienceMemory.set_excluded`): the
 #: index is rebuilt from the turn records at every maintenance, and only a held-out turn is not put back
 EXPERIENCE_FORGOTTEN_NOTE = "forgotten"
+
+
+#: §5BI: what a deletion says of the text that stays on disk
+STAYS_IN_TALKS = ("Still there: the text of this conversation and of earlier ones, until each is cleared or deleted (recall no "
+                  "longer finds it in them); the 30-day undo files, the backups and the log until they expire.")
+_NOT_NOTES = ["document", "document_summary", "skill", "acquired_skill"]
+
+
+def _note_rows(memory_system) -> list:
+    """Every stored note ``(id, text, metadata)``: not documents, skills or the search copies of past requests."""
+    from .memory import _scan_rows, is_conversation_archive
+    return [(i, t, m) for i, t, m in _scan_rows(memory_system.collection, {"type": {"$nin": _NOT_NOTES}})
+            if m.get("type") != "episode" or is_conversation_archive(t, m)]
+
+
+async def forget_entries(deleted, entries, *, profile_memory=None, graph_memory=None, memory_system=None,
+                         episodic_memory=None) -> List[str]:
+    """§5BI: the ONE removal of deleted profile entries from the stores that keep facts: the graph (replaced values too),
+    the fact history, the notes, the past requests. ``deleted``: their rules; ``entries``: ``(category, key, values)``,
+    None = the whole entry with every value it had. The words are `forget_said`'s. Report lines."""
+    from .memory import _NullCM, is_conversation_archive, _profile_mirror_texts
+    out: List[str] = []
+    deleted = deleted.entries()
+    if not deleted:
+        return out
+    whole = {f"{c}.{k}" for c, k, values in entries if values is None}
+
+    def _graph():
+        n = graph_memory.forget_entries(entries, deleted.says)
+        return f"✅ Graph: removed {n} stored relation(s) of it, replaced values too." if n else ""
+
+    def _history():
+        n = profile_memory.ledger.forget_entries(entries, deleted.says)
+        return f"✅ Fact history: removed {n} row(s) of it." if n else ""
+
+    def _notes():
+        gone = cut = 0
+        mirrors = _profile_mirror_texts(profile_memory)
+        with memory_system._get_lock() if hasattr(memory_system, "_get_lock") else _NullCM():
+            for rid, text, meta in _note_rows(memory_system):
+                mine = str(meta.get("field") or "").lower() in whole
+                if (meta.get("type") == "identity" and text.strip() in mirrors) or not (mine or deleted.says(text)):
+                    continue
+                if meta.get("type") == "synthesis" or is_conversation_archive(text, meta):     # tells other things too
+                    left = deleted.without(text)
+                    if len(left) >= 20 and memory_system.correct_fragment(text, left)[0]:
+                        cut += 1
+                        continue
+                memory_system.collection.delete(ids=[rid])
+                gone += 1
+        return "✅ Notes: " + " and ".join([f"removed {gone}"] * bool(gone) + [f"cut it out of {cut} summar{'y' if cut == 1 else 'ies'}"]
+                                            * bool(cut)) + "." if gone or cut else ""
+
+    def _requests():
+        ids = episodic_memory.ids_that_say(deleted.says)
+        n = episodic_memory.delete_episodes(ids, memory_system, reason="deleted by the owner") if ids else 0
+        if ids and not n:
+            raise OSError("the past requests could not be archived")
+        return f"✅ Past requests: removed {n} that said it." if n else ""
+    for name, store, fn in (("Graph", hasattr(graph_memory, "forget_entries"), _graph),
+                            ("Fact history", hasattr(getattr(profile_memory, "ledger", None), "forget_entries"), _history),
+                            ("Notes", getattr(memory_system, "collection", None) is not None, _notes),
+                            ("Past requests", hasattr(episodic_memory, "ids_that_say"), _requests)):
+        if not store:
+            continue
+        try:
+            line = await asyncio.to_thread(fn)
+            out += [line] if line else []
+        except Exception as exc:  # noqa: BLE001 — a store that failed is said, never hidden
+            logger.warning("forget: %s not cleaned (%s: %s)", name, type(exc).__name__, exc)
+            out.append(f"⚠️ {name}: could not be cleaned ({type(exc).__name__}) — recall leaves it out; run the forget again.")
+    return out
+
+
+def not_clear(deleted, *, memory_system=None, self_model=None, profile_memory=None) -> List[str]:
+    """What holds a deleted value and may be about something else: kept, and shown to the owner."""
+    from ..core.agent import _holds_hidden_value
+    found = []
+    try:
+        if getattr(memory_system, "collection", None) is not None:
+            from .memory import _profile_mirror_texts
+            mirrors = _profile_mirror_texts(profile_memory)
+            found += [t for _i, t, _m in _note_rows(memory_system) if t.strip() not in mirrors and deleted.unsure(t)]
+        autobio = getattr(self_model, "autobio", None)
+        if autobio is not None:
+            found += [str(e.user_first_words) for e in autobio.iter_experiences()
+                      if _a_message(e) and deleted.unsure(e.user_first_words)]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("forget: what is unclear was not listed (%s: %s)", type(exc).__name__, exc)
+    found = [" ".join(t.split()) for t in dict.fromkeys(found) if not _holds_hidden_value(profile_memory, t)]
+    if not found:
+        return []
+    shown = "; ".join(f'"{t if len(t) <= _QUOTE else t[:_QUOTE - 1] + "…"}"' for t in found[:_SHOW_KEPT])
+    return [f"ℹ️ Kept, because it is not clear that this is the same thing: {len(found)} text(s): {shown}. Tell the owner."]
+
+
+#: request id → what it deleted; removed for good when that request is over (`_settle_after`)
+_SETTLING: dict = {}
+
+
+async def deleted_entry(agent, entry, values, stores: dict, said: dict, rid: str) -> str:
+    """`update_profile` with an empty value deleted ``entry`` (category, key). Recall leaves it out from this moment. It is
+    taken out of the stores when the request is over: a model corrects a value by deleting it and writing the new one, and
+    then the old one is a PAST value. Without a running request (``agent`` None) at once. The words for the result."""
+    from ..memory import forgotten as FG
+    profile = stores["profile_memory"]
+    try:
+        ids = await asyncio.to_thread(FG.add, profile, [(*entry, values)], (), rid, False)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("forget: the deletion of %s could not be noted (%s: %s)", ".".join(entry), type(exc).__name__, exc)
+        return ("⚠️ Only the profile entry is gone: older notes and conversations may still say it "
+                f"({type(exc).__name__}). Tell the owner.")
+    if not any(ids):
+        return "Only the profile entry is gone."
+    deleted = (await asyncio.to_thread(FG.standing, profile)).only(ids)
+    if not deleted:
+        return "The profile still holds that value under another key, so nothing else was removed."
+    unclear = await asyncio.to_thread(lambda: not_clear(deleted, memory_system=stores.get("memory_system"),
+                                                        self_model=said.get("self_model"), profile_memory=profile))
+    job = (ids[0], (*entry, None))
+    if agent is None:
+        done = await _settle([job], stores, said)
+        return "\n".join(done + unclear + [STAYS_IN_TALKS])
+    from ..utils.logging import spawn_bg
+    waiting = _SETTLING.setdefault(rid, [])
+    waiting.append(job)
+    if len(waiting) == 1:
+        spawn_bg(_settle_after(agent, rid, stores, said), name="forget-entries", service=True)
+    return "\n".join(["Recall and new conversations no longer show it or its earlier values. When this request ends they are also "
+                      "removed from the fact history, the notes, the past requests and the diary; if you save this key again in "
+                      "this request, that is a change instead, and the old value is kept as a past one."] + unclear + [STAYS_IN_TALKS])
+
+
+async def _settle_after(agent, rid: str, stores: dict, said: dict) -> None:
+    from ..core.turns import get_turn_registry
+    turns = get_turn_registry(agent)
+    mine = turns.get(rid)
+    while mine is not None and turns.get(rid) is mine:
+        await asyncio.sleep(0.1)
+    for line in await _settle(_SETTLING.pop(rid, []), stores, said):
+        logger.info("forget: %s", line.split(":")[0])
+
+
+async def _settle(jobs, stores: dict, said: dict) -> List[str]:
+    from ..memory import forgotten as FG
+    profile = stores["profile_memory"]
+    deleted = (await asyncio.to_thread(FG.standing, profile)).only(i for i, _e in jobs)     # without what was written again
+    stand = {r["id"] for r in deleted.rules}
+    out = await forget_entries(deleted, [e for i, e in jobs if i in stand], **stores)
+    out += await forget_said(Matcher("", (), profile, deleted=deleted), "", profile_memory=profile, **said)
+    await asyncio.to_thread(FG.settle, profile, stand)
+    return out
+
+
+def said_stores(context) -> dict:
+    """The stores that hold the owner's own words, of the running agent."""
+    return {k: getattr(context, k, None) for k in ("self_model", "journal", "session_store", "scratchpad", "experience_memory",
+                                                   "project_store", "workspace_model", "activity_log")}
+
+
+async def deleted_note(context, text: str) -> List[str]:
+    """The dashboard deleted ONE note: what says the same goes too. Its turn's message stays when it says something else
+    (a note is often deleted because it is wrong)."""
+    from ..memory import forgotten as FG
+    profile = getattr(context, "profile_memory", None)
+    await asyncio.to_thread(FG.add, profile, (), [text])
+    return await forget_said(Matcher("", [(text, None)], profile), "", profile_memory=profile, **said_stores(context))
 
 
 async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None, session_store=None, scratchpad=None,
@@ -212,8 +383,8 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
                        f"what was SAID about it: knowledge_base(action='forget', target={target!r}, "
                        f"items='{ALL_SAID}').")
 
-    def _gone(text) -> bool:
-        return m.retells(text) or (not ask and m.names(text))
+    def _gone(text, about: str = "") -> bool:
+        return m.retells(text, about) or (not ask and m.names(text))
 
     named_here = m.names if sure else m.names_as_written
 
@@ -248,7 +419,7 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
         def which(e):
             if m.same_turn(e.timestamp) or any(map(_gone, _owner_said(e))):
                 return "all"
-            return "reply" if _gone(e.answer_gist) else ""
+            return "reply" if _gone(e.answer_gist, str(e.user_first_words or "")) else ""
         rows, replies, words = autobio.forget_rows(which)
         gone_words.extend(words)
         if rows:
@@ -291,7 +462,7 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
             return any(map(says, (r.get("request"), r.get("answer"), r.get("reason"))))
         why = _own_ask(sum(any_field(m.names, r) for r in experience_memory._rows()))
         rows = [r for r in experience_memory._rows()
-                if any_field(lambda text: m.retells(text) or (not why and m.names(text)), r)]
+                if any_field(lambda text: m.retells(text, str(r.get("request") or "")) or (not why and m.names(text)), r)]
         if rows:
             experience_memory.set_excluded([r["tid"] for r in rows], note=EXPERIENCE_FORGOTTEN_NOTE)
             out.append(f"✅ Graded past turns: removed {len(rows)} that named it from the experience index.")
@@ -409,7 +580,10 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
         if not any(len(w) > 3 for w in m.words):
             out.append("ℹ️ Past conversations: not searched (the name is too short for the search).")
             return
-        hits = {h.get("session_id") for h in session_store.search_messages(target, 50, exclude_session_id=session_id)
+        from ..memory.forgotten import standing
+        gone = standing(profile_memory)         # §5BI: recall leaves these out already
+        hits = {h.get("session_id") for h in session_store.search_messages(
+                    target, 50, exclude_session_id=session_id, **({"skip": gone.says} if gone else {}))
                 if m.says(h.get("text"))}
         if hits:
             out.append(f"ℹ️ NOT forgotten, tell the owner: {len(hits)} past conversation(s) still hold it, and `recall` "

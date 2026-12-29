@@ -1067,6 +1067,21 @@ class GraphMemory:
                            if v not in want or v in _now)
         return added, removed
 
+    def forget_entries(self, entries, says) -> int:
+        """§5BI: the edges of deleted profile entries, current and SUPERSEDED (`sync_owner_field` reads the current ones):
+        ``(category, key, values or None)``, None = the whole entry; and any edge that ``says`` it. How many went."""
+        from .profile import mirror_name
+        named = {}
+        for cat, key, values in entries:
+            named["HAS_" + mirror_name(cat, key).upper().replace(" ", "_")] = (
+                None if values is None else {str(v).lower().strip() for v in values})
+        with self._lock, _db(self.db_path) as conn:
+            rows = [tuple(map(str, r)) for r in conn.execute("SELECT DISTINCT subject, predicate, object FROM triplets")]
+        gone = [r for r in rows
+                if (r[0].lower() == "user" and r[1] in named and (named[r[1]] is None or r[2].lower().strip() in named[r[1]]))
+                or says(" ".join(r).replace("_", " "))]
+        return sum(self.delete_edge(*r, mirror=True) for r in gone)      # ("mirror": no history row that repeats the value)
+
     def count_edges(self) -> int:
         with self._lock:
             with _db(self.db_path) as conn:

@@ -243,6 +243,32 @@ class FactLedger:
             logger.warning("fact ledger: forget failed (%s: %s)", type(exc).__name__, exc)
             return 0
 
+    def forget_graph(self) -> int:
+        """§5BI: the graph was wiped (`reset_all`): the history of its facts goes with it. The profile's stays."""
+        with self._lock, self._conn() as c:
+            return c.execute("DELETE FROM ledger WHERE store = 'graph'").rowcount
+
+    def forget_entries(self, entries, says) -> int:
+        """§5BI: the rows of deleted entries. ``entries``: ``(category, key, values or None)``; None: the whole entry,
+        so every value it ever had; a list: only the rows of those values. ``says(text)``: a row of another fact that
+        says it (its graph copy) goes too, and one that only quotes the owner's sentence loses the quote. How many went.
+        Raises what sqlite raises."""
+        def of_entry(r) -> bool:
+            for cat, key, values in entries:
+                if (r["category"], r["key"]) == (str(cat).lower(), str(key).lower()) and (
+                        values is None or _plain(r["value"]) in values):
+                    return True
+            return False
+        with self._lock, self._conn() as c:
+            rows = [dict(r) for r in c.execute("SELECT id, store, category, key, value, prev_value, said FROM ledger")]
+            gone = [r["id"] for r in rows if of_entry(r) or any(
+                v and says(f"{r['category']} {r['key']} {v}".replace("_", " ")) for v in (r["value"], r["prev_value"]))]
+            c.executemany("DELETE FROM ledger WHERE id = ?", [(i,) for i in gone])
+            left = set(gone)
+            c.executemany("UPDATE ledger SET said = '' WHERE id = ?",
+                          [(r["id"],) for r in rows if r["id"] not in left and r["said"] and says(r["said"])])
+        return len(gone)
+
     # -- reads ----------------------------------------------------------------
 
     def count(self) -> int:

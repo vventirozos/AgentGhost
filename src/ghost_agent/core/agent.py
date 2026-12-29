@@ -18372,6 +18372,8 @@ class GhostAgent:
                         pretty_log("Auto Memory Skip", f"{_res}: {_shown(fact)}", icon=Icons.SKIP)
                     else:
                         _stored_any = True
+                        from ..memory.forgotten import told_again as _told_again      # §5BI
+                        await asyncio.to_thread(_told_again, getattr(self.context, "profile_memory", None), fact)
                         pretty_log("Auto Memory Store", f"[{score:.2f}] {_shown(fact, 400)}", icon=Icons.MEM_SAVE)
                 if not _stored_any:
                     # ONE line for a read item that stored nothing (§4WM, D4:

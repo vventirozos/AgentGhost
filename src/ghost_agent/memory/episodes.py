@@ -1542,6 +1542,17 @@ class EpisodicMemory:
                                    "it until the next reconcile", i, e)
         return len(found)
 
+    def ids_that_say(self, says) -> list:
+        """§5BI: the episodes of which one text ``says(text, about)`` a deleted thing (an outcome is about its request)."""
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            rows = conn.execute("SELECT id, trigger, context, outcome, lesson, topic FROM episodes").fetchall()
+            acts = conn.execute("SELECT episode_id, tool_args, result FROM episode_actions").fetchall()
+        asked = {r[0]: str(r[1] or "") for r in rows}
+        out = {r[0] for r in rows if any(says(str(x or ""), asked[r[0]]) for x in r[1:])}
+        out |= {eid for eid, args, result in acts if eid in asked and eid not in out and any(
+            says(_decoded_view(str(x or "")).replace("_", " "), asked[eid]) for x in (args, result))}
+        return sorted(out)
+
     def count_mentions(self, target: str) -> int:
         """How many episodes name ``target`` (trigger, outcome, context,
         lesson or an action's args/result; any script; inflected)."""

@@ -4881,6 +4881,16 @@ async def memory_delete(request: Request):
         return _store_timeout_response(e)
     if not ok:
         return JSONResponse({"ok": False, "error": detail}, 409)
+    if _caller_kind(request.headers) != _PROBE:
+        # §5BI: the diary and recall's past conversations said the deleted note again
+        from ..tools.forget_said import deleted_note
+        try:
+            also = await deleted_note(agent.context, found[1])
+        except Exception as e:  # noqa: BLE001 — the note is deleted; the rest is said
+            logger.warning("memory delete: its traces were not removed (%s: %s)", type(e).__name__, e)
+            also = [f"what was said about it could not be removed ({type(e).__name__})"]
+        if also:
+            detail = {**detail, "also": also}
     return {"ok": True, **detail}
 
 
