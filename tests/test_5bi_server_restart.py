@@ -15,7 +15,7 @@ from ghost_agent.api import routes as R
 from ghost_agent.core.llm import LLMClient
 from ghost_agent.utils.logging import request_id_context
 from tests._5ao_app import OWNER
-from tests._5bi_server import (DONE, KEEPALIVE, LOADING, ROLE, Chunked, Down, Loading, Pause, Reset, Server, Status, answer,
+from tests._5bi_server import (DONE, KEEPALIVE, LOADING, ROLE, Chunked, Down, Fast, Loading, Pause, Reset, Server, Status, answer,
                                call, ch, end, error, refused, text, think, tool)
 from tests.test_5au_ending import REPORT_TURNS, Env, shown
 
@@ -28,9 +28,11 @@ def _env(monkeypatch):
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     monkeypatch.setenv("GHOST_QUEUED_MESSAGES", "1")
     monkeypatch.setattr(A, "SERVER_FAULT_PAUSE_S", 0.05, raising=False)
-    real = getattr(SW.ServerWait, "sleep")
+    real, clock = getattr(SW.ServerWait, "sleep"), Fast()
+    monkeypatch.setattr(SW, "time", clock)
 
     async def quick(self, seconds, label=""):
+        clock.ahead += seconds * 19 / 20
         await real(self, seconds / 20, label)
     monkeypatch.setattr(SW.ServerWait, "sleep", quick)
     tok = request_id_context.set("r-test")
@@ -577,7 +579,8 @@ async def test_the_rate_uses_the_servers_count(tmp_path, monkeypatch):
 @pytest.fixture
 def fast(monkeypatch):
     monkeypatch.setattr(SW, "SILENT_S", 0.15)
-    monkeypatch.setattr(SW, "PING_S", 0.1)
+    monkeypatch.setattr(SW, "SAY_S", 0.1)
+    monkeypatch.setattr(SW, "PING_S", 0.4)
 
 
 async def test_a_restart_that_takes_connections_is_said_and_waited_for(tmp_path, fast):
@@ -914,3 +917,161 @@ async def test_a_background_stream_shares_the_outage():
         got["exc"] = e
     assert got["exc"] and time.monotonic() - t < 0.8
     await c.close()
+
+
+# ── the server answers the question again, or late ──────────────────────────
+def test_the_clock_stands_while_the_server_works(monkeypatch):
+    """Fails where a slow answer to the question starts a clock that goes on while the server works."""
+    for background in (False, True):
+        clock, c = _Clock(monkeypatch), _Client()
+        w = SW.ServerWait(c, "r1", background=background)
+        assert w.pause(GONE, since=clock.now - 4)
+        clock.now += 6
+        w._is_back()
+        assert not SW.known(c).since
+        clock.now += 90
+        assert waited(w, clock) == 50                                   # 10 s are kept, the 90 s of work are not waiting
+
+
+def test_a_request_that_brings_the_server_down_is_not_sent_for_ever(monkeypatch):
+    """Fails where the clock stands during the work and nothing else counts: 20 times two minutes."""
+    clock, c = _Clock(monkeypatch), _Client()
+    w, sent = SW.ServerWait(c, "r1"), 1
+    while w.pause(GONE) is not None:
+        sent += 1
+        assert sent < 9
+        clock.now += 2
+        w._is_back()
+        clock.now += 120
+    assert sent == 3
+
+
+async def test_an_old_slow_answer_does_not_end_a_background_call(fast):
+    """Fails where one slow answer to the question is remembered as an outage by the background calls after it."""
+    s = await Server([[Pause(1.0), ROLE, text("first"), end()], [Pause(1.0), ROLE, text("late"), end()]]).start()
+    s.health_after = [0.2, 0.2]
+    c = LLMClient(s.url)
+    assert (await read(c))["t"] == "first" and not SW.known(c).since
+    s.streams.insert(0, [Pause(1.0), ROLE, text("late"), end()])
+    s.health_after = [0.2]
+    w = SW.ServerWait(c, "", background=True)
+    SW.known(c).since = SW.known(c).last = SW.time.monotonic() - 58
+    sent = c.http_client.post("/v1/chat/completions", json={"stream": True})
+    assert (await w.answer(sent)).status_code == 200 and not SW.known(c).since
+    w.close()
+    await c.close()
+    s.stop()
+
+
+async def test_the_line_goes_when_the_answer_comes_late(monkeypatch, fast):
+    """Fails where a slow answer to the question counts as none (the healthy request ends at the minute), or where the
+    line stays although the server answered."""
+    monkeypatch.setattr(SW, "WAIT_MAX_S", 0.8)
+    s = await Server([[Pause(1.5), ROLE, text("late"), end()]]).start()
+    s.health_after = [0.25] * 9
+    c = LLMClient(s.url)
+    seen, at = [], []
+    async for x in c.stream_chat_completion({"messages": []}):
+        line = SW.wait_text(x)
+        if line is not None or b"late" in x:
+            seen.append("late" if line is None else line)
+            at.append(time.monotonic())
+    assert seen == [SW.RESTARTING, "", "late"] and s.pinged == 1
+    assert at[2] - at[1] > 0.5                              # gone with the answer to the question, not with the first word
+    await c.close()
+    s.stop()
+
+
+async def test_the_question_is_asked_again_when_it_could_not_be_asked(monkeypatch, fast):
+    """Fails where one full connection pool ends the asking: a server that is away is then waited for without an end."""
+    monkeypatch.setattr(SW, "WAIT_MAX_S", 1.0)
+    s = await Server().start()
+    s.loaded.clear()
+    c = LLMClient(s.url)
+    real, n = c.http_client.get, []
+
+    async def first_full(*a, **k):
+        n.append(1)
+        if len(n) == 1:
+            raise httpx.PoolTimeout("")
+        return await real(*a, **k)
+    monkeypatch.setattr(c.http_client, "get", first_full)
+    got = await asyncio.wait_for(read(c), 5)
+    assert isinstance(got["exc"], httpx.ConnectTimeout) and got["lines"] and len(n) > 1
+    await c.close()
+    s.stop()
+
+
+async def test_real_seconds_count_not_planned_ones(monkeypatch, fast):
+    """Fails where a server that says 503 to the question at once uses up its minute in half the time."""
+    monkeypatch.setattr(SW, "WAIT_MAX_S", 2.0)
+    s = await Server([[Pause(9), ROLE]]).start()
+    s.health = Status(503, {})
+    c = LLMClient(s.url)
+    t = time.monotonic()
+    assert isinstance((await read(c))["exc"], httpx.ConnectTimeout) and 1.9 < time.monotonic() - t < 3.2
+    await c.close()
+    s.stop()
+
+
+async def test_a_helper_that_was_answered_gives_the_minute_back(fast):
+    """Fails where the wait of a helper call stays on the request's minute after the server answered it."""
+    s = await Server().start()
+    s.loaded.clear()
+    asyncio.get_running_loop().call_later(0.6, s.loaded.set)
+    c = LLMClient(s.url, worker_nodes=[{"url": s.url, "model": "m"}])
+    c._node_slot_caps[s.url] = 1
+    SW.known(c).request("r-test")["used"] = 20.0
+    await c.chat_completion({"messages": []}, use_worker=True)
+    assert len(s.asked) == 1 and SW.known(c).request("r-test")["used"] == 0.0
+    await c.close()
+    s.stop()
+
+
+async def test_an_answer_nobody_reads_any_more_is_closed():
+    """Fails where an answer that came in the moment of a Stop keeps its connection."""
+    s = await Server([[ROLE, Pause(9)]]).start()
+    c = LLMClient(s.url)
+    sent = asyncio.ensure_future(c.http_client.send(
+        c.http_client.build_request("POST", "/v1/chat/completions", json={"stream": True}), stream=True))
+    await asyncio.wait({sent})
+    SW.let_go(sent)
+    await asyncio.sleep(0.05)
+    assert sent.result().is_closed and not c.http_client._transport._pool.connections
+    await c.close()
+    s.stop()
+
+
+async def test_the_final_asked_again_closes_its_code(tmp_path):
+    """Fails where the note of a cut stands inside the open code block and is read as code."""
+    e, r, s, ran = await ask(tmp_path, [[ROLE, think("a")]],
+                             [answer("Elena, run this:\n```sh\ndf -h | sort", "length")], final=True)
+    assert "df -h | sort\n```\n\n" + A.TRUNCATED_ANSWER_NOTE in shown(r)[0]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("cured", [True, False])
+async def test_a_name_the_new_model_does_not_know(monkeypatch, stream, cured):
+    """Fails where a model that came during a tool step answers 404 to the old name and the request ends with it, or
+    where it is asked again and again."""
+    monkeypatch.setitem(EN._main, "engine", "llama")
+    no = Status(404, {"error": {"message": "model old not found", "code": "model_not_found"}})
+    s = await Server([no] if cured else [no] * 5, [no] if cured else [no] * 5).start()
+    c = LLMClient(s.url)
+
+    async def back():
+        EN.set_main("splash")
+        return True
+    c.on_server_back = back
+    p, bad = {"model": "old", "messages": [{"role": "user", "content": "q"}]}, None
+    try:
+        if stream:
+            async for _ in c.stream_chat_completion(p):
+                pass
+        else:
+            await c.chat_completion(p)
+    except httpx.HTTPStatusError as e:
+        bad = e.response.status_code
+    assert [b.get("model") for _, b in s.asked] == ["old", None] and bad == (None if cured else 404)
+    await c.close()
+    s.stop()

@@ -451,11 +451,8 @@ async def test_an_empty_coding_pool_is_still_the_plain_main_path(monkeypatch):
     topology: `--coding-nodes` is EMPTY, so this test is what says the whole
     change is a no-op in production. §5BI: the main path waits 60 s for a
     refused connection (it was two attempts); the pool must not change that."""
-    waits = []
-
-    async def _wait(self, seconds, label=""):
-        waits.append(seconds)
-    monkeypatch.setattr("ghost_agent.core.llm.ServerWait.sleep", _wait)
+    from tests._5bi_server import unslept
+    waits = unslept(monkeypatch)
     c = LLMClient(upstream_url=MAIN)
     c.http_client = MagicMock()
     c.http_client.base_url = MAIN
@@ -467,7 +464,7 @@ async def test_an_empty_coding_pool_is_still_the_plain_main_path(monkeypatch):
         async for ch in c._do_stream_chat_completion({"model": "m", "messages": []},
                                                      use_coding=True):
             chunks.append(ch)
-    assert sum(waits) == 60 and c.http_client.send.await_count == len(waits) + 1
+    assert sum(waits) == pytest.approx(60, abs=1) and c.http_client.send.await_count == len(waits) + 1
     assert any(b"[DONE]" in ch for ch in chunks)
     assert any(b"gave no answer: boom" in ch for ch in chunks)
 

@@ -377,11 +377,8 @@ def test_the_streaming_path_retries_transport_faults_and_closes_the_stream(
         async def sleep(delay, result=None):
             return await asyncio.sleep(0 if delay == 2 else delay, result)
     monkeypatch.setattr(_llm, "asyncio", _NoBackoff())
-    waits = []
-
-    async def _wait(self, seconds, label=""):
-        waits.append(seconds)
-    monkeypatch.setattr(_llm.ServerWait, "sleep", _wait)
+    from tests._5bi_server import unslept
+    waits = unslept(monkeypatch)
 
     c = LLMClient("http://main.invalid:8088")
     c.http_client = MagicMock()
@@ -403,7 +400,7 @@ def test_the_streaming_path_retries_transport_faults_and_closes_the_stream(
 
     # §5BI (owner's rule): a server that is away is waited for, 60 s in all, instead of one more try. A PoolTimeout is
     # our own connections all in use: still the one more.
-    assert sum(waits) == (0 if exc_name == "PoolTimeout" else 60)
+    assert sum(waits) == pytest.approx(0 if exc_name == "PoolTimeout" else 60, abs=1)
     assert c.http_client.send.await_count == (len(waits) or 1) + 1, (
         f"{exc_name} was fatal on the first attempt "
         f"({c.http_client.send.await_count} attempt(s)) — every other "

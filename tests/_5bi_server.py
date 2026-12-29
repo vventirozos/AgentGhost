@@ -6,6 +6,7 @@ comment before the start and an empty delta after it; a failure after the header
 llama-server: ``Transfer-Encoding: chunked``, the same order, and 503 ``Loading model`` while it starts."""
 import asyncio
 import json
+import time
 
 
 def ch(delta, fin=None, **rest):
@@ -108,6 +109,7 @@ class Server:
         self.pinged, self.loaded = 0, asyncio.Event()
         self.loaded.set()
         self.health = Status(200, {"status": "ok"})
+        self.health_after = []      # seconds before each answer to /health, then 0
 
     async def start(self):
         self.srv = await asyncio.start_server(self._serve, "127.0.0.1", 0)
@@ -134,6 +136,7 @@ class Server:
                 return
             if head.startswith("GET /health "):
                 self.pinged += 1
+                await asyncio.sleep(self.health_after.pop(0) if self.health_after else 0)
                 w.write(f"HTTP/1.1 {self.health.code} x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode())
                 await w.drain()
                 return
@@ -186,3 +189,24 @@ class Server:
             pass
         finally:
             w.close()
+
+
+class Fast:
+    """The waiting's clock, for pauses that do not really take their time: ``ahead`` is what they left out."""
+    ahead = 0.0
+
+    def monotonic(self):
+        return time.monotonic() + self.ahead
+
+
+def unslept(monkeypatch):
+    """The pauses of `ServerWait`, not slept but on its clock. Returns the list they are written to."""
+    from ghost_agent.core import server_wait as SW
+    waits, clock = [], Fast()
+    monkeypatch.setattr(SW, "time", clock)
+
+    async def wait(self, seconds, label=""):
+        waits.append(seconds)
+        clock.ahead += seconds
+    monkeypatch.setattr(SW.ServerWait, "sleep", wait)
+    return waits

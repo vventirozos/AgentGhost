@@ -4071,7 +4071,7 @@ class LLMClient:
                     pretty_log("Upstream Failed", f"no answer from the main server: {_err_text(e)}", level="ERROR", icon=Icons.FAIL)
                     raise
             except httpx.HTTPStatusError as e:
-                if await wait_for_server(e):
+                if await wait_for_server(e) or await away.refused_the_name(e, e.response.text):
                     continue
                 if e.response.status_code >= 500 or "parse input" in e.response.text.lower():
                     if attempt < 1 and e.response.status_code != 503:      # a 503 has had its waiting
@@ -5163,7 +5163,8 @@ class LLMClient:
                     resp, _sent = None, asyncio.ensure_future(client_to_use.send(req, stream=True))
                     try:
                         if node is None:
-                            async with _contextlib.aclosing(_away.answers(_sent, _first_by)) as _lines:
+                            async with _contextlib.aclosing(_away.answers(
+                                    _sent, None if _first_by is None else _STREAM_FIRST_BYTE_TIMEOUT)) as _lines:
                                 async for _line in _lines:
                                     yield _line
                         resp = await _sent
@@ -5409,6 +5410,10 @@ class LLMClient:
                 _line = _away.hide()
                 if _line:
                     yield _line
+                if node is None and await _away.refused_the_name(e, err_text):
+                    attempt -= 1
+                    _again = True
+                    continue
                 _transient = e.response.status_code >= 500 or "parse input" in err_text
                 # A 4xx is a CALLER fault on the MAIN model and repeats
                 # identically, so it still raises there — `handle_chat`'s
