@@ -78,6 +78,7 @@ def test_a_stray_tag_goes_and_the_answer_stays(text, want):
     "</commentary> closes the remark.",
     "A block starts with <atem:function_calls> and the prefix <atem: is short.",
     '{"title": "Why </commentary> and <atem:invoke name=\\"x\\"> are shown"}',
+    '["Done.</atem:invoke>", "Done.</commentary>"]',
     "The token <|eot|> ends a turn; <|start|> begins one.",
     "x < y, std::vector<int> v; <br> <b>bold</b>\nto be or not\nto=5 is odd",
     "  \n leading space stays",
@@ -363,6 +364,17 @@ async def test_a_written_call_runs_in_the_loop(muse, monkeypatch, tmp_path):
                               ["Looking it up.\n\n" + call("web_search", query="tank"), "In 2 hours."], False)
     assert ran and ran[0]["query"] == "tank"
     assert "In 2 hours." in got and "atem" not in got and "tool_call" not in got
+
+
+async def test_a_final_that_runs_no_tools_says_the_call_was_not_run(muse, monkeypatch, tmp_path):
+    """Fails where the streamed last reply, on which tools are off, shows a call of this format or hides that it did
+    not run."""
+    import ghost_agent.core.agent as A
+    monkeypatch.setattr(A, "_latch_forces_final", lambda _c, repair_reentry_active: True)
+    said = "The tank is full after two hours, because both pumps together fill five twelfths of it per hour."
+    got, ran, _ = await _turn(monkeypatch, tmp_path, [said + "\n\n" + call("web_search", query="tank </tool_call> x")], True)
+    assert ran == [] and got.count(said) == 1 and UNPARSED_TOOL_CALL_NOTE in got
+    assert not any(x in got for x in ("atem", "tool_call", "CDATA", "tank </", "query"))
 
 
 @pytest.mark.parametrize("profile, want", [(MUSE, "A title"), (None, MIXED)])
