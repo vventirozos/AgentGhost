@@ -1,5 +1,6 @@
 import asyncio
 import bisect
+import codecs
 import contextvars
 import errno as _errno
 import functools
@@ -252,6 +253,15 @@ def _looks_like_complete_python_module(text: str) -> bool:
             if isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == "__name__":
                 has_def_or_main = True
     return has_import and has_def_or_main
+
+
+def _utf16_refusal(filename: str, head: bytes) -> str:
+    """§5BB: what append, edit and replace say of a UTF-16 file (every read shows it as text); "" for any other."""
+    if not utf16_encoding(head):
+        return ""
+    name = shlex.quote(str(filename))
+    return (f"Error: '{filename}' is stored as UTF-16, and this operation writes UTF-8, so nothing was changed. "
+            f"Convert it first, in execute: `iconv -f UTF-16 -t UTF-8 {name} > /tmp/u8 && cat /tmp/u8 > {name}`.")
 
 
 def _looks_like_binary(head: bytes) -> bool:
@@ -3625,6 +3635,9 @@ async def _edit_text_impl(filename: str, old_string: Any, new_string: Any,
             f"Error: failed to read '{filename}' for edit ({oe}). "
             f"'{filename}' is unchanged.",
             world_changed=False, reason_code="read_failed")
+    _utf16 = _utf16_refusal(filename, _orig_bytes[:8192])
+    if _utf16:
+        return ToolOutcome.failed(_utf16, world_changed=False, reason_code="utf16")
     if _looks_like_binary(_orig_bytes[:8192]):
         return ToolOutcome.failed(
             f"Error: '{filename}' appears to be a binary file and cannot be "
@@ -4069,6 +4082,8 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
                     f"'execute' with a Python streaming script instead.")
         try:
             # the head the GUARD read, not a by-path re-open (§4KC r5)
+            if _utf16_refusal(filename, _head):
+                return _utf16_refusal(filename, _head)
             if _looks_like_binary(_head):
                 return (f"Error: '{filename}' appears to be a binary file and "
                         f"cannot be text-replaced.")
@@ -7058,9 +7073,12 @@ async def _append_file_impl(filename: str, content: Any, sandbox_dir: Path, more
                 if len(_old) + len(_part) > APPEND_MAX_FILE_BYTES:
                     return (f"Error: '{filename}' grew past the append limit while it was being "
                             f"appended to — nothing was appended.")
+                _utf16 = _utf16_refusal(filename, bytes(_old[:8192]))
+                if _utf16:
+                    return ToolOutcome.rejected(_utf16, world_changed=False, reason_code="utf16")
                 if _looks_like_binary(bytes(_old[:8192])) or _old[:2] in (b"\xff\xfe", b"\xfe\xff"):
                     return ToolOutcome.rejected(
-                        f"Error: '{filename}' is a binary file or UTF-16 text; UTF-8 text at its end would damage "
+                        f"Error: '{filename}' is a binary file; UTF-8 text at its end would damage "
                         f"it, so nothing was added. Change it with a program that reads its format (execute).",
                         world_changed=False, reason_code="binary")
                 _new = _part
@@ -8136,6 +8154,35 @@ _FIND_TIMEOUT_S = 15
 _RG_META = frozenset("\\.+*?()|[]{}^$")
 #: a match as ripgrep prints it: `path:12:text`, or `12:text` for one named file (its errors are `rg: path: why`)
 _RG_HIT_RE = re.compile(r"^(?:(?!rg: ).+?:)?\d+:|^(?!rg: ).*\bbinary file matches")
+_RG_LINE_RE = re.compile(r"^(?:(/.+?):)?(\d+):(.*)$", re.S)
+_RG_OMITTED = "[Omitted long "
+#: what ripgrep says of an expression that can match a line break, without --multiline
+_RG_NEEDS_MULTILINE = "is not allowed in a regex"
+#: the look at git-ignored and binary files leaves out larger ones: a disk image can be one line, held in memory
+_WIDE_MAX = "50M"
+#: an escape, a character class, or a line break
+_RX_PART_RE = re.compile(r"\\n|\\.|\[\^?\]?(?:\\.|\[:\w+:\]|[^\]\\])*\]|\r?\n", re.S)
+
+
+def _stop_words(code, spent: float, limit: int) -> str:
+    """How a command of the sandbox was ended before it was through; "" when it was not."""
+    if code not in _TIMEOUT_CODES:
+        return ""
+    if code == 137 and spent < limit:       # `timeout` kills only after the limit
+        return f"killed after {spent:.1f} seconds, most likely because it needed too much memory"
+    return f"stopped after {limit} seconds"
+
+
+def _timed_run(sandbox_manager, command: str, timeout: int):
+    """``(output, exit code, how it was stopped or "")``"""
+    t0 = time.monotonic()
+    out, code = sandbox_manager.execute(command, timeout=timeout)
+    out = str(out or "")
+    if out.strip() == f"[SYSTEM ERROR]: Process failed (Exit {code}) with no output.":
+        out = ""                            # the docker layer's words for "it printed nothing"
+    if code == 137 and out.startswith("[SANDBOX INFRA ERROR"):
+        code = 1                            # the container went away: that is what the output says
+    return out, code, _stop_words(code, time.monotonic() - t0, timeout)
 
 
 def _no_sandbox(what: str):
@@ -8144,12 +8191,53 @@ def _no_sandbox(what: str):
         f"'symbols' work without it.", reason_code="no_sandbox")
 
 
-def _readings(pattern: str) -> str:
-    """ripgrep's arguments for ``pattern`` as an expression, and beside it as the exact text it is."""
-    args = f"-e {shlex.quote(pattern)}"
-    if not _RG_META.isdisjoint(pattern):
-        args += " -e " + shlex.quote("".join("\\" + c if c in _RG_META else c for c in pattern))
-    return args
+def _readings(pattern: str) -> list:
+    r"""The expressions to search for: ``pattern`` as the exact text it is, then as the expression it may be.
+
+    The text comes first: ripgrep 13 joins them with a bare `|`, and what a pattern leaves open (`\` at its end,
+    `(?i)`, a comment after `(?x)`) must not reach the other one. A line break stands for `\r\n` too."""
+    text = re.sub(r"\r?\n", lambda _m: r"(?:\r?\n)", "".join("\\" + c if c in _RG_META else c for c in pattern))
+    if pattern.strip() and text.endswith(r"(?:\r?\n)"):
+        text = text[:-1] + r"|\z)"                 # the last line of a file may have no line break
+    if _RG_META.isdisjoint(pattern):
+        return [text]
+    spaced = re.search(r"\(\?\w*x", pattern)      # there a line break in the pattern means nothing
+    return [text, _RX_PART_RE.sub(lambda m: r"(?:\r?\n)" if m[0] == r"\n" or (m[0][-1] == "\n" and m[0][0] in "\r\n"
+                                                                              and not spaced) else m[0], pattern)]
+
+
+def _rg_args(readings: list) -> str:
+    return " ".join("-e " + shlex.quote(x) for x in readings)
+
+
+def _old_encoding(pattern: str) -> str:
+    """The one-byte encoding a file that is not UTF-8 would hold ``pattern`` in; "" when none does."""
+    for name in ("windows-1252", "windows-1253") if not pattern.isascii() else ():
+        try:
+            pattern.encode(name)
+            return name
+        except UnicodeEncodeError:
+            continue
+    return ""
+
+
+def _was_utf8(shown: str, encoding: str) -> bool:
+    """Is ``shown``, a line read as ``encoding``, in truth UTF-8 (`é` read as `Ã©`)?"""
+    piece = shown.startswith("… ")                # out of a long line: it may begin and end inside a character
+    raw = bytearray()
+    for c in shown[2:-2] if piece else shown:
+        try:
+            raw += c.encode(encoding)
+        except UnicodeEncodeError:
+            raw += bytes([ord(c)]) if ord(c) < 256 else b"\xff"
+    try:
+        if piece:
+            codecs.getincrementaldecoder("utf-8")("strict").decode(bytes(raw).lstrip(bytes(range(0x80, 0xC0))))
+        else:
+            raw.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
 
 
 def _search_kind(path: Path, root: Path) -> str:
@@ -8247,69 +8335,112 @@ async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None
         # hidden files always (.env); git-ignored files only when the call
         # names a path — a whole-workspace search through node_modules/.venv
         # flooded the head+tail cap and dropped the project's own hits (review)
-        # §5BB: a text file named by path is searched past a NUL byte too.
-        _rg = ("rg --line-number --no-heading --color=never --max-columns=300 "
+        # §5BB: a text file named by path is searched past a NUL byte too; --crlf: `$` stands before `\r\n` as well.
+        _rg = ("rg --line-number --no-heading --color=never --crlf --max-columns=300 "
                "--hidden --glob '!.git' " + ("--no-ignore-vcs " if filename else "")
                + ("--text " if kind in ("text", "not utf-8") else ""))
-        _rg_wide = "rg --files-with-matches --color=never --hidden --glob '!.git' --no-ignore --text "
+        _rg_wide = ("rg --files-with-matches --color=never --crlf --hidden --glob '!.git' --no-ignore --text "
+                    f"--max-filesize={_WIDE_MAX} ")
 
-        def _run(flags: str, timeout: int = _SEARCH_TIMEOUT_S):
-            out, code = sandbox_manager.execute(f"{flags} {escaped_path}", timeout=timeout)
-            out = str(out or "")
-            if out.strip() == f"[SYSTEM ERROR]: Process failed (Exit {code}) with no output.":
-                out = ""                            # the docker layer's words for "it printed nothing"
-            return out, code
+        def _run(flags: str, timeout: int = _SEARCH_TIMEOUT_S, where: str = escaped_path):
+            return _timed_run(sandbox_manager, f"{flags} {where}", timeout)
 
-        def _search(text: str):
-            """``(output, exit code, why only as plain text)``. The schema says "exact text" and the model also
-            sends regular expressions: both readings are searched, in one run. `f(3)`, `items[0]` and `$5` are valid
-            expressions that match something else, and were "NOT FOUND" (§5BB)."""
-            multi = "--multiline " if "\n" in text else ""
-            why = ""
-            if re.search(r"(?<!\\)\|\|", text):
-                why = "as a regular expression '||' matches every line"
-            else:
-                out, code = _run(_rg + multi + _readings(text))
-                if code == 2 and "regex parse error" in out:
+        def _matches_every_line(expression: str, multi: str) -> bool:
+            """`foo|`, `| Name |`, `a || b`: an alternative that is empty matches everywhere. ripgrep itself is
+            asked, with an empty line and one no pattern means. `.*` and `^` are asked for as they are."""
+            if "|" not in expression or (_RG_META.isdisjoint(expression.replace("|", "")) and all(expression.split("|"))):
+                return False
+            probe = f"printf '\\n\\001\\n' | rg --count --crlf {multi}-e {shlex.quote(expression)} -"
+            out, code, _stop = _timed_run(sandbox_manager, f"sh -c {shlex.quote(probe)}", 5)
+            return code == 0 and out.strip() == "2"
+
+        def _around_the_match(out: str, readings: list, flags: str) -> str:
+            """``out`` with the text around the match in place of `[Omitted long matching line]`."""
+            lines = out.split("\n")
+            long = {}
+            for n, ln in enumerate(lines):
+                m = _RG_LINE_RE.match(ln)
+                if m and m[3].startswith(_RG_OMITTED):
+                    long.setdefault(m[1] or container_path, {})[m[2]] = n
+            if not long:
+                return out
+            near = "-e " + shlex.quote(".{0,120}(?:" + "|".join(readings) + ").{0,120}")
+            got, _code, _stop = _run(
+                f"{_rg}{flags}--only-matching --with-filename --max-columns=1500 --max-columns-preview {near}", 10,
+                " ".join(shlex.quote(p) for p in list(long)[:20]))
+            pieces = {}
+            for ln in got.split("\n"):
+                m = _RG_LINE_RE.match(ln)
+                if m and m[2] in long.get(m[1], ()) and not m[3].startswith(_RG_OMITTED):
+                    pieces.setdefault(long[m[1]][m[2]], []).append(m[3])
+            for n, found in pieces.items():
+                start = lines[n][:lines[n].index(_RG_OMITTED)]
+                lines[n] = "\n".join(f"{start}… {x.strip()} …" for x in found[:3])
+                if len(found) > 3:
+                    lines[n] += f"\n{start}[{len(found) - 3} more places in this long line]"
+            return "\n".join(lines)
+
+        def _search(text: str, extra: str = ""):
+            """``(output, exit code, how it was stopped, why only as plain text, flags, readings)``. The schema says
+            "exact text" and the model also sends regular expressions: both readings are searched, in one run.
+            `f(3)`, `items[0]` and `$5` are valid expressions that match something else, and were "NOT FOUND" (§5BB)."""
+            readings, why = _readings(text), ""
+            flags = extra + ("--multiline " if "\n" in text else "")
+            for _ in range(3):
+                if len(readings) > 1 and _matches_every_line(readings[1], flags):
+                    readings, why = readings[:1], "as a regular expression it matches every line"
+                out, code, stop = _run(f"{_rg}{flags}{_rg_args(readings)}")
+                if code == 2 and "--multiline" not in flags and _RG_NEEDS_MULTILINE in out:
+                    flags += "--multiline "
+                elif code == 2 and len(readings) > 1 and "regex parse error" in out:
                     # `print(` is a broken regex, not a failed search (§4LL review)
-                    why = f"'{text}' is not a valid regular expression"
-            if why:
-                out, code = _run(f"{_rg}{multi}-F -e {shlex.quote(text)}")
-            return out, code, why
+                    readings, why = readings[:1], f"'{text}' is not a valid regular expression"
+                else:
+                    break
+            if "--multiline" not in flags:
+                out = _around_the_match(out, readings, flags)
+            return out, code, stop, why, flags, readings
 
-        output, exit_code, _as_text = await asyncio.to_thread(_search, pattern)
+        output, exit_code, stopped, _as_text, _flags, _parts = await asyncio.to_thread(_search, pattern)
         notes = []
         if _as_text:
             notes.append(f"[searched as plain text: {_as_text}]")
         inner = pattern[1:-1]
         if exit_code == 1 and not output.strip() and inner.strip() and pattern[0] == pattern[-1] and pattern[0] in "'\"":
-            _out, _code, _ = await asyncio.to_thread(_search, inner)
-            if _code == 0 and _out.strip():
-                output, exit_code = _out, _code
+            _again = await asyncio.to_thread(_search, inner)
+            if _again[1] == 0 and _again[0].strip():
+                output, exit_code = _again[:2]
                 notes = [f"[nothing matches with the quotes; these match {inner} without them]"]
-        stopped = exit_code in _TIMEOUT_CODES
+        _enc = _old_encoding(pattern) if exit_code == 1 and not output.strip() else ""
+        if _enc:
+            # letters outside ASCII, and a file that is not UTF-8 (a spreadsheet export): the bytes differ
+            _again = await asyncio.to_thread(_search, pattern, f"--encoding={_enc} ")
+            _old = [ln for ln in _again[0].split("\n")
+                    if (m := _RG_LINE_RE.match(ln)) and not _was_utf8(m[3], _enc)]
+            if _old:
+                output, exit_code = "\n".join(_old), 0
+                notes.append(f"[found in text that is not UTF-8, read as {_enc}]")
         _hits = [ln for ln in output.split("\n") if _RG_HIT_RE.match(ln)]
         if stopped or exit_code == 2:
             # rg exits 2 when ANY file errored, even with matches printed —
             # keep the matches (review); fail only when nothing was found
             if not _hits:
                 return ToolOutcome.failed(
-                    (f"Error: the search was stopped after {_SEARCH_TIMEOUT_S} seconds, before it was through: whether "
+                    (f"Error: the search was {stopped}, before it was through: whether "
                      f"the pattern is there is NOT known. Name a smaller folder or a file with path=." if stopped else
                      f"Error: the search failed (rg exit 2): {output.strip()[:400]}"),
                     reason_code="search_timeout" if stopped else "search_error")
             output = "\n".join(_hits)
-            notes.append(f"[INCOMPLETE: the search was stopped after {_SEARCH_TIMEOUT_S} seconds; there may be more "
+            notes.append(f"[INCOMPLETE: the search was {stopped}; there may be more "
                          f"matches — name a smaller folder with path=]" if stopped else
                          "[note: some files could not be read and were skipped]")
         elif exit_code != 0 and output.strip():
             # not rg's answer: the sandbox itself failed
             return ToolOutcome.failed(f"Error: the search could not run: {output.strip()[:400]}",
                                       reason_code="search_error")
-        elif exit_code == 0 and not _as_text and _hits and not _RG_META.isdisjoint(pattern) \
-                and all(pattern in ln for ln in _hits):
+        elif exit_code == 0 and len(_parts) > 1 and _hits and not notes and all(pattern in ln for ln in _hits):
             # every line shown holds the pattern as it was typed: say so when the expression itself matches nothing
-            _out, _code = await asyncio.to_thread(_run, f"{_rg}--quiet -e {shlex.quote(pattern)}")
+            _out, _code, _ = await asyncio.to_thread(_run, f"{_rg}{_flags}--quiet {_rg_args(_parts[1:])}")
             if _code == 1:
                 notes.append("[matched as plain text; as a regular expression the pattern matches nothing]")
 
@@ -8323,15 +8454,13 @@ async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None
                              "duplication; the whole workspace was searched.]")
             if kind == "binary":
                 notes.append(f"['{filename}' is a binary file: only its raw bytes were searched]")
-            if kind == "not utf-8" and not pattern.isascii():
-                notes.append(f"['{filename}' is not UTF-8, so letters outside ASCII cannot match in it; search for a "
-                             f"part without them]")
+            if not pattern.isascii():
+                notes.append(f"[letters outside ASCII were looked for in UTF-8{' and ' + _enc if _enc else ''} text "
+                             f"only; a part without them matches in any file]")
             if kind == "folder":
                 # §5BB: "NOT FOUND" also covered the files a folder search leaves out: git-ignored ones, and
                 # those with a NUL byte. Only an empty answer pays for this second look.
-                flags = f"-F -e {shlex.quote(pattern)}" if _as_text else _readings(pattern)
-                _out, _code = await asyncio.to_thread(
-                    _run, _rg_wide + ("--multiline " if "\n" in pattern else "") + flags, 10)
+                _out, _code, _stop = await asyncio.to_thread(_run, _rg_wide + _flags + _rg_args(_parts), 10)
                 _left = [ln for ln in _out.split("\n") if ln.startswith("/")]
                 if _left:
                     return (f"Report: '{pattern}' is in no file this search covers, but it IS in {len(_left)} that it "
@@ -8340,6 +8469,13 @@ async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None
                             + "".join(" " + n for n in notes))
                 if _code not in (0, 1):
                     notes.append("[git-ignored files and files with binary data in them were not all searched]")
+                _out, _code, _stop = await asyncio.to_thread(
+                    _timed_run, sandbox_manager,
+                    f"find {escaped_path} -name .git -prune -o -type f -size +{_WIDE_MAX} -print", 5)
+                _big = [ln for ln in _out.split("\n") if ln.startswith("/")]
+                if _big:
+                    notes.append(f"[over {_WIDE_MAX}B, so searched only if it is text and not git-ignored: "
+                                 f"{', '.join(_big[:5])}{' …' if len(_big) > 5 else ''}]")
             return (f"Report: No matches found for '{pattern}'. (rg exited 1, "
                     f"which for a search means the pattern was NOT FOUND — "
                     f"the search itself did not fail.){''.join(' ' + n for n in notes)}")
@@ -8387,17 +8523,26 @@ _FIND_SHOWN = 100
 _FIND_READ = 5000          # paths taken from one find run
 
 
+#: `{a,b}` or `[…]` in a glob; a folder or file can also be called that (`[slug]`, `a{1,2}.txt`)
+_GLOB_GROUP_RE = re.compile(r"\{([^{}]*,[^{}]*)\}|\[([^\]/]+)\]")
+
+
 def _glob_braces(pattern: str, most: int = 64) -> list:
-    """``*.{ts,tsx}`` as the plain globs it stands for (find knows no braces); the pattern itself when it has none."""
-    done, todo = [], [pattern]
+    """``*.{ts,tsx}`` as the plain globs it stands for (find knows no braces), and every `{…,…}` and `[…]` also as
+    the literal name it may be; the pattern itself when it has none."""
+    done, todo = [], [("", pattern)]
     while todo and len(done) + len(todo) <= most:
-        p = todo.pop(0)
-        m = re.search(r"\{([^{}]*,[^{}]*)\}", p)
+        head, rest = todo.pop(0)
+        m = _GLOB_GROUP_RE.search(rest)
         if m is None:
-            done.append(p)
+            done.append(head + rest)
+            continue
+        head, tail = head + rest[:m.start()], rest[m.end():]
+        if m[1] is not None:
+            todo += [(head, alt + tail) for alt in m[1].split(",")] + [(head + m[0].replace("[", "\\["), tail)]
         else:
-            todo += [p[:m.start()] + alt + p[m.end():] for alt in m.group(1).split(",")]
-    return list(dict.fromkeys(done + todo))
+            todo += [(head + m[0], tail), (head + "\\" + m[0], tail)]
+    return list(dict.fromkeys(done + [h + t for h, t in todo]))
 
 
 def _glob_regex(pattern: str) -> str:
@@ -8412,6 +8557,8 @@ def _glob_regex(pattern: str) -> str:
             out, i = out + "[^/]*", i + 1
         elif pattern[i] == "?":
             out, i = out + "[^/]", i + 1
+        elif pattern[i] == "\\" and i + 1 < len(pattern):       # as find reads it
+            out, i = out + re.escape(pattern[i + 1]), i + 2
         elif pattern[i] == "[" and pattern.find("]", i + 2) > 0:
             j = pattern.index("]", i + 2)
             body = pattern[i + 1:j]
@@ -8486,7 +8633,7 @@ async def tool_find_files(pattern: str, sandbox_manager, path: str = ".", sandbo
         skip = [n for n in (".git", "node_modules", "__pycache__") if n not in parts] + ([] if hidden else [".*"])
 
         def _find(skipped):
-            """``(paths, skipped folders, other output, exit code, cut at _FIND_READ)`` of one run."""
+            """``(paths, skipped folders, other output, exit code, how it was stopped, cut at _FIND_READ)`` of one run."""
             # `-prune` alone would let a hidden FILE through to the tests on the right of -o
             prune = ("" if not skipped else
                      "\\( " + " -o ".join(f"-name {shlex.quote(n)}" for n in skipped)
@@ -8497,9 +8644,9 @@ async def tool_find_files(pattern: str, sandbox_manager, path: str = ".", sandbo
             # interpreted (mirrors the `bash -c` pattern in execute.py).
             _inner = (f"find {shlex.quote(search_path)} {prune}\\( -type f -o -type l \\) "
                       f"\\( {' -o '.join(tests)} \\) -print | head -n {_FIND_READ}")
-            output, code = sandbox_manager.execute(f"sh -c {shlex.quote(_inner)}", timeout=_FIND_TIMEOUT_S)
+            output, code, stop = _timed_run(sandbox_manager, f"sh -c {shlex.quote(_inner)}", _FIND_TIMEOUT_S)
             paths, other = [], []
-            lines = str(output or "").split("\n")
+            lines = output.split("\n")
             for ln in lines:
                 if ln.startswith(("/", "./")) or ln == search_path:
                     paths.append(ln)
@@ -8517,24 +8664,25 @@ async def tool_find_files(pattern: str, sandbox_manager, path: str = ".", sandbo
                 # from the folder that was searched; else the same path further down
                 found = ([x for x in found if re.fullmatch(root + rx, x, re.S)]
                          or [x for x in found if re.fullmatch(root + "(?:.*/)?" + rx, x, re.S)])
-            return found, left, other, code, len(lines) > _FIND_READ
+            return found, left, other, code, stop, len(lines) > _FIND_READ
 
-        found, left, other, code, cut = await asyncio.to_thread(_find, skip)
+        found, left, other, code, stopped, cut = await asyncio.to_thread(_find, skip)
         notes = []
-        if not found and code not in _TIMEOUT_CODES and not (other and not left and code != 0):
-            again, _l, other2, code2, cut2 = await asyncio.to_thread(_find, [])
-            if again:
-                found, left, other, code, cut = again, [], other2, code2, cut2
+        if not found and not stopped and not (other and not left and code != 0):
+            _again = await asyncio.to_thread(_find, [])
+            if _again[0]:
+                found, _l, other, code, stopped, cut = _again
+                left = []
                 notes.append("[Found only among what a find leaves out: hidden files and folders, node_modules, "
                              "__pycache__.]")
-            elif code2 in _TIMEOUT_CODES:
+            elif _again[4]:
                 notes.append("[Hidden folders and node_modules were not all looked through.]")
-        if code in _TIMEOUT_CODES:
+        if stopped:
             if not found:
                 return ToolOutcome.failed(
-                    f"Error: the find was stopped after {_FIND_TIMEOUT_S} seconds, before it was through: whether such "
+                    f"Error: the find was {stopped}, before it was through: whether such "
                     f"a file exists is NOT known. Name a smaller folder with path=.", reason_code="find_timeout")
-            notes.append(f"[INCOMPLETE: the find was stopped after {_FIND_TIMEOUT_S} seconds; there may be more — "
+            notes.append(f"[INCOMPLETE: the find was {stopped}; there may be more — "
                          f"name a smaller folder with path=.]")
         elif other:
             if not found and not all(ln.startswith("find: ") for ln in other):
@@ -9148,8 +9296,8 @@ def _mark_chunk_read(sandbox_dir, target_path, shown: str, chunk_size, max_conte
             _mark_read(path, page=int(pdf.group(1)), pages_total=int(pdf.group(2)))
         return
     text = re.search(r"(?m)^--- \[TEXT DATA - Section (\d+) of \d+\] ---", shown[:600])   # the section SERVED
-    if not text:
-        return
+    if not text or re.match(r"\n\n\[[\d,]+ (?:NUL bytes|bytes of binary data), no text\]\n\n---", shown[text.end():]):
+        return                                   # §5BB: nothing, or nothing of the file, was shown
     try:
         size = int(chunk_size)
     except (TypeError, ValueError):
