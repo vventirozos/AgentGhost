@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from ghost_agent.tools import file_system as FS
-from ghost_agent.tools.execute import _bulk_destructive, _released_shell_block, _rerun_unsafe
+from ghost_agent.tools.execute import _bulk_destructive, _released_shell_block, _never_started
 
 RELEASED = "aaaaaaaaaaaa"
 DEV = "bbbbbbbbbbbb"
@@ -168,15 +168,16 @@ def test_reading_a_released_workspace_is_allowed(cmd, wd):
 
 # ── execute: the re-run heal ─────────────────────────────────────────────────
 @pytest.mark.parametrize("cmd,unsafe", [
-    ("find . -name '*.tmp' -print0 | xargs -0 rm", True), ("ls *.log | xargs -r rm", True),
-    ("ls | xargs -I{} rm {}", True), ("cat l | xargs -n1 rm -f", True), ("timeout 5 rm x", True),
-    ("nice rm x", True), ("exec rm x", True), ("sudo -u root rm x", True),
-    ("echo 'a > b'; cat missing", False), ("cmd 2>&1; cat missing", False),
+    ("find . -name '*.tmp' -print0 | xargs -0 rm; python3 run.py", True), ("ls *.log | xargs -r rm; python3 run.py", True),
+    ("ls | xargs -I{} rm {}; python3 run.py", True), ("cat l | xargs -n1 rm -f; python3 run.py", True), ("timeout 5 rm x; python3 run.py", True),
+    ("nice rm x; python3 run.py", True), ("exec rm x; python3 run.py", True), ("sudo -u root rm x; python3 run.py", True),
+    ("echo 'a > b'; python3 run.py", False), ("ls x 2>&1; python3 run.py", False),
 ])
 def test_the_rerun_guard_sees_verbs_behind_options(cmd, unsafe):
     """Fails in the world where `xargs\\s+(\\w+)` needed the verb right after
     xargs, and a non-final segment's quoted `>` or `2>&1` counted as a write."""
-    assert _rerun_unsafe(cmd) is unsafe
+    miss = "python3: can't open file '/workspace/run.py': [Errno 2] No such file or directory"
+    assert bool(_never_started(cmd, miss)) is not unsafe
 
 
 # ── forget ───────────────────────────────────────────────────────────────────

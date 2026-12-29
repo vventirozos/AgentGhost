@@ -12,8 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from ghost_agent.tools.execute import (
-    tool_execute, _normalise_exit, _bash_c, _take_pipestatus, _missing_target_named_by,
-    _looks_like_file_not_found)
+    tool_execute, _normalise_exit, _bash_c, _take_pipestatus, _never_started)
 
 
 def _mgr(returns):
@@ -96,15 +95,16 @@ async def test_a_fast_kill_of_a_script_is_not_reported_as_a_timeout(tmp_path):
 # ── F4: a runtime data-file miss is not re-run from the sandbox root ──
 
 def test_the_root_rerun_is_for_the_file_the_command_names():
-    assert _missing_target_named_by("python3 chart.py",
-                                    "python3: can't open file '/workspace/projects/p/chart.py': [Errno 2]")
-    assert not _missing_target_named_by("node app.js",
-                                        "Error: ENOENT: no such file or directory, open 'data/users.json'")
-    # a wrong-cwd `node server.js` (stack trace and all) still re-runs; npm's
-    # implicit package.json counts as named
-    assert _missing_target_named_by("node server.js",
-                                    "Error: Cannot find module '/workspace/projects/p/server.js'\n    at Module._resolve")
-    assert _missing_target_named_by("npm start", "npm ERR! enoent ENOENT: no such file or directory, open '/w/package.json'")
+    assert _never_started("python3 chart.py",
+                          "python3: can't open file '/workspace/projects/p/chart.py': [Errno 2]")
+    assert not _never_started("node app.js",
+                              "Error: ENOENT: no such file or directory, open 'data/users.json'")
+    # a wrong-cwd `node server.js` (stack trace and all) still re-runs; §5BB: `npm start` does not (only a script
+    # its interpreter could not find proves that nothing ran), nor a module `server.js` itself asked for
+    miss = "Error: Cannot find module '/workspace/projects/p/server.js'\n    at Module._resolve {\n  requireStack: %s\n}"
+    assert _never_started("node server.js", miss % "[]")
+    assert not _never_started("node server.js", miss % "[ '/workspace/projects/p/main.js' ]")
+    assert not _never_started("npm start", "npm ERR! enoent ENOENT: no such file or directory, open '/w/package.json'")
 
 
 # ── quiet find: the sandbox's "no output" placeholder is not output ──

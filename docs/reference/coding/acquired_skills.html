@@ -119,7 +119,7 @@ lives OUTSIDE the sandbox (in $GHOST_HOME/system/memory/acquired_skills/) so
 `import greece_top_news` and `python3 acquired_skills/greece_top_news.py` will
 both fail with ModuleNotFoundError / ENOENT. Just call `greece_top_news` the
 way you'd call any built-in tool.</code></pre>
-  <p>Plus an <a href="execute.html">inline-<code>-c</code> block</a> heuristic: if the LLM's rejected body looks like a skill-invocation wrap (<code>from X import X</code> where the module and symbol match, or <code>acquired_skills/X.py</code> in a subprocess call), the SYSTEM BLOCK error appends a targeted hint pointing at the canonical <code>X(...)</code> invocation. So even if the LLM's first instinct is wrong, the rejection steers it at the right answer on the retry. Covered by <code>tests/test_acquired_skill_invocation_nudge.py</code> (6 cases including negative tests pinning that unrelated inline-<code>c</code> bodies never get a phantom skill hint).</p>
+  <p>If the model still imports the skill in a script or an inline <code>python -c</code>, the program runs and fails with its ImportError, and the <a href="execute.html#5bb">result</a> adds one line: the name is one of its tools, call it directly.</p>
 
   <h2>Storage layout</h2>
   <p>Canonical storage lives under <code>$GHOST_HOME/system/memory/acquired_skills/</code> — <strong>outside</strong> the Docker bind-mount. A sandbox wipe (<code>docker volume rm</code>, <code>rm -rf $GHOST_SANDBOX_DIR</code>, container recreation) no longer destroys learned skills. Execution is still sandboxed: the registry's skill-runner closure reads the canonical file and passes <code>content=</code> to <code>tool_execute</code>, which writes it into the sandbox just-in-time and runs it.</p>

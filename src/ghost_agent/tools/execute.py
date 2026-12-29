@@ -2148,7 +2148,7 @@ def _never_started(command: str, out) -> str:
             continue
         kind, script = got
         tail = r"(?:[^'\n]*/)?" + re.escape(re.sub(r"^(?:\./)+", "", script).lstrip("/"))
-        rx = {"python": rf"(?m)^\S*python[\d.]*: can't open file '{tail}'(?!: \[Errno (?!2\]))",
+        rx = {"python": rf"(?m)^\S*[Pp]ython[\d.]*: can't open file '{tail}'(?!: \[Errno (?!2\]))",
               "node": rf"Cannot find module '{tail}'[\s\S]*requireStack: \[\]",
               }.get(kind, rf"(?m)^(?:/\S*/)?(?:ba|da|z|k)?sh: (?:line \d+: |\d+: )?(?:cannot open |can't open )?'?(?:\./)*{tail}'?: "
                           r"(?:No such file(?: or directory)?|not found)\s*$")

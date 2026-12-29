@@ -17,7 +17,7 @@ import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../src')))
 
-from ghost_agent.tools.execute import tool_execute, _looks_like_file_not_found
+from ghost_agent.tools.execute import tool_execute, _never_started
 
 
 def _mock_mgr(returns):
@@ -31,11 +31,13 @@ def _mock_mgr(returns):
 
 class TestLooksLikeFileNotFound:
     def test_startup_miss_is_healable(self):
-        assert _looks_like_file_not_found(
+        assert _never_started(
+            "python3 x.py",
             "python3: can't open file 'x.py': [Errno 2] No such file or directory")
 
     def test_traceback_runtime_miss_is_not_healable(self):
-        assert not _looks_like_file_not_found(
+        assert not _never_started(
+            "python3 x.py",
             "Traceback (most recent call last):\n"
             "  File 'p.py', line 3, in <module>\n"
             "FileNotFoundError: [Errno 2] No such file or directory: 'data.csv'")

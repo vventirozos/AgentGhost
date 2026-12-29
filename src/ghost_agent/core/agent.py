@@ -4491,8 +4491,8 @@ def _written_paths_from_confirmation(content: str) -> list:
 #     re-verify;
 #   • no repair round could ever clear it — the "missing deliverable" was
 #     a file the agent had deliberately removed;
-#   • `tools/execute.py`'s inline-`python -c` block message PRESCRIBES
-#     `file_system(write, path="probe.py")`, so the agent was refuted for
+#   • `tools/execute.py`'s inline-`python -c` block message (gone since
+#     §5BB) prescribed `file_system(write, path="probe.py")`, so the agent was refuted for
 #     obeying another subsystem's instruction.
 # Only the operator's human label (`_human_label_locked`) stopped the late
 # REFUTED from backfilling a correct turn into the corpus as a FAILURE.
