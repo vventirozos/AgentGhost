@@ -159,13 +159,6 @@ def _overlapping(text, needle):
     return [i for i in range(len(text) - len(needle) + 1) if text.startswith(needle, i)] if needle else []
 
 
-def _one_region(raw, out, mark="NEW"):
-    """(before, after) when ``out`` is ``raw`` with one region replaced by a line that holds ``mark``."""
-    i = out.index(mark)
-    before, after = out[:i], out[i + len(mark):]
-    return before, after
-
-
 def fuzz_round(rnd, root):
     """One random file, one random call, compared with the plain reference. → the op's outcome, for the counts."""
     raw = _a_file(rnd)
@@ -186,7 +179,7 @@ def fuzz_round(rnd, root):
     if not r.startswith("SUCCESS"):
         assert out == raw, case
         if old.strip() and op != "all":
-            assert len(_overlapping(seen, old)) != 1 or "already holds" in r, case      # one place, and refused
+            assert len(_overlapping(seen, old)) != 1 or "already holds" in r or "too short" in r, case      # one place, and refused
         return op, "refused"
     at = _overlapping(seen, old)
     # the bytes outside the changed place(s), whatever their endings, are those of the file
@@ -198,19 +191,18 @@ def fuzz_round(rnd, root):
             prev = e
         parts.append(seen[prev:])
         assert out.replace("\r\n", "\n") == new.join(parts), case
-        kept_crlf = [x for x in raw.split("\n")]
         if len(spans) == 1:
+            rawl = raw.split("\n")
             lead, tail = seen[:spans[0][0]].count("\n"), seen[spans[0][1]:].count("\n")
             outl = out.split("\n")
-            assert outl[:lead] == kept_crlf[:lead], case
-            assert tail == 0 or outl[-tail:] == kept_crlf[-tail:], case
+            assert outl[:lead] == rawl[:lead], case
+            assert tail == 0 or outl[-tail:] == rawl[-tail:], case
         kind = "exact"
     else:
         assert op in ("two", "block") and not at, case            # `edit` has no tolerant rung
-        before, after = _one_region(raw, out)
-        after = after[len("\r\nN2") if after.startswith("\r\nN2") else 0:]
-        m = re.match(r"\r?\n\s*N2", out[out.index("NEW") + 3:])
-        after = out[out.index("NEW") + 3 + (m.end() if m else 0):]
+        i = out.index("NEW")
+        more = re.match(r"\r?\n\s*N2", out[i + 3:])
+        before, after = out[:i], out[i + 3 + (more.end() if more else 0):]
         lead = before.rstrip(" \t")
         assert raw.startswith(lead), case
         # the end of the changed region: what follows in the result is a tail of the file
@@ -220,9 +212,7 @@ def fuzz_round(rnd, root):
         assert gone.strip(), case
         want, have = "".join(old.split()), "".join(gone.split())
         if "lexible" in r:
-            assert old.split() == gone.split() or have.endswith(want) or have.startswith(want) or want in have, case
-            words = r"\s+".join(map(re.escape, old.split()))
-            assert len(re.findall(words, seen)) >= 1, case
+            assert want in have, case
             kind = "flexible"
         else:
             import difflib

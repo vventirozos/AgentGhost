@@ -4304,12 +4304,14 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
             if hit.strategy == "flexible":
                 msg = f"SUCCESS: Flexible match found and replaced in '{filename}'."
             elif hit.strategy.startswith("fuzzy"):
-                msg = (f"SUCCESS: Fuzzy match ({hit.strategy.split(':')[1]} similar) found and replaced "
+                ratio = hit.strategy.split(":")[1]
+                msg = (f"SUCCESS: Fuzzy match ({ratio} similar) found and replaced "
                        f"in '{filename}'. Your `old_text` did not byte-match, but a single "
                        f"near-identical block was unambiguous.")
             else:
+                span_lines = hit.strategy.split(":")[1].replace("-", "–")
                 msg = (f"SUCCESS: Anchor match — replaced the block spanning lines "
-                       f"{hit.strategy.split(':')[1].replace('-', '–')} in '{filename}' "
+                       f"{span_lines} in '{filename}' "
                        f"(matched on its unique {'first+last lines' if hit.how == 'first_last' else 'signature + balanced braces'}; "
                        f"the middle differed from your old_text).")
         if spans:
@@ -6028,8 +6030,7 @@ async def tool_write_file(filename: str, content: Any, sandbox_dir: Path, more_p
                 return ToolOutcome.rejected(
                     f"SYSTEM INSTRUCTION: '{filename}' holds {_held:,} bytes and this write has no text, so it was "
                     f"NOT emptied and nothing was changed. If it should get new text, send that text in 'content'. "
-                    f"To empty it on purpose, use execute with command={json.dumps(': > ' + _cpath)} (its present "
-                    f"content is kept as a version).", world_changed=False, reason_code="would_empty_file")
+                    f"To empty it on purpose, use execute with command={json.dumps(': > ' + _cpath)}.", world_changed=False, reason_code="would_empty_file")
             if content == "" and path.name.lower() not in _EMPTY_OK_NAMES:
                 _empty_note = (" The file is EMPTY: if it should hold text, write it again with the text in "
                                "'content'.")
