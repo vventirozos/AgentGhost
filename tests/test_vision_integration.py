@@ -57,21 +57,15 @@ async def test_tool_vision_analysis_no_configured_nodes(mock_context):
     mock_resp = {"choices": [{"message": {"content": "native vision response"}}]}
     mock_context.llm_client.chat_completion = AsyncMock(return_value=mock_resp)
     
-    with patch("src.ghost_agent.tools.vision._get_safe_path") as mock_safe_path, \
-         patch("asyncio.to_thread") as mock_thread:
-        
-        mock_path_obj = MagicMock()
-        mock_path_obj.exists.return_value = True
-        mock_safe_path.return_value = mock_path_obj
-        mock_thread.return_value = b"fakebytes"
-        
-        res = await tool_vision_analysis(
-            action="describe_picture",
-            target="file.jpg",
-            llm_client=mock_context.llm_client,
-            sandbox_dir=mock_context.sandbox_dir
-        )
-        assert "native vision response" in res
+    # §5BG: a real file; a patched `to_thread` gave every step the same bytes
+    (mock_context.sandbox_dir / "file.jpg").write_bytes(b"fakebytes")
+    res = await tool_vision_analysis(
+        action="describe_picture",
+        target="file.jpg",
+        llm_client=mock_context.llm_client,
+        sandbox_dir=mock_context.sandbox_dir
+    )
+    assert "native vision response" in res
 
 @pytest.mark.asyncio
 async def test_llm_client_vision_routing():
@@ -102,16 +96,11 @@ async def test_tool_vision_analysis_path_healing(mock_context):
     mock_resp = {"choices": [{"message": {"content": "vision response"}}]}
     client.chat_completion = AsyncMock(return_value=mock_resp)
 
-    # Mock file reading so it doesn't crash on absolute path reads
-    with patch("src.ghost_agent.tools.vision._get_safe_path") as mock_safe_path, \
-         patch("asyncio.to_thread") as mock_thread:
-        
+    from src.ghost_agent.tools import vision as _v
+    for name in ("gen_abcd.png", "gen_xyz.png"):
+        (mock_context.sandbox_dir / name).write_bytes(b"fakebytes")
+    with patch("src.ghost_agent.tools.vision._get_safe_path", side_effect=_v._get_safe_path) as mock_safe_path:
         # Test case 1: /sandbox/ prefix stripped
-        mock_path_obj = MagicMock()
-        mock_path_obj.exists.return_value = True
-        mock_safe_path.return_value = mock_path_obj
-        mock_thread.return_value = b"fakebytes"
-
         target_hallucinated = "/sandbox/gen_abcd.png"
         res = await tool_vision_analysis(
             action="describe_picture",

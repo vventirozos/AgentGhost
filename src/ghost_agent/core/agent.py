@@ -11425,15 +11425,16 @@ def _result_failure_shaped(str_res: str, res_is_error: bool, outcome) -> bool:
 
 
 def _salvage_vision_args(block: str) -> dict:
-    """`target` / `action` / `prompt` of a malformed vision_analysis call,
+    """`target` / `action` / `prompt` (§5BG: and `region`, `page`, `pages`) of a malformed vision_analysis call,
     each read from its OWN tag or JSON key; {} when no target is found."""
     out: dict = {}
-    for key in ("target", "action", "prompt"):
+    for key in ("target", "action", "prompt", "region", "page", "pages"):
         m = (re.search(rf"<{key}>(.*?)</{key}>", block or "", re.DOTALL | re.IGNORECASE)
              # each quote style closes only on ITS OWN quote: "Is the user's
              # avatar visible?" kept its apostrophe (review)
              or re.search(rf"[\"']{key}[\"']\s*:\s*\"((?:[^\"\\]|\\.)*)\"", block or "", re.DOTALL)
-             or re.search(rf"[\"']{key}[\"']\s*:\s*'((?:[^'\\]|\\.)*)'", block or "", re.DOTALL))
+             or re.search(rf"[\"']{key}[\"']\s*:\s*'((?:[^'\\]|\\.)*)'", block or "", re.DOTALL)
+             or (key.startswith("page") and re.search(rf"[\"']{key}[\"']\s*:\s*(\d+)", block or "")))
         if m and m.group(1).strip():
             out[key] = m.group(1).strip()
     return out if out.get("target") else {}
@@ -12400,10 +12401,9 @@ def _images_inspected_this_turn(messages) -> set:
                     args = json.loads(args)
                 if not isinstance(args, dict):
                     continue
+                from ..utils.picture_files import picture_targets
                 for key in ("target", "path", "image", "file", "image_path", "url"):
-                    v = args.get(key)
-                    if isinstance(v, str) and v.strip():
-                        seen.add(os.path.basename(v.strip()))
+                    seen.update(os.path.basename(v) for v in picture_targets(args.get(key)))
             except Exception:  # noqa: BLE001
                 continue
     return seen
@@ -15376,7 +15376,7 @@ class GhostAgent:
                         if isinstance(block, dict) and block.get("type") == "image_url" and is_screen_turn():
                             new_content.append(block)            # §4YN: the pending question's (older ones went above)
                         elif isinstance(block, dict) and block.get("type") == "image_url":
-                            new_content.append({"type": "text", "text": "[Image attached and passed to vision node]"})
+                            new_content.append({"type": "text", "text": self._attachment_text(block, msg["content"])})
                         else:
                             new_content.append(block)
                     scrubbed_truncated.append({**msg, "content": new_content})
@@ -15559,7 +15559,7 @@ class GhostAgent:
             or (m.get("_summary") and m.get("_foreign")) for m in middle_messages)
 
         # Condense the middle messages using a fast LLM worker
-        condense_prompt = "The following is the middle segment of a long conversational transcript between an AI Agent and a User. Summarize the key actions taken, facts learned, and the current state of progress. Be concise. DO NOT write code. ONLY output the summary.\n\nTRANSCRIPT:\n"
+        condense_prompt = "The following is the middle segment of a long conversational transcript between an AI Agent and a User. Summarize the key actions taken, facts learned, and the current state of progress. Be concise. Keep the file name of every attached image, and what it was about. DO NOT write code. ONLY output the summary.\n\nTRANSCRIPT:\n"
         for m in middle_messages:
             if m.get("_summary"):
                 # s3-r13: an earlier summary is read from its KEY here too — the
@@ -15575,7 +15575,7 @@ class GhostAgent:
                         if item.get("type") == "text":
                             text_parts.append(item.get("text", ""))
                         elif item.get("type") == "image_url":
-                            text_parts.append("[Image attached and passed to vision node]")
+                            text_parts.append(self._attachment_text(item, content_val, short=True))
                 content_val = "\n".join(text_parts)
             content_str = str(content_val)
             condense_prompt += f"{m.get('role').upper()}:\n{content_str[:4000]}\n---\n"
@@ -27752,6 +27752,7 @@ class GhostAgent:
                     # traceback sit at the TAIL; the head+tail cut below keeps both
                     if len(str_res) > shield_limit and fname not in ["file_system", "recall", "deep_research", "web_search", "knowledge_base",
                                                                  "youtube_transcribe",   # §4TA: the same result as knowledge_base's
+                                                                 "vision_analysis",      # §5BG: a scan's pages and the call for the next ones
                                                                  "execute"]:
                         # Use a DISTINCT variable, not `payload`: the
                         # outer `payload` is reused later (e.g. the
@@ -30093,7 +30094,7 @@ class GhostAgent:
                                     text_parts.append(item.get("text", ""))
                                 elif item.get("type") == "image_url":
                                     if bool(getattr(self.context.llm_client, 'vision_clients', None)):
-                                        text_parts.append("[Image attached and passed to vision node]")
+                                        text_parts.append(self._attachment_text(item, content_val, short=True))
                                     else:
                                         text_parts.append(item) # Keep image dict
                         content_val = "\n".join(text_parts) if all(isinstance(x, str) for x in text_parts) else text_parts
@@ -35298,45 +35299,7 @@ class GhostAgent:
                                             if item.get("type") == "text":
                                                 text_parts.append(item.get("text", ""))
                                             elif item.get("type") == "image_url":
-                                                try:
-                                                    import base64 as __base64
-                                                    img_url = item.get("image_url", {}).get("url", "")
-                                                    if img_url.startswith("data:"):
-                                                        header, encoded = img_url.split(",", 1)
-                                                        img_data = __base64.b64decode(encoded)
-                                                        # Named by CONTENT (R11): this translation runs on every
-                                                        # model call and thread history re-sends images, so a
-                                                        # random name wrote (and, for a member, registered) a new
-                                                        # copy each time — evicting the member's own older files.
-                                                        filename = _attachment_filename(img_data, header)
-                                                        # Save into the active project's dir so the scoped
-                                                        # vision_analysis finds it by bare name and it shows
-                                                        # in the scoped listing (vision also has a root
-                                                        # fallback as a safety net).
-                                                        from ..tools.file_system import project_scoped_sandbox
-                                                        tmp_path = project_scoped_sandbox(self.context)[0] / filename
-                                                        if not os.path.lexists(tmp_path):
-                                                            # atomic (§4LM): a write cut short left a
-                                                            # truncated file the exists() gate never
-                                                            # rewrote — every later turn shipped it.
-                                                            # §4XC r1b: temp + rename relative to the
-                                                            # folder pinned from the OUTER root (a
-                                                            # project folder swapped for a link wrote
-                                                            # the attachment onto the host)
-                                                            from ..utils.host_paths import write_into_sandbox
-                                                            write_into_sandbox(tmp_path.parent, tmp_path, img_data)
-                                                        if requester_is_member():
-                                                            # the member's own pasted image is a member file (R10)
-                                                            self._note_member_files({filename})
-                                                        elif not _foreign_row(content_val):
-                                                            from ..utils import provenance as _prov_img   # §5BA
-                                                            if _prov_img.owner_acts():
-                                                                _prov_img.note_owner_file(img_data, tmp_path)
-                                                        text_parts.append(f"[Image attached. SAVED LOCALLY to '{filename}'. The picture itself is not shown to you here: you MUST use the `vision_analysis` tool with target='{filename}' to see it!]")
-                                                    else:
-                                                        text_parts.append(f"[Image attached at URL: {img_url}. The picture itself is not shown to you here: you MUST use the `vision_analysis` tool with target='{img_url}' to see it!]")
-                                                except Exception as e:
-                                                    text_parts.append(f"[Image attached but failed to parse: {e}]")
+                                                text_parts.append(self._attachment_text(item, content_val))
                                     content_val = "\n".join(text_parts)
                                     req_messages.append({"role": "user", "content": content_val})
                                 else:
@@ -36856,7 +36819,7 @@ class GhostAgent:
     # (R6 review: path checks lost twice — a leading space turned a URL into a
     # local path, and six synonym keys carried a reference the check never
     # read). Key allowlists close the class: an unknown key is refused.
-    _MEMBER_VISION_KEYS = frozenset({"action", "target", "prompt", "question"})
+    _MEMBER_VISION_KEYS = frozenset({"action", "target", "prompt", "question", "page", "pages", "region"})
     # §4MG review: `subjects` is allowed — a member was SHOWN it in the schema and
     # refused for using it, and the refusal steered to a name-only render (a
     # stranger). It fetches only the encyclopedia's own image for a name, over
@@ -36883,6 +36846,56 @@ class GhostAgent:
                 v = v[len(_pre):]
                 break
         return bool(v) and v in ok          # `ok` holds bare basenames only
+
+    def _attachment_text(self, item, row_content, short: bool = False) -> str:
+        """The line that stands for an attached picture in a message to the model: the picture is saved into the
+        workspace and the line names the file. §5BG: also where the conversation is condensed; the row said "passed to
+        vision node" there, without a name, so nothing could look at the picture again. ``short``: the name only."""
+        try:
+            import base64 as __base64
+            img_url = item.get("image_url", {}).get("url", "")
+            if not img_url.startswith("data:"):
+                if not re.match(r"https?://", img_url, re.IGNORECASE):
+                    return "[Image attached, but it could not be read: neither picture data nor a web address]"
+                return (f"[Image attached at URL: {img_url}]" if short else
+                        f"[Image attached at URL: {img_url}. The picture itself is not shown to you here: you MUST use the "
+                        f"`vision_analysis` tool with target='{img_url}' to see it!]")
+            header, encoded = img_url.split(",", 1)
+            img_data = __base64.b64decode(encoded)
+            # Named by CONTENT (R11): this translation runs on every
+            # model call and thread history re-sends images, so a
+            # random name wrote (and, for a member, registered) a new
+            # copy each time — evicting the member's own older files.
+            filename = _attachment_filename(img_data, header)
+            # Save into the active project's dir so the scoped
+            # vision_analysis finds it by bare name and it shows
+            # in the scoped listing (vision also has a root
+            # fallback as a safety net).
+            from ..tools.file_system import project_scoped_sandbox
+            tmp_path = project_scoped_sandbox(self.context)[0] / filename
+            if not os.path.lexists(tmp_path):
+                # atomic (§4LM): a write cut short left a
+                # truncated file the exists() gate never
+                # rewrote — every later turn shipped it.
+                # §4XC r1b: temp + rename relative to the
+                # folder pinned from the OUTER root (a
+                # project folder swapped for a link wrote
+                # the attachment onto the host)
+                from ..utils.host_paths import write_into_sandbox
+                write_into_sandbox(tmp_path.parent, tmp_path, img_data)
+            if requester_is_member():
+                # the member's own pasted image is a member file (R10)
+                self._note_member_files({filename})
+            elif not _foreign_row(row_content):
+                from ..utils import provenance as _prov_img   # §5BA
+                if _prov_img.owner_acts():
+                    _prov_img.note_owner_file(img_data, tmp_path)
+        except Exception as e:  # noqa: BLE001
+            return f"[Image attached but failed to parse: {e}]"
+        if short:
+            return f"[Image attached: '{filename}']"
+        return (f"[Image attached. SAVED LOCALLY to '{filename}'. The picture itself is not shown to you here: you MUST use the "
+                f"`vision_analysis` tool with target='{filename}' to see it!]")
 
     def _member_tool_refusal(self, cname, raw_args, tools_run_this_turn):
         """Why a MEMBER may not make this call, or None. Tools outside
@@ -36913,7 +36926,11 @@ class GhostAgent:
             tgt = args.get("target")
             if tgt is None:
                 return None
-            return None if self._member_file_value_ok(tgt, ok) else \
+            from ..utils.picture_files import picture_targets
+            # one name: exactly as written; a list: each as the tool will read it
+            tgts = picture_targets(tgt)
+            as_read = [tgt] if isinstance(tgt, str) and tgts == [tgt.strip()] else tgts
+            return None if tgts and all(self._member_file_value_ok(t, ok) for t in as_read) else \
                 "only an image generated for this channel, or a web URL, can be inspected"
         if set(args) - self._MEMBER_IMAGE_KEYS:
             return ("on this channel image_generation takes only the arguments "

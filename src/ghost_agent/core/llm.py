@@ -273,6 +273,32 @@ class NodeSaturated(Exception):
     """
 
 
+class PictureRefused(Exception):
+    """§5BG: the vision node answered a 4xx: it is up, and refused THIS request (a damaged picture, one over its limits).
+    The text is the node's own reason. It was reported as "offline", and the reason stayed in the log."""
+
+
+def _refusal_reason(exc) -> str:
+    """The node's own words in a 4xx answer that a second try repeats, else "" (401/403/404: the node is set up wrong;
+    408/425/429: come again later)."""
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return ""
+    code = exc.response.status_code
+    if not 400 <= code < 500 or code in (401, 403, 404, 408, 425, 429):
+        return ""
+    try:
+        body = exc.response.json()
+        err = body.get("error", body)
+        text = err.get("message") if isinstance(err, dict) else err
+    except Exception:  # noqa: BLE001 — not JSON: the body as it is
+        text = ""
+    try:
+        text = text or exc.response.text
+    except Exception:  # noqa: BLE001
+        text = ""
+    return f"HTTP {code}: " + (" ".join(str(text or "").split())[:300] or "no reason given")
+
+
 #: §5BA: the longest a call of a batch waits in the line of a chat node (the image node's own bound)
 QUEUE_WAIT_MAX_S = 780.0
 #: …and what it leaves of the request for its own answer
@@ -3320,6 +3346,7 @@ class LLMClient:
                 target_model = payload.get("model")
                 tried_nodes = []
                 _busy, _in_line_since = [], time.monotonic()
+                _refused, _last_fault = "", ""
 
                 node = self.get_vision_node(target_model, require_healthy=require_healthy)
                 if node is None:
@@ -3394,6 +3421,8 @@ class LLMClient:
                                 pretty_log("Vision Node Failed", f"{node['model']}: {_node_error_detail(e)} — trying next", level="WARNING", icon=Icons.WARN)
                             if isinstance(e, NodeSaturated):
                                 _busy.append(node)
+                            _refused = _refusal_reason(e) or _refused
+                            _last_fault = f"{node['model']}: {_node_error_detail(e)}"
                             target_model = None
                             node = self.get_vision_node(target_model, require_healthy=require_healthy)
                             continue
@@ -3404,19 +3433,19 @@ class LLMClient:
                     raise NodeSaturated(
                         f"the vision node is BUSY, not offline: it reads {_caps} picture(s) at a time and this call got no "
                         f"turn in {time.monotonic() - _in_line_since:.0f} s, behind other calls")
+                if _refused:
+                    raise PictureRefused(_refused)       # §5BG
                 pretty_log("Vision Compute Failed", "All vision nodes failed.", level="ERROR", icon=Icons.FAIL)
 
             # ⚠ Name which of the two it is. This said "the dedicated vision
             # node is offline or returned an error" even when NO vision pool
             # was ever configured — sending the operator to check a node that
             # does not exist (R4 lens B, NEW-13).
-            _why = ("no vision nodes are configured"
-                    if not getattr(self, "vision_clients", None)
-                    else "the dedicated vision node is offline or returned "
-                         "an error")
-            raise Exception(
-                f"Vision analysis failed: {_why}, and the main upstream "
-                f"model does not support image inputs.")
+            # §5BG: and what the node did; the old text also said the main model cannot see pictures, which is false
+            # where the vision node is the main server
+            _why = ("no vision nodes are configured" if not getattr(self, "vision_clients", None)
+                    else "no vision node gave an answer" + (f" ({_last_fault})" if _last_fault else ""))
+            raise Exception(f"Vision analysis failed: {_why}.")
 
         if use_worker and getattr(self, 'worker_clients', None):
             _pool_leg = "worker"

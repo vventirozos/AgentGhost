@@ -3,6 +3,7 @@
 as the static method it is) and `ContextManager`'s level, role and summary
 rules (never pinned; §4CA touched only the newest-user rule)."""
 import json
+import re
 
 import pytest
 
@@ -364,17 +365,18 @@ class TestPruneSummarisationPath:
                  {"role": "assistant", "content": "recent c"}, {"role": "user", "content": "now do it"}]
         return msgs
 
-    def test_image_parts_in_truncated_messages_reach_the_summariser_as_a_placeholder(self):
+    def test_image_parts_in_truncated_messages_reach_the_summariser_as_a_placeholder(self, tmp_path):
         """L5683-5690: a native image part must not be f-stringed into the
-        summariser prompt as its base64 — it becomes the placeholder text."""
+        summariser prompt as its base64 — it becomes a line with the file name."""
         middle = [{"role": "user", "content": [{"type": "text", "text": "look at this"},
                                                {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJDREVGR0hJSktMTU5PUA=="}}]}]
         middle += [{"role": "assistant", "content": f"work {i} " + "y" * 200} for i in range(12)]
         a = _prune_agent()
+        a.context.sandbox_dir, a.context.current_project_id = tmp_path, None
         asyncio.run(a._prune_context(self._msgs(middle), max_tokens=100))
         ca = a.context.llm_client.chat_completion.call_args
         sent = _json.dumps([list(ca.args), dict(ca.kwargs)], default=str)
-        assert "Image attached and passed to vision node" in sent
+        assert re.search(r"Image attached: 'vision_[0-9a-f]{12}\.png'", sent)          # §5BG: with its file name
         assert "QUJDREVGR0hJSktMTU5PUA" not in sent
 
     def test_an_assistant_finding_in_the_middle_is_kept_as_an_anchor(self):
