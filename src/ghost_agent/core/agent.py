@@ -3137,7 +3137,7 @@ def _which_request_line(pending_request) -> str:
                  "one (unchanged).")
 
 
-def _render_volatile_block(dynamic_state: str, pending_request="", *, kept: bool = False) -> str:
+def _render_volatile_block(dynamic_state: str, pending_request="", *, kept: bool = False, opening: str = "") -> str:
     """The ONLY assembler of a ``<system_state_update>`` block.
 
     ``dynamic_state`` is the per-turn state (CURRENT TIME, scrapbook, plan
@@ -3148,8 +3148,13 @@ def _render_volatile_block(dynamic_state: str, pending_request="", *, kept: bool
     so it is the first thing read on the message the model would otherwise
     mistake for a human turn. §4VW ``kept``: state that first appeared
     mid-request, kept where it appeared — no pending-request line (a later
-    queued message would leave it stale above the trailing block).
+    queued message would leave it stale above the trailing block). §5BI
+    ``opening``: a later note of a request (``core/tail_notes.py``) — its own
+    first line, which says whose text it is, and no closing line.
     """
+    if opening:
+        body = str(dynamic_state or "").strip()
+        return f"{_VOLATILE_BLOCK_OPEN}\n{opening}\n" + (body + "\n" if body else "") + _VOLATILE_BLOCK_CLOSE
     from .queued_messages import added_line as _added
     head = _pending_request_head(pending_request)
     added = "" if kept else _added()
@@ -3324,7 +3329,7 @@ def _listing_entries(text: str):
     return out if len(out) == int(m.group(1)) else {}
 
 
-def _listing_changes(base: str, cur: str) -> str:
+def _listing_changes(base: str, cur: str, *, brief: bool = False) -> str:
     """§4RW-d: the sandbox listing as the entries added, changed or removed
     since the request's first block — that block still holds the rest. A
     write used to put the whole listing (8.6k chars on the owner's 134-file
@@ -3332,12 +3337,19 @@ def _listing_changes(base: str, cur: str) -> str:
     old, new = _listing_entries(base), _listing_entries(cur)
     if not old or not new:
         return ""
+    if brief:                           # §5BI: a line that is no entry ("[Not listed — …]") would go unsaid
+        def _rest(text, entries):
+            entries = set(entries.values())
+            return [ln for ln in text.splitlines() if ln.strip() and ln not in entries and " entries under " not in ln]
+        if _rest(base, old) != _rest(cur, new):
+            return ""
     added = [ln for p, ln in new.items() if p not in old]
     changed = [ln for p, ln in new.items() if p in old and old[p] != ln]
     removed = [p for p in old if p not in new]
     count = next((ln for ln in cur.splitlines() if " entries under " in ln), "")
     lines = ["CURRENT SANDBOX STATE — changes to the listing shown earlier in this "
-             "request (every other entry there still holds):"]
+             "request (every other entry there still holds):" if not brief else
+             "CURRENT SANDBOX STATE — changes since the listing shown last (its other entries still hold):"]
     if count:
         lines.append(count)
     if added:
@@ -3381,7 +3393,7 @@ def _section_label(key: str, text: str) -> str:
     return first
 
 
-def _section_line_changes(base: str, cur: str, label: str = "") -> str:
+def _section_line_changes(base: str, cur: str, label: str = "", *, brief: bool = False) -> str:
     """§4VW: a long section as the lines that changed since the copy the
     request was shown (``base``, still in the prompt), in the section's
     order, each marked: "+" now in it, "−" gone from it, "=" an unchanged
@@ -3427,6 +3439,9 @@ def _section_line_changes(base: str, cur: str, label: str = "") -> str:
             "every line there not listed here is unchanged. \"+\" = now in it (new or changed); "
             "\"−\" = gone from it (removed, replaced, or dropped from a shortened list — not by "
             "itself untrue); \"=\" = an unchanged line, shown for where the others sit:")
+    if brief:                                   # §5BI: one of several notes that stay in the prompt
+        head = (f'Changes in "{label or _first_line(base)[:80]}" since it was shown last ("+" now in it, '
+                '"−" gone from it, "=" unchanged, for the place; its other lines still hold):')
     return "\n".join([head] + lines) + "\n\n"
 
 
@@ -3484,6 +3499,11 @@ _CONVERSATION_START_LABEL = (
     "[CONVERSATION START — the request to answer now is the user's MOST RECENT "
     "message (quoted as PENDING REQUEST in the state update at the end), which "
     "is not necessarily this one]")
+#: §5BI: earlier notes stay in the prompt, and the newest may stand before the last tool results
+_CONVERSATION_START_KEPT_LABEL = (
+    "[CONVERSATION START — the request to answer now is the user's MOST RECENT "
+    "message (quoted as PENDING REQUEST in the latest state update that names one), "
+    "which is not necessarily this one]")
 _NEWEST_MESSAGE_LABEL = (
     "[NEWEST MESSAGE — the request to answer is the one quoted above as "
     "PENDING REQUEST]")
@@ -8497,6 +8517,7 @@ def _render_assistant_with_tool_calls(content: str, tool_calls: list,
 from ..utils.token_counter import estimate_tokens
 from .request_effects import call_only_reads as _call_only_reads, side_by_side as _side_by_side  # §5AU C-1
 from . import step_memory as _step_memory
+from . import tail_notes as _tail_notes
 from . import screen_turn as _screen_turn
 from ..tools.registry import get_available_tools, TOOL_DEFINITIONS, get_active_tool_definitions  # pylint: disable=unused-import  # §4NM: the planner was its last user here; ~58 tests still patch this module attribute
 from ..tools.outcome import ToolOutcome as _TO
@@ -23161,7 +23182,8 @@ class GhostAgent:
     @staticmethod
     def _compose_injection(req_messages, stable_injection, dynamic_state, pin,
                            pending_request=None, first_user_is_request=False,
-                           sections=None, anchor=None, stable_label=False):
+                           sections=None, anchor=None, stable_label=False,
+                           keep_notes=False):
         """Place the per-turn stable + volatile context into ``req_messages``.
 
         Returns the (mutated) list. ``pending_request`` is the CURRENT
@@ -23198,6 +23220,9 @@ class GhostAgent:
         ``_CONVERSATION_START_LABEL`` on every request (the instruction label
         on a conversation's first request turned into it on the second, so the
         follow-up's prompt left the kept one right after the head).
+
+        §5BI: ``keep_notes`` — every note stays where it was sent, and a call
+        appends only what is new (``core/tail_notes.py``).
         """
         def _prefix_content(existing, prefix_text):
             """Prepend injection text to message content that may be a STRING
@@ -23254,7 +23279,7 @@ class GhostAgent:
             req_messages[first_user_idx]["content"] = _prefix_content(
                 _first,
                 f"{stable_block}\n\n"
-                + (_CONVERSATION_START_LABEL if stable_label else
+                + ((_CONVERSATION_START_KEPT_LABEL if keep_notes else _CONVERSATION_START_LABEL) if stable_label else
                    _carrier_label(_first, pending_request, _CONVERSATION_START_LABEL,
                                   holds_request=first_user_is_request)),
             )
@@ -23290,6 +23315,8 @@ class GhostAgent:
         if anchor is None or sections is None:
             req_messages.append({"role": "user", "content": volatile_block})
             return req_messages
+        if keep_notes:
+            return _tail_notes.place(req_messages, sections, pending_request, anchor, volatile_block)
         # §4RC: anchored. The request's first block stays where it was
         # shown (an index into this turn's rebuilt list, one entry per
         # history message); the trailing message carries what changed since
@@ -24616,6 +24643,14 @@ class GhostAgent:
             return rec
         except Exception:  # noqa: BLE001 — never break a turn; the block is then shown whole
             return None
+
+    def _carried_notes_session(self, body) -> str:
+        """§5BI: the conversation whose notes go on to its next question, or "". Only the owner's own: a note holds
+        recalled memory, rules and mood, which a member or a channel never sees. Nor a screen turn: it leaves nothing."""
+        from .isolation import is_simulated_context as _sim
+        if not isinstance(body, dict) or requester_is_member() or reply_is_public() or is_screen_turn() or _sim(self.context):
+            return ""
+        return str(body.get("session_id") or "")
 
     def _state_anchor_extra_tokens(self, req_id) -> int:
         """§4RC: what the last turn's prompt carried beyond the old layout's
@@ -34130,6 +34165,9 @@ class GhostAgent:
                 # again byte-identical across turns. The model still sees all
                 # of this content — just at the end of the prompt, next to
                 # the live system state, rather than the start.
+                _held_now = None                    # §5BI: what the stores hold BEFORE this request recalls from them
+                if _tail_notes.keep_on() and _state_anchor_enabled() and self._carried_notes_session(body):
+                    _held_now = await asyncio.to_thread(_tail_notes.held, self.context)
                 continuity_blocks = []
 
                 base_prompt = self._select_system_prompt(body).replace(
@@ -35438,6 +35476,11 @@ class GhostAgent:
                             and isinstance(m.get("content"), str) else m
                             for m in req_messages]
                     _anchor = self._state_anchor(req_id) if _pin_stable else None   # §4RC
+                    _keep_notes = _anchor is not None and _tail_notes.keep_on()     # §5BI
+                    _notes_sid = self._carried_notes_session(body) if _keep_notes else ""
+                    if _keep_notes:
+                        _anchor["room"] = int((getattr(self.context.args, "max_context", 0) or 0) * 3.5)
+                        _tail_notes.carry_in(self.context, _notes_sid, _anchor, _held_now)
                     req_messages = self._compose_injection(
                         req_messages, _stable_injection, dynamic_state, _pin_stable,
                         # The CURRENT request (not the session's first message):
@@ -35448,7 +35491,10 @@ class GhostAgent:
                         sections=_ds_sections if _anchor is not None else None,
                         anchor=_anchor,
                         stable_label=_stable_first,
+                        keep_notes=_keep_notes,
                     )
+                    if _keep_notes:
+                        _tail_notes.carry_out(self.context, _notes_sid, _anchor)
                     if _anchor is not None:
                         pretty_log("Prefill Cache",
                                    f"state block {_anchor.get('last', '?')} — sent {_anchor.get('sent_chars', 0)} ch "

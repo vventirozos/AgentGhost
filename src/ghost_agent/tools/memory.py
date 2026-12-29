@@ -5298,6 +5298,10 @@ def _fact_sources(items, memory_system) -> list:
 async def _forget_words(target, gone, said, profile_memory, document=False, sure=False) -> list:
     """§4YV: report lines of removing the owner's own words (tools/forget_said.py); [] without those stores, and for
     anyone but the owner in their own conversation."""
+    if _member_block() is None:
+        from ..core.tail_notes import forget_all as _forget_carried_notes
+        _forget_carried_notes()         # §5BI: a note of an earlier question can hold the fact as it was recalled, the
+                                        # diary or a tone line too (the other ways of removing: `tail_notes.held`)
     if not said or _member_block() is not None:
         return []
     from ..utils.logging import active_session_context, request_id_context

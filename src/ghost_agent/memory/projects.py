@@ -2116,6 +2116,12 @@ class ProjectStore:
                 ).fetchall()
             return [self._row_to_project(r) for r in rows]
 
+    def titles_and_tasks(self) -> List[tuple]:
+        """``(id, title, goal)`` of every project and ``(id, description)`` of every task."""
+        with self._lock, self._connect() as conn:
+            return [tuple(r) for q in ("SELECT id, title, goal FROM projects", "SELECT id, description FROM tasks")
+                    for r in conn.execute(q).fetchall()]
+
     def get_project(self, project_id: str) -> Optional[Dict[str, Any]]:
         project_id = _canon_id(project_id)
         with self._lock, self._connect() as conn:

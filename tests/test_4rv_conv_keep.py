@@ -858,7 +858,7 @@ async def _two_requests(monkeypatch):
 async def test_the_real_turn_loop_sends_the_same_first_message(monkeypatch, conv):
     firsts, lasts = await _two_requests(monkeypatch)
     assert firsts[0] == firsts[1]
-    assert A._CONVERSATION_START_LABEL in firsts[0] and "RECALLED MEMORY" not in firsts[0]
+    assert A._CONVERSATION_START_KEPT_LABEL in firsts[0] and "RECALLED MEMORY" not in firsts[0]
     assert "about: what is my dog's name?" in lasts[1] and A._REQUEST_CONTEXT_HEAD in lasts[1]
     assert "THINKING DEPTH FOR THIS REQUEST" in lasts[1]
 
