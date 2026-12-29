@@ -224,8 +224,8 @@ async def test_dblclick_and_click_are_independent_in_source():
     runner, and the `dblclick` action branch must live near it.
     """
     src = browser_mod._runner_script()
-    assert "page.dblclick(" in src, (
-        "runner must call page.dblclick directly; delegating to "
+    assert "root.dblclick(" in src, (          # §5BD: `root` is the page, or the iframe the step names
+        "runner must call dblclick directly; delegating to "
         "page.click would not fire ondblclick listeners"
     )
     assert 'name == "dblclick"' in src

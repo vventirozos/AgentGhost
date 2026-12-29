@@ -7911,8 +7911,8 @@ def _download_receipt(url, filename, target_path: Path, total: int, ctype, head:
 
 def _too_large(url, size=None) -> str:
     """§5BD: with a next step. The limit is the same for every way of fetching here, so none of them is one."""
-    return (f"Error: the file is too large{f' ({size / 1e6:.1f} MB)' if size else ''}: one download is at most "
-            f"{_DOWNLOAD_MAX_BYTES / 1e6:.0f} MB (50MB), and nothing was saved. Calling again will not change that. Look "
+    return (f"Error: the file is too large{f' ({size / 1e6:.1f} MB)' if size else ''}, over the 50MB cap for one "
+            "download. Nothing was saved, and calling again will not change that. Look "
             "on the same site for a smaller file (a sample, a part, one month, a compressed or lower-quality version), "
             "or tell the user the size and the address so that they can fetch it themselves.")
 

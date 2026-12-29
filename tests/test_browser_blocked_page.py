@@ -208,8 +208,8 @@ def test_every_url_loading_op_ships_a_status():
            if isinstance(n, ast.AsyncFunctionDef) and n.name.startswith("op_")]
     checked = []
     for fn in ops:
-        loads = any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-                    and n.func.attr == "goto" for n in ast.walk(fn))
+        loads = any(isinstance(n, ast.Call) and "goto" in (getattr(n.func, "attr", ""), getattr(n.func, "id", "")[1:])
+                    for n in ast.walk(fn))                       # §5BD: `_goto` is the one way to open an address
         if not loads or fn.name in ("op_interact", "op_click", "op_close"):
             continue
         keys = {k.value for n in ast.walk(fn) if isinstance(n, ast.Dict)

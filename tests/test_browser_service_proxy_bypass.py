@@ -9,8 +9,9 @@ a service the agent itself started died with net::ERR_SOCKS_CONNECTION_FAILED
 up on :8100 and every navigate failed.
 
 The `--host-resolver-rules … EXCLUDE localhost` flag did NOT cover this — it
-governs DNS resolution only, never proxy ROUTING. The fix is Playwright's
-launch-time `proxy.bypass`, scoped to the exact allowed service ports.
+governs DNS resolution only, never proxy ROUTING. §5BD: the bypass names the exact allowed service ports, in
+Chromium's own arguments. Before, it was `<loopback>` through Playwright's `proxy.bypass`, which opened every
+loopback port to what the request guard does not see (tests/test_5bd_browser_ports.py runs a real Chromium).
 """
 
 import sys
@@ -28,7 +29,7 @@ from ghost_agent.tools.browser import _runner_script
 
 def _runner_ns():
     """Exec the in-sandbox runner (playwright stubbed) and return its module
-    namespace — `_proxy_bypass_for_ports` lives INSIDE the runner string
+    namespace — `_proxy_args` lives INSIDE the runner string
     (that is where it runs), so it is tested there, not by import."""
     fake_api = types.ModuleType("playwright.async_api")
     fake_api.async_playwright = None
@@ -45,21 +46,20 @@ def _runner_ns():
 
 class TestProxyBypassList:
     def setup_method(self):
-        self.bypass = _runner_ns()["_proxy_bypass_for_ports"]
+        self.args = _runner_ns()["_proxy_args"]
 
     def test_empty_ports_yields_empty(self):
         # No service running ⇒ no bypass; loopback stays blocked by the proxy
         # AND the SSRF interceptor.
-        assert self.bypass(set()) == ""
-        assert self.bypass(None) == ""
+        want = ["--proxy-server=socks5://127.0.0.1:9050", "--proxy-bypass-list=<-loopback>"]
+        assert self.args("socks5://127.0.0.1:9050", set()) == want
+        assert self.args("socks5://127.0.0.1:9050", None) == want
+        assert self.args(None, {8100}) == []
 
-    def test_any_service_bypasses_loopback(self):
-        # EMPIRICALLY VERIFIED: host:port bypass entries are IGNORED by
-        # Chromium; only `<loopback>` (or a bare host) actually reaches a
-        # local server through a SOCKS proxy. Port-level access is enforced
-        # by the SSRF interceptor, not the proxy bypass.
-        assert self.bypass({8100}) == "<loopback>"
-        assert self.bypass({5055, 5056}) == "<loopback>"
+    def test_a_service_bypasses_only_its_own_port(self):
+        # The LAST rule that matches wins in Chromium: `<-loopback>` first, or it undoes the ports
+        assert self.args("socks5://127.0.0.1:9050", {5056, 5055})[1] == (
+            "--proxy-bypass-list=<-loopback>;127.0.0.1:5055;localhost:5055;127.0.0.1:5056;localhost:5056")
 
 
 class TestRunnerAppliesBypass:
@@ -128,18 +128,19 @@ class TestRunnerAppliesBypass:
 
     def test_bypass_set_for_allowed_service_port(self):
         cap = self._run_with_context("socks5://127.0.0.1:9050", {8100})
-        assert cap["proxy"]["server"] == "socks5://127.0.0.1:9050"
-        assert cap["proxy"]["bypass"] == "<loopback>"
+        assert "--proxy-server=socks5://127.0.0.1:9050" in cap["args"]
+        assert "--proxy-bypass-list=<-loopback>;127.0.0.1:8100;localhost:8100" in cap["args"]
+        assert "proxy" not in cap           # Playwright's option would put `<-loopback>` behind the ports
 
     def test_no_bypass_when_no_services(self):
         cap = self._run_with_context("socks5://127.0.0.1:9050", set())
-        # proxy is still set (Tor), but no bypass key when nothing to bypass.
-        assert cap["proxy"]["server"] == "socks5://127.0.0.1:9050"
-        assert "bypass" not in cap["proxy"]
+        # the proxy is still set (Tor), and nothing bypasses it
+        assert "--proxy-server=socks5://127.0.0.1:9050" in cap["args"]
+        assert "--proxy-bypass-list=<-loopback>" in cap["args"]
 
     def test_no_proxy_no_proxy_config(self):
         cap = self._run_with_context(None, {8100})
-        assert "proxy" not in cap           # file:// / no-Tor mode unaffected
+        assert not [a for a in cap["args"] if a.startswith("--proxy")]           # file:// / no-Tor mode unaffected
 
 
 class TestSourceIntent:
@@ -150,20 +151,14 @@ class TestSourceIntent:
     SRC = (Path(__file__).resolve().parents[1] / "src" / "ghost_agent"
            / "tools" / "browser_runner.py").read_text()
 
-    def test_bypass_wired_at_launch(self):
-        assert '_proxy_bypass_for_ports(ALLOWED_LOCAL_PORTS)' in self.SRC
-        assert 'launch_kwargs["proxy"]["bypass"]' in self.SRC
-
     def test_stale_comment_corrected(self):
         # The old comment claimed EXCLUDE localhost made services "reachable
         # without routing through Tor" — it doesn't (DNS only). Make sure the
-        # corrected note about proxy.bypass is present.
+        # corrected note is present.
         assert "governs DNS RESOLUTION only" in self.SRC
 
     def test_port_enforcement_still_lives_in_the_ssrf_interceptor(self):
-        # `<loopback>` bypasses ALL loopback at the PROXY layer; the guarantee
-        # that only ALLOWED ports are reachable must therefore come from the
-        # SSRF interceptor, which runs on every request regardless of proxy.
+        # The second wall: the SSRF interceptor runs on every request it sees, regardless of the proxy.
         ns = _runner_ns()
         ns["ALLOWED_LOCAL_PORTS"].clear()
         ns["ALLOWED_LOCAL_PORTS"].add(8100)

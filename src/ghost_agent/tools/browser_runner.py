@@ -738,9 +738,10 @@ class _Watch:
                 ctx.on(event, fn)
 
     def _dress(self, page):
-        page.on("dialog", self._on_dialog)
-        page.on("download", self._on_download)
-        page.on("framenavigated", lambda f: self._on_document(page, f))
+        for event, fn in (("dialog", self._on_dialog), ("download", self._on_download),
+                          ("framenavigated", lambda f: self._on_document(page, f))):
+            with contextlib.suppress(Exception):
+                page.on(event, fn)
 
     # -- the steps --
 
@@ -1078,7 +1079,7 @@ def _acting(index, name, step=None):
 
 async def _in_frame(page, want, timeout_ms):
     """The iframe a step names: its name, a CSS selector of the iframe, or a part of its address."""
-    want, end = str(want), time.monotonic() + min(8.0, float(timeout_ms) / 1000.0)
+    want, end = str(want), time.monotonic() + min(5.0, float(timeout_ms) / 1000.0)
     while True:
         frames = [f for f in page.frames if f is not page.main_frame]
         found = next((f for f in frames if f.name == want), None)
