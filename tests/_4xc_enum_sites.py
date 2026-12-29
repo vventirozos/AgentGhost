@@ -4,6 +4,8 @@ staleness test). SITES: not a by-path operation on a sandbox entry, with why. OP
 ON sandbox paths that round 2 did not convert — listed, not excused (reported to the coordinator)."""
 
 SITES = {
+    ('memory/audio_ingest.py', '_wav_seconds', '.open'):
+        '§5BG: wave opens the BYTES ffmpeg gave back (io.BytesIO) to measure a cut window; no path',
     ('api/routes.py', '_pinned_mkdirs', 'os.open'):
         "§4XC r2: opens the walk's ROOT (the resolved sandbox root the route was handed); every folder below is created/opened O_NOFOLLOW relative to its parent's fd",
     ('api/routes.py', 'save_workspace', 'FileResponse'):

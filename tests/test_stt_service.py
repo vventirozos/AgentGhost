@@ -97,7 +97,7 @@ def test_a_cut_window_is_reported_with_its_own_cause(service, monkeypatch):
     fake.reply = ("the ferry leaves at nine", True)
     monkeypatch.setattr(audio_ingest, "STT_URL", url)
     monkeypatch.setattr(audio_ingest, "probe_duration_seconds", lambda p: 60)
-    monkeypatch.setattr(audio_ingest, "extract_window_wav", lambda *a, **k: wav([1] * RATE))
+    monkeypatch.setattr(audio_ingest, "extract_window_wav", lambda *a, **k: wav([1] * RATE * 60))      # as long as asked for: a shorter one is the end of the file (§5BG)
     stats = audio_ingest.AudioIngestStats()
     kept = list(audio_ingest.iter_audio_chunks(Path("t.mp3"), "t.mp3", stats=stats, window_seconds=60, window_overlap=5))
     assert "ferry" in kept[0] and stats.gaps == ["0:00–1:00 (part of it cut at the output cap)"]
