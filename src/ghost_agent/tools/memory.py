@@ -706,6 +706,12 @@ def _stored_row_state(meta) -> str:
     return "superseded" if meta.get("superseded") else "live"
 
 
+def _said_in() -> dict:
+    """§5BI: the request a note was written in, for a later deletion of what that message said."""
+    rid = _current_rid()
+    return {"req_id": str(rid)[:64]} if rid and rid != "SYSTEM" else {}
+
+
 async def tool_remember(text: str = None, memory_system=None, graph_memory=None, llm_client=None, model_name="default", memory_bus=None):
     """Insert a new fact. When a `memory_bus` is supplied the commit is
     dispatched through `publish_fact("insert_fact", ...)` so the tool stays
@@ -796,7 +802,7 @@ async def tool_remember(text: str = None, memory_system=None, graph_memory=None,
             # not something the turn awaits, so it can't self-deadlock).
             _report = await memory_bus.publish_fact("insert_fact", {
                 "text": text,
-                "metadata": {"timestamp": get_utc_timestamp(), "type": _write_type},
+                "metadata": {"timestamp": get_utc_timestamp(), "type": _write_type, **_said_in()},
                 "triplets": [],
             })
             _fails = _bus_write_failures(_report)
@@ -854,7 +860,7 @@ async def tool_remember(text: str = None, memory_system=None, graph_memory=None,
     # --- LEGACY DIRECT PATH ---
     if not memory_system: return "Error: Memory system not active."
     try:
-        meta = {"timestamp": get_utc_timestamp(), "type": _write_type}
+        meta = {"timestamp": get_utc_timestamp(), "type": _write_type, **_said_in()}
         _added = await asyncio.to_thread(memory_system.add, text, meta)
         # §4WM (F20): the store's own refusal is an error here, not "stored"
         if isinstance(_added, str) and (_added == getattr(memory_system, "ADD_TOO_SHORT", "\0")
@@ -4007,7 +4013,10 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
             _search = (session_store.search_messages_strict
                        if callable(getattr(type(session_store), "search_messages_strict", None))
                        else session_store.search_messages)
-            _hits = await asyncio.to_thread(_search, str(query), 5, exclude_session_id=_active)
+            from ..memory.origins import session_view as _session_view
+            _said_view = await asyncio.to_thread(_session_view, profile_memory)         # §5BI
+            _hits = await asyncio.to_thread(_search, str(query), 5, exclude_session_id=_active,
+                                            **({"view": _said_view} if _said_view else {}))
             _lines = []
             _dt = __import__("datetime").datetime
             for h in _hits or []:
@@ -4482,8 +4491,14 @@ async def tool_expand_evidence(ref=None, episodic_memory=None,
         sess = await asyncio.to_thread(session_store.get, sid)
         if not sess:
             return f"Error: session '{sid}' not found (it may have been evicted)."
-        tail = (sess.messages or [])[-10:]
-        lines = [f"SESSION {sid} — {sess.title or 'untitled'} (last {len(tail)} messages):"]
+        from ..memory.origins import session_view as _session_view
+        _view, _msgs, _title = await asyncio.to_thread(_session_view, profile_memory), sess.messages or [], sess.title
+        if _view is not None and _view(sid, _msgs) is not _msgs:          # §5BI: without what the owner deleted
+            from ..core.sessions import derive_title
+            _msgs = _view(sid, _msgs)
+            _title = derive_title([m for m in _msgs if m.get("role") == "user"][:1])
+        tail = _msgs[-10:]
+        lines = [f"SESSION {sid} — {_title or 'untitled'} (last {len(tail)} messages):"]
         lines += [f"{m.get('role', '?')}: {str(m.get('content', ''))[:200]}" for m in tail]
         return _gated(lines)
 
@@ -4844,13 +4859,14 @@ async def forget_preview(target, sandbox_dir=None, memory_system=None, profile_m
     if run_now is not None and not main and str(run_now).strip().lower() in ("all", "*", "yes", ""):
         # nothing is the same thing by name: delete nothing, list what was found
         _words = await _forget_words(target, [], said, profile_memory)
-        out = [f"forget {target!r}: nothing matches it by name, so nothing was deleted. Related items found — "
-               f"to remove some, call knowledge_base(action='forget', confirm='{token}', items='<their numbers>'):"]
+        _held = "; ".join(it["label"] for it in plan.items if str(it["kind"]).startswith("profile_"))[:300]
+        out = [f"forget {target!r}: nothing was deleted yet; nothing matches it by name. Stored, related to it"
+               + (f": {_held}. " if _held else " — ") + f"To remove some, call knowledge_base(action='forget', confirm='{token}', items='<their numbers>'):"]
         if any(ln.startswith("✅") for ln in _words):
-            out[0] = out[0].replace("nothing matches it by name, so nothing was deleted.",
+            out[0] = out[0].replace("nothing was deleted yet; nothing matches it by name.",
                                     "no stored fact matches it by name, but its words were removed (below).")
         if len(str(target).strip()) < 3:
-            out[0] = out[0].replace("nothing matches it by name, so nothing was deleted. Related items found",
+            out[0] = out[0].replace("nothing was deleted yet; nothing matches it by name. Stored, related to it",
                                     "nothing was deleted. Stored values with exactly this name")
         out += extra + _words + (["Notes from the search:"] + warn if warn else [])
         _text = "\n".join(out)
@@ -4872,6 +4888,7 @@ async def forget_preview(target, sandbox_dir=None, memory_system=None, profile_m
         # FAILED/PARTIAL status does not say what was deleted — the lines below do, one per item
         _head = "done" if getattr(done, "status", _OS.OK) == _OS.OK else "result, item by item"
         out = [f"forget {target!r} — {_head}:", str(done)]
+        _anything = any(ln.startswith("✅") for ln in str(done).splitlines())
         # §4UK review CRIT: `forget_execute` spent `token` — the kept items get a plan (and numbers) of their own
         _kept_items = ([it for it in plan.items if not it["default"]]
                        if str(run_now).strip().lower() in ("all", "*", "yes", "") else [])
@@ -4884,6 +4901,10 @@ async def forget_preview(target, sandbox_dir=None, memory_system=None, profile_m
             _kept_items = await asyncio.to_thread(
                 lambda: [it for it in _kept_items
                          if _still_live(it, memory_system, profile_memory, graph_memory, episodic_memory)])
+        if any(str(it["kind"]).startswith("profile_") for it in _kept_items) and _head == "done":
+            # §5BI: "done:" stood over a profile that still held all of it
+            _left = "; ".join(it["label"] for it in _kept_items if str(it["kind"]).startswith("profile_"))[:300]
+            out[0] = f"forget {target!r}: {'partly done' if _anything else 'nothing removed yet'}; still stored: {_left}."
         if _kept_items:
             _ktok = _store_plan({"target": str(target), "items": _kept_items, "rid": rid, "ts": _t.time(),
                                  "kind": "forget"})
@@ -5197,10 +5218,21 @@ async def forget_execute(token, selection="all", sandbox_dir=None, memory_system
         _before = {}
     _facts = await asyncio.to_thread(_fact_sources, chosen, memory_system)      # read before they go
     _gone = []
+    _stores = {"profile_memory": profile_memory, "graph_memory": graph_memory, "memory_system": memory_system,
+               "episodic_memory": episodic_memory}
+    _entries = []                           # §5BI: the profile entries that went, with every value they held
+    from . import forget_entry as _FE
     for _n, it in enumerate(chosen):
         try:
+            if it["kind"] == "said":
+                _what, _ok = await _FE.remove_said(it["ref"], _stores, said or {})
+                report.append(f"✅ Removed from {it['label']} ({_what})" if _ok else f"⚠️ {it['label']}: {_what}")
+                continue
+            _entry = await asyncio.to_thread(_FE.entry_of, it, profile_memory)
             report.append(await asyncio.to_thread(_execute_item, it, memory_system, profile_memory, graph_memory,
                                                   project_store, episodic_memory))
+            if _entry and report[-1].startswith("✅"):
+                _entries.append(_entry)
             if report[-1].startswith("✅") and _facts[_n]:
                 _gone.append(_facts[_n])
         except Exception as e:  # noqa: BLE001
@@ -5223,6 +5255,10 @@ async def forget_execute(token, selection="all", sandbox_dir=None, memory_system
     _whole = str(selection if selection is not None else "all").strip().lower() in ("all", "*", "yes", "")
     report += await _forget_words(str(plan.get("target") or "") if _whole else "", _gone, said, profile_memory,
                                   document=any(it["kind"] in ("file", "document") for it in chosen))
+    if _entries and _member_block() is None:
+        report += await _FE.forget_now(_entries, _stores, said or {}, _current_rid())       # §5BI
+    if plan.get("rest"):
+        report.append("ℹ️ " + _FE.offer(plan["rest"], _current_rid()))
     # §4PE (K4): declared — a report of ❌/⚠️ lines was booked OK, and the
     # model was never told the token is spent
     _bad = [r for r in report if r.lstrip().startswith(("❌", "⚠️", "⚠"))]
@@ -7042,6 +7078,31 @@ async def _profile_add_from_file(category, key, value, prof, graph_memory, memor
     return "SUCCESS: Profile updated. The reply names this to the user in a line of its own."
 
 
+async def _reset_traces(kw) -> str:
+    """§5BI: a wiped fact came back from its history rows, or from a message still waiting to be learned. Removes both, and
+    says what a reset leaves."""
+    note, led, journal = "", getattr(kw.get("profile_memory"), "ledger", None), kw.get("journal")
+    try:
+        if hasattr(led, "forget_graph"):
+            await asyncio.to_thread(led.forget_graph)
+        if hasattr(journal, "edit_pending"):
+            await asyncio.to_thread(journal.edit_pending, lambda item: (None, True))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("reset_all: traces not removed (%s: %s)", type(exc).__name__, exc)
+        note = f" NOTE: the history of the wiped facts could not be removed ({type(exc).__name__})."
+    if kw.get("profile_memory") is None:
+        return note
+    return note + (" KEPT: the profile, the diary and the conversations, so recall can still find there what was said "
+                   "(forget removes one subject from them).")
+
+
+def _said_again(prof, category, key, value) -> None:
+    """§5BI: nothing is written, but this message says the value too: a later deletion must know it."""
+    from ..memory.origins import note
+    from ..memory.profile import ProfileMemory as _PM
+    note(prof, *_PM.canonicalize(str(category).strip().lower(), str(key).strip().lower()), value)
+
+
 async def tool_update_profile(category: str = None, key: str = None, value: str = None, profile_memory=None, memory_system=None, graph_memory=None, memory_bus=None, **kwargs):
     """Persist a profile field. Bus-aware path emits an `update_profile`
     event so the bus handles every downstream commit (vector smart-update +
@@ -7090,9 +7151,11 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
         # a single stored value only, as the check further down always was: a
         # restated item of a LIST field goes on to the store, which renews its date
         if _held is not None and not isinstance(_held, list) and str(_held).strip() == _anchor_temporal(value).strip():
+            await asyncio.to_thread(_said_again, _prof0, category, key, value)
             return f"NOOP: Profile already has {category}.{key} = {value}. No change applied."
         _twin = _stored_home_address_twin(_prof0, category, key, value)
         if _twin is not None:
+            await asyncio.to_thread(_said_again, _prof0, *_twin[:2], value)
             return (f"NOOP: Profile already has this address, under {_twin[0]}.{_twin[1]}. No change applied — "
                     f"`{key}` was not added as a second field.")
     from ..utils.provenance import refuse_unless_user_said, uploads_read      # §4MB
@@ -7141,6 +7204,12 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
         # derived identity fact stayed retrievable forever after deletion.
         from ..memory.profile import ProfileMemory as _PM
         _cat_c, _key_c = _PM.canonicalize(category, key)
+        from . import forget_entry as _FE
+        try:
+            _values = await asyncio.to_thread(_FE.values_of, prof, _cat_c, _key_c)      # §5BI: before it goes
+        except Exception:  # noqa: BLE001 — a store without a history: the value below
+            _values = []
+        _private = _hidden_unopened(prof, category, key)
         old_val = None
         try:
             data = prof.load() if hasattr(prof, "load") else None
@@ -7166,6 +7235,8 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
                                      graph_memory if graph_memory is not None else getattr(memory_bus, "graph", None),
                                      memory_system if memory_system is not None else getattr(memory_bus, "vector", None),
                                      previous=old_val)
+            msg = await _FE.after_delete(msg, (_cat_c, _key_c), _values, old_val is not None, _private, prof, memory_system,
+                                         graph_memory, memory_bus, kwargs)
         return msg
 
     pretty_log("Profile Update", f"{category}.{key}={value}", icon=Icons.USER_ID)
@@ -7200,6 +7271,7 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
                 cat_data = data.get(cat_lc, {}) if isinstance(data.get(cat_lc), dict) else {}
                 existing = cat_data.get(key_lc)
                 if existing is not None and str(existing).strip() == str(value).strip():
+                    await asyncio.to_thread(_said_again, profile_for_check, category, key, value)
                     return f"NOOP: Profile already has {category}.{key} = {value}. No change applied."
                 # a single-value field being REPLACED: the model is told what
                 # it overwrote (third review — "(was: …)" never reached it)
@@ -7983,7 +8055,7 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
                 orphaned.pop("episode", None)
             except Exception as e:  # noqa: BLE001
                 __import__("logging").getLogger("GhostAgent").warning(f"reset_all episode wipe failed: {e}")
-        note = ""
+        note = await _reset_traces(kwargs)
         if _leftovers:
             note += (" NOTE: NOT removed, still on disk: " + ", ".join(_leftovers[:10])
                      + (f" (+{len(_leftovers) - 10} more)" if len(_leftovers) > 10 else "") + ".")

@@ -90,7 +90,7 @@ class MemoryBus:
         if isinstance(fact_data, dict) and isinstance(fact_data.get("metadata"), dict):
             stable = dict(fact_data)
             stable["metadata"] = {
-                k: v for k, v in fact_data["metadata"].items() if k != "timestamp"
+                k: v for k, v in fact_data["metadata"].items() if k not in ("timestamp", "req_id")
             }
         # …and on the REQUEST (§4KZ): the LRU outlived the request it was
         # built for (the 9x loop was one request), so a value changed BACK in

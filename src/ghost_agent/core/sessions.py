@@ -865,7 +865,7 @@ class SessionStore:
                 self._search_cache.pop(next(iter(self._search_cache)))
         return msgs
 
-    def search_messages(self, query: str, limit: int = 5, exclude_session_id: str = "") -> List[dict]:
+    def search_messages(self, query: str, limit: int = 5, exclude_session_id: str = "", view=None) -> List[dict]:
         """Keyword search over stored conversations — the raw-conversation
         memory tier (2026-07-14). Sessions were previously replay-only:
         durable, but unreachable by any retrieval path.
@@ -880,15 +880,16 @@ class SessionStore:
         a caller that must tell "failed" from "nothing found" uses
         `search_messages_strict`."""
         try:
-            return self.search_messages_strict(query, limit, exclude_session_id=exclude_session_id)
+            return self.search_messages_strict(query, limit, exclude_session_id=exclude_session_id, view=view)
         except Exception as e:  # noqa: BLE001 — hydration must never break
             # §5AS (R8): was a DEBUG line
             logger.warning("session search failed: %s: %s", type(e).__name__, e)
             return []
 
-    def search_messages_strict(self, query: str, limit: int = 5, exclude_session_id: str = "") -> List[dict]:
+    def search_messages_strict(self, query: str, limit: int = 5, exclude_session_id: str = "", view=None) -> List[dict]:
         """`search_messages`, RAISING when the search fails. §5AS (R8): recall's past-conversation tier read a
-        failed search as "nothing was said" (the error was swallowed here, so its failure note never fired)."""
+        failed search as "nothing was said" (the error was swallowed here, so its failure note never fired).
+        ``view(session id, messages)`` (§5BI): the messages as they may be quoted (`memory.origins.session_view`)."""
         terms = _search_terms(query)
         if not terms:
             return []
@@ -908,7 +909,12 @@ class SessionStore:
         for meta in summaries:
             if exclude_session_id and meta["id"] == exclude_session_id:
                 continue                     # §4MJ: the active session, before the limit
-            for m in self._cached_messages(meta["id"]):
+            stored = self._cached_messages(meta["id"])
+            messages = view(meta["id"], stored) if view is not None else stored
+            title = meta["title"]
+            if messages is not stored:              # the title is the start of the first message
+                title = derive_title([m for m in messages if m.get("role") == "user"][:1])
+            for m in messages:
                 if m.get("role") not in ("user", "assistant"):
                     continue
                 content = m.get("content")
@@ -922,7 +928,7 @@ class SessionStore:
                     start, score = got
                     hits.append({
                             "session_id": meta["id"],
-                            "title": meta["title"] or "untitled",
+                            "title": title or "untitled",
                             "role": m["role"],
                             "updated_at": meta.get("updated_at") or 0.0,   # §4NG: recall dates its hits
                             "text": (("…" if start else "")

@@ -243,6 +243,23 @@ class FactLedger:
             logger.warning("fact ledger: forget failed (%s: %s)", type(exc).__name__, exc)
             return 0
 
+    def forget_graph(self) -> int:
+        """§5BI: the graph was wiped (`reset_all`): the history of its facts goes with it. The profile's stays."""
+        with self._lock, self._conn() as c:
+            return c.execute("DELETE FROM ledger WHERE store = 'graph'").rowcount
+
+    def forget_entry(self, goes, quotes, archive) -> int:
+        """§5BI: remove the rows ``goes(row)`` is true for; a row that stays and whose quote ``quotes(row)`` loses the quote.
+        ``archive(rows)`` is called with all of them first. How many went. Raises what sqlite or the archive raises."""
+        with self._lock, self._conn() as c:
+            rows = [dict(r) for r in c.execute("SELECT * FROM ledger")]
+            gone = [r for r in rows if goes(r)]
+            quoting = [r for r in rows if r not in gone and r["said"] and quotes(r)]
+            archive(gone + quoting)
+            c.executemany("DELETE FROM ledger WHERE id = ?", [(r["id"],) for r in gone])
+            c.executemany("UPDATE ledger SET said = '' WHERE id = ?", [(r["id"],) for r in quoting])
+        return len(gone)
+
     # -- reads ----------------------------------------------------------------
 
     def count(self) -> int:

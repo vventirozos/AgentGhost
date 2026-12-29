@@ -742,7 +742,9 @@ class MemoryJournal:
         for at, edit in forgets:
             if item is not None and float(item.get("ts") or 0) <= at:
                 item = edit(item)[0]
-        return item
+        # §5BI: the sentence a deleted profile value came from; asked of the disk, so it holds after a restart too
+        from .origins import strip_item
+        return strip_item(self.file_path.parent, item) if isinstance(item, dict) else item
 
     def push_front(self, items: list):
         """Return ``items`` to the FRONT of the logical queue — the drain

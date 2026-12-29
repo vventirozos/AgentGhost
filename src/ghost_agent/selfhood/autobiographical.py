@@ -895,6 +895,28 @@ class AutobiographicalMemory:
                 self._search_cache = {}
             return n, replies, words
 
+    def rewrite_rows(self, edit, archive) -> int:
+        """§5BI: ``edit(row)`` gives a changed copy of a row's dict, or the row itself. ``archive(rows)`` gets the changed ones
+        as they were before the file is written. How many changed; raises when it cannot be read, archived or written."""
+        if not self.path.exists():
+            return 0
+        with self._lock:
+            lines, before = _file_lines(self.path), []
+            for i, line in enumerate(lines):
+                try:
+                    old = json.loads(line)
+                except ValueError:
+                    continue
+                new = edit(dict(old)) if isinstance(old, dict) else old
+                if new != old:
+                    before.append(old)
+                    lines[i] = json.dumps(new, ensure_ascii=False)
+            if before:
+                archive(before)
+                self._replace_rows(lines)
+                self._search_cache = {}
+            return len(before)
+
     def _replace_rows(self, lines) -> None:
         """Write the diary's rows over the file: a temp file of this call's own, flushed to DISK, then renamed.
         §5AS (G12): the rewrites (`forget_rows`, `update_outcome`, the template roll-up) renamed a file the system

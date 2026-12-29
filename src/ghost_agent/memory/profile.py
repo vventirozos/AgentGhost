@@ -424,11 +424,14 @@ class ProfileMemory:
                        how: str = "", at=None) -> None:
         """§4QM: one ledger row per change of an owner fact. Best-effort: the
         profile write it describes has already happened and stands."""
+        from .fact_ledger import current_source
+        if event in ("stated", "restated", "replaced"):          # §5BI: which message said it
+            from .origins import note
+            note(self, cat, key, value, source or current_source(via="profile", value=value, field=(cat, key)))
         led = getattr(self, "ledger", None)
         if led is None:
             return
         try:
-            from .fact_ledger import current_source
             led.record(store="profile", category=cat, key=key, value=value, event=event, prev_value=prev,
                        source=source or current_source(via="profile", value=value, field=(cat, key)),
                        how=how, at=at)
