@@ -600,7 +600,7 @@ def render_learning_health(memory_dir, args: Any = None) -> str:
                         f"declines is one whose input never changes — check its gate")
         if lv.get("alarms"):
             lines.append(
-                f"  ✗ {len(lv['alarms'])} PERIODIC loop(s) silent for {aw}h: "
+                f"  ⚠⚠ {len(lv['alarms'])} PERIODIC loop(s) silent for {aw}h: "
                 + ", ".join(lv["alarms"]))
         else:
             lines.append("  all periodic loops fired within the alarm window")
@@ -656,18 +656,13 @@ def render_learning_health(memory_dir, args: Any = None) -> str:
         lines.append("\nBACKGROUND ACTIVITY (recent ledger): "
                      + ", ".join(f"{k}={v}" for k, v in top))
         # These counts are NOT comparable across phases, and reading them as
-        # a workload budget is a live trap: reflection appeared to run ~10x
-        # less than dream, which looks like a starved loop but is a recording
-        # artifact. Reflection only writes a ledger event when it produced
-        # OUTCOMES, and it deliberately skips ticks whose trajectory corpus
-        # is unchanged since an all-duplicate pass. §4CB R1/R2: dream too now
+        # a workload budget is a live trap. §4CB R1/R2: maintenance
         # ledgers ONLY cycles that did consolidation work — skip AND error
         # cycles mint nothing (so the zero-rows liveness alarm can fire on a
-        # permanently failing dream). A low count here means "little new
+        # permanently failing maintenance). A low count here means "little new
         # material", not "under-scheduled" — check the cooldowns instead.
         lines.append(
-            "  (per-phase recording policies differ — reflection logs only "
-            "outcome-producing runs and skips unchanged-corpus ticks; "
+            "  (per-phase recording policies differ — "
             "maintenance logs only passes that wrote something (digests, "
             "manifests, store care), so a zero can mean quiet OR erroring — "
             "do NOT read these as a workload budget)")

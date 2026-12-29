@@ -1079,7 +1079,8 @@ async def _overview_learning(context) -> str:
     # §4NH review: the ⚠ lines are what a "how's things" must not lose.
     # §4TD: they are the whole section — its one headline was the lesson
     # count, gone with the lesson store.
-    picked = _learning_warnings(text)[:_OVERVIEW_LEARNING_MAX_LINES]
+    # §5BH: a loop that is dead (⚠⚠) comes before every other warning
+    picked = sorted(_learning_warnings(text), key=lambda ln: not ln.startswith("⚠⚠"))[:_OVERVIEW_LEARNING_MAX_LINES]
     if not picked:
         return ("Background loops: no warning in the loop-health report (action='learning' for the report)."
                 + _learning_trailer(age))
@@ -2012,6 +2013,10 @@ async def _render_self_knowledge(action, context, *, query=None, limit=None, hou
                 text = await _asyncio.to_thread(_sk.manual_section, system_dir, section)
             else:
                 text = await _asyncio.to_thread(_sk.manual_overview, system_dir)
+            _absent = await _asyncio.to_thread(_sk.not_configured_here, context)
+            if _absent:
+                head, _, rest = text.partition("\n")
+                text = f"{head}\n{_absent}\n{rest}"
             which = await running_model(context)
             if which:       # §4YX: the pages name the model of the day they were written; the server knows today's
                 head, _, rest = text.partition("\n")

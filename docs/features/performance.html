@@ -54,7 +54,7 @@
     <h1>Performance</h1>
     <p class="subtitle">The agent runs one large language model on one desk computer, with no cloud behind it. A handful of tricks keep it from re-reading the same text again and again, so a follow-up question starts in about a second instead of after a full re-read of its instructions.</p>
     <div class="hero-meta">
-      <span class="badge">Runs on: the agent's machine (main model) and nova (helper model)</span>
+      <span class="badge">Runs on: the agent's machine</span>
       <span class="badge good">Local only</span>
     </div>
   </section>
@@ -91,7 +91,7 @@
     <li><h4>Save before giving it up</h4><p>When another call needs the slot, the current conversation is saved to disk first (2–4 GB with the model's checkpoints, measured on the earlier model). There is no timer: it stays until something needs the space.</p></li>
     <li><h4>Restore on the follow-up</h4><p>When that conversation speaks again, its file is loaded back (0.4–0.8 s, measured on the earlier model) and only the new text is processed. A file is loaded only if the call that built it sent the same tool list and the same instructions as the new request. Otherwise it is deleted and the head's own file is loaded.</p></li>
     <li><h4>Check that it helped</h4><p>The model server reports how many tokens of each prompt it took from memory. If the call a restore was made for took nothing past the head from memory, one warning line is logged. Nothing is deleted on this signal.</p></li>
-    <li><h4>Keep small jobs away</h4><p>Side calls run on the helper model on nova, which has four slots of its own. If nova is down, a circuit breaker sends them back to the main model.</p></li>
+    <li><h4>Keep small jobs away</h4><p>Side calls (page summaries, step sentences, memory extraction) run on the main model since 2026-12-23. They share its slot, so the saving and restoring above applies to them too. A helper model on a second machine is still supported; then the side calls go there, and a circuit breaker sends them back when it does not answer.</p></li>
   </ol>
   <p>For effort, where the level is written depends on the model's chat template. Qwen 3.8 ran a modified template that wrote it near the end of the system text, so changing it re-read only the conversation. Qwen4's own template writes it first, so changing the level re-reads the whole prompt once (about 40 s); staying on one level costs nothing, and the agent asks the server which kind of template it runs. When a request gets stuck, the agent adds one short “think harder” note at the end of the history for the rest of that request; a level you picked yourself always wins.</p>
 

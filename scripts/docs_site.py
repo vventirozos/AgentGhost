@@ -170,7 +170,6 @@ MOVES = {
     "core/verifier.html": "reference/reliability/verifier.html",
     "core/evidence_gate.html": "reference/reliability/evidence_gate.html",
     "core/strikes.html": "reference/reliability/strikes.html",
-    "core/failure_dimension.html": "reference/reliability/failure_dimension.html",
     "core/feedback.html": "reference/reliability/feedback.html",
     "tools/outcome.html": "reference/reliability/outcome.html",
     "tools/tool_failure.html": "reference/reliability/tool_failure.html",

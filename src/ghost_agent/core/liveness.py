@@ -485,15 +485,15 @@ def render(ghost_home: Optional[Path] = None) -> str:
                    + (f" [{note}]" if note else ""))
     elif t == 0:
         out.append(f"  ⚠ ZERO real user turns in 24h ({r.get('requests_24h')} "
-                   f"requests total, i.e. self-play) — simulation-gated "
+                   f"requests total, none of them yours) — turn-driven "
                    f"mechanisms are correctly silent and their alarms are "
-                   f"withheld (that is ONE fact). Self-play does NOT count "
-                   f"here: it is gated out of the very ledgers this "
+                   f"withheld (that is ONE fact). Test and background requests do NOT "
+                   f"count here: they are kept out of the very ledgers this "
                    f"denominator interprets")
     else:
         out.append(f"  context: {t} real user turns in 24h of "
-                   f"{r.get('requests_24h')} requests (self-play excluded — "
-                   f"the denominator for simulation-gated mechanisms)")
+                   f"{r.get('requests_24h')} requests (test and background requests excluded — "
+                   f"the denominator for turn-driven mechanisms)")
     for row in r["rows"]:
         mark = "  ✗ DEAD " if row["alarm"] else "    "
         cnt = "—" if row["count"] is None else str(row["count"])
@@ -507,7 +507,7 @@ def render(ghost_home: Optional[Path] = None) -> str:
                    f"source — cannot be told apart from dead: "
                    + ", ".join(r["gaps"]))
     if r["alarms"]:
-        out.append(f"  ✗ {len(r['alarms'])} mechanism(s) SILENT with a live "
+        out.append(f"  ⚠⚠ {len(r['alarms'])} mechanism(s) SILENT with a live "
                    f"source: " + ", ".join(r["alarms"]))
     elif not r["gaps"]:
         out.append("  all probed mechanisms accounted for")

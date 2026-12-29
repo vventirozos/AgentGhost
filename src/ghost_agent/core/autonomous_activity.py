@@ -561,6 +561,44 @@ class ActivityLog:
             return [], offset
 
 
+#: §5BH: the ledger grew for ever (about 12 MB a year). At a start over the first size it keeps the newest second size
+LEDGER_MAX_BYTES = 8 * 1024 * 1024
+LEDGER_KEEP_BYTES = 4 * 1024 * 1024
+
+
+def trim_ledger(path, *offset_files, max_bytes: int = LEDGER_MAX_BYTES, keep_bytes: int = LEDGER_KEEP_BYTES) -> int:
+    """Drop the oldest whole lines of a ledger over ``max_bytes`` and move the byte positions stored in
+    ``offset_files`` (`{name: position}`) by as much; the bytes dropped. ONLY at the start, before anything has read a
+    position. Never raises: a ledger that could not be trimmed stays as it is."""
+    from ..utils.json_store import write_json_atomic
+    path = Path(path)
+    try:
+        if path.stat().st_size <= max_bytes:
+            return 0
+        data = path.read_bytes()
+        cut = data.find(b"\n", len(data) - keep_bytes) + 1
+        if cut <= 0:
+            return 0
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        with open(tmp, "wb") as f:
+            f.write(data[cut:])
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.debug("activity ledger not trimmed: %s", e)
+        return 0
+    for name in offset_files:
+        try:
+            held = json.loads(Path(name).read_text())
+            write_json_atomic(name, {k: max(0, v - cut) if isinstance(v, int) else v for k, v in held.items()}, indent=None)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, AttributeError) as e:
+            logger.warning("position file %s not moved after the ledger was trimmed: %s", Path(name).name, e)
+    return cut
+
+
 # --------------------------------------------------------------------------
 # Watermarks — same shape as core.project_digest's, but keyed on byte offset.
 # --------------------------------------------------------------------------

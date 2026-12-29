@@ -67,55 +67,6 @@ def test_the_sandbox_rm_refuses_whole_projects_and_allows_the_rest():
     assert f"/workspace/projects/{pid}" in out and "/workspace/uploads/x.pdf" in out
 
 
-async def test_the_knowledge_shadow_records_a_verdict_and_nothing_else(tmp_path, monkeypatch):
-    monkeypatch.setenv("GHOST_KNOWLEDGE_SHADOW", "1")         # §4OH: off by default
-    from ghost_agent.core import knowledge_shadow as KS
-    from ghost_agent.core.knowledge_shadow import check_and_record
-    KS._RUNNING["last"] = 0.0
-    llm = MagicMock()
-    llm.chat_completion = AsyncMock(return_value={"choices": [{"message": {"content":
-        '{"verdict": "errors", "issues": [{"quote": "pg_last_subscription_replay_lsn()", '
-        '"why": "no such function"}]}'}}]})
-    req = "review my postgres logical replication cutover plan from DB5 to DB6 please"
-    ans = "Your plan is sound. " * 25 + "Use pg_last_subscription_replay_lsn() to check lag."
-    row = await check_and_record(req, ans, llm, trajectory_id="t1", req_id="r1", home=tmp_path)
-    assert row["verdict"] == "errors"
-    kw = llm.chat_completion.call_args.kwargs
-    assert kw.get("off_main_only") is True and kw.get("is_background") is True
-    sent = llm.chat_completion.call_args.args[0]
-    assert sent["chat_template_kwargs"] == {"enable_thinking": False}      # a thinking critic returned nothing
-    assert await check_and_record(req, ans, llm, home=tmp_path) is None   # rate-limited
-    lines = (tmp_path / "system" / "verifier" / "knowledge_shadow.jsonl").read_text().splitlines()
-    assert json.loads(lines[0])["issues"][0]["why"] == "no such function"
-
-
-async def test_a_short_or_chit_chat_answer_is_not_checked(tmp_path):
-    from ghost_agent.core import knowledge_shadow as KS
-    from ghost_agent.core.knowledge_shadow import check_and_record
-    KS._RUNNING["last"] = 0.0
-    llm = MagicMock()
-    llm.chat_completion = AsyncMock()
-    assert await check_and_record("hi", "Hello! " * 40, llm, home=tmp_path) is None
-    assert await check_and_record("what is the capital of peru", "Lima.", llm, home=tmp_path) is None
-    llm.chat_completion.assert_not_called()
-
-
-def test_only_declined_owner_turns_are_eligible(monkeypatch):
-    monkeypatch.setenv("GHOST_KNOWLEDGE_SHADOW", "1")         # §4OH: off by default
-    from ghost_agent.core.agent import knowledge_shadow_eligible
-    import ghost_agent.core.agent as A
-    monkeypatch.setattr(A, "turn_origin", lambda ctx: "user")
-    t = SimpleNamespace(task_kind="user_request", tool_calls=[], outcome="unknown",
-                        user_request="q", final_response="a")
-    assert knowledge_shadow_eligible(object(), t)
-    assert not knowledge_shadow_eligible(object(), SimpleNamespace(**{**t.__dict__, "tool_calls": [1]}))
-    monkeypatch.setattr(A, "turn_origin", lambda ctx: "sim")
-    assert not knowledge_shadow_eligible(object(), t)
-    monkeypatch.setattr(A, "turn_origin", lambda ctx: "user")
-    monkeypatch.setenv("GHOST_KNOWLEDGE_SHADOW", "0")
-    assert not knowledge_shadow_eligible(object(), t)
-
-
 @pytest.mark.parametrize("rid,cap", [("39c394ca", 1800.0), ("probe-1", 1800.0), ("sched-x", 0.0),
                                      ("sub-y", 0.0), ("sim-z", 0.0), ("bench-1", 0.0)])
 def test_a_conversation_request_gets_a_server_deadline(monkeypatch, rid, cap):

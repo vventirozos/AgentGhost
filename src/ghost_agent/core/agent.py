@@ -2775,16 +2775,6 @@ def rubric_shadow_eligible(context, traj) -> bool:
         return False
 
 
-def knowledge_shadow_eligible(context, traj) -> bool:
-    """§4MF: the same declined population as the rubric shadow, for the
-    correctness check (`core/knowledge_shadow`), under its own switch."""
-    try:
-        from .knowledge_shadow import enabled
-        return enabled() and _declined_real_turn(context, traj)
-    except Exception:                                       # noqa: BLE001
-        return False
-
-
 def _declined_real_turn(context, traj) -> bool:
     """A real OWNER turn that ran no tool and has no verdict yet — the
     population the verifier declines (see `rubric_shadow_eligible`)."""
@@ -28959,8 +28949,8 @@ class GhostAgent:
                     failure_text = last_error_res or last_error_preview
                     failure_class, failure_match = classify_tool_failure(
                         failure_text, reason_code=(last_error_reason if last_error_res else None))   # §4UY N18
-                    # Capture the failure head for harness-dimension
-                    # attribution at finalize time (bounded: 6 per turn).
+                    # The failure's head, for the episode of this turn
+                    # (bounded: 6 per turn).
                     _ftexts = getattr(self.context, "_turn_failure_texts", None)
                     if isinstance(_ftexts, list) and len(_ftexts) < 6:
                         _ftexts.append(
@@ -29484,7 +29474,6 @@ class GhostAgent:
                 _wl_tools = dict(_snap.get("tools") or {})
                 _wl_failed = dict(_snap.get("failed") or {})
                 _wl_cmds = list(_snap.get("cmds") or [])
-                _wl_failure_texts = list(_snap.get("failure_texts") or [])
             else:
                 _wl_pid = getattr(self.context, "current_project_id", None)
                 _wl_files = getattr(self.context, "_project_work_files", None) or set()
@@ -29492,7 +29481,6 @@ class GhostAgent:
                 _wl_failed = getattr(
                     self.context, "_project_work_failed_tools", None) or {}
                 _wl_cmds = list(getattr(self.context, "_project_work_cmds", None) or [])
-                _wl_failure_texts = list(getattr(self.context, "_turn_failure_texts", None) or [])
             if _wl_pid and _wl_store is not None and (
                     _wl_files or _wl_tools or _wl_failed):
                 # Relevance gate (2026-07-26): a project-bound conversation
@@ -29531,32 +29519,6 @@ class GhostAgent:
                     _wl_outcome = "had_failures"
                 else:
                     _wl_outcome = "completed"
-                # Harness-dimension attribution (2026-07-19): classify the
-                # turn's captured failure heads so the work_log names the
-                # layer that failed (a prior for debugging and the group
-                # key for dream-side distillation — not a verdict).
-                _wl_dim = ""
-                if _wl_outcome != "completed":
-                    try:
-                        from .failure_dimension import (
-                            classify_failure_dimension, failure_dim_enabled)
-                        if failure_dim_enabled():
-                            _parts = list(_wl_failure_texts)[-3:]
-                            if (verifier_backfill is not None
-                                    and verifier_backfill[0] == "failed"):
-                                _parts.insert(
-                                    0, f"verifier: {verifier_backfill[1]}")
-                            if _parts:
-                                _wl_dim, _wl_dim_sig = \
-                                    classify_failure_dimension("\n".join(_parts))
-                                if _wl_dim == "unknown":
-                                    _wl_dim = ""
-                                else:
-                                    logger.debug(
-                                        "work_log dimension=%s (signal: %r)",
-                                        _wl_dim, str(_wl_dim_sig)[:60])
-                    except Exception:
-                        _wl_dim = ""
                 await asyncio.to_thread(
                     _wl_store.add_work_log, _wl_pid,
                     request=_screen_turn.words(last_user_content),       # §4YN
@@ -29570,7 +29532,6 @@ class GhostAgent:
                            if _wl_failed and not (verifier_backfill is not None
                                                   and str(verifier_backfill[0]) in ("passed", "confirmed"))
                            else "") + _screen_turn.words(final_ai_content)),
-                    failure_dimension=_wl_dim,
                 )
                 # Consumed — a queued follow-up in the same process must
                 # not re-attribute this request's work. On the snapshot
@@ -33902,11 +33863,9 @@ class GhostAgent:
                 # (files or tools) gate skipped the exact "evening of fix
                 # attempts" scenario the write-back was built for.
                 self.context._project_work_failed_tools = {}
-                # Failure-text capture for harness-dimension attribution
-                # (core/failure_dimension.py). Filled in the dispatch loop
-                # next to classify_tool_failure; classified and consumed by
-                # the finalize chain's work-log write-back. Not project-
-                # gated.
+                # What failed in this turn, in its own words: filled in the
+                # dispatch loop next to classify_tool_failure, read by the
+                # episode record. Not project-gated.
                 self.context._turn_failure_texts = []
                 self.context._pre_tool_segments = []      # §4LH
                 self.context._offproject_steer_done = False
@@ -35728,7 +35687,6 @@ class GhostAgent:
                                 "tools": dict(getattr(self.context, "_project_work_tools", None) or {}),
                                 "failed": dict(getattr(self.context, "_project_work_failed_tools", None) or {}),
                                 "cmds": list(getattr(self.context, "_project_work_cmds", None) or []),
-                                "failure_texts": list(getattr(self.context, "_turn_failure_texts", None) or []),
                             })
                         except Exception:
                             self.context._project_work_pending = None
@@ -40746,20 +40704,6 @@ class GhostAgent:
                     f"{type(e).__name__}: {str(e)[:200]}",
                     level="WARNING", icon=Icons.WARN,
                 )
-
-        # §4MF — the CORRECTNESS shadow on the same declined turns: is
-        # anything in the answer wrong? Shadow-only, off-main, never raises.
-        try:
-            if knowledge_shadow_eligible(self.context, traj):
-                asyncio.get_running_loop()
-                from . import knowledge_shadow as _ks_mod
-                _glog.spawn_bg(_ks_mod.check_and_record(
-                    str(traj.user_request or ""), str(traj.final_response or ""),
-                    getattr(self.context, "llm_client", None),
-                    trajectory_id=str(traj.id or ""), req_id=str(req_id or "")),
-                    name="knowledge-shadow")
-        except Exception as e:  # noqa: BLE001
-            logger.debug("knowledge shadow not scheduled: %s", e)
 
         # Stage-1 self-improvement: cache the just-recorded trajectory
         # keyed by its response fingerprint so the NEXT user message's

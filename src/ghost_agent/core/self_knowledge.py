@@ -1059,6 +1059,30 @@ def _load_manual(snap: Path) -> dict:
 MANUAL_OVERVIEW_MAX_CHARS = 12000
 
 
+def not_configured_here(context) -> str:
+    """One line naming what this installation has no setting for, "" when everything is there (or it is not known).
+    §5BH: the pages describe the installation they were written on; a second one told its owner about labs and small
+    computers he does not have. From the settings alone: never a host name, never whether a service answers."""
+    args = getattr(context, "args", None)
+    if args is None:
+        return ""
+    try:
+        from ..tools.labs import labs_configured
+        from ..tools.portfolio import portfolio_configured
+        missing = [what for what, there in (
+            ("lab machines", labs_configured(context)),
+            ("drawing pictures", str(getattr(args, "image_gen_nodes", None) or "").strip()),
+            ("speech to text", (os.environ.get("GHOST_STT_URL") or os.environ.get("GHOST_AUDIO_NODE_URL") or "").strip()),
+            ("the portfolio service", portfolio_configured()),
+            ("the tone reading of messages", os.environ.get("GHOST_SENTIMENT_URL", "").strip())) if not there]
+    except Exception:  # noqa: BLE001 — not known: nothing is said
+        return ""
+    if not missing:
+        return ""
+    return (f"NOT CONFIGURED on this installation: {', '.join(missing)}. The text below describes them all the same, and "
+            f"names the computers of the installation it was written on: do not say that you have these here.")
+
+
 def manual_overview(system_dir, max_chars: Optional[int] = None) -> str:
     """The manual's front page: every feature in a line, every package with
     its modules' names; cut at ``max_chars`` (default the tool's cap)."""

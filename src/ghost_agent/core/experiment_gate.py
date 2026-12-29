@@ -231,7 +231,9 @@ def unrun_experiment_check(store, project_id: str, description: str, *,
                         if rel.lower().endswith(_PROSE_SUFFIXES)
                         and (_MODEL_LABEL_RE.search(t)
                              or (_OUTPUT_SHAPE_RE.search(t) and _names_a_model(t))))
-        if not (by_words or shaped):
+        # §5BH: outside a model-run task only the label "Model response:" says so. Podcast notes that mention two models
+        # and have a "Transcript" heading were refused as a faked run
+        if not (by_words or any(_MODEL_LABEL_RE.search(bodies[rel]) for rel in shaped)):
             return None, []
 
         rec = PT.recorded(store.memory_dir, project_id)

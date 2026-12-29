@@ -1258,7 +1258,8 @@ def _self_manual_for_prompt(context) -> str:
         if system_dir is None:
             return ""
         text = _sk.manual_overview(system_dir, max_chars=_sk.PROMPT_MANUAL_MAX_CHARS)
-        return SELF_MANUAL_LEAD + text + "\n\n" if text else ""
+        absent = _sk.not_configured_here(context) if text else ""
+        return SELF_MANUAL_LEAD + text + (f"\n\n{absent}" if absent else "") + "\n\n" if text else ""
     except Exception as e:  # noqa: BLE001 — the analysis does not need it to run
         logger.debug("self-analysis manual unavailable: %s: %s", type(e).__name__, e)
         return ""

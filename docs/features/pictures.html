@@ -83,7 +83,7 @@
   <ol class="flow">
     <li><h4>The model writes a prompt</h4><p>The main model turns your words into a detailed description, a size, and the list of reference files or subjects.</p></li>
     <li><h4>References are prepared</h4><p>One file is sent as it is. Two or three files are scaled to the same height and joined left to right into one strip when the image node takes exactly one reference; a node that takes several gets each picture as a reference of its own. For named subjects, the tool looks each one up on Wikipedia over Tor, downloads the portrait into <code>subject_photos/</code> and keeps a small record of where it came from.</p></li>
-    <li><h4>The image node draws</h4><p>The request goes to the image server on the Jetson, which runs the model through stable-diffusion.cpp and returns a PNG.</p></li>
+    <li><h4>The image node draws</h4><p>The request goes to the image server on nova, which runs the model (4-bit, MLX) and returns a PNG.</p></li>
     <li><h4>Ghost looks at its own render</h4><p>Every finished picture is shown to the vision model before you see it. If a picture of several people came out as a two-panel collage, the tool tries once more with a new seed. What the agent says about the picture comes from what it saw, not from what it hoped to draw.</p></li>
     <li><h4>The reply shows the image</h4><p>The picture is embedded in the reply as a download link. If the model forgets to show it, the system adds it.</p></li>
   </ol>

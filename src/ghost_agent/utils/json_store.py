@@ -92,6 +92,30 @@ def open_append(path, encoding: str = "utf-8"):
 _ATOMIC_TMP_RE = re.compile(r".+\.(\d+)\.[0-9a-f]{8}\.tmp$")
 
 
+#: `<store>.corrupt-<time>[-<pid>]` and `<store>.corrupt-<time>.json`: the shapes the stores set a damaged file aside in
+_CORRUPT_RE = re.compile(r"(.+)\.corrupt-\d[\dT]*(?:-\d+)?(?:\.json)?")
+CORRUPT_COPIES_KEPT = 5
+
+
+def sweep_corrupt_copies(root, keep: int = CORRUPT_COPIES_KEPT) -> int:
+    """§5BH: of the copies of ONE damaged store keep the newest ``keep``, delete the older ones. Only files with that
+    exact shape of name. Returns the count. Never raises."""
+    n = 0
+    try:
+        groups: dict = {}
+        for p in Path(root).rglob("*.corrupt-*"):
+            m = _CORRUPT_RE.fullmatch(p.name)
+            if m and not p.is_symlink() and p.is_file():
+                groups.setdefault((p.parent, m.group(1)), []).append(p)
+        for copies in groups.values():
+            for p in sorted(copies, key=lambda p: (p.stat().st_mtime, p.name), reverse=True)[max(1, keep):]:
+                p.unlink(missing_ok=True)
+                n += 1
+    except OSError as e:
+        logger.debug("sweep of set-aside copies stopped: %s", e)
+    return n
+
+
 def sweep_orphan_temps(root, max_age_s: float = 3600.0) -> int:
     """Remove `write_json_atomic` temp files a killed writer left behind
     (``<name>.<pid>.<hex8>.tmp``, §4MD MINOR 4: 14 left by 15 SIGKILLs):

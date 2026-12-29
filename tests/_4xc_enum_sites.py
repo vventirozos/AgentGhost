@@ -142,8 +142,6 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/isolation.py', '_chmod_writable', 'os.chmod (follows links)'):
         'the fork copy in the host temp dir (copied without links by copytree_nofollow)',
-    ('core/knowledge_shadow.py', 'record', '.mkdir'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/learning_health.py', '_load_json', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/learning_health.py', '_load_jsonl', '.open'):

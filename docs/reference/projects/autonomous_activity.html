@@ -595,6 +595,13 @@ another. Events with no project id are neutral. Live case: a new project's first
 check runs and background job ("this seems contradictory"). Known limits: a deleted project's project-less runs still
 show beside a single event of the new project, and the "Recent things that happened" list keeps project-less events
 for 6 hours.</p>
+  <h2 id="5bh">Size, and words taken out (§5BH, 2026-12-29)</h2>
+  <ul>
+    <li><strong>Size.</strong> At a start, a ledger over 8 MB is cut to its newest 4 MB (whole lines) and the stored positions of the digest and of every client move with it (<code>trim_ledger</code>). It is never cut while the agent runs.</li>
+    <li><strong>Forget.</strong> A forget blanks the words of a matching record in place, with the same length (<code>ActivityLog.forget</code>), so no stored position moves. Time and phase stay; a record without text is shown nowhere.</li>
+    <li><strong>A dead loop is in the short reports.</strong> The line "N PERIODIC loop(s) silent" is a warning (⚠⚠) now: <code>introspect</code> overview puts it first and the brief of <code>learning</code> shows it. Before, only the full report did.</li>
+  </ul>
+
 </main>
 </body>
 </html>

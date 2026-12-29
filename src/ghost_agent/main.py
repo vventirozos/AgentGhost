@@ -1805,10 +1805,11 @@ async def lifespan(app):
         # §4MF: temp files a killed atomic writer left behind — in the
         # background (a full walk of the data home must not delay boot)
         try:
-            from .utils.json_store import sweep_orphan_temps
+            from .utils.json_store import sweep_corrupt_copies, sweep_orphan_temps
             _md = getattr(context, "memory_dir", None)
             if _md is not None:
                 async def _sweep(root=Path(str(_md)).parent):
+                    await asyncio.to_thread(sweep_corrupt_copies, root)          # §5BH
                     _n = await asyncio.to_thread(sweep_orphan_temps, root)
                     if _n:
                         pretty_log("Store Hygiene", f"removed {_n} orphaned temp file(s) left by a killed write",
@@ -1931,8 +1932,13 @@ async def lifespan(app):
         from .utils.notify import notifier_from_config
         _notifier = notifier_from_config(args, tor_proxy=context.tor_proxy)
         context.outbound_notifier = _notifier
+        _system = Path(str(context.memory_dir)).parent
+        from .core.autonomous_activity import trim_ledger
+        from .core.erase_all import OFFSET_FILES
+        trim_ledger(_system / "autonomous_activity.jsonl",
+                    *(_system / (n + end) for n in OFFSET_FILES for end in ("", ".bak")))     # §5BH
         context.activity_log = ActivityLog(
-            Path(str(context.memory_dir)).parent / "autonomous_activity.jsonl",
+            _system / "autonomous_activity.jsonl",
             on_notify=_notifier.send_soon if _notifier.configured else None,
         )
         pretty_log(

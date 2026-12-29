@@ -67,10 +67,11 @@ SUBSYSTEMS: Dict[str, Dict[str, Any]] = {
     # Track B (idle / cross-session) — arg-toggled, so prod-apply works today;
     # measured only once the Track-B LOO is wired (Phase 2).
     # --no-dream switches off the idle scheduler's maintenance job (digests,
-    # backfills, archive, snapshots, graph upkeep) → costs=True.
+    # backfills, archive, snapshots, graph upkeep) → costs=True. Protected
+    # (§5BH): the same job makes the daily backup.
     "dream": {
         "arm": "full_no_dream", "kind": "arg", "target": "no_dream",
-        "disabled_value": True, "protected": False, "costs": True, "track": "B",
+        "disabled_value": True, "protected": True, "costs": True, "track": "B",
     },
 }
 

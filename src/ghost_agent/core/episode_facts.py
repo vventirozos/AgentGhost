@@ -243,7 +243,7 @@ def episode_hard_end(context, req_id, reply, stop_reason: str = "") -> str:
             return "aborted (runtime marker)"
         if t.lstrip().startswith("_(Turn cancelled"):
             return "cancelled"
-        if "[⚠ RESPONSE TRUNCATED" in t:
+        if re.search(r"(?:\A|\n\n)\[⚠ RESPONSE TRUNCATED[^\n]*\Z", t.rstrip()):   # the runtime's own, never one quoted (§5BH)
             return "cut: the answer stream was cut"
         if _is_no_answer_fallback(t):
             return "no answer (fallback)"

@@ -83,28 +83,6 @@ def test_the_overview_keeps_its_last_sections_when_long(monkeypatch):
     assert "action='learning' for the rest" in out   # §4NN: the longest surface left gives way first
 
 
-# ── no-tool factual answers are checked, and feed the replay ──────────
-
-@pytest.mark.parametrize("answer,ok", [
-    ("For emerging markets on IBKR look at VWRD and EIMI; VWRD tracks about 3,800 stocks and has done since 2012, "
-     "so it is the broad choice for a small monthly amount.", True),
-    ("Use pg_last_subscription_replay_lsn() on the subscriber and check pg_stat_subscription for the lag "
-     "right after the cutover, before you stop writes on the old server.", True),
-    ("Sure, happy to help with that whenever you are ready, just tell me what you need next and I will "
-     "take a look at it as soon as you send it over.", False),
-])
-def test_a_short_answer_with_specific_facts_is_checked(answer, ok, monkeypatch):
-    monkeypatch.setenv("GHOST_KNOWLEDGE_SHADOW", "1")         # §4OH: off by default; this tests the gate when on
-    from ghost_agent.core.knowledge_shadow import eligible
-    assert eligible("what should I buy for emerging markets exposure", answer) is ok
-
-
-def test_the_rate_limit_lets_a_follow_up_through():
-    """The wrong ETF follow-up came 87 s after the first answer and was skipped."""
-    from ghost_agent.core import knowledge_shadow as K
-    assert K.MIN_INTERVAL_S <= 90
-
-
 def test_a_passed_turn_keeps_its_note_plain():
     """Review r1: a write that failed then succeeded on retry, verifier PASSED —
     the note must not say "unverified" next to "verifier:passed"."""
@@ -124,19 +102,6 @@ def test_learning_warnings_lead_the_overview_section(monkeypatch):
                         lambda md, args, allow_stale=True: ("### LEARNING HEALTH\nEPISODES: 3\n⚠ CONSUMER DEAD x", 0))
     out = asyncio.run(I._overview_learning(SimpleNamespace(memory_dir="/tmp", args=None)))
     assert "⚠ CONSUMER DEAD" in out and "EPISODES" not in out   # §4TD: the warnings ARE the section
-
-
-def test_the_knowledge_shadow_is_off_by_default(monkeypatch):
-    """§4OH: measured precision 0/3, recall 0/2 on its live verdicts, and its
-    "errors" seed the failure replay — off unless asked for."""
-    from ghost_agent.core.knowledge_shadow import enabled
-    monkeypatch.delenv("GHOST_KNOWLEDGE_SHADOW", raising=False)
-    assert enabled() is False
-    for v in ("1", "true", "on"):
-        monkeypatch.setenv("GHOST_KNOWLEDGE_SHADOW", v)
-        assert enabled() is True
-    monkeypatch.setenv("GHOST_KNOWLEDGE_SHADOW", "0")
-    assert enabled() is False
 
 
 def test_learning_warning_heading_keeps_its_detail(monkeypatch):

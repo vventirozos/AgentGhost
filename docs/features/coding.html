@@ -80,6 +80,7 @@
     <li><strong>Jobs</strong>: a run that is still working after about 90 seconds is not killed. It becomes a background job, and Ghost is woken when it finishes.</li>
     <li><strong>Services</strong>: a web app or API can be started as a named service that outlives the turn and even an agent restart. Ports 8100 to 8104 are reachable from outside the sandbox.</li>
     <li><strong>PostgreSQL 18 client</strong>: <code>psql</code> is installed in the sandbox.</li>
+    <li><strong>Skills</strong>: Ghost can write a tool of its own, test it and keep it. "List my skills" shows them, also one that was switched off after three failures in a row, with the reason; it can show a skill's code, switch it on again, and bring back a version that was replaced.</li>
     <li><strong>probe_model</strong>: for experiments about language models, Ghost can send prompts to a model for real and keep the raw answers as a transcript the system writes.</li>
   </ul>
 
@@ -105,7 +106,7 @@
   </ol>
 
   <h2 id="where">Where it runs</h2>
-  <p>Everything runs on <strong>eve</strong>: the agent, the main model that writes the code, and the Docker sandbox. probe_model uses the main model by default, or the helper model on <strong>nova</strong> as a second, different subject. Real database servers for bigger tests live on lab machines (see ghost-labs on the Pi), not in the sandbox.</p>
+  <p>Everything runs on <strong>eve</strong>: the agent, the main model that writes the code, and the Docker sandbox. probe_model asks the main model; it takes a helper model as a second, different subject only when one is configured on another machine, and since 2026-12-23 none is. Real database servers for bigger tests live on lab machines (<a href="labs.html">ghost-labs</a>, on <strong>fox</strong>), not in the sandbox.</p>
 
   <h2 id="limits">Limits and switches</h2>
   <ul>

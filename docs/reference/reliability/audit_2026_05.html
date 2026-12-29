@@ -38,7 +38,6 @@
       <a href="circuit_breaker.html">Circuit breaker</a>
       <a href="claude_trainer.html">Claude Trainer</a>
       <a href="evidence_gate.html">Evidence gate (core.evidence_gate)</a>
-      <a href="failure_dimension.html">Failure dimensions (core.failure_dimension)</a>
       <a href="fallback_chains.html">Fallback chains (tools.fallback_chains)</a>
       <a href="feedback.html">Feedback (thumbs) (core.feedback)</a>
       <a href="final_steers.html">Final-reply steers</a>
@@ -1333,7 +1332,7 @@ HEAD: &lt;tool_call&gt;` per turn, I'll start by writing the script.\n\n&lt;/thi
         <li>an unsafe step order;</li>
         <li>a contradiction with what the user supplied.</li>
       </ul>
-      It writes only <code>system/verifier/knowledge_shadow.jsonl</code>; nothing acts on it until its precision is measured. <code>GHOST_KNOWLEDGE_SHADOW=0</code> turns it off.</li>
+      It writes only <code>system/verifier/knowledge_shadow.jsonl</code>; nothing acts on it until its precision is measured. (Measured: 3 false alarms of 3, 2 real errors missed. Off since §4OH, removed on 2026-12-29, §5BH.)</li>
     <li><strong>Long tasks:</strong>
       <ul>
         <li><strong>Server time cap:</strong> a conversation request with no client deadline gets one, <code>GHOST_MAX_REQUEST_S</code> (default 1800; 0 = none), so the report turn fires before the cap instead of shipping working notes. Background work keeps its own budgets.</li>

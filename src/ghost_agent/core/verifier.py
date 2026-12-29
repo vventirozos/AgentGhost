@@ -77,7 +77,7 @@ _DEFERRED_SLOT_WAIT_S = env_positive("GHOST_VERIFY_DEFERRED_SLOT_WAIT", 120.0)
 #: DEFERRED_CRITIC_CALLS of the 4, a call nobody waits for at all (probe,
 #: replay/bench, self-play, scheduled, sub-agent, system) at most
 #: INTERNAL_CRITIC_CALLS. ⚠ NOT a reservation: worker chores (`route()`), the
-#: knowledge shadow and in-turn calls share Nova's permits (worker and critic
+#: rubric shadow and in-turn calls share Nova's permits (worker and critic
 #: are one box) and take them without this lane — it leaves them two of four,
 #: it cannot guarantee them one (r3 review). Per event loop (an asyncio
 #: primitive binds to one). A lane wait longer than LANE_WAIT_S counts as
