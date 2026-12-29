@@ -485,15 +485,42 @@
       <tr><td>Container removed, or <code>dead</code></td><td>made again</td></tr>
       <tr><td><code>exited</code>, <code>created</code>, <code>paused</code></td><td>started again; a start docker refuses twice: replaced; a start docker does not answer: unknown</td></tr>
       <tr><td>Its workspace is another folder than the host's (asked twice, about 2&nbsp;s each)</td><td>replaced</td></tr>
-      <tr><td>No shell can be run in it (exit 126/127 with docker's "executable file not found", "no such file or directory" &hellip;)</td><td>replaced</td></tr>
+      <tr><td>No shell can be run in it (exit 126/127, and docker's message names <code>sh</code> or <code>bash</code>)</td><td>replaced</td></tr>
       <tr><td>Docker does not answer</td><td>unknown; never counts against the container</td></tr>
-      <tr><td>Container runs, but no command can be started (process limit reached, no answer within 12&nbsp;s, any other error)</td><td>unknown; when every try of 300&nbsp;s failed (a longer pause starts the count anew) it is restarted, at most once in 30&nbsp;min; if that does not help, replaced</td></tr>
+      <tr><td>Container runs, but no command can be started (process limit reached, no answer within 12&nbsp;s, any other error)</td><td>unknown; after 3 failed tries over at least 300&nbsp;s (45&nbsp;s when docker's own count says each time that the process limit is reached) it is restarted, at most once in 30&nbsp;min; if that does not help, replaced. Only a success clears the count, a pause does not. The message names the number of tries and the seconds that are left</td></tr>
     </tbody>
   </table></div>
   <p>An unknown answers the command with <code>[SANDBOX INFRA ERROR &mdash; not your code]</code>: what is wrong, that nothing ran, that the
   container is kept, and when it would be restarted. When a container in use was restarted or replaced, the next command of
   the model starts with <code>[SANDBOX NOTE: &hellip;]</code>, which says what went with it. The probe runs in <code>/</code> with shell
   built-ins only. When its own file cannot be written on the host (disk full), it looks for files that are there already.</p>
+  <h3 id="5bb-evidence">What each stop, restart and removal needs</h3>
+  <p>Only docker's own "there is none" means that something is missing, and for a container the agent holds, a lookup by its id has
+  to say so too. Every other failure (a deadline, a refused connection, status 500) is <code>SandboxStateUnknown</code>: nothing
+  is removed, no command runs, the next one asks again. "Refused twice" means that docker answered with an HTTP status both times.</p>
+  <div class="scroll"><table>
+    <thead><tr><th>Where</th><th>What it does</th><th>What it needs</th></tr></thead>
+    <tbody>
+      <tr><td><code>_try_resume_stopped</code></td><td>starts or unpauses the sandbox</td><td>docker shows it as <code>exited</code>, <code>created</code> or <code>paused</code>; its sidecar runs with its rules loaded</td></tr>
+      <tr><td><code>_try_resume_stopped</code>, <code>_rejoin_sidecar</code></td><td>restart the sandbox into its sidecar's network</td><td>both inspects answered and the sidecar started later than the sandbox; its rules are loaded</td></tr>
+      <tr><td><code>_rejoin_sidecar</code></td><td>removes the sandbox</td><td>its network mode names no sidecar or another one than the one that is there; or the restart was refused twice while the sidecar runs</td></tr>
+      <tr><td><code>_settle_unknown</code></td><td>stops the sandbox to start it again</td><td>no command could be started, 3 tries over 300&nbsp;s (45&nbsp;s at a confirmed process limit)</td></tr>
+      <tr><td><code>_ensure_running_impl</code></td><td>replaces the sandbox</td><td>one of the certain rows of the table above; the container found by name is the one that was given up</td></tr>
+      <tr><td><code>_gate_adopted_sandbox</code></td><td>removes a sandbox it did not create</td><td>its inspect answered and shows privileges that could pass the sidecar's rules</td></tr>
+      <tr><td><code>_retire_other_python</code></td><td>replaces the sandbox</td><td>its inspect shows another Python version</td></tr>
+      <tr><td><code>_recreate_if_cut_off</code></td><td>replaces the sandbox and its sidecar</td><td>the container that holds the network shows none, or is gone; the sidecar image is there; at most every 300&nbsp;s</td></tr>
+      <tr><td><code>_ensure_sidecar</code></td><td>starts the sidecar</td><td>docker shows it as not running</td></tr>
+      <tr><td><code>_ensure_sidecar</code></td><td>removes the sidecar for a new one</td><td>it has another image, its start was refused twice, or its rules check ran and did not find the rules</td></tr>
+      <tr><td><code>_ensure_sidecar</code></td><td>restarts the sidecar</td><td>docker shows it running, and its rules check did not run in 3 tries over 300&nbsp;s</td></tr>
+      <tr><td><code>_ensure_sidecar</code>, <code>_ensure_running_impl</code></td><td>remove their own container that was just created</td><td>docker refused its port; for the sidecar also: its rules did not load</td></tr>
+      <tr><td><code>_block_egress_hard</code></td><td>takes the network away; removes nothing</td><td>a definite "no" about the join, the privileges or the rules, a request that did not leave through Tor, an error of the check itself, or a rules check that did not run in 3 tries over 300&nbsp;s</td></tr>
+      <tr><td>orphan sweep</td><td>removes containers of other workspaces</td><td>docker says that the owner is gone</td></tr>
+      <tr><td><code>close</code></td><td>stops or removes both</td><td>the agent ends, or the caller asked for it</td></tr>
+    </tbody>
+  </table></div>
+  <p>While something is unknown the sandbox has the network it was created in and no other: that of a sidecar with its rules loaded, or
+  none. A sandbox that an agent made keeps what runs in it when no sidecar can be made; it then has no network.
+  <code>tests/test_5bb_sidecar_faults.py</code> lets every docker call fail in turn, in 14 starting situations and 5 kinds of failure.</p>
   <h3 id="5bb-deadlines">Deadlines</h3>
   <p><code>_fit_docker_deadlines</code> gives each HTTP call to docker the time that fits it: reads 10&nbsp;s, creating an exec 15&nbsp;s, starting it
   30&nbsp;s, saving the image 900&nbsp;s, the rest docker-py's 60&nbsp;s. Docker is asked for the container's state first, so a silent docker

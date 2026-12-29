@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -108,6 +109,7 @@ class SB:
         self.host_workspace = ws
         self.calls, self.alive, self.refuse, self.left, self.lead = [], {}, False, [], "gone"
         self.missing_dirs = ()
+        self.unread, self.asked_writers = [], 0
         self.next_pid, self.dies = 500, False
 
     def execute(self, cmd, timeout=600, **kw):
@@ -122,6 +124,9 @@ class SB:
                 self.left = []
             fmt = lambda x: ",".join(map(str, x)) or "-"
             return f"GHOST_LEFTOVERS lead={self.lead} found={fmt(found)} left={fmt(self.left)}\n", 0
+        if "unread" in cmd:
+            self.asked_writers += 1
+            return "".join(f"unread {p}\n" for p in self.unread), 0
         if "nohup" in cmd:
             self.next_pid += 1
             pid = self.next_pid
@@ -462,3 +467,69 @@ def test_a_refused_stop_is_not_counted_and_keeps_the_state(monkeypatch, ends):
     monkeypatch.setattr(sv, "get_service_supervisor", lambda sm: sup)
     n = P._stop_project_services(SimpleNamespace(sandbox_manager=object()), "p1", True)
     assert (n, sup.purged) == ((1, ["p1/web"]) if ends else (0, []))
+
+
+# ------------------------------------------------------------ the log writer has ended
+
+def test_a_service_without_its_log_writer_is_not_called_healthy(sb):
+    """Fails where: the writer was killed, the server answers with nothing, and status says "RUNNING, listening"."""
+    sb.sup.start("web", "sleep 9", port=0)
+    pid = _row(sb)["pid"]
+    assert "log writer" not in sb.sup.status() and "log writer" not in sb.sup.logs("web")
+    sb.unread = [pid]
+    for said in (sb.sup.status(), sb.sup.status("web"), sb.sup.logs("web")):
+        assert "its log writer is gone" in said and "action='restart' name='web'" in said
+    sb.alive.clear()
+    assert "log writer" not in sb.sup.logs("web")               # it does not run at all: another matter
+
+
+def test_the_sweep_says_once_that_a_log_writer_is_gone(sb, monkeypatch):
+    """Fails where: nobody hears of it, or every sweep writes the same line again."""
+    said = []
+    monkeypatch.setattr(sv, "pretty_log", lambda title, text="", **k: said.append(text) if title == "Service Liveness" else None)
+    monkeypatch.setattr(sb.sup, "_container_running_now", lambda: True)
+    monkeypatch.setattr(sb.sup, "_egress_down", lambda: False)
+    sb.sup.start("web", "sleep 9", port=0)
+    sb.sup.start("api", "sleep 9", port=0)
+    before = sb.asked_writers
+    sb.sup.record_liveness()
+    assert said == [] and sb.asked_writers == before + 1        # one command for all of them
+    sb.unread = [_row(sb)["pid"]]
+    sb.sup.record_liveness()
+    sb.sup.record_liveness()
+    assert len(said) == 1 and "the log writer of web is gone" in said[0]
+    sb.unread = []
+    sb.sup.record_liveness()
+    sb.unread = [_row(sb)["pid"]]
+    sb.sup.record_liveness()
+    assert len(said) == 2
+
+
+def test_no_answer_about_the_writer_says_nothing():
+    """Fails where: a refused command or another number in the output reads as "gone"."""
+    ask = lambda out: rg.output_unread(lambda cmd, timeout: (out, 1), [41, 42])
+    assert ask(REFUSED) == ask("") == ask("unread 7\n") == ask("so unread 41 x\n") == set()
+    assert ask("unread 42\n") == {42}
+    assert rg.output_unread(lambda *a, **k: 1 / 0, [None, 0, "x"]) == set()
+
+
+def test_the_question_itself(tmp_path, monkeypatch):
+    """The real script over a folder that looks like /proc: read, unread, a file, a closed output, a socket (it refuses
+    to be opened just like an unread pipe), no process."""
+    for pid in ("11", "12", "13", "14", "16"):
+        (tmp_path / pid / "fd").mkdir(parents=True)
+    for pid in ("11", "12"):
+        os.mkfifo(tmp_path / pid / "fd" / "1")
+    (tmp_path / "13" / "fd" / "1").write_text("a log of an older agent")
+    monkeypatch.chdir(tmp_path / "16" / "fd")
+    sock = socket.socket(socket.AF_UNIX)
+    sock.bind("1")
+    sock.close()
+    reader = os.open(tmp_path / "11" / "fd" / "1", os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        r = subprocess.run([sys.executable, "-I", "-S", "-c", rg._UNREAD_PY, str(tmp_path), "11", "12", "13", "14", "15", "16"],
+                           capture_output=True, text=True, timeout=30)
+    finally:
+        os.close(reader)
+    assert r.stdout == "unread 12\n" and r.stderr == ""
+    assert (tmp_path / "13" / "fd" / "1").read_text() == "a log of an older agent"

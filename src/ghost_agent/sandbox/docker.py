@@ -782,7 +782,6 @@ class DockerSandbox:
         """Stamp a confirmed-good moment (a command exited without an
         infrastructure error). Called by execute() after a successful run."""
         self._last_ready_ok = time.monotonic()
-        self._stuck = self._full = None
         self._was_used = True
 
     def invalidate_ready(self):
@@ -1285,7 +1284,8 @@ class DockerSandbox:
             except SandboxStateUnknown as unk:
                 if unk.daemon:
                     kept = " The container, its services and its jobs are kept." if self.container is not None else ""
-                    unk = type(unk)(f"{unk}. Nothing ran.{kept} Try again once docker works.", daemon=True)
+                    when = "shortly" if isinstance(unk, SidecarProbeUnknown) else "once docker works"
+                    unk = type(unk)(f"{unk}. Nothing ran.{kept} Try again {when}.", daemon=True)
                 self._last_unknown = (time.monotonic(), unk)
                 raise unk
 
@@ -2786,7 +2786,7 @@ class DockerSandbox:
         """Poll until the sidecar's entrypoint has loaded its rules (True), it stopped,
         or the wait ran out (False); None: at the end it was docker or the probe that did not answer."""
         deadline = time.time() + self._SIDECAR_RULES_WAIT_S
-        seen = None
+        seen = False
         while time.time() < deadline:
             try:
                 sc.reload()

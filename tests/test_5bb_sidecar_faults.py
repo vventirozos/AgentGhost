@@ -361,7 +361,7 @@ def test_every_world_is_put_right_without_a_failure(make, world):
         assert [a for a in d.acts if a not in ALLOWED[world]] == []
 
 
-@pytest.mark.parametrize("length", [1, 3, 12])
+@pytest.mark.parametrize("length", [1, 2, 3, 12])
 @pytest.mark.parametrize("kind", list(FAULTS))
 @pytest.mark.parametrize("world", list(WORLDS))
 def test_a_failure_at_every_call(make, world, kind, length):
@@ -369,6 +369,88 @@ def test_a_failure_at_every_call(make, world, kind, length):
     healthy sandbox, one failed sidecar lookup removed it."""
     if kind == "not found" and length > 1:
         pytest.skip("docker does not deny a container that exists again and again")
+    if kind == "500" and length == 2:
+        pytest.skip("a start that docker refuses twice, answering in between, is certain")
     total, _ = _calls(make, world)
-    for n in range(1, total + 1, {1: 1, 3: 2, 12: 5}[length]):
+    for n in range(1, total + 1, {1: 1, 2: 1, 3: 2, 12: 5}[length]):
         _check(make, world, kind, n, length)
+
+
+def test_the_model_is_told_what_ended_with_the_restart(make):
+    """Fails where: the sandbox is restarted into its sidecar's new network and nothing says that its services ended."""
+    d, sb = make("sidecar_restarted")
+    assert _command(d, sb) == "ok" and ("restart", BOX) in d.acts
+    assert "services and background jobs that ran in it ended" in sb._lost_note
+    d, sb = make("healthy")
+    assert _command(d, sb) == "ok" and sb._lost_note == ""
+
+
+@pytest.mark.parametrize("kind", ["not found", "timeout", "500", "refused"])
+def test_only_docker_saying_so_makes_the_sidecar_image_missing(make, kind):
+    """Fails where: a timeout writes "the sidecar image is missing, build it" and counts as missing."""
+    d, sb = make("nothing_there")
+    if kind == "not found":
+        d.image = False
+        assert sb._sidecar_image_there() is False
+    else:
+        d.kind, d.fail = kind, range(1, 9)
+        with pytest.raises(dk.SandboxStateUnknown):
+            sb._sidecar_image_there()
+    assert dk.pretty_log.called is (kind == "not found")
+
+
+def test_a_sidecar_that_cannot_be_made_costs_the_sandbox_nothing(make):
+    """Its sidecar and the image are gone. Fails where: the sandbox goes too, for one without a network either."""
+    d, sb = make("sidecar_gone")
+    d.image, box = False, d.by_name(BOX)
+    for _ in range(4):
+        assert _command(d, sb) == "no network"
+        d.clock.now += 400
+    assert d.by_name(BOX) is box and d.acts == []
+    d.image = True
+    assert _command(d, sb) == "ok"
+
+
+def test_a_silent_sidecar_is_restarted_after_300_s(make):
+    """Fails where: a sidecar that runs and answers nothing blocks every command for ever."""
+    d, sb = make("sidecar_restarted")
+    side = d.by_name(SIDE)
+    answer = side._answer
+    side._answer = lambda text: Res(137, b"")
+    said = []
+    for _ in range(3):
+        said.append(_command(d, sb))
+        d.clock.now += 200
+    assert all(isinstance(x, dk.SidecarProbeUnknown) for x in said)
+    assert [a for a in d.acts if a[1] == SIDE] == [("restart", SIDE)]
+    side._answer = answer
+    assert _command(d, sb) == "ok"
+
+
+def test_a_generation_that_cannot_be_read_is_not_a_new_one(make):
+    """Fails where: one sidecar inspect without an answer gives another generation, and every service and job row of the
+    container reads as dead; or the command runs although nobody knows whether the network is still the checked one."""
+    d, sb = make("healthy")
+    seen = sb._container_generation()
+    d.log, d.n = [], 0
+    for n in (1, 2):                                          # the sandbox's inspect, the sidecar's
+        d.n, d.kind, d.fail = 0, "timeout", (n,)
+        assert sb._container_generation() is None
+    d.fail = ()
+    assert sb._container_generation() == seen
+    sb._container_generation = lambda: None
+    assert isinstance(_command(d, sb), dk.SandboxStateUnknown)
+    assert sb._egress_state == "enforced"                     # nothing was found wrong
+    del sb._container_generation
+    d.all.remove(d.by_name(SIDE))
+    assert sb._container_generation() == seen[:2] + ("", "", "")
+
+
+@pytest.mark.parametrize("kind", ["timeout", "refused"])
+def test_a_sidecar_whose_create_got_no_answer_is_not_no_sidecar(make, kind):
+    """Fails where: the sandbox is then created without a network and stays so for 300 s."""
+    d, sb = make("nothing_there")
+    d.kind, d.fail = kind, (1 + _calls(make, "nothing_there")[1].index(f"run {SIDE}"),)
+    assert isinstance(_command(d, sb), dk.SandboxStateUnknown)
+    assert d.by_name(BOX) is None
+    assert _command(d, sb) == "ok"

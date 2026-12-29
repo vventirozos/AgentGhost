@@ -1283,6 +1283,16 @@ class ServiceSupervisor:
             lambda cmd, timeout: self._quiet_exec(cmd, timeout, f"{what} processes left by '{entry.get('name')}'"),
             entry.get("pid"), entry.get("token"), end=end)
 
+    def _without_log_writer(self, entries) -> set:
+        """The pids of ``entries`` (rows that run) whose log writer has ended (§5BB): what such a service prints is
+        lost, and many a program ends its work at the first line it cannot print."""
+        try:
+            with self._quiet_probes():
+                return _rg.output_unread(self._exec, [e.get("pid") for e in entries if isinstance(e, dict)])
+        except Exception:  # noqa: BLE001 — a word in a report
+            logger.debug("services: log writers not asked", exc_info=True)
+            return set()
+
     def _try_save(self, reg) -> str:
         """`_save`; what went wrong as text, "" when it was saved (§5BB: a full disk must not keep a service from
         being stopped, nor hide that it was)."""
@@ -2891,6 +2901,9 @@ class ServiceSupervisor:
             return False
         return st is None or str(st) == "running"          # a stub without a status: running
 
+    #: Rows the sweep has already reported without a log writer
+    _mute_said: frozenset = frozenset()
+
     def record_liveness(self) -> Dict[str, Optional[bool]]:
         """The reaper's periodic reading of every row (§4XD r1 M-B): records
         deaths and recoveries for the token check, which reads only what is
@@ -2915,6 +2928,12 @@ class ServiceSupervisor:
         before = {k: bool(e.get("dead_since")) for k, e in reg0.items()}
         with self._quiet_probes():
             states = self.entry_states(provision=False)
+            unread = self._without_log_writer([reg0[k] for k, st in states.items() if st is True and k in reg0])
+        mute = {k for k, e in reg0.items() if e.get("pid") in unread}
+        if mute - self._mute_said:
+            pretty_log("Service Liveness", f"the log writer of {', '.join(sorted(mute))} is gone: what it prints is "
+                       "lost until it is restarted", level="WARNING", icon=Icons.WARN)
+        self._mute_said = mute
         died = sorted(k for k, st in states.items()
                       if st is False and not before.get(k) and (reg0.get(k) or {}).get("pid") is not None)
         back = sorted(k for k, st in states.items() if st is True and before.get(k))
@@ -3971,6 +3990,9 @@ class ServiceSupervisor:
                              f"({', '.join(map(str, _left[:8]))}) — action='stop' ends them")
             _disp = e.get("name") or n
             _proj = e.get("project_id")
+            if alive and self._without_log_writer([e]):
+                state = (f"RUNNING, but its log writer is gone (what it prints is lost, and it may answer with "
+                         f"nothing) — action='restart' name='{_disp}' puts that right")
             part = (f"- {_disp}"
                     + (f" [project {_proj}]" if _proj else "")
                     + f": {state}, pid {e.get('pid')}")
@@ -4077,6 +4099,10 @@ class ServiceSupervisor:
                         f"{SERVICE_LOG_MAX_BYTES // 10**6} MB)\n")
         except OSError:
             pass
+        _row = _reg.get(key) if key is not None else None
+        if isinstance(_row, dict) and self._entry_state(_row) is True and self._without_log_writer([_row]):
+            note += ("(its log writer is gone: nothing it prints arrives here any more. "
+                     f"action='restart' name='{name}' puts that right)\n")
         return (f"--- {name} log (last {lines} lines) ---\n{note}{tail}")
 
     def purge_state(self, name_or_key, project_id=None) -> bool:

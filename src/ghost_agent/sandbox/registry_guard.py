@@ -251,6 +251,33 @@ def leftovers(exec_fn: Exec, pid, token, *, end: bool = False, timeout: int = 20
     return {"lead": m.group(1), "found": pids[0], "left": pids[1]}
 
 
+#: §5BB: a pipe that nobody reads any more says so at its writing end. So this asks whether the writer of a service's
+#: log is still there without looking for it; a service whose output is a file (older agent) or anything else is left
+#: out. Nothing is written. (A named pipe refuses to be opened instead: ENXIO.)
+_UNREAD_PY = r"""
+import errno,os,select,stat,sys
+for n in sys.argv[2:]:
+    o=sys.argv[1]+"/"+n+"/fd/1"; e=0; f=-1
+    try:
+        if not stat.S_ISFIFO(os.stat(o).st_mode): continue
+        f=os.open(o,os.O_WRONLY|os.O_NONBLOCK); q=select.poll(); q.register(f,0)
+        e=sum(x[1]&select.POLLERR for x in q.poll(0))
+    except OSError as x: e=x.errno==errno.ENXIO
+    if f>=0: os.close(f)
+    if e: print("unread",n)
+"""
+
+
+def output_unread(exec_fn: Exec, pids, *, timeout: int = 15) -> set:
+    """Those of ``pids`` whose output goes into a pipe that nothing reads; empty when that is not known."""
+    pids = [p for p in map(valid_pid, pids) if p]
+    if not pids:
+        return set()
+    out, _code = exec_fn(f"python3 -I -S -c {shlex.quote(_UNREAD_PY)} /proc {' '.join(map(str, pids))}", timeout=timeout)
+    text = out.decode("utf-8", "replace") if isinstance(out, bytes) else str(out or "")
+    return {int(x) for x in re.findall(r"^unread (\d+)$", text, re.M)} & set(pids)
+
+
 def kill_tree_script(pid: int) -> str:
     """The shell that TERMs, then KILLs, a supervised process's whole tree:
     its process group (``setsid`` made the recorded pid the leader), its

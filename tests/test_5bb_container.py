@@ -410,6 +410,24 @@ def test_docker_silent_never_counts_against_the_container(world, monkeypatch):
     assert c.stops == 0 and world.sb.container is c
 
 
+def test_docker_that_goes_silent_in_the_middle_never_counts_either(world, monkeypatch):
+    """Fails where: docker shows the container, then nothing answers: that is docker's trouble, not the container's."""
+    now = _clock(monkeypatch)
+    c = _used(world, broken=ConnectionError("Connection refused"))
+    real, asked = world.sb._docker_status, []
+
+    def status():
+        asked.append(1)
+        if len(asked) % 2 == 0:
+            raise SandboxStateUnknown("docker does not answer (inspect)", daemon=True)
+        return real()
+    monkeypatch.setattr(world.sb, "_docker_status", status)
+    for _ in range(20):
+        assert "docker does not answer" in _stuck(world)
+        now[0] += 60
+    assert c.stops == 0 and len(asked) == 40
+
+
 def test_no_restart_storm(world, monkeypatch):
     """Fails where: a container that is stuck again after its restart is restarted every five minutes."""
     now = _clock(monkeypatch)
