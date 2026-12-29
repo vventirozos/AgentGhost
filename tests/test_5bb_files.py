@@ -295,6 +295,8 @@ def test_line_numbers_are_those_of_search(box, odd):
     p.write_bytes(body.encode())
     miss = str(_do(box, "edit", path="a.txt", old_string="def area(w, h):\n    nothing\n", new_string="x"))
     assert re.search(r">>>\s+4: def area", miss), miss
+    moved = str(_do(box, "edit", path="a.txt", old_string="  side = w\n  log(w, h)\n", new_string="x"))
+    assert "different indentation" in moved and re.search(r">>>\s+5:", moved), moved
     near = str(_do(box, "edit", path="a.txt", old_string="xx log area return side", new_string="x"))
     assert re.search(r"\s7:     return w \* h", near), near
     r = str(_do(box, "replace", path="a.txt", content="def area(w, h):\n    q = 1\n    zzz = 2\n    return w * h",
@@ -336,6 +338,8 @@ def test_a_fence_that_is_the_files_own_text_stays(box):
     p.write_text("a: |\n```sh\nls\n```\nb: 1\n")
     r = _do(box, "replace", path="a.yaml", content="```sh\nls\n```", replace_with="```sh\npwd\n```")
     assert str(r).startswith("SUCCESS") and p.read_text() == "a: |\n```sh\npwd\n```\nb: 1\n"
+    _do(box, "replace", path="a.yaml", content="```sh\npwd\n```", replace_with="  pwd")
+    assert p.read_text() == "a: |\n  pwd\nb: 1\n"
 
 
 @pytest.mark.parametrize("text,body", [
@@ -558,7 +562,7 @@ def test_a_short_write_of_an_append_goes_on(box, monkeypatch):
 
 
 @pytest.mark.parametrize("data", [b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", "text é\n".encode("utf-16"),
-                                  "καλημέρα".encode("utf-16")])
+                                  "慡慢慣".encode("utf-16")])
 def test_no_text_at_the_end_of_a_binary_file(box, data):
     """Fails where UTF-8 text is added to a picture or to UTF-16 text."""
     p = box / "x.dat"
