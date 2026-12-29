@@ -17,10 +17,10 @@ from test_interface_dash_sessions import Agent, STATIC, browser, page as _page  
 HARNESS = """
 import { createConversation, isEcho, to16k, TALK } from %s;
 let clock = 1e12; Date.now = () => clock;      // the wall's clock goes as the sound does
-const log = [], asked = []; let failing = 0, ignore = false, speaking = false, working = false, deaf = false, win = 0, echo = false, sounding = false, aparts = [], answers = [], pending = null, onFrame, onLost, closed = 0, tag = 0; const infos = [];
+const log = [], asked = []; let failing = 0, lag = 0, ignore = false, speaking = false, working = false, deaf = false, win = 0, echo = false, sounding = false, aparts = [], answers = [], pending = null, onFrame, onLost, closed = 0, tag = 0; const infos = [];
 const c = createConversation({
   openMic: async (f, l) => { onFrame = f; onLost = l; return { name: 'Desk Mic', close() { closed++; } }; },
-  hear: (wav) => { asked.push((wav.byteLength - 44) / 32); if (failing > 0) { failing--; return Promise.reject(new Error('down')); } return pending ? new Promise((y, n) => { pending = { y, n }; }) : Promise.resolve(answers.length ? answers.shift() : { text: 'hello there.', ended: true }); },
+  hear: (wav) => { asked.push((wav.byteLength - 44) / 32); if (failing > 0) { failing--; const at = clock + lag; return lag ? new Promise((y, n) => { const w = () => clock < at ? setTimeout(w) : n(new Error('down')); w(); }) : Promise.reject(new Error('down')); } return pending ? new Promise((y, n) => { pending = { y, n }; }) : Promise.resolve(answers.length ? answers.shift() : { text: 'hello there.', ended: true }); },
   speaking: () => speaking, working: () => working, deaf: () => deaf,
   speech: () => { log.push('speech'); return ++tag; }, nothing: () => log.push('nothing'), words: (t, i) => { log.push('words:' + t); infos.push(i); return !echo; },
   window: () => win, opened: (early) => { win = 0; log.push(early ? 'opened!' : 'opened'); },

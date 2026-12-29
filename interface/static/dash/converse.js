@@ -17,6 +17,7 @@ export const TALK = {
   echoMs: 500,        // the reply is paused when sound is heard: its own echo ends within this, a person goes on
   steadyMs: 2000,     // a sound that never dips for this long is a machine, not talk
   deadMs: 4000,       // nothing but zeros since it opened: a muted microphone, or the one in a closed laptop
+  sleptMs: 10000,     // so long without a frame, by the clock on the wall: the computer slept, and what comes now is something else
   stallMs: 3000,      // no sound at all from the microphone: it is gone
   checkMs: 300,       // a pause this long: write down what was said so far
   sendMs: 700,        // silence that ends a message when it sounds finished
@@ -124,7 +125,7 @@ export function createConversation(on, options = {}) {
   let floor = null, room = 0, lowest = 1, run = 0, runOver = false, pre = [], quietFor = 0, sinceOver = 1e9, stalled = 0, dead = 0, hold = 0, gap = 0, before = 0, own = 0, empty = 0, apartFor = 0, near = 0, burst = 0, ducked = false, endless = 0;      // own: how loud the reply is in the microphone
   const duck = (v) => { if (v !== ducked) { ducked = v; on.duck?.(v); } };      // endless: how often in a row one stretch had to be made the room's level
   let u = null;      // the message being said: {frames, ms, voiced, silence, blip, bar, low, lowFor, info, parts, checking, moved, result, tries, wait, at, gone}: at, when its last sound was heard; gone: given up, the rest of it is waited for
-  let unheard = 0, since = 0;      // since: when this talk began
+  let unheard = 0, heard = 0, since = 0;      // since: when this talk began; heard: when the last frame came
   /** What was said and is not sent yet. It outlives the microphone. */
   const K = createKept({
     send(text, k) { const i = { ...k.info, at: k.at, late: k.late, past: k.at < since }; if (k.send) return k.send(text, i); if (!text || isWordless(text)) { on.nothing({ ...i, over: false }); return false; } return on.words(text, i); },
@@ -195,8 +196,9 @@ export function createConversation(on, options = {}) {
 
   function frame(samples, sampleRate) {
     if (state !== 'listening' && state !== 'speech') return;
-    // the computer slept in the middle of it: what comes now is something else
-    if (u && tooLate(u.at)) { const m = u; listen(); if (!asleep && !m.gone && (m.voiced >= o.minVoicedMs || m.parts.length)) keepSound(m, rate, { ...m.info, once: once > 0 }); }
+    // the computer slept in the middle of it: a sound after that does not make the sentence any younger
+    const slept = Date.now() - heard > o.sleptMs; heard = Date.now();
+    if (u && (slept || tooLate(u.at))) { const m = u; listen(); if (!asleep && !m.gone) { if (m.voiced >= o.minVoicedMs || m.parts.length) keepSound(m, rate, { ...m.info, once: once > 0 }); else on.nothing({ ...m.info, over: false }); } }
     stalled = 0; rate = sampleRate; const ms = samples.length / rate * 1000, v = rms(samples); level = v;
     if (dead >= 0) { dead = v > 1e-6 ? -1 : dead + ms; if (dead >= o.deadMs) { dead = -1; on.dead(mic?.name || ''); } }
     if (asleep && on.ignore?.()) { if (state === 'speech') listen(); pre = []; run = 0; return; }
@@ -216,8 +218,13 @@ export function createConversation(on, options = {}) {
     }
     if (!u.skip) u.frames.push(samples); u.ms += ms; u.since += ms;
     u.low = Math.min(u.low, v); u.lowFor += ms; if (u.lowFor >= o.steadyMs) { if (u.low > u.bar) { u.bar = u.low * 1.5; floor = Math.min(o.maxFloor, u.low); } u.low = 1; u.lowFor = 0; }
-    if (v > u.bar) { u.blip += ms; u.voiced += ms; if (u.since > o.stayMs && v > u.loud * .3) u.stayed += ms; u.info.after += ms; u.at = Date.now(); } else { u.blip = 0; u.silence += ms; }
+    if (v > u.bar) { u.blip += ms; u.voiced += ms; if (u.since > o.stayMs && v > u.loud * .3) u.stayed += ms; u.info.after += ms; if (u.blip === ms) u.was = u.at; u.at = Date.now(); } else { u.blip = 0; u.silence += ms; }
     if (u.gone) { u.frames = []; if (u.blip >= 60) u.silence = 0; if (u.silence >= o.checkMs) listen(); return; }
+    // without the failure it would have been sent in this pause: what is said now is the next message
+    if (u.blip >= 60 && u.tries && !asleep && !u.skip && u.silence >= o.waitMs) {
+      const m = u, i = { ...m.info, once: once > 0 }; let n = m.frames.length; while (n > 0 && len(m.frames.slice(n)) < o.prerollMs) n--;
+      const next = m.frames.slice(n); m.frames = m.frames.slice(0, n); m.at = m.was; listen(); pre = next; run = m.blip; keepSound(m, rate, i); if (once) had(); return;
+    }
     if (u.blip >= 60) { u.silence = 0; u.moved = true; if (u.result) { if (u.result.ms > o.partMs) keep(u.result.n, u.result.text); u.result = null; } }
     if (u.skip) { u.levels.push(v); u.skip += ms; if (u.silence >= o.checkMs) listen(); else if (u.skip >= o.skipMs) { const l = u.levels.sort((a, b) => a - b); if (u.info.over && on.speaking()) return listen(); if (!endless) before = floor; floor = Math.min(o.loudFloor, Math.max(floor, l[l.length >> 1])); hold = o.keepMs * 2 ** Math.min(3, endless++); listen(); } return; }
     if (u.checking) { if (u.silence >= 1000) duck(false);      /* the transcriber hangs */ return; }
