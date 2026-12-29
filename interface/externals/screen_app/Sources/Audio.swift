@@ -367,8 +367,13 @@ final class Speaker {
         guard !dry, ready(wired ?? Speaker.clipFormat), let b = Speaker.tone(up ? [660, 990] : [660, 440]) else { return }
         tones.scheduleBuffer(b, at: nil, options: .interrupts); tones.play()
     }
-    nonisolated static func tone(_ notes: [Double]) -> AVAudioPCMBuffer? {
-        let rate = toneFormat.sampleRate, n = Int(rate * 0.36)
+    /// A spoken request came to nothing: three quiet falling notes.
+    func fell() {
+        guard !dry, ready(wired ?? Speaker.clipFormat), let b = Speaker.tone([440, 349, 262], loud: 0.05) else { return }
+        tones.scheduleBuffer(b, at: nil, options: .interrupts); tones.play()
+    }
+    nonisolated static func tone(_ notes: [Double], loud: Double = 0.07) -> AVAudioPCMBuffer? {
+        let rate = toneFormat.sampleRate, n = Int(rate * (0.18 + 0.09 * Double(notes.count)))
         guard let b = AVAudioPCMBuffer(pcmFormat: toneFormat, frameCapacity: AVAudioFrameCount(n)), let p = b.floatChannelData?[0] else { return nil }
         b.frameLength = AVAudioFrameCount(n)
         for i in 0..<n {
@@ -376,7 +381,7 @@ final class Speaker {
             let env = t < 0.02 ? t / 0.02 : exp(-(t - 0.02) * 16)
             var s = 0.0
             for (k, f) in notes.enumerated() where t >= Double(k) * 0.09 { s += sin(2 * .pi * f * t) }
-            p[i] = Float(0.07 * env * s)
+            p[i] = Float(loud * env * s)
         }
         return b
     }

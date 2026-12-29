@@ -744,7 +744,7 @@ _DASH = _ROOT / "interface" / "static" / "dash"
 
 @pytest.mark.skipif(not _NODE, reason="node not on PATH")
 def test_the_dashboard_reader_takes_a_stopped_stream_as_not_a_whole_reply():
-    imp = "import { _httpError } from './shared.js?v=3';"
+    imp = "import { _httpError } from './shared.js?v=4';"
     src = (_DASH / "live.js").read_text(encoding="utf-8")
     assert src.count(imp) == 1
     body = """

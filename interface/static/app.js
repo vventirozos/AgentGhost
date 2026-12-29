@@ -1,9 +1,9 @@
-import * as matrixGraphFace from './matrix_graph.js?v=19.48';
+import * as matrixGraphFace from './matrix_graph.js?v=19.49';
 import { initEffortSelector, effortForPayload } from './effort.js?v=1.5';   // §4RB
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
 import { StepList, progressMode } from './progress.js?v=1.3';   // §4UT: the agent's steps   // what the status line under the reply shows
-import { createBargeIn, isStopWord } from './bargein.js?v=1.5';   // talk over a spoken reply
+import { createBargeIn, isStopWord, isWordless, createKept, tooLate } from './bargein.js?v=1.6';   // talk over a spoken reply
 import { apiKey, ensureManifest, keyMissing, showKeyNeeded } from './key.js?v=1.0';   // the API key: read here only
 
 // --- Voice Globals ---
@@ -1477,15 +1477,17 @@ function _stripSourcesList(text) {
 const SPEECH_CHUNK_UNITS = 3;
 const SPEECH_CHUNK_CHARS = 300;
 
-// Markup out: reasoning, calls, code blocks, tags, images, emphasis, headings.
-// Only REMOVES text, so stripping stripped text changes nothing. Brackets and
-// parentheses stay until a chunk is spoken (a link split across stream chunks
-// still resolves to its label); newlines stay (a line and a paragraph end are
-// boundaries); inline backticks stay (a fence may still be arriving one tick
-// at a time) and go in _speechProse. `live`: the reply is still streaming, so
-// a sources head and a code block not yet closed are KEPT (_speechLive holds
-// at them); at the end the sources list and an unclosed block are dropped.
+// Said in place of a table: its cells one after the other say nothing to an ear.
+const SPEECH_TABLE = 'The table is on the screen.';
+
+// What is not read at all: reasoning, calls, code blocks, the sources list; a table
+// is announced. The marks inside a sentence stay (_speechInline takes them when the
+// sentence is said): half a mark cannot be told from a word before the rest of it
+// has arrived. `live`: the reply is still streaming, so a sources head, a table and
+// a code block not yet closed are KEPT (_speechLive holds at them); at the end the
+// sources list and an unclosed block are dropped.
 const _SPEECH_FENCE_OPEN = /(^|\n)[ \t]*(?:`{3,}(?=[^`\n]*(?:\n|$))|~{3,})[\s\S]*$/;
+const _SPEECH_TABLE_RULE = /^(?=[^|]*\|)[ \t>]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
 function _speechStrip(text, live = false) {
     let s = String(text ?? "").replace(/<think>[\s\S]*?<\/think>|<think>[\s\S]*$|<tool_call[\s\S]*?(?:<\/tool_call>|$)/gi, "");
     if (!live) s = _stripSourcesList(s);
@@ -1495,7 +1497,103 @@ function _speechStrip(text, live = false) {
     s = s.replace(new RegExp("(^|\\n)[ \\t]*(`{3,})[^`\\n]*\\n(?:[\\s\\S]*?\\n)?[ \\t]*\\2`*[ \\t]*" + close, "g"), "$1")
          .replace(new RegExp("(^|\\n)[ \\t]*(~{3,})[^\\n]*\\n(?:[\\s\\S]*?\\n)?[ \\t]*\\2~*[ \\t]*" + close, "g"), "$1");
     if (!live) s = s.replace(_SPEECH_FENCE_OPEN, "$1");                   // a block the reply never closed
-    return s.replace(/<[^>]+>|!\[[^\]\n]*\]\([^)\n]*\)|\*|_|#/g, "");
+    return _speechTables(s, live);
+}
+
+// Can this line be the head of a table? A "|" outside `code`, and no sentence that ended before it.
+function _speechTableHead(line) {
+    const m = line.replace(/(`+)[^`]+\1/g, '').match(/^([^|]*)\|/);
+    return !!m && line[0] !== '\u200B' && !/[.?!](?:["'”’)\]*_~]|<\/[a-z][a-z0-9]*>)*[ \t]/i.test(m[1]);
+}
+
+// Tables out: a line with a "|", a rule line (|---|---|) under it, and the lines with a
+// "|" that follow. Live, a table is over when a whole line that is not one of its rows came.
+function _speechTables(text, live) {
+    if (!text.includes('|')) return text;
+    const lines = text.split('\n'), out = [];
+    for (let i = 0; i < lines.length; i++) {
+        if (!_speechTableHead(lines[i]) || !_SPEECH_TABLE_RULE.test(lines[i + 1] ?? '')) { out.push(lines[i]); continue; }
+        let j = i + 2;
+        while (j < lines.length && lines[j].includes('|')) j++;
+        if (live && j >= lines.length - 1) { out.push(...lines.slice(i)); break; }      // the last line is still being written
+        out.push(SPEECH_TABLE);
+        i = j - 1;
+    }
+    return out.join('\n');
+}
+
+// Where a line starts that may still turn out to be the head of a table, or a table that is not over; or -1.
+function _speechTableOpen(clean) {
+    if (!clean.includes('|')) return -1;
+    const lines = clean.split('\n');
+    for (let i = 0, at = 0; i < lines.length; at += lines[i].length + 1, i++) {
+        if (!_speechTableHead(lines[i])) continue;
+        const next = lines[i + 1];
+        if (next === undefined || (i + 2 === lines.length ? /^[ \t>|:-]*$/ : _SPEECH_TABLE_RULE).test(next)) return at;
+    }
+    return -1;
+}
+
+// An html tag as a reply shows it: "<b>", "</b>", "<br/>", "<a href=…>". "< 4 now, and > 80" is none.
+const _SPEECH_TAG = /<(?:\/([a-z][a-z0-9-]*)\s*|([a-z][a-z0-9-]*)(?:\s+[a-z_:@][\w.:-]*(?:\s*=\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s"'=<>`]+))?)*\s*\/?|!--[^\n]*?--)>/gi;
+const _SPEECH_TAG_IN_WORD = /^(?:a|abbr|b|code|del|em|font|i|ins|kbd|mark|q|s|small|span|strong|sub|sup|u|var)$/i;
+
+// One sentence without its marks. Whatever a reply SHOWS is said: a mark goes, or becomes the word
+// it stands for, and no word or number goes with it (tests/test_5bg_spoken_text.py compares the two).
+function _speechInline(text) {
+    const marks = /(?<![`\\])(`+)(?!`)(.*?[^`])\1(?!`)|!\[([^\]\n]*)\]\((?:[^()\n]|\([^()\n]*\))*\)|(?<!\\)\[((?:[^\[\]`]|`[^`]*`|\[[^\[\]]*\])*)\]\((?:[^()\s]|\([^()\s]*\))*(?:\s+"[^"\n]*")?\)/g;
+    let out = '', at = 0;
+    for (const m of text.matchAll(marks)) {
+        out += _speechPlain(text.slice(at, m.index));
+        if (m[1]) out += _speechCode(m[2]);
+        else if (m[4] !== undefined) out += _speechInline(m[4]);      // a link says its label, a picture nothing
+        at = m.index + m[0].length;
+    }
+    return out + _speechPlain(text.slice(at));
+}
+
+// A web address is said as the name of its site.
+function _speechSite(text) {
+    return text.replace(/(?:https?:\/\/|\bwww\.)[^\s<>"`|*]+/gi, (m) => {
+        const tail = m.match(/[.,;:!?)\]'"’”…]*$/)[0];
+        const host = m.slice(0, m.length - tail.length).replace(/^https?:\/\//i, '').split(/[\/?#]/)[0]
+            .replace(/^[^@]*@/, '').replace(/^www\./i, '').replace(/:\d+$/, '');
+        return host ? host + tail : m;
+    });
+}
+
+// `code` inside a sentence: its words, without the signs between them.
+// "2 ** 8": two stars between two values are the sign for a power. Bold text hugs its stars.
+function _speechPower(text) {
+    return text.replace(/(\S)\s+\*\*\s+(?=\S)|(\d)\*\*(?=\d)/g, (m, a, b) => (a || b) + " to the power of ");
+}
+
+function _speechCode(text) {
+    return _speechPower(_speechSite(text))
+        .replace(/(?<=[\d\s])\*(?=[\d\s])/g, " times ")
+        .replace(/[*_<>\[\]{}|]+/g, " ");
+}
+
+function _speechPlain(text) {
+    const number = "(?=[-+~$€£]{0,2}\\.?\\d)";
+    return _speechPower(_speechSite(text.replace(_SPEECH_TAG, (m, shut, open) => _SPEECH_TAG_IN_WORD.test(shut || open || "") ? "" : " ")))
+        .replace(/&(lt|gt|amp|quot|nbsp|#39);/g, (m, n) => ({ lt: "<", gt: ">", amp: "&", quot: '"', nbsp: " ", "#39": "'" })[n])
+        .replace(/\\([!-\/:-@\[-`\x7b-~])/g, "$1")                                  // "\*" shows a star
+        // comparisons and arrows
+        .replace(/\s*(?:<=|≤)\s*/g, " at most ").replace(/\s*(?:>=|≥)\s*/g, " at least ")
+        .replace(/(\d)\s*(?:<?[-=]+>|[→⇒])\s*(?=[-+]?\d)/g, "$1 to ")
+        .replace(/\s*(?:<?[-=]+>|[→⇒])\s*/g, ", ")
+        .replace(new RegExp("\\s*<\\s*" + number, "g"), " less than ").replace(new RegExp("\\s*>\\s*" + number, "g"), " more than ")
+        .replace(/(?<=\S)\s+<\s+(?=\S)/g, " less than ").replace(/(?<=\S)\s+>\s+(?=\S)/g, ", ")
+        .replace(/[<>]+/g, " ")
+        .replace(/\s*\|+\s*/g, ", ")
+        .replace(/~~/g, "")
+        // stars: bold first, then a product, then what is left hugs a word
+        .replace(/\*\*(?=[^\s*])([^*\n]*[^\s*])\*\*/g, "$1")
+        .replace(/(\d)\s*\*\s*(?=\d)/g, "$1 times ").replace(/(\S\s+)\*(?=\s+\S)/g, "$1times")
+        .replace(/(?<=[\p{L}\p{N}])\*+(?=[\p{L}\p{N}])/gu, " ").replace(/\*+/g, "")
+        // "max_connections" is two words, "_so_" one
+        .replace(/(?<=[\p{L}\p{N}])_+(?=[\p{L}\p{N}])/gu, " ").replace(/_+/g, "");
 }
 
 // One chunk as the voice should read it. Phonon's normaliser drops an em dash
@@ -1518,6 +1616,7 @@ function _speechProsePass(text) {
         .replace(/[`\u200B]+/g, "")                            // code ticks; _speechLive's mid-line mark
         .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")                 // an image says nothing
         .replace(/\[([^\]]*)\]\([^)\s]*\)/g, "$1")             // a link says its label
+        .replace(/(?<=[\p{L}\p{N}])[\[\]]+(?=[\p{L}\p{N}])/gu, " ")      // "disk[0]" is two words
         .replace(/[\[\]]/g, "")
         .replace(/\s*[()]\s*/g, ", ")                          // an aside is set off by commas
         .replace(/(?:\.{3,}|…)(?=\s*$)/g, ".")                 // an ellipsis that ends the text,
@@ -1541,14 +1640,14 @@ function _speechProsePass(text) {
 // "!" or a lone "." (not an ellipsis) followed by a space, outside a link that
 // is still open on its line ("[label" or "](target"; a plain parenthesis does
 // not hold, so a stray ":(" cannot keep a paragraph in one piece); a line ends
-// at its newline, and a list
-// marker opening a line ("- ", "2. ") is not said. Only units whose end has
+// at its newline, and a mark opening a line ("- ", "2. ", "## ", "> ", "[x] ") is
+// not said. Nothing ends inside `code` or a tag. Only units whose end has
 // arrived are returned, unless `final` (the reply is over).
 function _speechUnits(clean, final) {
     const units = [];
     const n = clean.length;
     let start = 0, depth = 0, target = false;
-    const skipMark = (at) => { const m = clean.slice(at, at + 12).match(/^[ \t]*(?:[-+•]|\d{1,3}[.)])[ \t]+/); return m ? at + m[0].length : at; };
+    const skipMark = (at) => at + clean.slice(at, at + 40).match(/^(?:[ \t]*(?:[-+*•]|\d{1,3}[.)]|#{1,6}|>+|\[[ xX]\])[ \t]+|[ \t]*>+)*/)[0].length;
     start = skipMark(0);
     const push = (endText, next, para) => {
         const text = clean.slice(start, endText).trim();
@@ -1567,6 +1666,22 @@ function _speechUnits(clean, final) {
             i = start - 1;
             continue;
         }
+        if (ch === '`') {
+            let r = i;
+            while (clean[r] === '`') r++;
+            const eol = clean.indexOf('\n', i), line = clean.slice(r, eol < 0 ? n : eol), open = eol < 0 && !final;
+            const shut = line.match(new RegExp("[^`](`{" + (r - i) + "})(?!`)" + (open ? "(?=[^`])" : "")));
+            if (shut) { i = r + shut.index + shut[0].length - 1; continue; }
+            if (open) return units;                                           // the closing tick may still come
+            i = r - 1;
+            continue;
+        }
+        if (ch === '<') {
+            const tag = clean.slice(i, i + 2000).match(_SPEECH_TAG);
+            if (tag && clean.startsWith(tag[0], i)) { i += tag[0].length - 1; continue; }
+            if (!final && /^<[a-z][^<>\n]*=\s*(?:"[^"\n]*|'[^'\n]*)$/i.test(clean.slice(i))) return units;      // inside an attribute
+            continue;
+        }
         if (ch === '[') { depth++; continue; }
         if (ch === ']' && depth > 0) { depth--; continue; }
         if (ch === '(' && clean[i - 1] === ']') { target = true; continue; }
@@ -1575,7 +1690,7 @@ function _speechUnits(clean, final) {
         if (!stop || depth > 0 || target) continue;
         let k = i + 1;
         while (k < n && /[?!]/.test(clean[k])) k++;
-        while (k < n && /["'”’)\]]/.test(clean[k])) k++;
+        for (let m; k < n && (m = clean.slice(k, k + 12).match(/^(?:["'”’)\]*_~]|<\/[a-z][a-z0-9]*>)/i)); ) k += m[0].length;
         if (k >= n || (clean[k] !== ' ' && clean[k] !== '\t')) continue;   // not yet, or "3.5", or a newline next
         let j = k;
         while (j < n && (clean[j] === ' ' || clean[j] === '\t')) j++;
@@ -1604,10 +1719,11 @@ function _speechTake(clean, firstSaid, final) {
         group = []; len = 0;
     };
     for (const u of _speechUnits(clean, final)) {
-        if (/[\p{L}\p{N}]/u.test(u.text)) {
-            if (group.length && len + 1 + u.text.length > SPEECH_CHUNK_CHARS) emit();
-            group.push(u.text);
-            len += (len ? 1 : 0) + u.text.length;
+        const text = _speechInline(u.text).trim();
+        if (/[\p{L}\p{N}]/u.test(u.text) && /[\p{L}\p{N}]/u.test(text)) {
+            if (group.length && len + 1 + text.length > SPEECH_CHUNK_CHARS) emit();
+            group.push(text);
+            len += (len ? 1 : 0) + text.length;
         }
         groupEnd = u.end;
         if (!group.length) { used = u.end; continue; }               // nothing to say in it
@@ -1632,7 +1748,7 @@ function _speechLive(buffer, firstSaid) {
     const cut = opens.length ? Math.min(...opens) : raw.length;
     const clean = _speechStrip(raw.slice(0, cut), true);
     const holds = [clean.search(/(^|\n)[ \t]*(?:Sources:|Search results used \(pages not opened\):)[ \t]*(?=\n|$)/),
-                   clean.search(_SPEECH_FENCE_OPEN)].filter(i => i >= 0);  // a code block still open
+                   clean.search(_SPEECH_FENCE_OPEN), _speechTableOpen(clean)].filter(i => i >= 0);  // a code block or a table still open
     const took = _speechTake(holds.length ? clean.slice(0, Math.min(...holds)) : clean, firstSaid, false);
     let rest = raw;
     if (took.used > 0) {
@@ -4386,6 +4502,7 @@ async function sendMessage(isResume = false, queuedText = null) {
 
     if (text === '/clear' && !resuming) {
         _convEpoch += 1;                 // §4RZ: nothing held is sent into the new conversation
+        _heldWords.forget();
         chatInput.value = '';
         chatInput.style.height = '';
         _endRecoveryForNewTurn(true);   // §4PR r4: a running poll would rebuild a placeholder
@@ -5132,6 +5249,7 @@ if (interruptBtn) interruptBtn.addEventListener('click', () => { interruptRunnin
 
 sendBtn.addEventListener('click', () => {
     if (isProcessingRequest && currentChatController) {
+        _heldWords.forget();
         _endVoiceSession();
         currentChatController.abort();
         toggleSendButtonUI(false);
@@ -6954,6 +7072,12 @@ function queueTTS(text) {
     processTTSFetch();
 }
 
+// What is already here is still played; nothing after it is fetched for this reply.
+function _endReading() {
+    ttsTextQueue = [];
+    _speechCut = true;
+}
+
 async function processTTSFetch() {
     if (isFetchingTTS || ttsTextQueue.length === 0) return;
     isFetchingTTS = true;
@@ -6962,11 +7086,18 @@ async function processTTSFetch() {
     const gen = _ttsGeneration;
 
     try {
-        let res = await fetch('/api/tts', {
+        const ask = () => fetch('/api/tts', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ text: text })
         });
+        // Asked for once more when it did not come; if that fails too the reading of this
+        // reply ends: with a sentence missing it would say something else.
+        let res = await ask().catch(() => null);
+        if ((!res || !res.ok) && gen === _ttsGeneration) {
+            await new Promise(r => setTimeout(r, 400));
+            if (gen === _ttsGeneration) res = await ask();
+        }
         if (gen !== _ttsGeneration) {
             // stopTTS ran while this was in flight. Anything we do now
             // speaks over whatever replaced it. stopTTS already cleared
@@ -6984,11 +7115,16 @@ async function processTTSFetch() {
             // text too long, `say` timed out) and the user saw NOTHING at
             // all — console-only (R3 lens A).
             const _e = await _httpError(res, '🔊 Voice error');
+            if (gen !== _ttsGeneration) return;
             console.error("TTS Fetch Error:", _e.message);
-            addMessage('system', _e.message);
+            addMessage('system', _e.message.replace(/\.?$/, '.') + ' The rest is not read.');
+            _endReading();
         }
     } catch (e) {
+        if (gen !== _ttsGeneration) return;
         console.error("TTS Fetch Error:", e);
+        addMessage('system', '🔊 Voice error: ' + e.message.replace(/\.?$/, '.') + ' The rest is not read.');
+        _endReading();
     }
 
     if (gen !== _ttsGeneration) return;
@@ -7380,6 +7516,29 @@ function _bargeResume() {
     }
 }
 
+// Push-to-talk recordings that are not sent yet (bargein.js): tried again by themselves, in order, and not sent
+// when it took more than two minutes. The tray is where words wait that the page does not send.
+const _heldWords = createKept({
+    stops: isStopWord,
+    send(text, k) {
+        if (!text || isWordless(text)) { addMessage('system', '🎙️ STT transcribed nothing.'); return; }
+        // "stop" is for what ran when it was said, not for what was asked since
+        if (isStopWord(text) && currentTurnStartedAt > k.at) return;
+        if (k.spokenIn.sid !== _queuedSid()) _restoreToComposer([text], 'You said this in another conversation, so it was not sent.', k.spokenIn.sid);
+        else _voiceWords(text, k.spokenIn, k.token);
+    },
+    tray(text, k) { if (!isWordless(text) && !isStopWord(text)) _restoreToComposer([text], 'You said this some minutes ago, so it was not sent.', k.spokenIn.sid); },
+    // voice.py raises real diagnoses ("'ffmpeg' not found on PATH… set GHOST_FFMPEG_BIN", "Audio is 22.3 min;
+    // the limit is 15 min") and stt_proxy returns each verbatim: the message is shown, not only the status (R3 lens A).
+    kept(k, err, first) { if (first) addMessage('system', _sttTrouble(err).replace(/\.?$/, '.') + ' The recording is kept and tried again.'); },
+    gone(k, err) { addMessage('system', _sttTrouble(err).replace(/\.?$/, '.') + ' That recording was not sent.'); },
+});
+setInterval(() => _heldWords.tick(), 1000);
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && _heldWords.forget()) addMessage('system', '🎙️ The recording was dropped.');
+});
+document.getElementById('new-chat-btn')?.addEventListener('click', () => _heldWords.forget());
+
 function _bargeFalseStart() {
     _bargeFalseStarts += 1;
     if (_bargeFalseStarts >= BARGE_MAX_FALSE_STARTS && !_bargeOffThisReply) {
@@ -7390,25 +7549,33 @@ function _bargeFalseStart() {
     _bargeResume();
 }
 
+// One clip through the transcriber. Throws what to tell.
+async function _writeDown(blob, name, timeoutMs) {
+    const form = new FormData();
+    form.append('file', blob, name);
+    const res = await fetch('/api/stt', { method: 'POST', body: form, ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}) });
+    if (!res.ok) throw await _httpError(res, '🎙️ STT Error');
+    return String((await res.json()).text || '').trim();
+}
+
+const _sttTrouble = (err) => err.status ? err.message : '🎙️ STT Upload Failed: ' + err.message;
+
 async function _bargeTranscribe(wav, spokenIn) {
-    const token = _bargeToken;
+    const token = _bargeToken, saidAt = Date.now();
     let text = '', failed = true;
     if (!isProcessingRequest) activeFace.setWorkingState(true);
     try {
-        const form = new FormData();
-        form.append('file', new Blob([wav], { type: 'audio/wav' }), 'voice_record.wav');
-        const res = await fetch('/api/stt', { method: 'POST', body: form, signal: AbortSignal.timeout(BARGE_STT_TIMEOUT_MS) });
-        if (res.ok) {
-            const data = await res.json();
-            text = String(data.text || '').trim();
-            failed = false;
-        } else {
-            addMessage('system', (await _httpError(res, '🎙️ STT Error')).message);
-        }
+        const ask = () => _writeDown(new Blob([wav], { type: 'audio/wav' }), 'voice_record.wav', BARGE_STT_TIMEOUT_MS);
+        text = await ask().catch(() => new Promise(r => setTimeout(r, 1000)).then(ask));
+        failed = false;
     } catch (err) {
-        addMessage('system', '🎙️ STT Upload Failed: ' + err.message);
+        addMessage('system', _sttTrouble(err));
     }
     if (!isProcessingRequest) activeFace.setWorkingState(false);
+    if (text && isWordless(text)) {      // "Mm." is no message, and nothing about the room either
+        if (token === _bargeToken) _bargeResume();
+        return;
+    }
     if (token !== _bargeToken) {
         if (text) _voiceWords(text, spokenIn, token);
         return;
@@ -7421,6 +7588,11 @@ async function _bargeTranscribe(wav, spokenIn) {
         // With the button held the operator is talking, so this says nothing about the room.
         if (isRecording || _micPressHeld) _bargeResume();
         else _bargeFalseStart();
+        return;
+    }
+    if (tooLate(saidAt)) {      // the computer slept meanwhile
+        _restoreToComposer([text], 'You said this some minutes ago, so it was not sent.', spokenIn.sid);
+        _bargeResume();
         return;
     }
     _voiceWords(text, spokenIn, token);
@@ -7629,45 +7801,10 @@ if (micBtn) {
                 const ext = blobType.includes('mp4') || blobType.includes('aac') ? 'm4a'
                     : blobType.includes('wav') ? 'wav' : 'webm';
                 addMessage('system', '🎙️ Uploading audio for STT...');
-                const formData = new FormData();
-                formData.append('file', audioBlob, `voice_record.${ext}`);
-
-                try {
-                    // (Second orphaned updateActivityIcon call removed
-                    // 2026-08-02 — see the upload path. This one was invisible
-                    // while the mic button was deleted; restoring the button
-                    // revived it and it broke STT with "can't find variable".)
-                    activeFace.setWorkingState(true);
-
-                    const res = await fetch('/api/stt', {
-                        method: 'POST',
-                        body: formData
-                    });
-
-                    if (res.ok) {
-                        const data = await res.json();
-                        if (data.text) {
-                            _voiceWords(data.text, spokenIn, voiceToken);
-                        } else {
-                            addMessage('system', '🎙️ STT transcribed nothing.');
-                        }
-                    } else {
-                        // voice.py raises real diagnoses ("'ffmpeg' not
-                        // found on PATH… set GHOST_FFMPEG_BIN", "Audio is
-                        // 22.3 min; the limit is 15 min", "thinking tokens
-                        // consumed the entire budget — raise
-                        // GHOST_STT_MAX_TOKENS") and stt_proxy returns each
-                        // verbatim. Printing only the status made "the mic
-                        // does nothing" indistinguishable from "the audio
-                        // node is down" (R3 lens A).
-                        const _e = await _httpError(res, '🎙️ STT Error');
-                        addMessage('system', _e.message);
-                    }
-                } catch (err) {
-                    addMessage('system', '🎙️ STT Upload Failed: ' + err.message);
-                } finally {
-                    if (!isProcessingRequest) activeFace.setWorkingState(false);
-                }
+                activeFace.setWorkingState(true);
+                const resting = () => { if (!isProcessingRequest) activeFace.setWorkingState(false); };
+                _heldWords.add({ at: Date.now(), quiet: 2, spokenIn, token: voiceToken, over: resting,
+                    hear: () => _writeDown(audioBlob, `voice_record.${ext}`).finally(resting) });
             };
 
             mediaRecorder.start();
@@ -7749,6 +7886,7 @@ window.GhostCore = {
     // the palette can stop a turn without the blind "whatever holds the
     // semaphore" cancel it used to issue (R3 lens B).
     cancelOwnTurn: (hard) => {
+        _heldWords.forget();
         _endVoiceSession();
         if (currentChatController) { try { currentChatController.abort(); } catch (e) {} }
         return _cancelAgentTurn(currentReqId, _lastSentUserText, hard);

@@ -16,19 +16,20 @@ from test_interface_dash_sessions import Agent, STATIC, browser, page as _page  
 
 HARNESS = """
 import { createConversation, isEcho, to16k, TALK } from %s;
-const log = [], asked = []; let ignore = false, speaking = false, working = false, deaf = false, win = 0, echo = false, sounding = false, aparts = [], answers = [], pending = null, onFrame, onLost, closed = 0, tag = 0; const infos = [];
+let clock = 1e12; Date.now = () => clock;      // the wall's clock goes as the sound does
+const log = [], asked = []; let failing = 0, ignore = false, speaking = false, working = false, deaf = false, win = 0, echo = false, sounding = false, aparts = [], answers = [], pending = null, onFrame, onLost, closed = 0, tag = 0; const infos = [];
 const c = createConversation({
   openMic: async (f, l) => { onFrame = f; onLost = l; return { name: 'Desk Mic', close() { closed++; } }; },
-  hear: (wav) => { asked.push((wav.byteLength - 44) / 32); return pending ? new Promise((y, n) => { pending = { y, n }; }) : Promise.resolve(answers.length ? answers.shift() : { text: 'hello there.', ended: true }); },
+  hear: (wav) => { asked.push((wav.byteLength - 44) / 32); if (failing > 0) { failing--; return Promise.reject(new Error('down')); } return pending ? new Promise((y, n) => { pending = { y, n }; }) : Promise.resolve(answers.length ? answers.shift() : { text: 'hello there.', ended: true }); },
   speaking: () => speaking, working: () => working, deaf: () => deaf,
   speech: () => { log.push('speech'); return ++tag; }, nothing: () => log.push('nothing'), words: (t, i) => { log.push('words:' + t); infos.push(i); return !echo; },
   window: () => win, opened: (early) => { win = 0; log.push(early ? 'opened!' : 'opened'); },
   standby: () => !!globalThis.OPT.wake, ignore: () => ignore, woke: (b) => log.push(b ? 'woke!' : 'woke'),
   sounding: () => sounding, quiet: (t, stayed, apart) => { log.push('quiet:' + t); infos.push(stayed); aparts.push(apart); return t.startsWith('No wait'); }, tag: () => ({ aloud: globalThis.OPT.aloud || '' }), duck: (v) => log.push(v ? 'low' : 'back'), mine: (t) => t.startsWith('The old'),
-  dead: (n) => log.push('dead:' + n),
+  dead: (n) => log.push('dead:' + n), kept: (e, first) => log.push('kept:' + e.message + (first ? '!' : '')), unheard: () => log.push('unheard'), tray: (t) => log.push('tray:' + t),
   error: (e, s, sofar) => log.push('error:' + e.message + (s ? ':start' : '') + (sofar ? ':' + sofar : '')), closed: (w, a, timed) => log.push('closed:' + w + (timed && w === 'idle' ? ':window' : '')) }, globalThis.OPT || {});
 const tick = () => new Promise((r) => setTimeout(r));
-const sound = async (ms, level) => { for (let t = 0; t < ms; t += 32) { onFrame(new Float32Array(512).fill(level), 16000); await tick(); } };
+const sound = async (ms, level) => { for (let t = 0; t < ms; t += 32) { clock += 32; onFrame(new Float32Array(512).fill(level), 16000); c.tick(.032); await tick(); } };
 // speech dips between its sounds; a machine does not
 const talk = async (ms, l = .1) => { for (let t = 0; t < ms; t += 320) { await sound(Math.min(288, ms - t), l); if (ms - t > 288) await sound(32, .002); } }, quiet = (ms) => sound(ms, .001);
 await c.open(!!globalThis.OPT.wake); if (!globalThis.OPT.early) await quiet(320);
@@ -114,9 +115,11 @@ def test_words_in_flight_do_not_arrive_after_it_ended():
     assert out["log"] == ["speech", "closed:owner"]
 
 
-def test_a_transcriber_that_fails_says_so_and_the_next_sentence_works():
-    out = node("pending = true; await talk(800); await quiet(400); const p = pending; pending = null; p.n(new Error('down')); await quiet(300); await talk(800); await quiet(900);")
-    assert out["log"] == ["speech", "error:down", "speech", "words:hello there."]
+def test_a_transcriber_that_fails_says_so_once_and_what_was_said_arrives_with_the_next_sentence():
+    """§5BG: it used to say "error" and drop the sentence. The two go out apart, the first one first."""
+    out = node("failing = 3; answers = [{text: 'Two.', ended: true}, {text: 'One.', ended: true}]; await talk(800); await quiet(2000); await talk(800); await quiet(3000);")
+    assert out["log"] == ["speech", "kept:down!", "speech", "words:One.", "words:Two."]
+    assert max(out["asked"]) < 800 + 2000 + 800, "one sentence at a time"
 
 
 def test_it_closes_by_itself_only_when_nobody_needs_it():
@@ -147,9 +150,9 @@ def test_a_microphone_that_gives_only_zeros_is_named_once_and_a_quiet_room_is_no
 
 
 def test_a_long_talk_survives_a_transcriber_that_fails_late():
-    out = node("answers = [{text: 'part one', ended: false}]; await talk(1300); await quiet(500); await talk(300); pending = true; await quiet(500); pending.n(new Error('down')); await tick();",
+    out = node("answers = [{text: 'part one', ended: false}, {text: 'part two.', ended: true}]; await talk(1300); await quiet(500); await talk(300); failing = 1; await quiet(1500);",
                {"partMs": 1000})
-    assert out["log"] == ["speech", "error:down:part one"]
+    assert out["log"] == ["speech", "words:part one part two."]
 
 
 def test_a_microphone_that_goes_away_still_sends_what_was_said():
@@ -247,7 +250,7 @@ def test_asleep_a_click_wakes_it_and_a_recording_is_not_listened_to():
 
 
 def test_a_transcriber_that_is_down_does_not_complain_while_asleep_and_works_again_later():
-    out = node("pending = true; await talk(700); await quiet(400); const p = pending; pending = null; p.n(new Error('down')); await quiet(400);"
+    out = node("failing = 3; await talk(700); await quiet(3000);"
                "answers = [{text: 'Hey Ghost, hello.', ended: true}]; await talk(900); await quiet(900);", WAKE)
     assert out["log"] == ["speech", "woke", "words:Hello.", "closed:sent"]
 
@@ -475,8 +478,8 @@ def test_the_window_gives_way_to_a_reading_and_counts_from_its_end():
 
 
 def test_a_transcriber_that_fails_does_not_keep_the_window_open():
-    out = node("win = 4000; for (let i = 0; i < 4; i++) { await quiet(500); pending = true; await talk(600); await quiet(330); if (pending?.n) pending.n(new Error('down')); await tick(); pending = null; }", WAKE)
-    assert "closed:idle:window" in out["log"]
+    out = node("win = 4000; failing = 99; for (let i = 0; i < 4; i++) { await quiet(500); await talk(600); await quiet(330); } await quiet(3000);", WAKE)
+    assert "closed:sent" in out["log"], "the one message of the window was said, and it is kept (§5BG)"
 
 
 def test_who_starts_in_time_is_not_cut_off():
@@ -535,6 +538,26 @@ def page(_page):
     p.evaluate("""() => { window.__sound = (ms, level) => { for (let t = 0; t < ms; t += 32) window.__mic.onFrame(new Float32Array(512).fill(level), 16000); };
       const A = AudioContext.prototype, s = A.suspend, r = A.resume; window.__audio = []; A.suspend = function () { window.__audio.push('pause'); return s.call(this); }; A.resume = function () { window.__audio.push('go'); return r.call(this); }; }""")
     return p
+
+
+def _elsewhere(p, how):
+    """Away from this conversation: into a new one, where nothing of this is wanted (operator's rule, §5BG), or into
+    another one that is open already, where the words wait for the owner."""
+    if how == "new":
+        p.click("#new")
+    else:
+        p.click("#tab")
+        p.click("#slist .open:has-text('Kos')")
+        p.wait_for_function("document.querySelector('#log').textContent.includes('the old town')")
+
+
+def _words_after(p, how, text):
+    if how == "new":
+        p.wait_for_timeout(400)
+        assert p.text_content("#queue") == ""
+    else:
+        p.wait_for_function("t => document.querySelector('#queue').textContent.includes(t)", arg=text)
+    assert not p.agent.chats
 
 
 def _start(p):
@@ -655,7 +678,8 @@ def test_words_said_while_ghost_works_are_added_to_the_request(page):
     assert page.agent.inbox[0]["text"] == "By train." and len(page.agent.chats) == 1
 
 
-def test_words_belong_to_the_conversation_they_were_said_in(page):
+@pytest.mark.parametrize("how", ["new", "switch"])
+def test_words_belong_to_the_conversation_they_were_said_in(page, how):
     """The button ends the conversation in the middle of a sentence, and another one is opened before the words are back."""
     held = []
     page.unroute("**/api/stt")
@@ -664,10 +688,9 @@ def test_words_belong_to_the_conversation_they_were_said_in(page):
     page.evaluate("__sound(900, .1)")
     page.click("#mic")
     _until(page, lambda: held)
-    page.click("#new")
+    _elsewhere(page, how)
     held[0].fulfill(body=json.dumps({"text": "Only for the old one."}), content_type="application/json")
-    page.wait_for_function("document.querySelector('#queue').textContent.includes('another conversation')")
-    assert not page.agent.chats
+    _words_after(page, how, "another conversation")
 
 
 def test_a_new_chat_and_escape_close_the_microphone(page):
@@ -849,7 +872,8 @@ def test_an_answer_in_the_words_of_the_reply_is_sent(page):
     _until(page, lambda: len(page.agent.chats) == 2)
 
 
-def test_old_words_do_not_follow_into_a_conversation_that_already_speaks(page):
+@pytest.mark.parametrize("how", ["new", "switch"])
+def test_old_words_do_not_follow_into_a_conversation_that_already_speaks(page, how):
     held = []
     page.unroute("**/api/stt")
     page.route("**/api/stt", lambda r: held.append(r))
@@ -857,23 +881,23 @@ def test_old_words_do_not_follow_into_a_conversation_that_already_speaks(page):
     page.evaluate("__sound(900, .1)")
     page.click("#mic")
     _until(page, lambda: held)
-    page.click("#new")
+    _elsewhere(page, how)
     _start(page)
     page.evaluate("__sound(600, .1)")                                   # the new conversation has its own speech now
     held[0].fulfill(body=json.dumps({"text": "Only for the old one."}), content_type="application/json")
-    page.wait_for_function("document.querySelector('#queue').textContent.includes('another conversation')")
-    assert not page.agent.chats
+    _words_after(page, how, "another conversation")
 
 
-def test_words_waiting_for_their_silence_are_kept_when_a_new_chat_opens(page):
+@pytest.mark.parametrize("how", ["new", "switch"])
+def test_words_waiting_for_their_silence_are_kept_when_a_new_chat_opens(page, how):
     _start(page)
     page.agent.stt.append({"text": "Remind me to", "ended": False})
     page.evaluate("__sound(900, .1); __sound(400, .001)")
     _until(page, lambda: page.agent.heard)
     page.wait_for_timeout(150)
-    page.click("#new")
-    page.wait_for_function("document.querySelector('#queue').textContent.includes('Remind me to')")
-    assert not page.agent.chats and not page.evaluate("__mic.open")
+    _elsewhere(page, how)
+    _words_after(page, how, "Remind me to")
+    assert not page.evaluate("__mic.open")
 
 
 def _wake_on(p):
@@ -1293,19 +1317,19 @@ def test_a_refused_microphone_turns_it_off_and_another_failure_is_tried_again(pa
     page.wait_for_function("window.__mic.open && document.querySelector('#mic').classList.contains('wait')")
 
 
-def test_a_request_said_before_a_new_chat_stays_out_of_it(page):
+@pytest.mark.parametrize("how", ["new", "switch"])
+def test_a_request_said_before_a_new_chat_stays_out_of_it(page, how):
     held = []
     _wake_on(page)
     page.unroute("**/api/stt")
     page.route("**/api/stt", lambda r: held.append(r))
     page.evaluate("__sound(900, .1); __sound(400, .001)")
     _until(page, lambda: held)
-    page.click("#new")
+    _elsewhere(page, how)
     held[0].fulfill(body=json.dumps({"text": "Hey Ghost, delete that.", "ended": True}), content_type="application/json")
     page.wait_for_timeout(150)
     page.evaluate("__sound(1000, .001)")
-    page.wait_for_function("document.querySelector('#queue').textContent.includes('another conversation')")
-    assert not page.agent.chats
+    _words_after(page, how, "another conversation")
 
 
 def test_a_new_microphone_during_a_conversation_is_used_after_it(page):

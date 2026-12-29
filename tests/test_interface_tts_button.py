@@ -108,7 +108,7 @@ def test_only_a_sent_transcript_starts_a_spoken_turn():
     assert app.count("isTTSActive = true") == 1     # the button
     sent = app[app.index("function _voiceWords("):]
     assert sent.index("else spokenTurnSpeech();") < sent.index("_sendVoice(text)")
-    assert "_voiceWords(data.text, spokenIn, voiceToken)" in app[app.index("if (data.text) {"):]
+    # an empty transcript: tests/test_5bg_classic_voice.py, on the real page
 
 
 def test_every_typed_send_applies_the_setting():

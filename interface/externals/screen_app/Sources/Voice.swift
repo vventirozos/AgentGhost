@@ -39,9 +39,14 @@ enum VoiceWire {
         try await checked(request(base, "api/tts", key: key, json: ["text": text], timeout: 60))
     }
     /// A message for the request that runs. The agent says what it did with it: "queue" means "ask it afterwards".
-    static func add(_ text: String, session: String, base: URL, key: String) async throws -> String {
-        let o = (try? JSONSerialization.jsonObject(with: try await checked(request(base, "api/turn/inbox", key: key, json: ["session_id": session, "text": text], timeout: 35)))) as? [String: Any]
-        return o?["path"] as? String ?? ""
+    /// "status": it was a question about the work ("how is it going?"), and the answer is here.
+    static func add(_ text: String, session: String, base: URL, key: String) async throws -> (path: String, reply: String) {
+        taken(try await checked(request(base, "api/turn/inbox", key: key, json: ["session_id": session, "text": text], timeout: 35)))
+    }
+    static func taken(_ body: Data) -> (path: String, reply: String) {
+        let o = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any], path = o?["path"] as? String ?? ""
+        let r = (o?["reply"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (path, path == "status" ? (r.isEmpty ? "Still working." : r) : "")
     }
     /// The request that stops a running one. The interface knows it by the task id it gave in the reply's header
     /// (`X-Task-ID`); the id in the stream's lines is the agent's own, shorter one, and the task route answers 404 to
@@ -253,6 +258,7 @@ final class Voice: ObservableObject {
     /// through loudspeakers does Ghost listen afterwards, as before: there Esc is the way to say something else.
     func esc() {
         let busy = working
+        rules?.call("forget"); failTone = false       // also when nothing listens any more: words may still wait to be written down
         if state == .listening || state == .hearing { dictate = nil; dictating = false; rules?.call("drop") }
         interrupt()
         if busy, working { cancel() }
@@ -286,6 +292,7 @@ final class Voice: ObservableObject {
     private var dictating = false, micStale = false     // the dictation has begun to listen; another microphone was chosen meanwhile
     private var later: [String] = []                    // said while Ghost worked and not taken into that request
     private var clock: Timer?
+    private var byVoice = false, failTone = false, began = 0.0      // of the last request: when it was sent, in seconds since 1970
     private var retry: Task<Void, Never>?
     private var noteTask: Task<Void, Never>?
     private var lastTick = Date()
@@ -309,6 +316,7 @@ final class Voice: ObservableObject {
         if wake { rules?.call("setWake", true) }
     }
     private func tick() {
+        if failTone, !speaking { failTone = false; speaker.fell() }
         let now = Date(); rules?.call("tick", min(1, now.timeIntervalSince(lastTick))); lastTick = now
         refresh()
     }
@@ -353,7 +361,7 @@ final class Voice: ObservableObject {
     }
     /// The question box's microphone: listen once, and hand over the words.
     func dictation(_ to: @escaping (String) -> Void) {
-        if dictate != nil { dictate = nil; dictating = false; rules?.call("drop"); refresh(); return }
+        if dictate != nil { dictate = nil; dictating = false; rules?.call("drop", true); refresh(); return }
         guard ready else { say("Set the dashboard's address and the key in Settings first."); return }
         hush(); dictate = to; dictating = state == .listening || state == .hearing; dictateOff = nil; aside = true
         if state != .listening && state != .hearing { rules?.call("talk") }
@@ -397,14 +405,16 @@ final class Voice: ObservableObject {
     }
     /// The bar's button: whatever happens now ends. Reading first, then listening, then the request.
     func stopNow() {
-        dictate = nil; dictating = false
-        if idle { recent = false; note = ""; open = false; refresh(); return }      // only the bar is left: it goes
-        if speaking { voiced = false; hush() } else if state == .listening || state == .hearing { rules?.call("drop") } else if working { cancel() }
+        let was = idle, listened = state == .listening || state == .hearing
+        dictate = nil; dictating = false; failTone = false
+        rules?.call("forget")
+        if was { recent = false; note = ""; open = false; refresh(); return }      // only the bar is left: it goes
+        if speaking { voiced = false; hush() } else if listened { rules?.call("drop") } else if working { cancel() }
         note = ""; refresh()
     }
-    func newConversation() { cancel(); hush(); history = []; session = UUID().uuidString; said = ""; reply = ""; lastReply = ""; answer = ""; past = []; open = false; recent = false }
+    func newConversation() { rules?.call("forget"); failTone = false; cancel(); hush(); history = []; session = UUID().uuidString; said = ""; reply = ""; lastReply = ""; answer = ""; past = []; open = false; recent = false }
     /// A typed or dictated request from elsewhere in the app, in the same conversation.
-    func ask(_ t: String) { if working { add(t) } else { send(t) } }
+    func ask(_ t: String) { if working { add(t) } else { send(t, spoken: false) } }
     /// One sentence read aloud on request (an answer about the screen).
     func readAloud(_ t: String) { hush(); reply = ""; aside = true; open = false; speakText(rules?.speech(t, first: false, final: true).chunks ?? [], always: true) }
 
@@ -438,6 +448,7 @@ final class Voice: ObservableObject {
                 }
             }
         }
+        let moment: @convention(block) () -> Double = { [weak self] in MainActor.assumeIsolated { (self?.began ?? 0) * 1000 } }
         return [
             "openMic": openMic, "hear": hear,
             "closeMic": on { [weak self] in self?.mic.stop(); self?.micOpen = false },
@@ -448,7 +459,7 @@ final class Voice: ObservableObject {
             "wasRead": flag { [weak self] in self?.read ?? false },
             "aloud": word { [weak self] in self?.speaker.aloud.joined(separator: " ") ?? "" },
             "lastReply": word { [weak self] in self?.lastReply ?? "" },
-            "send": take { [weak self] t in self?.send(t) }, "add": take { [weak self] t in self?.add(t) },
+            "began": moment, "send": take { [weak self] t in self?.send(t) }, "add": take { [weak self] t in self?.byVoice = true; self?.add(t) },
             "note": take { [weak self] t in self?.say(t) },
             "cancel": on { [weak self] in self?.cancel() }, "hush": on { [weak self] in self?.hush() },
             "mute": on { [weak self] in guard let self, self.working, self.speaker.busy || self.fetching > 0 || !self.text.isEmpty else { return }; self.cut = true; self.pending = "" },
@@ -459,6 +470,7 @@ final class Voice: ObservableObject {
             "retry": on { [weak self] in self?.tryAgain() },
             "pause": set { [weak self] v in self?.speaker.pause(v) }, "duck": set { [weak self] v in self?.speaker.duck(v) },
             "chime": set { [weak self] up in if self?.speak == true { self?.speaker.chime(up: up) } },
+            "fell": on { [weak self] in if self?.speak == true { self?.failTone = true } },
         ]
     }
     /// A promise the rules wait for. A failure reaches them as an object with a `name` and a `message`.
@@ -491,13 +503,13 @@ final class Voice: ObservableObject {
     // MARK: requests
 
     /// `follow`: asked by the app itself right after a reply (words that waited): that reply goes on being read.
-    private func send(_ t: String, follow: Bool = false) {
+    private func send(_ t: String, follow: Bool = false, spoken: Bool = true) {
         if dictated(t) { return }
         guard let base = Settings.interfaceURL, !Settings.key.isEmpty else { say("Set the dashboard's address and the key in Settings first."); return }
         trace?.append("send: " + t)
         if !follow { hush() }
         if !said.isEmpty, !answer.isEmpty { past.append(Turn(said: said, answer: answer)); if past.count > 12 { past.removeFirst() } }
-        aside = false
+        aside = false; byVoice = spoken; failTone = false; began = Date().timeIntervalSince1970
         working = true; said = t; reply = ""; step = ""; text = ""; pending = ""; first = false; read = false; task = ""; turnID = ""; note = ""
         voiced = speak; cut = false; held = false; added = 0; answer = ""; recent = false
         history.append(["role": "user", "content": t])
@@ -550,16 +562,17 @@ final class Voice: ObservableObject {
         }
         if answer.isEmpty { if history.last?["role"] == "user" { history.removeLast() } } else { history.append(["role": "assistant", "content": answer]); lastReply = answer }
         trace?.append(failure.isEmpty ? "answer: " + answer : "failed: " + failure)
+        if speak, byVoice, !failure.isEmpty || answer.isEmpty { failTone = true }      // the clock sounds it, when nothing is read any more
         if !failure.isEmpty { say(failure) } else if answer.isEmpty && !Task.isCancelled { say("The agent sent no answer.") }
         working = false; step = ""; job = nil; task = ""; turnID = ""
         let unread = added > 0; added = 0
-        if !later.isEmpty { let t = later.joined(separator: "\n"); later = []; send(t, follow: true) }
+        if !later.isEmpty { let t = later.joined(separator: "\n"); later = []; send(t, follow: true, spoken: byVoice) }
         if unread, let base = Settings.interfaceURL {              // said meanwhile, accepted, and never read by the agent
             let id = session, turn = voiceTurn
             Task {
                 let left = await VoiceWire.leftovers(session: id, base: base, key: Settings.key)
                 guard !left.isEmpty, session == id, voiceTurn == turn else { return }
-                if working { later += left } else { send(left.joined(separator: "\n"), follow: true) }
+                if working { later += left } else { send(left.joined(separator: "\n"), follow: true, spoken: byVoice) }
             }
         }
         refresh()
@@ -570,8 +583,9 @@ final class Voice: ObservableObject {
         let id = session, turn = voiceTurn
         said = t; voiced = speak; added += 1
         Task {
-            let path = (try? await VoiceWire.add(t, session: id, base: base, key: Settings.key)) ?? "queue"
+            let (path, status) = (try? await VoiceWire.add(t, session: id, base: base, key: Settings.key)) ?? ("queue", "")
             guard session == id, voiceTurn == turn else { return }          // stopped meanwhile: it was for that request
+            if path == "status" { say(status); speakText(rules?.speech(status, first: false, final: true).chunks ?? []) }
             if path == "queue" || path.isEmpty { if working { later.append(t) } else { send(t) } }
         }
     }
@@ -604,10 +618,18 @@ final class Voice: ObservableObject {
             await before?.value
             for c in chunks {
                 guard speechTurn == mine else { return }
-                let wav = try? await VoiceWire.say(c, base: base, key: Settings.key)
+                var wav = try? await VoiceWire.say(c, base: base, key: Settings.key)
+                if wav == nil, speechTurn == mine {                    // once more; the reading does not go on with a step missing
+                    try? await Task.sleep(for: .milliseconds(400))
+                    if speechTurn == mine { wav = try? await VoiceWire.say(c, base: base, key: Settings.key) }
+                }
                 guard speechTurn == mine else { return }
                 fetching = max(0, fetching - 1)
-                if let wav, speaker.say(wav, text: c) { read = true; trace?.append("read: " + c) } else if wav == nil { say("The voice did not work."); fetching = 0; refresh(); return }
+                if let wav, speaker.say(wav, text: c) { read = true; trace?.append("read: " + c) } else if wav == nil {
+                    // what waits behind this one is not read either (a new number: no line in the queue is the current one)
+                    speechTurn += 1; voiced = false; pending = ""; fetching = 0
+                    say("The voice did not work, so the rest is not read."); refresh(); return
+                }
                 refresh()
             }
         }

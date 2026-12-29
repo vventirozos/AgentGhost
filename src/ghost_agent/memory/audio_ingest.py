@@ -204,6 +204,7 @@ class AudioIngestStats:
     gaps: List[str] = field(default_factory=list)          # "12:00–24:00 (cause)"
     transcript: List[Tuple[float, float, str]] = field(default_factory=list)
     aborted: str = ""               # why the loop stopped early ("" = it did not)
+    note: str = ""                  # something to say about a complete recording
 
 
 def format_timestamp(seconds: float) -> str:
@@ -313,6 +314,25 @@ def probe_duration_seconds(file_path: Path) -> float:
     return max(candidates) if candidates else max(fmt_d)
 
 
+def _sound_only_ends(file_path: Path, at: float) -> bool:
+    """The sound ends at ``at``, before the stated length. True when that is no sign of a cut file: the
+    picture goes on after it (some containers state only the longer of the two), or the stated length was
+    only estimated from the first part (an MP3 without a length in its header)."""
+    def probe(*args):
+        return _run(["ffprobe", *args, str(file_path)], timeout=60,
+                    **({"src": file_path} if getattr(file_path, "pass_fds", None) else {}))
+    try:
+        if b"Estimating duration from bitrate" in (probe("-v", "warning", "-show_entries", "format=duration").stderr or b""):
+            return True
+        # a cover picture is a video stream too, with one packet at 0
+        later = probe("-v", "error", "-select_streams", "v:0", "-read_intervals", f"{at + 1:.1f}%+30",
+                      "-show_entries", "packet=pts_time", "-of", "csv=p=0").stdout or b""
+        times = [t.strip().strip(",") for t in later.decode("utf-8", "replace").splitlines()]
+        return any(float(t) > at + 1 for t in times if t.replace(".", "", 1).isdigit())
+    except Exception:  # noqa: BLE001 — not known: then it is said as it looks
+        return False
+
+
 def extract_window_wav(file_path: Path, start: float, duration: float) -> bytes:
     """Cut one window and normalise it to 16 kHz mono PCM WAV.
 
@@ -332,6 +352,24 @@ def extract_window_wav(file_path: Path, start: float, duration: float) -> bytes:
         if not out.exists() or out.stat().st_size == 0:
             raise RuntimeError(f"ffmpeg produced no audio for window at {start:.0f}s")
         return out.read_bytes()
+
+
+#: A window shorter than asked for by more than this ends before the length the file states. Containers round,
+#: and an encoder's own estimate is off by a second or two: such a recording is complete.
+SHORT_WINDOW_S = 3.0
+#: Less sound than this is nothing to transcribe.
+_MIN_CLIP_S = 0.5
+
+
+def _wav_seconds(wav_bytes: bytes) -> Optional[float]:
+    """Seconds of sound in a cut window; None when the bytes are not a WAV."""
+    import io
+    import wave
+    try:
+        with wave.open(io.BytesIO(wav_bytes)) as w:
+            return w.getnframes() / float(w.getframerate() or 1)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 class TransientNodeError(RuntimeError):
@@ -668,6 +706,20 @@ def iter_audio_chunks(
     deadline = time.monotonic() + total_budget_s
 
     last_transient = False
+    # §5BG: a file cut in the middle (a stopped download) still states its full length, and a window
+    # past its real end is an empty clip that "transcribed" as silence: "10:00 of 10:00", SUCCESS.
+    # Where the sound seemed to end; the windows after it say whether it did.
+    ends_at: Optional[float] = None
+
+    def _file_ends(at: float) -> None:
+        if _sound_only_ends(file_path, at):
+            st.note = f"The sound ends at {format_timestamp(at)}."
+            return
+        st.errors.append(f"{format_timestamp(at)}: the sound of the file ends here")
+        st.gaps.append(f"{format_timestamp(at)}–{format_timestamp(total)} (the file ends at {format_timestamp(at)}, "
+                       f"though it states {format_timestamp(total)}: it may be incomplete)")
+        logger.warning("audio ingest %s: the sound ends at %s of the stated %s", filename,
+                       format_timestamp(at), format_timestamp(total))
 
     def _stop(reason: str) -> None:
         # Report the REST of the timeline as one gap and stop. Nothing
@@ -702,6 +754,9 @@ def iter_audio_chunks(
         except Exception as exc:  # noqa: BLE001 — the FILE, not the node: never counts toward the abort
             if _cancelled(cancel):
                 raise IngestCancelled() from exc
+            if ends_at is not None:        # behind the end some containers cannot be cut at all
+                start += step
+                continue
             st.skipped_windows += 1
             cause = f"ffmpeg: {exc}"
             st.errors.append(f"{format_timestamp(start)}: {cause}")
@@ -711,6 +766,20 @@ def iter_audio_chunks(
                 _safe(window_done, st)
             start += step
             continue
+        real = _wav_seconds(wav)
+        if real is not None and real < min(_MIN_CLIP_S, duration):
+            # Nothing to send. The end of the file, unless a later window has sound again (a recorder
+            # that was paused leaves such a hole): cutting one more is cheap, a lost half is not.
+            if ends_at is None:
+                ends_at = max(start, covered_to)
+            start += step
+            continue
+        if ends_at is not None and start > ends_at + SHORT_WINDOW_S:
+            st.gaps.append(f"{format_timestamp(ends_at)}–{format_timestamp(start)} (the file has no sound there)")
+        ends_at = start + real if real is not None and real < duration - SHORT_WINDOW_S else None
+        if ends_at is not None:
+            end = ends_at
+            crumb = f"[{filename}] [{format_timestamp(start)}–{format_timestamp(end)}]"
         try:
             text, cut = _transcribe_with_retry(wav, post_fn=post_fn, st=st, sleep=sleep)
         except Exception as exc:  # noqa: BLE001 — skip the window, not the file
@@ -767,6 +836,8 @@ def iter_audio_chunks(
         if window_done:
             _safe(window_done, st)
         start += step
+    if ends_at is not None and not st.aborted and total - ends_at > SHORT_WINDOW_S:
+        _file_ends(ends_at)
 
 
 def _safe(cb, st) -> None:
