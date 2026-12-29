@@ -4885,7 +4885,7 @@ async def memory_delete(request: Request):
         # §5BI: the diary and recall's past conversations said the deleted note again
         from ..tools.forget_said import deleted_note
         try:
-            also = await deleted_note(agent.context, found[1])
+            also = await deleted_note(agent.context, str(detail.get("deleted_text") or found[1]))
         except Exception as e:  # noqa: BLE001 — the note is deleted; the rest is said
             logger.warning("memory delete: its traces were not removed (%s: %s)", type(e).__name__, e)
             also = [f"what was said about it could not be removed ({type(e).__name__})"]
