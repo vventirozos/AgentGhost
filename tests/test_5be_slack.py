@@ -25,7 +25,7 @@ GEN = "gen_0a1b2c3d.png"
 class Slack:
     def __init__(self):
         self.msgs, self.calls, self.fail, self.files, self.n = {}, [], {}, [], int(time.time()) - 5000
-        self.post_delay = 0.0
+        self.post_delays = []
 
     def add(self, ch, user, text, thread=None, ago=None, **k):
         self.n += 1
@@ -64,12 +64,13 @@ class Slack:
             return web.json_response(dict(ok=True, messages=rows))
         if meth == "conversations.history":
             lo, hi = float(d.get("oldest") or 0), float(d.get("latest") or 9e12)
-            rows = [m for m in self.msgs.get(ch, []) if lo < float(m["ts"]) < hi and m.get("thread_ts") in (None, m["ts"])]
+            rows = [m for m in self.msgs.get(ch, []) if lo < float(m["ts"]) < hi and
+                    (m.get("thread_ts") in (None, m["ts"]) or m.get("subtype") == "thread_broadcast")]
             return web.json_response(dict(ok=True, messages=rows[::-1][:int(d.get("limit") or 100)]))
         if meth == "chat.postMessage":
             m = self.add(ch, BOT, d.get("text", ""), d.get("thread_ts"), bot_id="B1")
-            if self.post_delay:
-                await asyncio.sleep(self.post_delay)
+            if self.post_delays:
+                await asyncio.sleep(self.post_delays.pop(0))
             if act == 500:                                           # taken, but answered with an error
                 return web.Response(status=500, text="upstream")
             return web.json_response(dict(ok=True, channel=ch, ts=m["ts"], message=m))
@@ -96,6 +97,7 @@ class Agent:
         self.reply = lambda n, b: (200, f"answer {n}")
         self.files, self.records, self.ack_status, self.acks = {}, [], 200, 0
         self.running = self.most = 0
+        self.steps = "🌐 AB web_search\n"
 
     async def chat(self, r):
         b, rid = await r.json(), r.headers["X-Request-ID"]
@@ -105,7 +107,7 @@ class Agent:
         self.most = max(self.most, self.running)
         if self.delay:
             with open(self.log, "a", encoding="utf-8") as f:
-                f.write(f"┌─ AB {rid[:8]}  request started\n🌐 AB web_search\n")
+                f.write(f"┌─ AB {rid[:8]}  request started\n{self.steps}")
             await asyncio.sleep(self.delay)
         self.running -= 1
         st, c = self.reply(n, b)
@@ -284,7 +286,7 @@ def test_several_waits_of_one_call_stay_in_its_allowance(tmp_path):
 def test_status_lines_neither_wait_nor_hold_the_answer(tmp_path):
     """Fails where a status post sat out its rate limit (or was tried again at each step) before the answer."""
     async def s(w):
-        w.agent.delay = 0.4
+        w.agent.delay, w.agent.steps = 0.4, "🌐 AB web_search\n🐍 AB execute\n"
         w.slack.fail["chat.postMessage"] = [("wait", 30)]              # the status line's post
         t = time.monotonic()
         await w.ask(ELENA, "who won?")
@@ -310,6 +312,13 @@ def test_a_post_slack_took_but_answered_with_500_is_not_doubled(tmp_path):
         assert w.slack.texts("D1")[1:] == ["answer 2"]
         entry = w.bot.lookup_reply("D1", w.slack.msgs["D1"][-1]["ts"])
         assert entry and entry["requester"] == OWNER
+        # … and when it did not arrive, a younger notification is not taken for it
+        w.slack.fail["chat.postMessage"] = ["lost500"]
+        m = w.slack.add("D1", OWNER, "z")
+        w.slack.add("D1", BOT, ":alarm_clock: *[scheduled task]* Kos ferry")
+        await w.event(m, "D1", kind="message", channel_type="im")
+        await w.settle()
+        assert w.slack.texts("D1")[-1] == "answer 3"
     run(tmp_path, s)
 
 
@@ -419,6 +428,7 @@ def test_the_owners_dm_carries_its_last_messages(tmp_path):
         w.slack.add("D1", BOT, ":alarm_clock: *[scheduled task]* Kos ferry at 18:40")
         w.slack.add("D1", BOT, "System error — the request could not be completed. The operator can check the bot log for details.")
         w.slack.add("D1", OWNER, "in a thread", q["ts"])
+        w.slack.add("D1", OWNER, "from the thread, shown here too", q["ts"], subtype="thread_broadcast")
         w.slack.add("D1", MARKOS, "I am in here too")
         await w.ask(OWNER, "And when was it published?", ch="D1")
         assert w.rows() == [("user", "Who wrote Dune?"), ("assistant", "answer 1"), ("user", "And when was it published?")]
@@ -496,9 +506,10 @@ def test_the_owners_dm_with_a_file_is_answered_once(tmp_path):
         await w.settle()
         assert len(w.agent.got) == 1 and [u[:2] for u in w.agent.up] == [("kos.pdf", "owner")]
         assert w.rows()[0][1].startswith("summarise this report") and "'kos.pdf'" in w.rows()[0][1]
+        w.slack.add("D1", OWNER, "a thought of my own")
         await w.ask(OWNER, "", ch="D1", files=[a_file(w, "two.pdf", "F2")], subtype="file_share")
         assert len(w.agent.got) == 2 and w.rows()[-1][1].startswith("[SYSTEM NOTE") and "two.pdf" in w.rows()[-1][1]
-        assert w.rows()[0][1].count("SYSTEM NOTE") == 1                    # not glued to the message before
+        assert w.rows()[-2] == ("user", "a thought of my own")             # not glued to the message before
     run(tmp_path, s)
 
 
@@ -676,6 +687,11 @@ def test_one_slack_file_has_a_name_for_each_side(tmp_path):
         assert w.agent.up[0][3] != w.agent.up[3][3]
         await w.ask(OWNER, "again", thread=first["ts"])                    # the same conversation: no second copy
         assert len(w.agent.up) == 4
+        g = a_file(w, "tree.png", "F8")
+        hers = w.slack.add("C1", ELENA, "mine", files=[g])
+        await w.ask(OWNER, "compare", thread=hers["ts"], files=[g])         # both sides in one request
+        assert [(u[0], u[1]) for u in w.agent.up[4:]] == [("tree.png", "member"), ("tree.png", "owner")]
+        assert "'mu_5_tree.png'" in w.rows()[0][1] and "'tree.png'" in w.rows()[-1][1]
     run(tmp_path, s)
 
 
@@ -736,7 +752,7 @@ def test_both_texts_to_a_member_name_the_same_files(tmp_path):
 def test_a_status_line_still_under_way_is_removed(tmp_path):
     """Fails where a turn that ends during the status line's post leaves the line in the thread for good."""
     async def s(w):
-        w.agent.delay, w.slack.post_delay = 0.2, 0.3
+        w.agent.delay, w.slack.post_delays = 0.2, [0.4]
         await w.ask(ELENA, "x")
         assert w.slack.count("chat.postMessage") == 2 and w.slack.texts("C1") == ["answer 1"]
     run(tmp_path, s)
