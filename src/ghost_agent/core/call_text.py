@@ -22,9 +22,8 @@ differ. It is used only for a model whose profile says so (`applies`): other mod
 from __future__ import annotations
 
 import html
-import json
 import re
-from typing import Any, AsyncIterator, List, Optional
+from typing import Any, AsyncIterator, Optional
 
 from .think_split import HELD_TICK, _delta, _finish, _frame, _is_end, _synth, _with_content, _without_content
 
@@ -80,7 +79,7 @@ class CallText:
     altogether (a side call that offers no tools: a title, a summary, a check)."""
 
     def __init__(self, drop: bool = False):
-        self.drop, self.buf, self.out = drop, "", []        # type: bool, str, List[str]
+        self.drop, self.buf, self.out = drop, "", []
         self.state = "text"          # → "call" (between values) | "value" | "self" (reasoning under its own header)
         self.headless = False        # the call has lost its opening
         self.depth = 0               # openings quoted in the value being read
