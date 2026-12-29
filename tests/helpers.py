@@ -227,3 +227,19 @@ def scratch_dir(name: str = "sandbox") -> str:
     if "isolated_ghost_homes" in home and os.path.isdir(home):
         return tempfile.mkdtemp(prefix=f"{name}-", dir=home)
     return tempfile.mkdtemp(prefix=f"ghost-test-{name}-")
+
+
+def sentiment_rows(root, *, limit: int = 0):
+    """The sentiment journal's rows, oldest first (the newest ``limit`` when given)."""
+    from pathlib import Path
+
+    from ghost_agent.selfhood.schema import read_jsonl_rows
+    from ghost_agent.selfhood.sentiment import JOURNAL_FILENAME
+    rows = read_jsonl_rows(Path(root) / JOURNAL_FILENAME, what="sentiment journal")
+    return rows[-limit:] if limit else rows
+
+
+def tone_net(state, now):
+    """What the owner's message tone has in the pair at ``now``, up minus down, per axis."""
+    up_p, up_e, dn_p, dn_e = state.private_sides(now=now)
+    return up_p - dn_p, up_e - dn_e

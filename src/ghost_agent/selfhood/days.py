@@ -272,8 +272,8 @@ def owner_tones(home, day: datetime.date, *, tz=None) -> Tuple[int, int, int, in
 
 
 #: §4VE: what each intent label counts toward in the day record's ``talk_*`` counts (what the character reads).
-#: Every label of ``intent.LABELS`` is in exactly one of these (a test enumerates them: a label added without a
-#: decision fails it):
+#: Every label of ``intent.LABELS`` counts toward WARM, BANTER or, in neither tuple, NOTHING (a test lists them all:
+#: a label added without a decision fails it):
 #: * WARM — the owner confiding in it: how the owner talks TO it (warmth's intent scale);
 #: * BANTER — joking around. Counted and shown in the day's line; NO dial reads it since §4VU (it was humour's
 #:   scale: none of the 80 messages on the eight days it covered was joking, so every day read 0 and the dial could not move). UNMEASURED
@@ -288,8 +288,6 @@ def owner_tones(home, day: datetime.date, *, tz=None) -> Tuple[int, int, int, in
 #:   owner's work brings, not how its answers were judged.
 TALK_WARM_INTENTS = ("confiding",)
 TALK_BANTER_INTENTS = ("banter",)
-TALK_NO_SIGNAL_INTENTS = ("advice", "instruction", "question", "greeting", "reply", "thanks", "venting",
-                          "correcting")
 #: §4VE review: the version of the counting rules behind the ``talk_*`` counts, written into every record that has
 #: them (``talk_version``) and part of the character's scale name — so days counted under different rules never
 #: share a norm. BUMP IT whenever what ``owner_intents`` counts changes: these rules, the constants above, or

@@ -1436,7 +1436,9 @@ def _owner_named(label: str = "", manner: str = "", mood_act: str = "", manner_a
         if not any(_says(own, n) for n in names):
             return False
     if wants_manner:
-        if not any(_says(own, n) for n in ["manner"] + ([manner] if manner else [])):
+        names = ["manner"] + ([manner] if manner else [])
+        names += [w for w, man in _M.MANNER_COMPARATIVES.items() if manner and man == manner]     # §5BH: "be warmer"
+        if not any(_says(own, n) for n in names):
             return False
     if wants_mood or wants_manner:
         return True
@@ -1602,6 +1604,10 @@ def _set_mood(self_model, context, mood, evidence, intensity=None, manner=None, 
         word, man_word = man_word, ""
         if manner_intensity is not None and intensity is None:
             level = man_level
+    # §5BH: … and a manner sent as the mood ("be warmer" → mood='warm') is the manner, not "pick the closest mood"
+    if (word and not man_word and word.lower() not in _MOOD_CLEAR_WORDS and _M.resolve_label(word) is None
+            and _M.resolve_manner(word)):
+        word, man_word = "", word
     if not word and not man_word:
         # §4TX: a bare step ("a bit more") moves what is there — the manner when one is set, else the mood
         if step is not None and self_model is not None and getattr(self_model, "enabled", False):
@@ -1666,7 +1672,9 @@ def _set_mood(self_model, context, mood, evidence, intensity=None, manner=None, 
                     target = None
             if man:
                 cur_m = now_view.manner_intensity if now_view.manner == man else 0
-                got = _step_level(cur_m, step)
+                # §5BH (owner's decision): "be more sarcastic" with that manner off starts at 2 — at 1 the tone
+                # line says "word choice only", and what was asked for was not heard
+                got = _step_level(cur_m or (1 if _step_k(step) > 0 else 0), step)
                 if got is not None:
                     man_step_clear, man_level = got == 0, (got or man_level)
                 elif down and not cur_m:
@@ -1789,7 +1797,7 @@ MOOD_HOW_IT_MOVES = ("(It moves by itself: failed tool calls (weighed by how man
                      f"{_M.BOREDOM_AFTER_S / 3600:g} hours or more a neutral mood reads as bored (here and on "
                      "the face, not in replies). The owner can set it: action='set_mood' — a mood the owner sets "
                      "holds until the day ends.)")
-#: how many of the latest causes the story shows under "Why"
+#: how many causes the story shows under "Why"
 _MOOD_WHY_MAX = 3
 
 
@@ -1871,15 +1879,7 @@ def _render_mood(self_model, days=None) -> str:
     elif view.label == _M.BORED and view.cause == _M.quiet_cause(view.intensity):
         lines.append(f"Why: {view.cause}.")          # the boredom of a quiet: no event moved it
     elif not view.neutral:
-        why = []
-        for r in view.recent:
-            cause = str(r.get("cause") or "").strip()
-            if cause:
-                when = _local_stamp(str(r.get("at") or ""))
-                why.append(cause + (f" ({when})" if when else ""))
-        if view.cause and view.cause not in [str(r.get("cause") or "") for r in view.recent]:
-            why.append(view.cause)
-        lines.append("Why: " + ("; ".join(why[-_MOOD_WHY_MAX:]) if why else "nothing on record") + ".")
+        lines.extend(_why_lines(view))
     span = [] if public else state.mood_days(days=_mood_days(days))
     rows = span[-1][1] if span else []
     if public:
@@ -1920,6 +1920,27 @@ def _render_mood(self_model, days=None) -> str:
             lines.append(rest)
     lines.append(MOOD_HOW_IT_MOVES)
     return "\n".join(lines)
+
+
+def _why_lines(view) -> List[str]:
+    """§5BH: the events the mood comes from, the hardest push first — and apart from them, said to be no reason,
+    recent ones that went another way. (It was "the last three": three good turns pushed the failure out and stood
+    there as the reason for a bad mood.)"""
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    def dated(r) -> str:
+        when = _local_stamp(str(r.get("at") or ""))
+        return str(r.get("cause") or "").strip() + (f" ({when})" if when else "")
+    made_it = [r for r in _M.reasons(view.label, view.recent, now) if str(r.get("cause") or "").strip()]
+    why = [dated(r) for r in made_it[:_MOOD_WHY_MAX]]
+    if view.cause and view.cause not in [str(r.get("cause") or "").strip() for r in made_it]:
+        why = ([view.cause] + why)[:_MOOD_WHY_MAX]
+    lines = ["Why: " + ("; ".join(why) or "nothing on record") + "."]
+    others = [dated(r) for r in view.recent if r not in made_it and str(r.get("cause") or "").strip()
+              and max(map(abs, _M.push_of(r, now))) >= _M.PUSH_MIN]
+    if others:
+        lines.append("Also recent, not a reason for it: " + "; ".join(others[-_MOOD_WHY_MAX:]) + ".")
+    return lines
 
 
 #: §4UA: how the character's resting point is described (owner's view only — from the character's dials,

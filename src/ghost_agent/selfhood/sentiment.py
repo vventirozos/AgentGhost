@@ -918,14 +918,6 @@ def log_rating(answer: Dict[str, object], nudge: float = 0.0, held: str = "", *,
         logger.debug("sentiment log line skipped: %s", type(exc).__name__)
 
 
-def journal_rows(root, *, limit: int = 0):
-    """The journal's rows, oldest first (the newest ``limit`` when given). Unreadable lines are skipped."""
-    # §4UD (F5): the shared reader — one byte that is not UTF-8 raised UnicodeDecodeError here
-    from .schema import read_jsonl_rows
-    rows = read_jsonl_rows(Path(root) / JOURNAL_FILENAME, what="sentiment journal")
-    return rows[-limit:] if limit else rows
-
-
 def _ago(seconds: float) -> str:
     seconds = max(0.0, seconds)
     if seconds < 90:

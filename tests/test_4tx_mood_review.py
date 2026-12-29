@@ -28,6 +28,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.helpers import tone_net
 from ghost_agent.core import agent as A
 from ghost_agent.core import feedback as F
 from ghost_agent.distill.schema import ToolCall
@@ -237,7 +238,7 @@ def test_the_agent_hands_the_ledger_its_request_ids(tmp_path, owner):
     agent = _traj_agent(tmp_path)
     sm = agent.context.self_model
     _record(agent, _turn([("execute", OK)]))                          # the owner's reply, this request id
-    assert sm._last_reply_id == OWNER_RID
+    assert list(sm._last_reply.values())[-1] == OWNER_RID
     with _Req("web-elena-next", "", "", ""):
         agent._mood_owner_arrived()
         assert sm._answers["web-elena-next"] == OWNER_RID
@@ -315,7 +316,7 @@ def test_the_owners_sentiment_is_left_out_of_what_others_hear(tmp_path):
 def test_the_private_share_decays_with_the_pair_and_the_owners_word_clears_it(tmp_path):
     s = SelfStateThread(tmp_path)
     s.nudge(-0.10, -0.02, "unhappy", M.KIND_SENTIMENT, now=T0)
-    assert SelfStateThread._private_now(s.state.mood, _at(hours=2))[0] == pytest.approx(-0.05)
+    assert tone_net(s, _at(hours=2))[0] == pytest.approx(-0.05)
     s.nudge(0.0, 0.1, "a turn", M.KIND_TURN, now=_at(hours=2))                # carried, decayed
     assert s.state.mood.private_p == pytest.approx(-0.05, abs=1e-3)
     s.set_owner_mood("calm", M.ANCHOR_DIRECTION["calm"], 1, now=_at(hours=2))

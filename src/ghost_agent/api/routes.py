@@ -4217,6 +4217,7 @@ def _forget_conversation(context, session_id: str) -> None:
     """What the agent keeps beside a session's messages, under the same id: the work of its last request, the state of
     a stopped one, its checklist, and the project it was in. §4XX: /clear empties a conversation and goes on under the
     SAME id, and the next message was told of the work before it. Blocking: run in a worker thread."""
+    from ..core.agent import forget_mood_heard
     from ..core.request_scope import conversation_key_for_session
     from ..core.step_memory import forget_last_work
     from ..core.task_state import clear_state_of_work
@@ -4230,6 +4231,7 @@ def _forget_conversation(context, session_id: str) -> None:
     forget_last_work(session_id)
     from ..tools.memory import forget_conversation_marks
     forget_conversation_marks(session_id, key)      # §5AO: holds, handed-back marks, open previews
+    forget_mood_heard(session_id, key)              # §5BH: "you already let this mood show here"
 
 
 @router.delete("/api/sessions/{session_id}", dependencies=[Security(verify_api_key)])

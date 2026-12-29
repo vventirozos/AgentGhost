@@ -483,11 +483,6 @@ class SelfModel:
     #: §4UB
     HELD_SENTIMENT_FULL = "sentiment's share of the mood is full"
 
-    @property
-    def _last_reply_id(self) -> str:
-        """The last owner reply of any conversation (tests, diagnostics)."""
-        return next(reversed(self._last_reply.values()), "") if self._last_reply else ""
-
     def _owner_word(self) -> int:
         """Which pair the ledger's amounts belong to: ``SelfStateThread.pair_epoch``, moved only when the
         owner REPLACES the pair (a set mood, a "neutral" that cleared one) — review r3: the manner moved the
@@ -791,7 +786,8 @@ class SelfModel:
                     self.state.note_held(ev.kind, ev.cause, ev.dp, ev.de, held, now=now)
                     return None, 0.0, held
                 before, after = self.state.nudge(dp, de, ev.cause, ev.kind, novelty=ev.novelty, now=now,
-                                                 arrived=arrived, tone=(delta if tone is not None else None))
+                                                 arrived=arrived, tone=(delta if tone is not None else None),
+                                                 about=target)
                 if after is before:
                     # held after all (the owner set the mood in between): nothing booked
                     return None, 0.0, (self.state.hold_reason(now=now, arrived=arrived)

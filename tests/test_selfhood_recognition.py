@@ -7,7 +7,6 @@ from ghost_agent.selfhood.recognition import (
     PREFIX_CLOSE,
     PREFIX_OPEN,
     build_wakeup_prefix,
-    strip_wakeup_prefix,
 )
 from ghost_agent.selfhood.schema import Experience
 from ghost_agent.selfhood.state import SelfStateThread
@@ -73,30 +72,6 @@ def test_wakeup_prefix_truncates_to_cap(tmp_path: Path):
     # plus the framing — so the full text is body + framing.
     # The body inside the markers should be capped.
     assert "…" in text
-
-
-def test_strip_wakeup_prefix_removes_block():
-    base = "### ROLE\nI am the agent."
-    wrapped = build_wakeup_prefix(
-        autobio=None, state=None,
-        narrative="A small diary entry.",
-    ) + base
-    stripped = strip_wakeup_prefix(wrapped)
-    assert PREFIX_OPEN not in stripped
-    assert PREFIX_CLOSE not in stripped
-    assert stripped == base
-
-
-def test_strip_wakeup_prefix_no_markers_returns_unchanged():
-    assert strip_wakeup_prefix("hello world") == "hello world"
-    assert strip_wakeup_prefix("") == ""
-
-
-def test_strip_wakeup_prefix_malformed_returns_unchanged():
-    """If only the open marker exists, leave the text alone — don't
-    silently swallow the whole rest of the prompt."""
-    text = f"{PREFIX_OPEN}\nstuff but no closer\n### ROLE\n"
-    assert strip_wakeup_prefix(text) == text
 
 
 def test_wakeup_prefix_combines_all_three(tmp_path: Path):

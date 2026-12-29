@@ -310,6 +310,9 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
     if autobio is not None:
         await _leg("Diary", _diary)
         await _leg("Tone log", _tone)
+    from ..selfhood.state import forget_mood_notes
+    await _leg("Mood journal", lambda: out.extend(forget_mood_notes(      # §5BH
+        self_model, m, target, ask=ask, sure=sure, at_once=_AT_ONCE, how=_how())))
     narrative = getattr(self_model, "narrative", None)
     if narrative is not None and hasattr(narrative, "forget"):
         await _leg("Old diary entries", _narrative)

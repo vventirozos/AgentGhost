@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from tests.helpers import sentiment_rows
 from ghost_agent.selfhood import mood as M
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -330,20 +331,20 @@ async def test_a_scored_message_writes_one_private_row(client, tmp_path):
     assert await C.score_message("thanks, that worked", tmp_path, request_id="web-abc") is True
     path = tmp_path / C.JOURNAL_FILENAME
     assert path.stat().st_mode & 0o777 == 0o600
-    (row,) = C.journal_rows(tmp_path)
+    (row,) = sentiment_rows(tmp_path)
     assert row["label"] == "positive" and row["request_id"] == "web-abc"
     assert row["text"] == "thanks, that worked" and row["chars"] == 19 and row["ts"].endswith("+00:00")
 
 
 async def test_the_row_keeps_only_the_start_of_a_long_message(client, tmp_path):
     await C.score_message("great " * 200, tmp_path)
-    (row,) = C.journal_rows(tmp_path)
+    (row,) = sentiment_rows(tmp_path)
     assert len(row["text"]) == C.JOURNAL_TEXT_CHARS and row["chars"] == len(("great " * 200).strip())
 
 
 async def test_greek_is_journalled_as_unknown(client, tmp_path):
     await C.score_message("ευχαριστώ πολύ", tmp_path)
-    (row,) = C.journal_rows(tmp_path)
+    (row,) = sentiment_rows(tmp_path)
     assert row["label"] == "unknown" and row["reason"] == S.REASON_LANGUAGE
 
 
@@ -363,7 +364,7 @@ async def test_a_full_journal_is_moved_aside_and_a_new_one_started(client, tmp_p
     for _ in range(3):
         await C.score_message("thanks, that worked", tmp_path)
     assert (tmp_path / (C.JOURNAL_FILENAME + ".1")).exists()
-    assert 1 <= len(C.journal_rows(tmp_path)) < 3
+    assert 1 <= len(sentiment_rows(tmp_path)) < 3
 
 
 async def test_an_unwritable_journal_never_raises(client, tmp_path):
@@ -374,8 +375,8 @@ async def test_an_unwritable_journal_never_raises(client, tmp_path):
 
 def test_journal_rows_skips_damaged_lines(tmp_path):
     (tmp_path / C.JOURNAL_FILENAME).write_text('{"label": "positive"}\nnot json\n[1]\n{"label": "neutral"}\n')
-    assert [r["label"] for r in C.journal_rows(tmp_path)] == ["positive", "neutral"]
-    assert [r["label"] for r in C.journal_rows(tmp_path, limit=1)] == ["neutral"]
+    assert [r["label"] for r in sentiment_rows(tmp_path)] == ["positive", "neutral"]
+    assert [r["label"] for r in sentiment_rows(tmp_path, limit=1)] == ["neutral"]
 
 
 # ── feeding the mood (operator 11-09: option 1, the owner's sentiment whatever it is about) ──
@@ -393,7 +394,7 @@ async def test_a_confident_score_nudges_the_pleasantness_a_third_of_a_thumb(clie
     assert await C.score_message("my flight got cancelled", sm.root, self_model=sm) is True
     v = sm.mood()
     assert (v.p, v.e) == (pytest.approx(dp), pytest.approx(dp / 4))        # §4TX: a little energy each way
-    (row,) = C.journal_rows(sm.root)
+    (row,) = sentiment_rows(sm.root)
     assert row["nudge"] == pytest.approx(dp) and row["held"] == ""
     assert v.recent[-1]["kind"] == "sentiment"
     assert C.BREAKER.moved == 1
@@ -409,7 +410,7 @@ async def test_an_unsure_or_neutral_score_moves_nothing(client, tmp_path, probs,
     sm = _model(tmp_path)
     await C.score_message("list the files in the sandbox", sm.root, self_model=sm)
     assert (sm.mood().p, sm.mood().e) == (0.0, 0.0)
-    (row,) = C.journal_rows(sm.root)
+    (row,) = sentiment_rows(sm.root)
     assert row["nudge"] == 0.0 and row["held"] == held
 
 
@@ -417,7 +418,7 @@ async def test_greek_moves_nothing(client, tmp_path):
     sm = _model(tmp_path)
     await C.score_message("ευχαριστώ πολύ, τέλειο", sm.root, self_model=sm)
     assert sm.mood().p == 0.0
-    (row,) = C.journal_rows(sm.root)
+    (row,) = sentiment_rows(sm.root)
     assert row["label"] == "unknown" and row["nudge"] == 0.0 and row["held"] == "not English"
 
 
@@ -425,13 +426,13 @@ async def test_a_message_the_praise_check_counted_is_not_counted_twice(client, t
     sm = _model(tmp_path)
     await C.score_message("thanks, perfect", sm.root, self_model=sm, praised=True)
     assert sm.mood().p == 0.0
-    (row,) = C.journal_rows(sm.root)
+    (row,) = sentiment_rows(sm.root)
     assert row["label"] == "positive" and row["held"] == C.HELD_PRAISED
 
 
 async def test_without_a_mood_the_score_is_still_journalled(client, tmp_path):
     await C.score_message("great news today", tmp_path, self_model=None)
-    (row,) = C.journal_rows(tmp_path)
+    (row,) = sentiment_rows(tmp_path)
     assert row["nudge"] == 0.0 and row["held"] == C.HELD_NO_MOOD
 
 
@@ -440,7 +441,7 @@ async def test_a_mood_that_fails_to_move_never_breaks_scoring(client, tmp_path):
         def note_owner_sentiment(self, *a, **k):
             raise RuntimeError("state file locked")
     assert await C.score_message("great news today", tmp_path, self_model=Broken()) is True
-    assert C.journal_rows(tmp_path)[0]["held"] == C.HELD_NO_MOOD
+    assert sentiment_rows(tmp_path)[0]["held"] == C.HELD_NO_MOOD
 
 
 def test_the_mood_event():
@@ -770,7 +771,7 @@ async def test_a_score_that_lands_after_the_owner_set_the_mood_does_not_move_it(
     assert (v.label, v.intensity, v.source) == ("cheerful", 2, M.SOURCE_OWNER)
     assert v.recent[-1]["kind"] == M.KIND_OWNER
     from ghost_agent.selfhood.state import SelfStateThread
-    assert C.journal_rows(sm.root)[0]["held"] == SelfStateThread.HELD_OWNER_HOLD
+    assert sentiment_rows(sm.root)[0]["held"] == SelfStateThread.HELD_OWNER_HOLD
 
 
 async def test_a_score_that_lands_after_the_owner_said_neutral_does_not_undo_it(client, tmp_path, monkeypatch):
@@ -789,7 +790,7 @@ async def test_a_score_that_lands_after_the_owner_said_neutral_does_not_undo_it(
     monkeypatch.setattr(C, "classify", _slow)
     await C.score_message("ugh, just stop, be normal", sm.root, self_model=sm)
     assert sm.mood().neutral
-    assert C.journal_rows(sm.root)[0]["held"] == SelfStateThread.HELD_OWNER_LATER
+    assert sentiment_rows(sm.root)[0]["held"] == SelfStateThread.HELD_OWNER_LATER
 
 
 async def test_a_mood_the_owner_set_is_held_and_later_messages_move_it_once_the_hold_is_over(client, tmp_path):
@@ -803,11 +804,11 @@ async def test_a_mood_the_owner_set_is_held_and_later_messages_move_it_once_the_
     before = sm.mood().p
     await C.score_message("finally got the promotion today!", sm.root, self_model=sm)
     assert sm.mood().p == before
-    assert C.journal_rows(sm.root)[0]["held"] == SelfStateThread.HELD_OWNER_HOLD
+    assert sentiment_rows(sm.root)[0]["held"] == SelfStateThread.HELD_OWNER_HOLD
     sm.state.state.mood.held_until = ""                                   # the day is over
     await C.score_message("finally got the promotion today!", sm.root, self_model=sm, request_id="r2")
     assert sm.mood().p == pytest.approx(before + 0.08, abs=0.02)
-    assert C.journal_rows(sm.root)[1]["held"] == ""
+    assert sentiment_rows(sm.root)[1]["held"] == ""
 
 
 async def test_the_whole_call_has_a_cap_whatever_httpx_does_per_stage(client, monkeypatch):

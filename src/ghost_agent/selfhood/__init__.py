@@ -28,7 +28,6 @@ from .recognition import (
     PREFIX_CLOSE,
     PREFIX_OPEN,
     build_wakeup_prefix,
-    strip_wakeup_prefix,
 )
 from .schema import (
     Experience,
@@ -53,7 +52,6 @@ __all__ = [
     "SelfState",
     "SelfStateThread",
     "build_wakeup_prefix",
-    "strip_wakeup_prefix",
     "summarise_turn_first_person",
     "tone_line",
     "TurnSignals",
