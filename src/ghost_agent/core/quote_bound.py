@@ -1119,7 +1119,7 @@ class MarkerFilter:
         """§5BC: the marker, or the list of markers, before ``nxt`` is over. The things themselves are written (a found
         quote only; the gap is said for another), as on the plain path; sources go with their commas."""
         link, sep, self.link, self.link_sep = self.link, self.link_sep, [], ""
-        lead, first = link[0]
+        lead = link[0][0]
         before = "".join(self.out[-200:])[-600:] + lead
         seps = [x for x, _q in link[1:] if _LIST_SEP_RE.fullmatch(x)]
         quotes = [q for _x, q in link]
