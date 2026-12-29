@@ -476,6 +476,11 @@ def test_what_the_owner_cleared_does_not_come_back(tmp_path):
         assert w.rows() == [("user", "what is the code word?")]
         await w.ask(OWNER, "/clear the table", ch="D1")                    # a message like any other
         assert w.rows()[-1] == ("user", "/clear the table")
+        w.bot.set_maintenance(True, "back soon")
+        await w.ask(OWNER, "/clear", ch="D1")                              # refused, but still the mark
+        w.bot.set_maintenance(False)
+        await w.ask(OWNER, "hello", ch="D1")
+        assert w.rows() == [("user", "hello")]                             # no word on a request that is not there
     run(tmp_path, s)
 
 
@@ -597,6 +602,8 @@ def test_the_second_person_gets_the_real_history(tmp_path):
         assert "who won" in rows[0][1] and rows[0][1].startswith("[message from another channel member")
         assert rows[1][1] == "answer 1" and rows[2][1] == "and who scored?"
         assert not w.bot._TURN_LOCKS and not any("Searching" in t for t in w.slack.texts("C1")) and other
+        await w.ask(ELENA, "thanks", thread=m["ts"])                       # each answer after its own question
+        assert ["who won" in t or "scored" in t for _, t in w.rows()] == [True, False, True, False, False]
     run(tmp_path, s)
 
 
@@ -967,7 +974,8 @@ def test_a_failed_second_post_does_not_repeat_the_first(tmp_path):
     async def s(w):
         w.agent.records = [dict(phase="project", summary=f"n{i} " + "Kos " * 3000, ts=time.time()) for i in range(4)]
         w.agent.records += [dict(phase="job", summary="long " + "Kos " * 15000, ts=time.time())]
-        w.slack.fail["chat.postMessage"] = [None, "internal_error", None, "internal_error"]
+        # polls: n0-n2 | n3 | the long one's two parts; the last part fails once
+        w.slack.fail["chat.postMessage"] = [None, "internal_error", None, None, "internal_error"]
         async with httpx.AsyncClient() as c:
             for _ in range(2):
                 with pytest.raises(Exception):
@@ -1013,6 +1021,7 @@ def test_after_an_erase_the_dm_starts_empty(tmp_path):
 
     async def s(w):
         w.slack.n = int(time.time()) - 50
+        a = await w.ask(ELENA, "one")
         m = await w.ask(OWNER, "the code word is Asklepios", ch="D1")
         w.agent.records = [dict(phase="erase_all", summary="Everything is erased.", ts=time.time())]
         async with httpx.AsyncClient() as c:
@@ -1023,7 +1032,6 @@ def test_after_an_erase_the_dm_starts_empty(tmp_path):
         assert w.rows() == [("user", "what is the code word?")]
         await w.ask(OWNER, "and here?", ch="D1", thread=m["ts"])
         assert w.rows() == [("user", "and here?")]
-        a = await w.ask(ELENA, "one")                                       # a channel is not touched
-        await w.ask(ELENA, "two", thread=a["ts"])
-        assert len(w.rows()) == 3
+        await w.ask(ELENA, "two", thread=a["ts"])                           # a channel is not touched
+        assert w.rows()[0] == ("user", "one")
     run(tmp_path, s, index=index)
