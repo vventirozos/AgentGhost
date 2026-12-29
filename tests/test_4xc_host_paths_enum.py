@@ -233,7 +233,7 @@ ALLOWED = {
     ("memory/pdf_ingest.py", "iter_pdf_chunks", "pymupdf.open"):
         "the PATH branch is for host-side callers; the sandbox ingest passes bytes read through the pinned walk",
     ("memory/audio_ingest.py", "extract_window_wav", ".read_bytes"): "ffmpeg's output WAV in a private host temp dir",
-    ("tools/subject_photos.py", "_open_photo", ".open"): "PIL Image.open on in-memory bytes",
+    ("tools/subject_photos.py", "open_picture", ".open"): "PIL Image.open on in-memory bytes",
     ("tools/subject_photos.py", "crop_first_panel", ".open"): "PIL Image.open on in-memory bytes",
     ("memory/youtube_ingest.py", "ensure_pot_server", ".mkdir"): "the POT helper's log folder (operator path)",
     ("memory/youtube_ingest.py", "ensure_pot_server", "open"): "the POT helper's log file (operator path)",

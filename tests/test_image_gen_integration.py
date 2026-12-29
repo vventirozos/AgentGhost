@@ -127,8 +127,8 @@ def test_prompts_and_registry_image_gen_instructions():
     param_desc = img_gen_def["function"]["parameters"]["properties"]["prompt"]["description"]
     assert "EXACTLY as they described it" in param_desc
     # The node is Qwen-Image-2.1 (LLM text encoder) — the description
-    # teaches prose and FORBIDS attention-weight syntax, which that encoder
-    # would read as literal characters (2026-09-22 swap).
+    # teaches prose and FORBIDS attention-weight syntax: the prompt is
+    # drawn as written (2026-09-22 swap, §5BG).
     assert "prose" in param_desc
     assert "(x:1.2)" in param_desc
     assert "double quotes" in param_desc     # typography is a real capability now

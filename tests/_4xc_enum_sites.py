@@ -682,8 +682,10 @@ SITES = {
         'renames the registry entry itself (a link is renamed, never its target)',
     ('tools/image_gen.py', '_fits_alone', '.open'):
         '§4ZU: PIL opens BYTES already in memory (io.BytesIO) to read a photo\'s size; no path',
-    ('tools/image_gen.py', '_picture_shape', '.open'):
-        '§5AH: PIL opens BYTES already in memory (io.BytesIO) to read a picture\'s size; no path',
+    ('tools/image_gen.py', '_is_animated', '.open'):
+        '§5BG: PIL opens BYTES already in memory (io.BytesIO) to count a picture\'s frames; no path',
+    ('tools/image_gen.py', '_shrink_to_cap', '.save'):
+        '§5BG: PIL writes into a BytesIO; no path',
     ('tools/introspect.py', '_overview_owner', '.open'):
         'host state under GHOST_HOME (the diary, opened only to see that it can be read) — no sandbox path reaches it',
     ('selfhood/autobiographical.py', '_file_lines', '.read_text'):
@@ -890,8 +892,6 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('tools/checklist.py', 'load', '.unlink'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('tools/face_region.py', '_open', '.open'):
-        '§4XC r2: PIL opens IN-MEMORY bytes (io.BytesIO) that read_capped_verified read at the resolved path — no path is opened here',
     ('tools/face_region.py', 'face_change', '.open'):
         'PIL on in-memory bytes / BytesIO',
     ('tools/face_region.py', 'paste_back', '.open'):

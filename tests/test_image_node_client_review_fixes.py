@@ -654,7 +654,7 @@ def test_deterministic_failures_are_posted_once_and_say_do_not_retry(monkeypatch
         asyncio.run(client.generate_image({"prompt": "x"}))
     assert posts["n"] == 1 and sleeps == []
     msg = str(ei.value)
-    assert f"HTTP {code}" in msg and "do NOT call generate_image again" in msg
+    assert f"HTTP {code}" in msg and "do NOT call image_generation again" in msg
     assert client.circuit_breaker.record_failure.call_count == breaker
 
 

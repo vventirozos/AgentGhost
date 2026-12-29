@@ -127,19 +127,6 @@ async def test_the_result_still_names_the_joined_file_the_check_compares_with(tm
     assert strip.width > strip.height                                  # both photos are in it
 
 
-async def test_a_kept_scene_stays_on_the_joined_reference(tmp_path, monkeypatch):
-    # (an edit of the first picture, `keep_first`, went to separate references in §5AH:
-    # tests/test_5ah_separate_keep_first.py)
-    monkeypatch.setenv("GHOST_IMAGE_NODE_REFERENCES", "3")
-    _files(tmp_path)
-    (Path(tmp_path) / "gen_scene.png").write_bytes(_jpeg(600, 400, GREEN))
-    llm = _llm()
-    await tool_generate_image(prompt="add them", reference_images=["gen_scene.png", "a.jpg"],
-                              llm_client=llm, sandbox_dir=tmp_path)
-    sent, refs = _refs(llm)
-    assert len(refs) == 1 and "The existing picture is the scene to keep" in sent["prompt"]
-
-
 # ── review round: the request that failed, the re-render, the fallbacks ─────────────────────
 
 def _subject_photos(monkeypatch, tmp_path):
@@ -178,7 +165,7 @@ async def test_a_subject_and_an_upload_go_separately_too(tmp_path, monkeypatch):
                               llm_client=llm, sandbox_dir=tmp_path)
     sent, refs = _refs(llm)
     assert len(refs) == 2
-    assert "image 1 shows Marie Curie, image 2 shows the person in the uploaded photo." in sent["prompt"]
+    assert "image 1 shows Marie Curie, image 2 shows the main subject of the uploaded photo." in sent["prompt"]
 
 
 async def test_a_re_render_after_a_two_panel_verdict_sends_the_same_references(tmp_path, monkeypatch):

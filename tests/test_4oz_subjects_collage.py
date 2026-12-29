@@ -122,24 +122,9 @@ async def test_a_confident_collage_verdict_rerenders_with_a_fresh_seed(tmp_path,
     assert out.startswith("SUCCESS")
 
 
-async def test_the_third_attempt_runs_under_true_cfg_when_the_leg_is_on(tmp_path, web, monkeypatch):
-    monkeypatch.setattr(IG, "COLLAGE_CFG_LEG", True)        # §4VJ: opt-in (rollback path)
-    llm = _llm(verdicts=[YES, YES, NO],
-               renders=[_resp(seed=1, png=PNG + b"1"), _resp(seed=2, png=PNG + b"2"), _resp(seed=3, png=PNG + b"3")])
-    out = await tool_generate_image(prompt="k", subjects=TWO, llm_client=llm, sandbox_dir=tmp_path)
-    assert llm.generate_image.await_count == 3 and llm.chat_completion.await_count == 3
-    assert "guidance_scale" not in _sent(llm, 1)
-    # §4QG: attempt 3 reuses the FIRST render's seed (read back from the node)
-    # at cfg 4 — the §4OZ measurement; it used to draw a fresh seed
-    assert _sent(llm, 2)["guidance_scale"] == IG.COLLAGE_RETRY_GUIDANCE == 4.0 and _sent(llm, 2)["seed"] == 1
-    assert _sent(llm, 2)["negative_prompt"].startswith("collage")           # the anti-collage negative rides along
-    assert next(tmp_path.glob("gen_*.png")).read_bytes() == PNG + b"3" and "PANELS" not in out
-
-
 async def test_the_third_attempt_is_a_fresh_seed_at_cfg_1_by_default(tmp_path, web):
     # §4VJ: a cfg-4 leg at 1152x768 measured 1,066 s (past the node's 750 s
     # render limit) — by default attempt 3 is another fresh seed, CFG-free
-    assert IG.COLLAGE_CFG_LEG is False
     llm = _llm(verdicts=[YES, YES, NO],
                renders=[_resp(seed=1, png=PNG + b"1"), _resp(seed=2, png=PNG + b"2"), _resp(seed=3, png=PNG + b"3")])
     out = await tool_generate_image(prompt="k", subjects=TWO, llm_client=llm, sandbox_dir=tmp_path)
@@ -378,5 +363,5 @@ async def test_a_user_photo_plus_a_subject_puts_the_photo_last(tmp_path, web):
                               llm_client=llm, sandbox_dir=tmp_path)
     im = _sent_ref(llm); mid = im.height // 2
     assert im.getpixel((50, mid))[0] < 60 and im.getpixel((im.width - 50, mid))[0] > 200
-    assert "left to right: Alexis Tsipras, the person in the uploaded photo" in _sent(llm)["prompt"]
+    assert "left to right: Alexis Tsipras, the main subject of the uploaded photo" in _sent(llm)["prompt"]
     assert "The scene: k" in _sent(llm)["prompt"]

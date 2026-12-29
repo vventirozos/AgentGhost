@@ -20,7 +20,7 @@ from PIL import Image
 
 import ghost_agent.tools.face_region as FR
 import ghost_agent.tools.image_gen as IG
-from ghost_agent.core.agent import _turn_edit_reference, _turn_edit_was_joined
+from ghost_agent.core.agent import _turn_edit_reference
 from ghost_agent.tools.image_gen import tool_generate_image
 from ghost_agent.tools.registry import get_active_tool_definitions
 from ghost_agent.utils import image_node
@@ -131,7 +131,7 @@ async def test_the_result_says_what_the_model_saw_and_the_checks_read_it(tmp_pat
     assert "edited from the first picture, with the other pictures as separate references" in out
     assert "joined" not in out
     turn = [{"name": "image_generation", "content": out}]
-    assert _turn_edit_reference(turn) == "a.jpg" and _turn_edit_was_joined(turn)
+    assert _turn_edit_reference(turn) == "a.jpg"
 
 
 async def test_three_pictures_are_images_one_to_three(tmp_path, three):
@@ -202,7 +202,7 @@ async def test_a_picture_the_node_cannot_read_alone_keeps_the_strip(tmp_path, th
                                    "picture. The change to the left picture: c")
 
 
-async def test_a_picture_over_the_nodes_byte_limit_keeps_the_strip(tmp_path, three, monkeypatch):
+async def test_a_picture_over_the_nodes_byte_limit_is_made_smaller_and_goes_alone(tmp_path, three, monkeypatch):
     import ghost_agent.tools.subject_photos as SP
     _files(tmp_path)
     rng = np.random.default_rng(1)
@@ -213,9 +213,10 @@ async def test_a_picture_over_the_nodes_byte_limit_keeps_the_strip(tmp_path, thr
     llm = _llm()
     await tool_generate_image(prompt="c", reference_images=["a.jpg", "noise.jpg"], keep_first=True,
                               llm_client=llm, sandbox_dir=tmp_path)
-    # in the strip it is scaled down and fits
+    # (§5BG: it used to fall back to the joined strip, which this node copies)
     sent, refs = _sent(llm)
-    assert len(refs) == 1 and "Edit ONLY the LEFT picture" in sent["prompt"]
+    assert len(refs) == 2 and "Edit image 1." in sent["prompt"]
+    assert all(len(base64.b64decode(r)) <= alone - 1 for r in sent["reference_images"])
 
 
 async def test_a_refused_long_prompt_is_cut_for_the_strip_and_the_result_says_so(tmp_path, three):
@@ -354,7 +355,7 @@ async def test_a_face_swap_sends_the_head_and_the_face_and_puts_the_head_back(tm
     assert "The render of the head area on its own is joined_" in out and "beside the face it was given" not in out
     assert llm.generate_image.await_count == 1
     turn = [{"name": "image_generation", "content": out}]
-    assert _turn_edit_reference(turn) == "scene.jpg" and _turn_edit_was_joined(turn)
+    assert _turn_edit_reference(turn) == "scene.jpg"
 
 
 async def test_a_head_that_moved_is_rendered_once_more_and_never_pasted(tmp_path, three):

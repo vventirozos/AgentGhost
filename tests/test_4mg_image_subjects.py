@@ -195,7 +195,7 @@ async def test_subjects_and_one_uploaded_photo_combine_into_the_strip(tmp_path, 
     assert combined.width == strip_w and abs(combined.width / combined.height - 1.5) < 0.01
     mid = combined.height // 2
     assert combined.getpixel((50, mid))[0] < 60 and combined.getpixel((combined.width - 50, mid))[0] > 200
-    assert "left to right: Alexis Tsipras, the person in the uploaded photo" in sent["prompt"]
+    assert "left to right: Alexis Tsipras, the main subject of the uploaded photo" in sent["prompt"]
     assert "ONE single photograph of ONE continuous scene" in sent["prompt"]
     assert "REFERENCE PHOTO: subject_photos/ref_combined_" in out
     assert "left to right: Alexis Tsipras (ref_alexis_tsipras.jpg), uploaded photo (zoi.png). THIS WAS A NEW SCENE" in out
@@ -311,10 +311,13 @@ def test_likeness_evidence_uses_the_reference_photo(tmp_path):
 def test_a_reply_without_the_image_gets_the_last_one():
     rows = [{"content": "SUCCESS: Image generated\n![generated image](/api/download/gen_a.png)"},
             {"content": "SUCCESS: Image generated\n![generated image](/api/download/projects/p1/gen_b.png)"}]
-    assert A._unshown_image_note("I tried twice.", rows) == "\n\n![generated image](/api/download/projects/p1/gen_b.png)"
+    # (§5BG: and the other one is named; showing one of the two said nothing about the other)
+    note = A._unshown_image_note("I tried twice.", rows)
+    assert note.startswith("\n\n![generated image](/api/download/projects/p1/gen_b.png)\n\n") and "gen_a.png" in note
     # a bare name DISPLAYS nothing (review: it used to count as shown)
     assert A._unshown_image_note("saved as gen_a.png", rows).endswith("(/api/download/projects/p1/gen_b.png)")
-    assert A._unshown_image_note("![x](/api/download/gen_a.png)", rows) == ""          # one is shown
+    one = A._unshown_image_note("![x](/api/download/gen_a.png)", rows)                 # one is shown
+    assert "![" not in one and "[gen_b.png](/api/download/projects/p1/gen_b.png)" in one
     assert A._unshown_image_note("no images", [{"content": "ERROR: x"}]) == ""
 
 

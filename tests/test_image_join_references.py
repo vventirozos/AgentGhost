@@ -19,7 +19,7 @@ from PIL import Image
 
 import ghost_agent.tools.image_gen as IG
 import ghost_agent.tools.subject_photos as SP
-from ghost_agent.core.agent import (GhostAgent, _SUBJECT_REFERENCE_RE, _turn_edit_reference, _turn_edit_was_joined,
+from ghost_agent.core.agent import (GhostAgent, _SUBJECT_REFERENCE_RE, _turn_edit_reference,
                                      _turn_subject_reference)
 from ghost_agent.tools.image_gen import expected_render_seconds, tool_generate_image
 
@@ -130,7 +130,7 @@ async def test_a_generated_picture_among_uploads_is_the_scene_and_goes_first(tmp
                               llm_client=llm, sandbox_dir=tmp_path)
     ref, prompt = _sent_ref(llm), _sent(llm)["prompt"]
     assert _near(ref.getpixel((ref.width // 2 - 40, ref.height // 2)), BLUE)
-    assert "the scene to keep" in prompt and "Keep the person in the uploaded photo looking" in prompt
+    assert "the scene to keep" in prompt and "Keep the main subject of the uploaded photo looking" in prompt
 
 
 @pytest.mark.parametrize("n,ok", [(3, True), (4, False)])
@@ -209,10 +209,7 @@ async def test_keep_first_is_an_edit_of_the_first_file_for_the_visual_check(tmp_
     assert _turn_subject_reference([{"content": out}]) is None
     assert "THIS WAS AN EDIT" in out and "cover.jpg, face.jpg" in out
     assert "saw ONLY" not in out                              # it saw both
-    assert _turn_edit_was_joined([{"content": out}])
     assert "edited from the first picture" in out
-    # the LAST image decides: a plain edit after it is judged the plain way
-    assert not _turn_edit_was_joined([{"content": out}, {"content": "SUCCESS: Image generated. EDITED FROM: x.png"}])
 
 
 async def test_a_joined_edit_is_judged_against_its_own_first_file_not_the_first_one_named(tmp_path):
@@ -224,14 +221,14 @@ async def test_a_joined_edit_is_judged_against_its_own_first_file_not_the_first_
     assert Path(before).name == "cover.jpg" and who is None
 
 
-async def test_a_plain_edit_still_lets_the_users_named_image_win(tmp_path):
+async def test_a_plain_edit_is_compared_with_the_picture_it_was_made_from(tmp_path):
+    # §5BG: a name found in the message used to win here; "photo.jpg" is read out of "my photo.jpg"
     _files(tmp_path, "cover.jpg", "shot.jpg")
     out = await tool_generate_image(prompt="c", reference_images=["cover.jpg"],
                                     llm_client=_llm(lambda p, **k: {"data": [{"b64_json": base64.b64encode(_png(Image.new("RGB", (8, 8)))).decode()}]}),
                                     sandbox_dir=tmp_path)
-    assert not _turn_edit_was_joined([{"content": out}])
     before, _ = GhostAgent._likeness_evidence([{"content": out}], tmp_path, tmp_path / "shot.jpg")
-    assert Path(before).name == "shot.jpg"
+    assert Path(before).name == "cover.jpg"
 
 
 async def test_a_joined_edit_leaves_no_copy_of_the_uploads_on_disk(tmp_path):
