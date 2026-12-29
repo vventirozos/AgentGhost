@@ -35,7 +35,8 @@ import math
 import os
 import re
 import threading
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
 
@@ -49,6 +50,8 @@ THINK_KEY = "enable_thinking"
 EFFORT_KEY = "reasoning_effort"
 #: The agent's effort scale, lowest first. A profile maps each to its own word.
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh")
+#: Splash's cap on reasoning tokens; 0 = the model does not think, whatever level the prompt names
+SPLASH_BUDGET = "thinking_token_budget"
 #: §4YP: what a profile's ``engine`` may say ("" = any engine)
 ENGINES = ("", "llama", "splash")
 
@@ -120,6 +123,11 @@ SAMPLER_KEYS = frozenset({
     "dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n",
     "mirostat", "mirostat_tau", "mirostat_eta",
 })
+#: §5BI: the only sampler settings Splash reads. Any other field it ignores without a word, so a profile for it
+#: that names one is told so (`_splash_sampling`) and the setting is not sent.
+SPLASH_SAMPLER_KEYS = frozenset({
+    "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty",
+})
 
 #: Where a sampling role looks next when the profile has no set for it.
 _ROLE_PARENT = {
@@ -141,8 +149,6 @@ class Effort:
     sentence_re: str = ""
     #: the agent level whose render carries no sentence
     unmarked: str = "medium"
-    #: the sentence appended after a request's first failure ("" = none)
-    escalation: str = ""
     #: what ends the system block in a rendered prompt ("" = search it all)
     system_end: str = ""
     #: the model's word → what its template WRITES for it, when that is not
@@ -247,6 +253,16 @@ class ModelProfile:
     #: that held the facts asked for, at "low" on 2 (the old helper model: 2).
     worker_effort: Mapping[str, str] = field(default_factory=dict)
 
+    @property
+    def off_switch(self) -> Optional[Mapping[str, Any]]:
+        """§5BI: the template kwargs that turn thinking off for this model, or None when none is sent: the template
+        has none, or — on Splash — the budget of 0 is the switch. There the template's own one costs twice: it
+        rewrites the line that opens the prompt (Muse: strength 32 → 8, Qwen4: "set to off"), so nothing kept of
+        the conversation fits, and beside a picked level Qwen4's template refuses the request (400)."""
+        if self.engine == "splash" and self.think_off_request.get(SPLASH_BUDGET) == 0:
+            return None
+        return self.think_off
+
     def sampler(self, role: str = "default") -> Dict[str, Any]:
         """A copy of the sampler settings for ``role`` — its own set, else
         the nearest parent's (coding.precise → coding → tool → default);
@@ -289,9 +305,6 @@ QWEN38 = ModelProfile(
         levels={"low": "low", "medium": "medium", "xhigh": "xhigh"},
         sentence_re=r"Reasoning effort is set to (low|medium|xhigh)\b",
         unmarked="medium",
-        escalation=("Reasoning effort is set to xhigh. Please think carefully through the task, "
-                    "validate key assumptions, consider plausible alternatives, and prioritize "
-                    "correctness, consistency, and clarity in the final answer."),
         system_end="<|im_end|>",
     ),
     tokenizer_repo="Qwen/Qwen3-30B-A3B",
@@ -335,6 +348,31 @@ def _num(v) -> bool:
         return math.isfinite(v) and abs(v) < 1e12
     except OverflowError:                       # an integer too large for a float
         return False
+
+
+def _splash_sampling(sampling: Mapping[str, Mapping[str, Any]], name: str) -> Dict[str, Dict[str, Any]]:
+    """§5BI: ``sampling`` as Splash can take it: what it does not read is left out and named in one warning (a file is
+    not refused for it: the rest of it still holds), and ``top_k`` is a whole number (it answers 400 to 20.0)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    lost = set()
+    for role, vals in sampling.items():
+        out[role] = {k: v for k, v in vals.items() if k in SPLASH_SAMPLER_KEYS}
+        lost |= set(vals) - SPLASH_SAMPLER_KEYS
+        k = out[role].get("top_k")
+        if isinstance(k, float):
+            if k != int(k):
+                raise ProfileError(f"sampling.{role}.top_k is a whole number")
+            out[role]["top_k"] = int(k)
+    if lost:
+        logger.warning("model profile %s: Splash does not read %s — not sent%s", name, ", ".join(sorted(lost)),
+                       " (its name for repeat_penalty is repetition_penalty)" if "repeat_penalty" in lost else "")
+    return out
+
+
+def _on_splash(p: ModelProfile) -> ModelProfile:
+    """§5BI: an any-engine profile (a built-in: no file fits the model) as Splash needs it. Without this a
+    thinking-off call went out with the template's switch alone, which Splash 1.9.3 serves as "a little"."""
+    return replace(p, engine="splash", think_off_request={SPLASH_BUDGET: 0}, sampling=_splash_sampling(p.sampling, p.name))
 
 
 def from_dict(d: Mapping[str, Any], known: Optional[Mapping[str, ModelProfile]] = None) -> ModelProfile:
@@ -397,12 +435,14 @@ def from_dict(d: Mapping[str, Any], known: Optional[Mapping[str, ModelProfile]] 
             if not isinstance(vals, Mapping):
                 raise ProfileError(f"sampling.{role} is an object")
             for k, v in vals.items():
-                if k not in SAMPLER_KEYS:
+                if k not in SAMPLER_KEYS and not (k in SPLASH_SAMPLER_KEYS and kw["engine"] == "splash"):
                     raise ProfileError(f"sampling.{role}.{k} is not a sampler setting")
                 if not _num(v):
                     raise ProfileError(f"sampling.{role}.{k} must be a finite number")
             out[role] = dict(vals)
         kw["sampling"] = out
+    if kw["engine"] == "splash":
+        kw["sampling"] = _splash_sampling(kw["sampling"], name)
     if "think_off" in d:
         t = d["think_off"]
         if t is not None and not (isinstance(t, Mapping) and t and all(
@@ -427,7 +467,16 @@ def from_dict(d: Mapping[str, Any], known: Optional[Mapping[str, ModelProfile]] 
     elif kw["engine"] == "splash" and (not kw["think_off_request"] or "think_off_request" in d):
         # §5BF: Splash 1.9.3 serves Muse's ``enable_thinking: false`` as effort low (a one-word answer capped at 8
         # tokens came back empty, 5 of 5). A budget of 0 is off on 1.9.2 and 1.9.3, for Muse and for Qwen4.
-        kw["think_off_request"] = {"thinking_token_budget": 0}
+        kw["think_off_request"] = {SPLASH_BUDGET: 0}
+    # §5BI: the cap has another name on each engine, and neither says a word about the other's
+    if kw["think_off_request"] and kw["engine"]:
+        other = {k for k in kw["think_off_request"] if (k == SPLASH_BUDGET) != (kw["engine"] == "splash")}
+        if other:
+            if "think_off_request" in d:        # its own words, not what it inherited
+                logger.warning("model profile %s: %s does not read %s — not sent", name, kw["engine"],
+                               ", ".join(sorted(other)))
+            kept = {k: v for k, v in kw["think_off_request"].items() if k not in other}
+            kw["think_off_request"] = kept or ({SPLASH_BUDGET: 0} if kw["engine"] == "splash" else {})
     if "effort" in d:
         e = d["effort"]
         if e is None:
@@ -447,6 +496,7 @@ def from_dict(d: Mapping[str, Any], known: Optional[Mapping[str, ModelProfile]] 
             if len(set(words)) != len(words):
                 raise ProfileError("effort.levels gives two levels the same word — leave out the level the "
                                    "model does not have (it is then not sent)")
+            # "escalation" (removed §4XO) is still taken from an older file, and does nothing
             for k in ("kwarg", "sentence_re", "unmarked", "escalation", "system_end"):
                 if k in e and not isinstance(e[k], str):
                     raise ProfileError(f"effort.{k} is a string")
@@ -479,7 +529,7 @@ def from_dict(d: Mapping[str, Any], known: Optional[Mapping[str, ModelProfile]] 
                                    "level word, no spaces around them")
             kw["effort"] = Effort(kwarg=e.get("kwarg", EFFORT_KEY), levels=dict(levels),
                                   sentence_re=pat, unmarked=unmarked,
-                                  escalation=e.get("escalation", ""), system_end=e.get("system_end", ""),
+                                  system_end=e.get("system_end", ""),
                                   rendered=dict(rendered), in_head=in_head)
     if "tokenizer" in d:
         t = d["tokenizer"]
@@ -681,6 +731,37 @@ def main() -> ModelProfile:
     return _state["main"] or DEFAULT
 
 
+#: request id → the dialect that request began with (`dialect`)
+_request_dialects: "OrderedDict[str, Dialect]" = OrderedDict()
+
+
+def dialect() -> Dialect:
+    """§5BI: how the main model is spoken to, for text the agent WRITES INTO a conversation. A request keeps the form
+    it began with to its end: the running model is checked for during a request too, and a system text that explains
+    one call format above a history written in another would be both. What the server must be sent (the thinking
+    switch, sampler, engine) is not kept: ``shape`` reads the model that is there now."""
+    now = main().dialect
+    try:
+        from ..utils.logging import request_id_context
+        rid = str(request_id_context.get() or "")
+    except Exception:  # noqa: BLE001
+        return now
+    if not rid or rid == "SYSTEM":
+        return now
+    with _lock:
+        got = _request_dialects.setdefault(rid, now)
+        _request_dialects.move_to_end(rid)
+        while len(_request_dialects) > 64:
+            _request_dialects.popitem(last=False)
+    return got
+
+
+def forget_dialect(rid) -> None:
+    """A request with this id begins: a reused id (sched-, job-) takes the dialect in force now."""
+    with _lock:
+        _request_dialects.pop(str(rid or ""), None)
+
+
 def main_why() -> str:
     """One line on how the main profile was chosen ("" = never chosen)."""
     return _state["why"]
@@ -710,7 +791,12 @@ def choose_main(model_arg: str = "", server_model: str = "",
     5. The server did not say which model it runs: ``--model``, else the
        default profile (``DEFAULT``, or the operator's file of that name).
     """
-    known = known if known is not None else profiles()
+    p, why, sure = _choose_main(model_arg, server_model, known if known is not None else profiles(), override, meta,
+                                engine)
+    return (_on_splash(p) if engine == "splash" and not p.engine else p), why, sure
+
+
+def _choose_main(model_arg, server_model, known, override, meta, engine) -> Tuple[ModelProfile, str, bool]:
     want = (os.environ.get("GHOST_MODEL_PROFILE", "") if override is None else override).strip().lower()
     if want:
         if want in known:
@@ -812,7 +898,7 @@ def context_budget(flag: int, n_ctx: int, profile: Optional[ModelProfile] = None
 
 #: The request fields a profile may set on a thinking-off call: the server's
 #: cap on reasoning tokens, under both names llama-server reads and the one Splash reads.
-THINK_OFF_REQUEST_FIELDS = frozenset({"reasoning_budget_tokens", "thinking_budget_tokens", "thinking_token_budget"})
+THINK_OFF_REQUEST_FIELDS = frozenset({"reasoning_budget_tokens", "thinking_budget_tokens", SPLASH_BUDGET})
 
 
 def _asks_no_think_now(payload: dict) -> bool:
@@ -866,13 +952,16 @@ def shape(payload, profile: Optional[ModelProfile]):
         elif isinstance(level, str) and level in EFFORT_LEVELS:
             del new[EFFORT_KEY]             # the agent's level, which this model does not have: not sent
         # anything else (a word neither side knows) is sent as written
-    if new.get(THINK_KEY) is False and profile.think_off != {THINK_KEY: False}:
+    off = profile.off_switch
+    if off is None and payload.get(SPLASH_BUDGET, 0) != 0:
+        off = profile.think_off             # a caller's own cap that is not 0 turns nothing off by itself
+    if new.get(THINK_KEY) is False and off != {THINK_KEY: False}:
         del new[THINK_KEY]
-        if profile.think_off:
+        if off:
             if eff is not None:
                 new.pop(eff.kwarg, None)       # thinking off wins over a level
                 new.pop(EFFORT_KEY, None)
-            new.update(profile.think_off)
+            new.update(off)
     if new == kw:
         return payload
     out = {k: v for k, v in payload.items() if k != "chat_template_kwargs"}
@@ -940,11 +1029,12 @@ def shape_main(payload, *, quiet: bool = False):
     request as sent can be seen). ``quiet`` = shaped for a render, not a send."""
     profile = main()
     from . import engine as _engine
-    shaped = _engine.shape(shape(payload, profile))      # §4YP: Splash: strict tools, no model name
+    # §4YP: Splash: strict tools, no model name. §5BI: and no date in the head
+    shaped = _engine.without_date(_engine.shape(shape(payload, profile)))
     if not quiet:
         try:
             added = think_cap_added(payload, shaped, profile)
-            if added and added != {"thinking_token_budget": 0}:      # Splash's own "off": on every such call, no news
+            if added and added != {SPLASH_BUDGET: 0}:      # Splash's own "off": on every such call, no news
                 from ..utils.logging import Icons, pretty_log
                 pretty_log("Thinking Cap", "thinking off for this call — sent with "
                            + ", ".join(f"{k}={v}" for k, v in sorted(added.items())) + f" ({profile.name})",

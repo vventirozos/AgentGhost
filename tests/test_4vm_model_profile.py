@@ -44,7 +44,7 @@ OTHER_JSON = {
     "think_off": {"reasoning_effort": "none"},
     "effort": {"levels": {"low": "low", "medium": "medium", "xhigh": "max"},
                "sentence_re": r"\[effort=(low|medium|max)\]", "unmarked": "medium",
-               "escalation": "Think again, slowly.", "system_end": "<END>"},
+               "escalation": "old key, ignored", "system_end": "<END>"},
     "tokenizer": None,
     "reply_reserve": 4000,
 }
@@ -1975,10 +1975,6 @@ def test_the_main_server_under_another_spelling_is_still_main():
     M.set_main(OTHER)
     assert c.node_profile({"url": "127.0.0.1:8088", "model": "Eva"}) is OTHER
     assert c.node_profile({"url": "http://127.0.0.1:8089", "model": "Eva"}) is None
-
-
-def test_the_xhigh_sentence_is_the_qwen_profiles():
-    assert E.XHIGH_SENTENCE.startswith("Reasoning effort is set to xhigh.")
 
 
 def test_the_agents_own_payload_helpers_use_the_switch():

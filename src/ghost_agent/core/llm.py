@@ -34,6 +34,8 @@ logger = logging.getLogger("GhostAgent")
 # minutes. Unbounded, this call blocks every main completion behind it.
 # How long to sit on a failed capacity probe before trying the node again.
 _NODE_CAP_RETRY_S = env_positive("GHOST_NODE_CAP_RETRY_S", 300.0)
+#: background calls on the main server at once (`_bg_queue_sem`)
+_BG_CALLS_AT_ONCE = 3
 # The image pool's whole-request ceiling. The node derives its queue wait from
 # THIS number (img_gen_server.CLIENT_TIMEOUT_S must equal it):
 #   busy-wait 780 s + render limit 750 s + 30 s margin = 1560 s.
@@ -179,6 +181,17 @@ def _disable_thinking(node_payload: Dict[str, Any]) -> None:
 #: xhigh / medium / low; a template without the variable ignores it, so the
 #: 35B is unaffected). Probes only: production keeps the server's default.
 EFFORT_ARMS = {"effort_low": "low", "effort_medium": "medium", "effort_high": "high", "effort_xhigh": "xhigh"}
+
+
+
+def _call_priority(is_background: bool, own: bool) -> str:
+    """§5BI: how Splash should order a call: background work last; the ``own`` calls of a turn a person waits for (its
+    steps, its report) first; everything between — a helper, a check, a look that turn waits for, and the turns no
+    person sent — "normal". A turn and its helpers rarely want a place at once; when several turns run, the reply
+    somebody reads goes before another turn's helpers, and a helper never stands behind background work."""
+    if is_background:
+        return _engine.BACKGROUND
+    return _engine.FOREGROUND if own and not _nobody_waits_for_it() else _engine.NORMAL
 
 
 def with_probe_effort(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -429,6 +442,11 @@ def _charge_node_fault(client, node, exc, task_label) -> bool:
     nothing else. With a free slot a ping is answered in well under a second,
     so a ping that times out then is still charged."""
     if task_label == "warmup" or not _is_node_fault(exc):
+        return False
+    if (isinstance(exc, httpx.ReadTimeout) and _engine.is_splash()
+            and _same_server((node or {}).get("url") or "", getattr(client, "upstream_url", ""))):
+        # §5BI: Splash holds a call back for one that goes first — a late answer is its order, not an illness, and
+        # three of them would take the main server's helpers away from the owner's request for a minute
         return False
     if task_label == "keepalive" and _ping_excused(client, (node or {}).get("url") or ""):
         return False
@@ -1380,6 +1398,8 @@ def head_rewarm_due(llm, settle_s: float) -> bool:
     """The head was replaced, nothing is live, and the main slot has been
     quiet ``settle_s`` (a verdict makes calls back to back)."""
     try:
+        if _engine.is_splash():
+            return False        # §5BI: no slot to lose the head from: each background call cost a warm-up for nothing
         if not isinstance(getattr(llm, "_head_ref", None), tuple):
             return False
         if getattr(llm, "_head_displaced", False) is not True:
@@ -1509,7 +1529,7 @@ class LLMClient:
         # spin forever or fire mid-request. Asyncio.Lock is sufficient because
         # all readers/writers live on the same event loop.
         self._foreground_lock = asyncio.Lock()
-        self._bg_queue_sem = asyncio.Semaphore(3)  # Allow up to 3 concurrent background tasks
+        self._bg_queue_sem = asyncio.Semaphore(_BG_CALLS_AT_ONCE)
         # ── PER-NODE CONCURRENCY GATE (2026-08-11) ───────────────────────────
         # One budget per node URL, shared by EVERY caller and every role.
         #
@@ -1742,9 +1762,10 @@ class LLMClient:
         # `_ROUTE_CLIENT_TIMEOUT_S`, which only a genuinely stuck node reaches.
         _deadline = (total_budget if total_budget is not None
                      else (_ROUTE_TIMEOUT_S if timeout is None else None))
+        _bg = not self._routed_inside_a_request()
         if _deadline is not None:
             _call = asyncio.ensure_future(self.chat_completion(
-                sized_payload, use_worker=True, is_background=True,
+                sized_payload, use_worker=True, is_background=_bg,
                 timeout=max(float(timeout or 0.0), _ROUTE_CLIENT_TIMEOUT_S),
                 slot_wait=_ROUTE_TIMEOUT_S, total_budget=None,
                 off_main_only=True, require_healthy=True,
@@ -1791,7 +1812,7 @@ class LLMClient:
             data = await self.chat_completion(
                 sized_payload,
                 use_worker=True,
-                is_background=True,
+                is_background=_bg,
                 # A routing call was AWAITED ON THE USER'S CRITICAL PATH (query
                 # expansion ran before the memory bus hydrated — removed §4NQ;
                 # today's callers are failure tagging and VERIFY) and its
@@ -1875,6 +1896,15 @@ class LLMClient:
             return content if content else fallback
         except Exception:
             return fallback
+
+    def _routed_inside_a_request(self) -> bool:
+        """§5BI: a routed call that a live request waits for, on a worker pool that IS the main server. As background
+        work it parked until that very request was over: always its whole time (12 s, or 600 s for a caller with a
+        timeout of its own), then the fallback. A deferred verdict is not waited for (`verifier`'s own rule)."""
+        if int(getattr(self, "foreground_requests", 0) or 0) <= 0 or not self._pool_is_main_box(True, False, False, False):
+            return False
+        from .verifier import deferred_verdict_context
+        return not deferred_verdict_context.get()
 
     def _charge_route_deadline_miss(self, call) -> None:
         """§4KW: charge the node a routed call was waiting on when its deadline
@@ -2600,8 +2630,9 @@ class LLMClient:
         _declared = int(kwargs.pop("concurrency", 1) or 1)
         _busiest = max(
             [self._node_inflight(n.get("url") or "") for n in pool] or [0])
-        _cap = max([self._node_slot_built_cap.get(n.get("url") or "", 0)
-                    for n in pool] or [0]) or None
+        # §5BI: Splash's gate is wider than what it runs together (`_node_capacity`)
+        _cap = max([_engine.RUNS_AT_ONCE if self._on_splash_main(n.get("url") or "")
+                    else self._node_slot_built_cap.get(n.get("url") or "", 0) for n in pool] or [0]) or None
         _conc = max(1, _declared, _busiest + 1)
         # The gate itself guarantees no more than `cap` run at once, so a
         # larger number is planning for a node that cannot exist — and it is
@@ -2732,8 +2763,22 @@ class LLMClient:
         shaped = _mp.shape(payload, self.node_profile(node))
         url = (node or {}).get("url") or ""
         if url and _same_server(url, self.__dict__.get("upstream_url", "")):
-            shaped = _engine.shape(shaped)
-        return shaped
+            return _engine.shape(shaped)
+        return _engine.without_priority(shaped)
+
+    def _on_splash_main(self, url: str) -> bool:
+        """§5BI: ``url`` is the main server and Splash runs it. What was learned about its capacity under another
+        engine is dropped: a llama's one slot stayed the gate for good after the switch, and the other way round
+        the server was not asked for up to five minutes."""
+        if not url or not _same_server(url, self.__dict__.get("upstream_url", "")):
+            return False
+        now = _engine.is_splash()
+        seen = self.__dict__.setdefault("_node_cap_engine", {})
+        if seen.get(url, now) is not now:
+            self._node_slot_caps.pop(url, None)
+            self._node_cap_retry_at.pop(url, None)
+        seen[url] = now
+        return now
 
     async def _node_capacity(self, node: Dict[str, Any]) -> int:
         """How many requests this node can genuinely serve at once.
@@ -2752,6 +2797,18 @@ class LLMClient:
         failure mode is "no gate" (R4 lens B, NEW-6).
         """
         url = node.get("url") or ""
+        if self._on_splash_main(url):
+            # §5BI: it has no `/props` to ask, and orders its requests itself. The gate leaves room for the calls of
+            # a request beside every background call (`_bg_queue_sem`: three): those held all the places, and the
+            # owner's check and picture look waited behind them, where no priority could reach
+            if time.monotonic() >= self._node_cap_retry_at.get(url, 0.0):
+                self._node_cap_retry_at[url] = time.monotonic() + _NODE_CAP_RETRY_S
+                try:
+                    got = await asyncio.to_thread(_engine.probe_splash, _hs_server_base(url), 5.0)
+                    self.node_throughput.note_context(url, got.get("n_ctx"))
+                except Exception:  # noqa: BLE001 — the window is a hint for sizing
+                    pass
+            return self._node_slot_default + _BG_CALLS_AT_ONCE
         cap = self._node_slot_caps.get(url)
         if cap is not None:
             return cap
@@ -2810,15 +2867,6 @@ class LLMClient:
                          "default %d, re-probing in %ds", url,
                          type(e).__name__, cap, int(_NODE_CAP_RETRY_S))
             self._node_cap_retry_at[url] = time.monotonic() + _NODE_CAP_RETRY_S
-            if _engine.is_splash() and url and _same_server(url, self.__dict__.get("upstream_url", "")):
-                # §4YP: the main server on Splash has no /props — its window from /v1/models
-                # (the default cap stands: Splash schedules its own requests; re-probed as above,
-                # in case the server goes back to llama)
-                try:
-                    got = await asyncio.to_thread(_engine.probe_splash, _hs_server_base(url), 5.0)
-                    self.node_throughput.note_context(url, got.get("n_ctx"))
-                except Exception:  # noqa: BLE001
-                    pass
             return cap
         self._node_slot_caps[url] = cap
         self._node_cap_retry_at.pop(url, None)
@@ -2884,6 +2932,7 @@ class LLMClient:
         # records only a retry deadline. So the slow path keeps running —
         # cheaply, without probing, until the deadline elapses — until we
         # have a real number, then never again.
+        self._on_splash_main(url)               # §5BI: a cap learned from another engine is not one
         if sem is None or url not in self._node_slot_caps:
             # ⚠ PROBE OUTSIDE ANY LOCK. `_node_capacity` issues a `/props` GET
             # with a 5s timeout; doing that while holding `_node_slots_lock` —
@@ -3074,8 +3123,8 @@ class LLMClient:
         Streams are counted explicitly. The non-streaming MAIN path and
         `get_embeddings` are both serialised by `_main_node_lock`, so a held
         lock is worth exactly one more in-flight request against the main URL
-        and needs no second counter — holding it is what makes that true, so
-        if it is ever dropped from those paths this undercounts.
+        and needs no second counter — holding it is what makes that true
+        (§5BI: on Splash there is no lock and `_main_call` counts them).
 
         ⚠ IT CAN ONLY UNDERCOUNT, NEVER OVERCOUNT. Non-streaming POOL traffic
         is not counted here at all. That is the safe direction: the verdict
@@ -3093,6 +3142,22 @@ class LLMClient:
         except Exception:  # noqa: BLE001 — attribution must never raise
             pass
         return n
+
+    @asynccontextmanager
+    async def _main_call(self):
+        """One non-streamed call to the main server. llama-server: one at a time (`_main_node_lock`). §5BI Splash: no
+        lock — it runs several and orders them. The owner's own call (a forced report, a cut reply) waited out a
+        background one here, and its timeout began only after the wait. Counted instead, for `_own_inflight`."""
+        if not _engine.is_splash():
+            async with self._main_node_lock:
+                yield
+            return
+        url = str(getattr(self, "upstream_url", "") or "")
+        self._inflight_inc(url)
+        try:
+            yield
+        finally:
+            self._inflight_dec(url)
 
     def _known_slots(self, url: str):
         """The node's advertised `total_slots`, or None if never probed.
@@ -3878,7 +3943,7 @@ class LLMClient:
                 kwargs = {}
                 if timeout is not None:
                     kwargs["timeout"] = timeout
-                async with self._main_node_lock:
+                async with self._main_call():
                     resp = await self.http_client.post("/v1/chat/completions", json=_mp.shape_main(with_probe_effort(payload)), **kwargs)
                 resp.raise_for_status()
                 # A 200 with an empty / non-JSON body crashed here as
@@ -4209,6 +4274,8 @@ class LLMClient:
         # park a >31k-token state (prompt state 3.4 GB > --cache-ram 2 GB; req
         # 72c2f05d re-prefilled 41,742 tokens, 282 s). It takes the side path:
         # the conversation is saved first, the request's next head call restores.
+        payload = _engine.with_priority(payload, _call_priority(
+            is_background, own=not (side_main or off_main_only or use_worker or use_vision or use_coding or use_critic)))
         if is_background:
             # The foreground wait protects exactly one resource: the MAIN
             # inference slot. A call that will be served by an off-main
@@ -4652,7 +4719,7 @@ class LLMClient:
                 async with self._foreground_lock:
                     self.foreground_tasks += 1
                 try:
-                    async with self._main_node_lock:
+                    async with self._main_call():
                         resp = await self.http_client.post(
                             "/v1/embeddings", json=payload,
                             timeout=_EMBEDDINGS_TIMEOUT_S)
@@ -5237,6 +5304,7 @@ class LLMClient:
         # Counted from dispatch (after any park), marked only once the server
         # answered (r1: a parked or refused stream never touched the slot)
         _on_main = not (use_coding and getattr(self, "coding_clients", None))
+        payload = _engine.with_priority(payload, _call_priority(is_background, own=not side_main))
         _state = {"open": False, "answered": False}
 
         def _opened():

@@ -10,7 +10,8 @@ def test_a_thinking_off_call_carries_a_budget_of_zero_on_splash():
     """Fails where Splash 1.9.3 reads "no thinking" as "a little": the short answer comes back empty."""
     prof = M.from_dict({"name": "muse-on-splash", "engine": "splash"})
     sent = M.shape(OFF, prof)
-    assert sent[FIELD] == 0 and sent["chat_template_kwargs"] == OFF["chat_template_kwargs"] and FIELD not in OFF
+    # §5BI: the budget is the whole switch; the template's own one rewrote the head and was refused beside a level
+    assert sent[FIELD] == 0 and not sent.get("chat_template_kwargs") and FIELD not in OFF
     child = M.from_dict({"name": "child", "extends": "muse-on-splash"}, {**M.BUILTIN, prof.name: prof})
     assert M.shape(OFF, child)[FIELD] == 0
     # a call that may think is untouched, and the caller's own number stays

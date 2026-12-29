@@ -1,9 +1,10 @@
 """§4VM: line the agent up with the model the main server actually runs.
 
-One step, ``sync``, run at boot (``main.py``) and again from every head
-warm-up (``GhostAgent._model_resync``, at most once a minute), so a llama
-restart on another model — or a profile file the operator just added — is
-picked up without restarting the agent:
+One step, ``sync``, run at boot (``main.py``), then by a timer of its own
+(``GhostAgent.watch_model_loop``) and before every head warm-up (both through
+``GhostAgent._model_resync``; the server is asked at most once a minute), so a
+server restarted on another model — or a profile file the operator just added —
+is picked up without restarting the agent, also while a request runs (§5BI):
 
 1. read the profile files again if the directory changed;
 2. ask the server which model file it runs and how large its window is
@@ -27,11 +28,14 @@ that fails half-way puts the counting back as it was and is tried again.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -231,6 +235,33 @@ def _file_meta(path: str):
     return _META_SEEN[key]
 
 
+def _check_template(base: str, profile, timeout: float) -> None:
+    """§5BI: does the model's template take what the agent sends it? Thinking off with every level a request may have
+    picked, rendered by the server (text only, milliseconds). A refusal is a 400 in the middle of the owner's request,
+    at its forced report: one WARNING here names the combination. Never raises; a server without the route says nothing."""
+    for level in ("",) + tuple(profile.effort.levels if profile.effort is not None else ()):
+        body: Dict[str, Any] = {"messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}],
+                                "chat_template_kwargs": _mp.no_think_kwargs()}
+        if level:
+            body["chat_template_kwargs"][_mp.EFFORT_KEY] = level
+        req = urllib.request.Request(base + "/apply-template", data=json.dumps(_mp.shape(body, profile)).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            from ..utils.egress_guard import direct_urlopen   # §4XC: never a system/env proxy
+            with direct_urlopen(req, timeout=timeout):
+                pass
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (400, 500):
+                return                                        # no such route, or not ready: nothing was said
+            said = " ".join(exc.read(2000).decode("utf-8", "replace").split())[:300]
+            logger.warning("model profile %s: the model's template refuses a call with thinking off%s — such calls will "
+                           "fail (HTTP %d: %s). Correct 'think_off' in the profile.", profile.name,
+                           f" at level {level}" if level else "", exc.code, said)
+            return
+        except Exception:  # noqa: BLE001 — a check, never a boot's problem
+            return
+
+
 def _sync(args, system_dir, boot: bool, timeout: float, now: float) -> Dict[str, Any]:
     with _lock:
         _state["asked_at"] = now
@@ -273,6 +304,8 @@ def _sync(args, system_dir, boot: bool, timeout: float, now: float) -> Dict[str,
             source = _load_counting(profile, seen.get("model_path", ""), sysdir, base, timeout)
             build_again = source != "model file" and _gguf.last_outcome == _gguf.SERVER_SILENT
             _mp.announce_main(profile, why, sure)
+            if path:
+                _check_template(base, profile, timeout)
             out = {"profile": profile.name, "why": why, "tokenizer": source,
                    "server_model": os.path.basename(seen.get("model_path", "")),
                    "engine": eng or _engine.LLAMA}
@@ -289,6 +322,7 @@ def _sync(args, system_dir, boot: bool, timeout: float, now: float) -> Dict[str,
                     "context: --max-context %d does not fit the server's %d-token window with "
                     "%d left for a reply — using %d", flag, n_ctx, min(profile.reply_reserve, n_ctx // 4), budget)
             args.max_context = budget
+            _tc.set_window(budget)
             out.update(n_ctx=n_ctx, max_context=budget, max_context_flag=flag)
         done = True
     except Exception as exc:  # noqa: BLE001 — never stop a boot or a warm-up on this

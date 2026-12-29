@@ -443,7 +443,8 @@ def test_choose_main_by_engine_says_so():
 def test_real_thinking_off_on_splash_and_low_on_llama():
     known, _ = _profiles()
     off = {"messages": [], "chat_template_kwargs": {"enable_thinking": False}}
-    assert mp.shape(off, known["muse-splash"])["chat_template_kwargs"] == {"enable_thinking": False}
+    assert not mp.shape(off, known["muse-splash"]).get("chat_template_kwargs")      # §5BI: the budget is the switch
+    assert mp.shape(off, known["muse-splash"])["thinking_token_budget"] == 0
     assert mp.shape(off, known["muse"])["chat_template_kwargs"] == {"reasoning_effort": "low"}
 
 
@@ -485,11 +486,12 @@ def test_the_main_box_as_a_node_learns_its_window_on_splash(server):
     c.__dict__["upstream_url"] = s.url + "/v1"
     c._node_slot_caps, c._node_cap_retry_at, c._node_slot_default = {}, {}, 3
     c.image_gen_clients, c.node_throughput = [], NodeThroughput()
+    c._node_slots, c._node_slot_built_cap = {}, {}
     loop = asyncio.new_event_loop()
     try:
         node = {"url": s.url, "model": "Eva", "client": httpx.AsyncClient(base_url=s.url)}
         E.set_main("splash")
-        assert loop.run_until_complete(c._node_capacity(node)) == 3
+        assert loop.run_until_complete(c._node_capacity(node)) == 6      # §5BI: three of them for background calls
         assert c.node_throughput.context_tokens(s.url) == 524288
         other = server(n_ctx=131072)
         node2 = {"url": other.url, "model": "x", "client": httpx.AsyncClient(base_url=other.url)}

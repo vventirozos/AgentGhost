@@ -3229,7 +3229,7 @@ def _prompt_prints(payload):
         pass
     msgs = payload.get("messages") or []
     try:                                        # r3: the model's own switch too (any kwargs a profile names)
-        off = dict(_mp.main().think_off or {})
+        off = dict(_mp.main().off_switch or {})
     except Exception:  # noqa: BLE001
         off = {}
     # a kwarg is the switch only while it holds the switch's value: a level the
@@ -6282,6 +6282,8 @@ def _history_shows_tool_activity(messages) -> bool:
 
 #: §4VM: the longest a warm-up waits for the model re-sync.
 MODEL_RESYNC_MAX_S = 30.0
+#: §5BI: how often `watch_model_loop` looks (the server is asked at most every `model_boot.RESYNC_EVERY_S`)
+MODEL_WATCH_S = 30.0
 
 
 def turn_sampler_fields(sampling_params) -> dict:
@@ -8246,7 +8248,7 @@ def model_wording(text: str) -> str:
     its calls in its own format no `<tool_call>` / `<tool_response>` is named
     (fixed rewordings, `prompts.py`). Unchanged for Qwen. For the agent's OWN
     sentences only — never for text from the owner, a tool or the model."""
-    d = _mp.main().dialect
+    d = _mp.dialect()
     if d.think_tags and d.history != "native":
         return text
     from .prompts import without_call_markup, without_think_tags
@@ -8281,7 +8283,7 @@ def native_history_on(context) -> bool:
     """§4VO: the main model is shown its earlier calls and their results in
     its OWN format — the profile asks for it and the native-tools path is on."""
     return (bool(getattr(getattr(context, "args", None), "native_tools", False))
-            and _mp.main().dialect.history == "native")
+            and _mp.dialect().history == "native")
 
 
 def think_guidance_for_model(think_budget: str) -> str:
@@ -8291,7 +8293,7 @@ def think_guidance_for_model(think_budget: str) -> str:
     looks the guidance up inside the header (three copies that disagreed made
     the first message differ between a tight and an extended turn)."""
     text = render_think_budget_guidance(think_budget)
-    if not _mp.main().dialect.think_tags:
+    if not _mp.dialect().think_tags:
         from .prompts import without_think_tags
         text = without_think_tags(text)
     return text
@@ -8313,7 +8315,7 @@ def native_tool_header(pointer: str, think_budget: str) -> str:
     """§4VO: the native path's tool header for the main model."""
     from .prompts import QWEN_TOOL_PROMPT_NATIVE, without_think_tags
     header = QWEN_TOOL_PROMPT_NATIVE
-    if not _mp.main().dialect.think_tags:
+    if not _mp.dialect().think_tags:
         header = without_think_tags(header)         # the agent's own rules only: nothing is spliced in yet
     return (header.replace('{tool_schemas}', pointer)
             .replace('{think_budget_guidance}', think_guidance_for_model(think_budget))
@@ -9429,7 +9431,7 @@ def _tool_call_format_example(native: bool, param: str = "arg1", value: str = "v
     point is to show the model ONE dialect: the one its own prompt
     path already speaks.
     """
-    if native and _mp.main().dialect.history == "native":
+    if native and _mp.dialect().history == "native":
         # §4VO: a model with its own call format is not taught Qwen's
         return ("a structured tool call through the tool-calling interface of this conversation "
                 f"(the tool's name and its arguments as a JSON object, e.g. {{\"{param}\": \"{value}\"}}) — "
@@ -18580,6 +18582,18 @@ class GhostAgent:
         except Exception as exc:  # noqa: BLE001 — a warm-up never fails on this
             logger.debug("model re-sync skipped: %s", exc)
 
+    async def watch_model_loop(self, *, sleep=None) -> None:
+        """§5BI: look for another model on the main server on a timer of its own, whatever else runs. Only the head
+        warm-ups looked before: every 180 s, never while a request was live, and not at all with
+        GHOST_MAIN_PREFIX_REWARM_S=0 — until then the old model's window, token counts and thinking switch held.
+        A tick is one or two reads of the server's own state (`model_boot.sync`, at most once a minute). A request
+        that is live when the model changes: its next step goes out in the new model's words and limits, and keeps
+        the call format its conversation began with (`model_profile.dialect`)."""
+        _sleep = sleep or asyncio.sleep
+        while True:
+            await _sleep(MODEL_WATCH_S)
+            await self._model_resync()
+
     async def warm_up_main_prefix(self, *, quiet: bool = False, displaced_by: str = "") -> None:
         """Warm the head of the live tool schema (§4NN: one variant — the
         `fs_batch` treatment head left with the experiments registry)."""
@@ -24617,7 +24631,9 @@ class GhostAgent:
 
     def _state_anchor_reset(self, req_id):
         """§4RC: a reused request id (sched-/job-) starts with the block whole
-        (§4VW: and with no earlier call to compare its prompt with)."""
+        (§4VW: and with no earlier call to compare its prompt with; §5BI: in the
+        format of the model that runs now)."""
+        _mp.forget_dialect(req_id)
         for attr in ("_state_anchors", "_prompt_prints"):
             reg = getattr(self.context, attr, None)
             if isinstance(reg, dict):

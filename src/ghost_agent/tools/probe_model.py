@@ -27,6 +27,7 @@ second subject) and leaves the main slot alone.
 from __future__ import annotations
 
 from ..core.model_profile import no_think_kwargs as _no_think_kwargs   # §4VM
+import copy
 import logging
 import os
 import time
@@ -50,6 +51,9 @@ _RETURN_CHARS = 12000
 TOTAL_TIMEOUT_S = 600
 _PER_CALL_TIMEOUT_S = 180
 
+_TWO_NODES = ("node='main' is the model you run on; node='worker' is a different model on "
+              "the worker node (a second subject). ")
+
 PROBE_MODEL_TOOL_DEFINITION = {
     "type": "function",
     "function": {
@@ -60,8 +64,7 @@ PROBE_MODEL_TOOL_DEFINITION = {
             "Never write a model's 'response' yourself in a results file: run it here and cite the "
             "saved transcript. Each prompt runs in a FRESH context (no conversation, no tools). "
             "chain=true sends every prompt with the previous prompts and answers (a recursive "
-            "cascade). node='main' is the model you run on; node='worker' is a different model on "
-            "the worker node (a second subject). save_to (a new .md path in the project) makes the "
+            "cascade). " + _TWO_NODES + "save_to (a new .md path in the project) makes the "
             "SYSTEM write the transcript, unedited. A results file that cites the transcript must quote "
             "it word for word — at task close a quote that seems reworded is reported to you and "
             "to the owner."),
@@ -83,6 +86,29 @@ PROBE_MODEL_TOOL_DEFINITION = {
         },
     },
 }
+
+
+def _without_worker(definition: dict) -> dict:
+    d = copy.deepcopy(definition)
+    f = d["function"]
+    f["description"] = f["description"].replace(_TWO_NODES, "")
+    del f["parameters"]["properties"]["node"]
+    return d
+
+
+_ONE_NODE_DEFINITION = _without_worker(PROBE_MODEL_TOOL_DEFINITION)
+
+
+def worker_is_main(context) -> bool:
+    """§4ZR: the worker pool names the main server — no second subject exists."""
+    same = getattr(getattr(context, "llm_client", None), "_served_on_main_box", None)
+    return callable(same) and same("worker") is True
+
+
+def definition_for(context) -> dict:
+    """§5BI: the schema without ``node`` where the worker is the main model: it promised "a different model", and the
+    call it led to always failed. One of two fixed objects, so the prompt's bytes hold."""
+    return _ONE_NODE_DEFINITION if worker_is_main(context) else PROBE_MODEL_TOOL_DEFINITION
 
 
 def _clamp(v, lo, hi, default):
@@ -232,8 +258,7 @@ async def tool_probe_model(context, prompts: Any = None, chain: bool = False,
                                   world_changed=False, reason_code="no_llm")
     # §4ZR: a worker pool that names the main server is the SAME model — an
     # experiment that takes it for a second subject compares a model with itself
-    _same = getattr(llm, "_served_on_main_box", None)
-    if node == "worker" and callable(_same) and _same("worker") is True:
+    if node == "worker" and worker_is_main(context):
         return ToolOutcome.failed(
             "Error: node='worker' is not a second model here — the worker jobs run on the main "
             "model itself. Use node='main'; no second subject is available. Nothing ran.",

@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os
+import re
 import threading
 from pathlib import Path
 from functools import lru_cache
@@ -226,13 +227,21 @@ def _short_cache_key(text: str) -> tuple:
     return (digest, len(text))
 
 
-# Above this count, log the oversized payload ourselves (durable log).
+# Above the window (`set_window`, the context budget in force; this until a boot said it), log the oversized payload ourselves (durable log).
 # transformers' own "Token indices sequence length is longer than…" warning
 # escaped ONLY to raw stderr (2026-07-25 audit: a 194308-token estimate
 # left no trace in either log) — and at this layer it is noise anyway (we
 # only COUNT; no model forward pass happens). We silence it per-call and
 # emit the actually-useful signal through our own logger instead.
 _HUGE_ESTIMATE_TOKENS = 131072
+
+
+def set_window(tokens: int) -> None:
+    """§5BI: the context budget in force (`model_boot`), for the "exceeds the window" line: it named 131,072 on a
+    window of a million."""
+    global _HUGE_ESTIMATE_TOKENS
+    if isinstance(tokens, int) and tokens > 0:
+        _HUGE_ESTIMATE_TOKENS = tokens
 
 
 def _encoder_count(text: str) -> int:
@@ -261,10 +270,36 @@ def _encoder_count(text: str) -> int:
     return _chars_estimate(text)
 
 
+#: §5BI: what takes more tokens than its characters say, and the tokens per character of each. English and code hold
+#: little of it (their estimate moves 0 to 4 %).
+_DENSE = (
+    (re.compile(r"[0-9]"), 1.0),                                  # Qwen: a token each; Muse: up to three together
+    (re.compile(r"(?<=[0-9])[^0-9A-Za-z]"), 1.0),                 # what separates numbers: nothing merges with a digit
+)
+_DENSE_WIDE = (
+    (re.compile(r"[\u2e80-\uffef]"), 0.6),                        # Chinese, Japanese, Korean
+    (re.compile(r"[\U00010000-\U0010ffff]"), 2.0),                # emoji
+)
+#: base64 and other runs no word has the length of; rows of mixed signs (a rule of one repeated sign is cheap)
+_DENSE_RUNS = re.compile(r"[A-Za-z0-9+/]{32,}|[!-/:-@\[-^`{-~]{4,}")
+_DENSE_RUN_WEIGHT = 0.6
+
+
 def _chars_estimate(text: str) -> int:
-    if _CHARS_PER_TOKEN == 4.0:
-        return len(text) // 4
-    return int(len(text) / _CHARS_PER_TOKEN)
+    """§5BI: the dense parts by their own weight (`_DENSE`), everything else by the measured characters per token. By
+    characters alone a table of numbers counted 31 % of its size on Qwen4, base64 43 %, emoji 20 %: it looked as if
+    it fitted. The other way numbers are now too high on Muse, which costs only an early cut."""
+    tokens, chars = 0.0, 0
+    for rx, weight in _DENSE + (() if text.isascii() else _DENSE_WIDE):
+        n = len(rx.findall(text))
+        tokens, chars = tokens + n * weight, chars + n
+    for m in _DENSE_RUNS.finditer(text):
+        run = m.group()
+        if len(set(run)) > 2:
+            n = sum(1 for ch in run if ch not in "0123456789")
+            tokens, chars = tokens + n * _DENSE_RUN_WEIGHT, chars + n
+    # a sign right after a digit may be in two of the sets
+    return int(tokens + max(0, len(text) - chars) / _CHARS_PER_TOKEN)
 
 
 #: §4VM: what a calibration may set. A server's answer outside these is not a

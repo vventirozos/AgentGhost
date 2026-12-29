@@ -1141,7 +1141,7 @@ def acquired_text(name: str, replaced: str = None) -> str:
     calls in its own format is not told about a `<tool_call>` block; Qwen reads
     the sentence it always read. ``replaced``: what the skill did that had this name until now."""
     from ..core import model_profile as _mp
-    how = (f"with a tool call, name=\"{name}\"" if _mp.main().dialect.history == "native"
+    how = (f"with a tool call, name=\"{name}\"" if _mp.dialect().history == "native"
            else f"via a `<tool_call>` block with name=\"{name}\"")
     return (
         f"Success: Skill '{name}' acquired and tested successfully. "
