@@ -1691,6 +1691,10 @@ def _error_text(e: BaseException) -> str:
     """§5BB: an exception as a tool result that reads as a failure (`result_is_failure`): a library's bare
     "document closed or encrypted" was taken for the content."""
     text = str(e) or e.__class__.__name__
+    if isinstance(e, OSError) and e.strerror:
+        text = e.strerror                         # (its str() carries the path on this machine)
+    elif text.startswith("Symlink loop"):
+        text = "this name is a symbolic link that leads back to itself; nothing can be read through it."
     return text if text.startswith(("Error", "Security Error")) else f"Error: {text}"
 
 
@@ -2327,7 +2331,7 @@ async def tool_read_file(filename: str, sandbox_dir: Path, max_context: int = 81
             _fb_note += f"NOTE: '{filename}' is stored as UTF-16; it is shown decoded.\n"
         return f"{_fb_note}--- {filename} CONTENTS ---\n{content}"
     except ValueError as ve: return _error_text(ve)
-    except Exception as e: return f"Error: {e}"
+    except Exception as e: return _error_text(e)
 
 # §4HB — the payload of a rejected `replace` is HELD so the corrective
 # `write` does not regenerate it. Live (req 6a7882f5): operation='replace'
@@ -8175,7 +8179,7 @@ def _readings(pattern: str) -> str:
 
 
 def _search_kind(path: Path, root: Path) -> str:
-    """``pdf``, ``binary`` or ``text``: how ripgrep has to be asked about one named file. A NUL byte alone does not
+    """``pdf``, ``binary``, ``not utf-8`` or ``text``: how ripgrep has to be asked about one named file. A NUL byte alone does not
     make a log binary here (ripgrep stopped at it and showed no line)."""
     try:
         head = _read_head(path, 8192, root=root)
@@ -8187,7 +8191,7 @@ def _search_kind(path: Path, root: Path) -> str:
         return "text"
     if any(head.startswith(magic) for magic, _name in _BINARY_MAGIC) or _looks_like_binary(head.replace(b"\x00", b"")):
         return "binary"
-    return "text"
+    return "not utf-8" if "\ufffd" in decode_window(head, 0, len(head) - 3) else "text"
 
 
 async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None, sandbox_manager=None):
@@ -8272,7 +8276,7 @@ async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None
         # §5BB: a text file named by path is searched past a NUL byte too.
         _rg = ("rg --line-number --no-heading --color=never --max-columns=300 "
                "--hidden --glob '!.git' " + ("--no-ignore-vcs " if filename else "")
-               + ("--text " if kind == "text" else ""))
+               + ("--text " if kind in ("text", "not utf-8") else ""))
         _rg_wide = "rg --files-with-matches --color=never --hidden --glob '!.git' --no-ignore --text "
 
         def _run(flags: str, timeout: int = _SEARCH_TIMEOUT_S):
@@ -8283,20 +8287,26 @@ async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None
             return out, code
 
         def _search(text: str):
-            """``(output, exit code, searched as plain text only)``. The schema says "exact text" and the model also
+            """``(output, exit code, why only as plain text)``. The schema says "exact text" and the model also
             sends regular expressions: both readings are searched, in one run. `f(3)`, `items[0]` and `$5` are valid
             expressions that match something else, and were "NOT FOUND" (§5BB)."""
             multi = "--multiline " if "\n" in text else ""
-            out, code = _run(_rg + multi + _readings(text))
-            if code == 2 and "regex parse error" in out:
-                # `print(` is a broken regex, not a failed search (§4LL review)
-                return (*_run(f"{_rg}{multi}-F -e {shlex.quote(text)}"), True)
-            return out, code, False
+            why = ""
+            if re.search(r"(?<!\\)\|\|", text):
+                why = "as a regular expression '||' matches every line"
+            else:
+                out, code = _run(_rg + multi + _readings(text))
+                if code == 2 and "regex parse error" in out:
+                    # `print(` is a broken regex, not a failed search (§4LL review)
+                    why = f"'{text}' is not a valid regular expression"
+            if why:
+                out, code = _run(f"{_rg}{multi}-F -e {shlex.quote(text)}")
+            return out, code, why
 
         output, exit_code, _as_text = await asyncio.to_thread(_search, pattern)
         notes = []
         if _as_text:
-            notes.append(f"[searched as plain text: '{pattern}' is not a valid regular expression]")
+            notes.append(f"[searched as plain text: {_as_text}]")
         inner = pattern[1:-1]
         if exit_code == 1 and not output.strip() and inner.strip() and pattern[0] == pattern[-1] and pattern[0] in "'\"":
             _out, _code, _ = await asyncio.to_thread(_search, inner)
@@ -8339,6 +8349,9 @@ async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None
                              "duplication; the whole workspace was searched.]")
             if kind == "binary":
                 notes.append(f"['{filename}' is a binary file: only its raw bytes were searched]")
+            if kind == "not utf-8" and not pattern.isascii():
+                notes.append(f"['{filename}' is not UTF-8, so letters outside ASCII cannot match in it; search for a "
+                             f"part without them]")
             if kind == "folder":
                 # §5BB: "NOT FOUND" also covered the files a folder search leaves out: git-ignored ones, and
                 # those with a NUL byte. Only an empty answer pays for this second look.
@@ -8347,8 +8360,8 @@ async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None
                     _run, _rg_wide + ("--multiline " if "\n" in pattern else "") + flags, 10)
                 _left = [ln for ln in _out.split("\n") if ln.startswith("/")]
                 if _left:
-                    return (f"Report: '{pattern}' is in no file this search covers, but it IS in {len(_left)} it leaves "
-                            f"out (git-ignored, or with binary data in them): {', '.join(_left[:10])}"
+                    return (f"Report: '{pattern}' is in no file this search covers, but it IS in {len(_left)} that it "
+                            f"leaves out (git-ignored, or with binary data in them): {', '.join(_left[:10])}"
                             f"{' …' if len(_left) > 10 else ''}. Name one with path= to see the lines."
                             + "".join(" " + n for n in notes))
                 if _code not in (0, 1):
@@ -8394,7 +8407,7 @@ async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None
         return output if output.strip() else "Report: No matches found. (Tip: Use list_files to verify the path)"
 
     except (ValueError, RuntimeError) as ve: return _error_text(ve)
-    except Exception as e: return f"Error: {e}"
+    except Exception as e: return _error_text(e)
 
 _FIND_SHOWN = 100
 _FIND_READ = 5000          # paths taken from one find run
@@ -8565,7 +8578,7 @@ async def tool_find_files(pattern: str, sandbox_manager, path: str = ".", sandbo
             notes.append("[There may be more matches; narrow the pattern or the path.]")
         return "\n".join(found[:_FIND_SHOWN] + notes) + "\n"
     except (ValueError, RuntimeError) as e: return _error_text(e)
-    except Exception as e: return f"Error: {e}"
+    except Exception as e: return _error_text(e)
 
 _BINARY_MAGIC = (
     (b"\xff\xd8\xff", "JPEG image"),
@@ -8661,7 +8674,7 @@ async def tool_inspect_file(filename: str, sandbox_dir: Path, lines: int = 10):
         except OSError as oe:
             return f"Error: failed to read '{filename}': {oe}"
     except ValueError as ve: return _error_text(ve)
-    except Exception as e: return f"Error: {e}"
+    except Exception as e: return _error_text(e)
 
 async def tool_copy_file(src_name: str, dest_name: str, sandbox_dir: Path):
     """Copy a file or directory within the sandbox.
@@ -9090,7 +9103,7 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
         return res if res.startswith("Error") else _fb_note + res
         
     except ValueError as ve: return _error_text(ve)
-    except Exception as e: return f"Error reading document: {e}"
+    except Exception as e: return "Error reading document: " + _error_text(e).removeprefix("Error: ")
 
 
 
