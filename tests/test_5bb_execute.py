@@ -145,6 +145,30 @@ def test_a_repair_of_the_code_is_told(box):
     assert "was repaired" not in run(box, filename="ok.py", content="print('a')\n")
 
 
+@pytest.mark.parametrize("sent", ["```python\nprint('a')\n```", "<![CDATA[print('a')]]>", "print('a')\x1b\n"])
+def test_an_unwrapped_code_is_not_called_broken(sent):
+    """Fails where valid code in a fence, an envelope or with a raw ESC is said not to parse."""
+    from ghost_agent.utils.sanitizer import sanitize_code
+    note = E._repair_note(sent, sanitize_code(sent, "a.py")[0], "a.py")
+    assert "did not parse" not in note and (not note or "was cleaned before it ran" in note)
+    assert "was cleaned" in E._repair_note("print('a')\x1b\n", "print('a')", "a.py")
+
+
+@pytest.mark.parametrize("lead", ["Here is the code:", "Here's the code:"])
+def test_prose_with_a_code_block_is_not_a_shell_script(box, lead):
+    """Fails where the prose is saved and run line by line as commands."""
+    res = run(box, filename="t.sh", content=f"{lead}\n```bash\necho ran > ran.txt\n```\n")
+    assert "NOT saved or run" in res and not box.calls
+    assert not (box.host_workspace / "t.sh").exists()
+
+
+@pytest.mark.parametrize("script", ["cat <<'EOF' > R.md\nHere's it:\n```\nx\n```\nEOF\necho built\n",
+                                    "T='a\n```\nb\n```'\necho built\n", "# it's a note\necho built # ``` x\n"])
+def test_a_script_with_a_quoted_fence_runs(box, script):
+    """Fails where any fence line in the text refuses the script."""
+    assert "built" in run(box, filename="t.sh", content=script)
+
+
 # ── 4: only a script that never started runs again ───────────────────────────────────────────────────────────────
 
 def test_a_failed_make_is_not_run_again(box):
@@ -172,6 +196,68 @@ def test_a_script_of_the_root_runs_there_and_the_first_words_are_kept(box):
     res = run(box, project=True, command="python3 chart.py")
     assert code_of(res) == 0 and "drawn" in res
     assert "can't open file" in res and "sandbox ROOT" in res and len(box.calls) == 2
+
+
+def test_a_script_that_is_not_at_the_retry_place_runs_once(box):
+    """Fails where `cd src && python3 game.py` is run again from the root and dies on `cd: src`: that text replaced
+    the true error and said the script was not in the project, while game.py stands at the project's own top."""
+    d = box.host_workspace / "projects" / PID
+    (d / "src").mkdir()
+    (d / "game.py").write_text("print('game')\n")
+    res = run(box, project=True, command="cd src && python3 game.py")
+    assert len(box.calls) == 1 and "can't open file" in res and "ran again" not in res
+    # the folder is there, the script is not
+    (box.host_workspace / "src").mkdir()
+    run(box, project=True, command="cd src && python3 game.py")
+    assert len(box.calls) == 2
+
+
+HEALS = ["sed -n 1,5p /workspace/game.py", "wc -l /workspace/game.py", "cd /workspace && cat game.py", "ls /workspace/src",
+         "python3 -m pytest -q /workspace/tests/test_g.py", "python3 -m py_compile /workspace/game.py"]
+
+
+@pytest.mark.parametrize("cmd", HEALS)
+def test_a_command_that_only_looked_finds_the_projects_file(box, cmd):
+    """Fails where a `/workspace/…` path that file_system accepts for a project file is an error for `sed` or `wc`."""
+    d = box.host_workspace / "projects" / PID
+    (d / "src").mkdir()
+    (d / "tests").mkdir()
+    (d / "game.py").write_text("print('game')\n")
+    (d / "tests" / "test_g.py").write_text("def test_a():\n    pass\n")
+    res = run(box, project=True, command=cmd)
+    assert code_of(res) == 0 and len(box.calls) == 2
+    assert "ran again from /workspace/projects/" in res and "The first attempt" in res
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat /workspace/game.py > /workspace/o.txt", "rm /workspace/game.py", "sed -i s/a/b/ /workspace/game.py",
+    "sed 's/a/b/w out.txt' /workspace/game.py", "cp /workspace/game.py /workspace/b.py",
+    "cat /workspace/nowhere.py", "cat /workspace/game.py /workspace/root.py", "touch x; cat /workspace/game.py",
+    "python3 -m pytest -q /workspace/tests/nowhere.py",
+])
+def test_no_second_run_without_evidence(box, cmd):
+    """Fails where a command that writes, or whose file the other folder does not hold, runs twice."""
+    (box.host_workspace / "projects" / PID / "game.py").write_text("print('game')\n")
+    (box.host_workspace / "root.py").write_text("print('root')\n")
+    run(box, project=True, command=cmd)
+    assert len(box.calls) == 1
+
+
+def test_a_test_run_with_a_failing_test_is_not_repeated(box):
+    """Fails where the missing path of ANOTHER program's message sends a test run that did run round again."""
+    d = box.host_workspace / "projects" / PID
+    (d / "test_g.py").write_text("def test_a():\n    open('runs', 'a').write('x')\n    assert 0, 'No such file or directory'\n")
+    (box.host_workspace / "test_g.py").write_text("def test_a():\n    pass\n")
+    run(box, project=True, command="python3 -m pytest -q test_g.py")
+    assert len(box.calls) == 1 and (d / "runs").read_text() == "x"
+
+
+def test_a_search_that_finds_nothing_at_the_second_place(box):
+    """Fails where the note about the second run counts as the search's output: `no match` became a failure."""
+    (box.host_workspace / "projects" / PID / "notes.txt").write_text("Kos\n")
+    for cmd in ("grep zzz /workspace/notes.txt", "grep -c zzz /workspace/notes.txt"):
+        res = run(box, project=True, command=cmd)
+        assert code_of(res) == 0 and "no matches" in res and "ran again" in res
 
 
 def test_nothing_with_an_effect_before_the_missing_script_is_repeated(box):
@@ -238,6 +324,12 @@ def test_unknown_is_not_no_matches():
     ("grep '>' f", []), ("make 2>&1", []), ("make > /dev/null", []), ("echo x > /dev/../workspace/a", ["/dev/../workspace/a"]), ("echo \"a > b\"", []),
     ("[[ a > b ]]", []), ("echo $((3 > 2))", []), ("sort < in.txt", []),
     ("git checkout -- app.py", ["app.py"]), ("git restore app.py", ["app.py"]),
+    ("bash -c 'python3 gen.py' > a.txt", ["a.txt"]), ("eval 'echo x' > a.txt", ["a.txt"]),
+    ('F=a.txt; echo x > "$F"', ["a.txt"]), ("export F=a.txt; echo x > ${F}", ["a.txt"]),
+    ("for f in a.txt b.txt; do echo x > $f; done", ["a.txt", "b.txt"]), ("for f in $(ls); do echo x > $f; done", ["$f"]),
+    ("F=a.txt; F=$(date); echo x > $F", ["<unknown>"]), ("F='$HOME'; echo '$F' > b", ["b"]),
+    ("echo x > \\\n a.txt", ["a.txt"]), ("echo 'x \\\n > b' > a.txt", ["a.txt"]), ("cat <> a.txt", ["a.txt"]),
+    ("[[ a > b ]] > a.txt", ["a.txt"]), ("if [[ a > b ]]; then echo; fi", []), ("[[ -f x ]] && echo x > a.txt", ["a.txt"]),
 ])
 def test_the_files_a_command_writes(cmd, names):
     """Fails where the quotes are blanked before the target is read, or a quoted `>` names a file."""
@@ -274,6 +366,14 @@ class _Store:
 
     def get_project(self, pid):
         return {"id": pid, "status": "RELEASED", "title": "Kos"} if pid == RELEASED else None
+
+
+@pytest.mark.parametrize("cmd", ["bash -c 'echo x' > {}/a", "eval 'echo x' > {}/a", 'P={}; echo x > "$P/a"',
+                                 "for d in {}; do echo x > $d/a; done", "echo x > \\\n{}/a", "[[ -f a ]] > {}/a"])
+def test_no_form_of_a_target_passes_the_released_wall(cmd):
+    """Fails where a nested shell's own redirect, a known variable or a continued line hides the project's file."""
+    from ghost_agent.tools.shell_analysis import _released_written_ids
+    assert _released_written_ids(cmd.format(f"projects/{RELEASED}"), {RELEASED}, "/workspace") == {RELEASED}
 
 
 @pytest.mark.parametrize("target", [f"projects/{RELEASED}/app.py", f'"projects/{RELEASED}/app.py"',
@@ -367,10 +467,101 @@ def test_writes_into_the_run_records_are_refused(cmd):
 
 
 @pytest.mark.parametrize("cmd,refused", [
+    ("rm -rf ~/../workspace/.services", True), ("rm -rf $HOME/../workspace/.services", True), ("rm -rf ~/.services", False),
+    ("bash -c 'echo x' > .services/web.log", True), ("if cd .services; then rm web.log; fi", True),
+    ("python3 -c \"from pathlib import Path; (Path('.services')/'a').open('w')\"", True),
+    ("python3 -c \"from pathlib import Path; print((Path('.services')/'a').open('r').read())\"", False),
+])
+def test_more_ways_into_the_run_records(cmd, refused):
+    assert bool(E._supervisor_files_block(cmd, "/workspace")) is refused
+
+
+# ── time: whatever a program prints or the model sends is read in time that grows with its length ─────────────────
+
+UNITS = [':0', '"k":0,', '0 ', '0', ' ', '  \n', "'", '"', '\\', '`', '```\n', '```bash\n', '(', '$(', '{a,b}', 'a=', '/', './',
+         'x', '& ', ';', '|', '> ', '<<A\n', '\\\n', '-c "', 'if ', 'curl ', 'python3 ', 'f(){ ', 'Error: ', 'File ', '#']
+F1 = [(1, [1], "python3 x.py")]
+def _validate(cmd):
+    from ghost_agent.tools.validators import validate_shell
+    return validate_shell(cmd)
+
+
+READERS = {
+    "output": (1_000_000, {
+        "zero": lambda o: E._only_zero_counts(o + "0"), "take": E._take_status, "started": lambda o: E._never_started("python3 a.py", o),
+        "looked": lambda o: E._only_looked("python3 -m pytest /workspace/a.py", o), "pipe": lambda o: E._normalise_exit("python3 a.py | head", 1, o, F1),
+        "db": E._no_db_server_note, "tool": lambda o: E._tool_as_module_note(o, None), "first": lambda o: E._first_attempt(o, "x"),
+    }),
+    "command": (30_000, {
+        "bash_c": E._bash_c, "server": E._foreground_server_block, "daemon": E._daemonized_server_block,
+        "youtube": lambda c: E._youtube_download_block(c + " yt-dlp"), "port": lambda c: E._command_probes_agent_port(c + " localhost:8000"),
+        "supervisor": lambda c: E._supervisor_files_block(c + " .services", "/workspace"), "segments": _shell_segments,
+        "list": lambda c: E._list_failure(c, F1 * 10), "job": lambda c: E._awaited_job(c, "wait $!"),
+        "search": lambda c: E._search_found_nothing(c + "; grep x f", 1, None, F1 * 5), "kill": lambda c: E._host_process_note(c + "; pkill x", 0, F1),
+        "prose": lambda c: E._prose_around_a_fence("a\n```\n" + c), "cd": E._leading_cd_base, "ends": E._ends_its_background,
+        "validate": _validate,
+    }),
+    "code": (30_000, {
+        "py": lambda c: _sanitize(c, "a.py"), "sh": lambda c: _sanitize("```bash\n" + c + "\n```", "a.sh"),
+        "fence": lambda c: _sanitize("```" + c, "a.sh"), "note": lambda c: E._repair_note(c, c[1:] + "b", "a.py"),
+    }),
+}
+
+
+def _sanitize(text, name):
+    from ghost_agent.utils.sanitizer import sanitize_code
+    return sanitize_code(text, name)
+
+
+@pytest.mark.parametrize("kind,name", [(k, n) for k, (_size, fs) in READERS.items() for n in fs])
+def test_no_text_makes_a_reader_slow(kind, name):
+    """Fails where a pattern's work doubles per repetition (28 `"k":0` on one line of JSON held the event loop for
+    11 s) or grows with the square of the length."""
+    import signal
+    import time
+    size, readers = READERS[kind]
+
+    def _late(*_a):
+        raise TimeoutError
+    old = signal.signal(signal.SIGALRM, _late)
+    try:
+        for unit in UNITS:
+            for text in (unit * (size // len(unit)), "x" + unit * (size // len(unit)) + "!"):
+                signal.setitimer(signal.ITIMER_REAL, 4)
+                t = time.process_time()
+                try:
+                    readers[name](text)
+                except TimeoutError:
+                    pytest.fail(f"{name}: over 4 s on {size} characters of {unit!r}")
+                finally:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                assert time.process_time() - t < 2.5, (name, unit)
+    finally:
+        signal.signal(signal.SIGALRM, old)
+
+
+@pytest.mark.parametrize("out,zero", [("0", True), ("a.py:0\nb.py:0", True), ("a.py:0\nb.py:2", False), ("10", False),
+                                      ('{"k":0, "m":1}', False), ("", False), ("x 0", False)])
+def test_what_a_count_of_nothing_looks_like(out, zero):
+    assert E._only_zero_counts(out) is zero
+
+
+def test_a_json_of_zeros_is_an_ordinary_output(box):
+    """The world of the review: a program prints many `"k":0`."""
+    (box.host_workspace / "a.py").write_text("print('{' + ', '.join(['\"k\":0'] * 400) + '}')\nraise SystemExit(1)\n")
+    res = run(box, command="python3 a.py")
+    assert code_of(res) == 1 and '"k":0' in res
+
+
+@pytest.mark.parametrize("cmd,refused", [
     ("pip uninstall -y yt-dlp", False), ("grep yt-dlp requirements.txt", False), ("pip show yt-dlp", False),
     ("python3 dl.py  # uses yt_dlp", False), ("echo 'yt-dlp' >> requirements.txt", False),
     ("yt-dlp https://youtu.be/x", True), ("pip install yt-dlp", True), ("python3 -m yt_dlp URL", True),
     ("pip install 'yt-dlp[default]==2026.1'", True), ("bash -c 'yt-dlp URL'", True),
+    ("if yt-dlp URL; then echo ok; fi", True), ("while ! yt-dlp URL; do sleep 5; done", True),
+    ("until yt-dlp URL; do sleep 1; done", True), ("cat l | parallel -j 2 yt-dlp", True),
+    ("find . -name '*.url' -exec yt-dlp {} \\;", True), ("find . -name yt-dlp", False),
+    ("pip install git+https://github.com/yt-dlp/yt-dlp.git@master", True), ("pip install git+https://example.org/kos", False),
 ])
 def test_the_youtube_guard(cmd, refused):
     assert bool(E._youtube_download_block(cmd)) is refused
@@ -380,6 +571,8 @@ def test_the_youtube_guard(cmd, refused):
     ('grep -rn "localhost:8000" src/ | grep requests', False), ("sed -i s/localhost:8000/example.org/ curl.sh", False),
     ("curl -s http://localhost:8000/api/health", True), ("until curl -s localhost:8000; do sleep 1; done", True),
     ("U=http://localhost:8000; curl $U/x", True),
+    ("echo localhost:8000 | xargs curl", True), ("find . -exec curl localhost:8000 \\;", True),
+    ("ls | xargs curl", False), ("find . -name 'localhost:8000'", False),
     ("python3 -c \"import requests; requests.get('http://localhost:8000')\"", True),
 ])
 def test_the_agent_port_guard(cmd, refused):

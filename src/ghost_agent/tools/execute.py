@@ -2169,6 +2169,14 @@ def _never_started(command: str, out) -> str:
 _PATH_MODULES = frozenset(("pytest", "py_compile", "json.tool"))
 
 
+def _sed_only_prints(args) -> bool:
+    """`sed` without `-i` or a script file, whose script has no `w` / `e` (they write a file, run a program)."""
+    if any(re.match(r"-\w*[if]|--(?:in-place|file)", a) for a in args):
+        return False
+    script = next((a for a in args if not a.startswith("-")), "")
+    return not re.search(r"(?:^|[^\w\\])\d*[a-zA-Z]*[ew](?:\s|$)", script)
+
+
 def _only_looked(command: str, out) -> bool:
     """The failed command changed nothing, whatever it managed to do: every program only reads, or is a test run
     that ended because the path it was given does not exist."""
@@ -2179,7 +2187,7 @@ def _only_looked(command: str, out) -> bool:
     for head, args, raw, _x in segs:
         if any(not str(w).startswith("/dev/") for w in _written_paths(head, args, raw)):
             return False
-        if head in _NO_EFFECT_HEADS or (head == "sed" and not re.search(r"[ew]\b|(?:^| )-\w*i|--in-place", " ".join(args))) \
+        if head in _NO_EFFECT_HEADS or (head == "sed" and _sed_only_prints(args)) \
                 or (head == "find" and not any(re.match(r"-(?:exec|ok|delete|fprint|fls)", a) for a in args)):
             continue
         if re.fullmatch(r"python[\d.]*", head) and "-m" in args[:-1]:
@@ -2781,6 +2789,7 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
         #   * no workdir on this call while a project is bound (a stateful session, a scope change): the project;
         #   * the command names /workspace/… while the file is the active project's: the same paths there;
         #   * a file of the workspace root, looked for inside the project: the root.
+        _rerun_note = ""                              # told after the run is judged: it is not the command's output
         if promoted_job is None and exit_code != 0 and exit_code not in _TIMEOUT_KILL_CODES:
             _here, _places = container_workdir or "/workspace", []             # (command, its folder, the note)
             if not _workdir_kw:
@@ -2789,14 +2798,14 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                 # must not fabricate a workdir.
                 if re.fullmatch(r"[0-9a-f]{12}", _flap_pid):
                     _places.append((command, f"/workspace/projects/{_flap_pid}",
-                                    "this call opted out of project scoping (most often stateful=true — the kernel "
+                                    "This call opted out of project scoping (most often stateful=true — the kernel "
                                     "session is pinned to /workspace). For project files either drop stateful, or use "
                                     "the absolute project path."))
             else:
                 if (container_workdir != "/workspace" and container_workdir not in command
                         and re.search(r"/workspace(?![\w-])", command)):
                     _places.append((re.sub(r"/workspace(?![\w-])", lambda _m: container_workdir, command),
-                                    container_workdir, "paths under /workspace were remapped to the active project's "
+                                    container_workdir, "Paths under /workspace were remapped to the active project's "
                                     "folder. Reference project files by BARE relative path instead."))
                 _places.append((command, "/workspace", "/workspace is the sandbox ROOT, outside the active project. "
                                 "Reference the file by that absolute path, or move it into the project."))
@@ -2812,10 +2821,10 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                     spill_large_output=True, **({"workdir": _place} if _place != "/workspace" else {}))
                 _re_fail = await _run_failures(_re_cmd, sandbox_manager)
                 _re_code, _re_out, _re_pipe = _read_shell_run(_retry, _re_code, _re_out, _re_fail)
-                output, exit_code, _pipe_codes, _failures = (
-                    str(_re_out or "") + f"\n[SYSTEM NOTE: the command did not find its file from {_here}; {_found} "
-                    f"exists, so it ran again from {_place}: that is the output above. {_note} "
-                    f"{_first_attempt(output, _here)}]", _re_code, _re_pipe, _re_fail)
+                _rerun_note = (f"\n[SYSTEM NOTE: the command did not find its file from {_here}; {_found} "
+                               f"exists, so it ran again from {_place}: that is the output above. {_note} "
+                               f"{_first_attempt(output, _here)}]")
+                output, exit_code, _pipe_codes, _failures = str(_re_out or ""), _re_code, _re_pipe, _re_fail
                 break
         _dt = _time.time() - _t0
 
@@ -2869,6 +2878,7 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                     "the last command (a search) only found no match" if _tail_head else "the shell's own status was 1")
                 _tail_head = ""
         _grep_no_match = bool(_tail_head)
+        output = str(output or "") + _rerun_note
 
         # Workspace command-outcome capture: record significant runs so
         # the user can later ask "what commands did I run yesterday?" or
@@ -2893,7 +2903,7 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                 + (_out_stripped + "\n" if _counted_zero else "") +
                 f"(no matches — `{_tail_head}` exited 1, which for this command "
                 "means the pattern/target was NOT FOUND, not that the command "
-                "failed.)"
+                "failed.)" + _rerun_note
             )
 
         # A name-based kill in the sandbox can never touch a host process:

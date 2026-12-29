@@ -233,6 +233,7 @@ _SHELL_DENY: tuple = (
     # Chmod 777 on root / system dirs
     re.compile(r"\bchmod\b\s+(?:-R\s+)?(?:0?777|a\+rwx)\b\s+/(?:bin|etc|usr|sys|root)\b"),
     # Download piped straight into an interpreter — common malware shape.
+    # (each reads from the LAST download word before the pipe: from every one of them it was quadratic, §5BB)
     # SHELLS stay fully blocked (curl | sh, | bash -s, …). Scripting
     # interpreters block only when the pipe feeds them AS THE PROGRAM —
     # bare (`| python3`) or explicit stdin (`| python3 -`). With `-m mod`,
@@ -242,12 +243,12 @@ _SHELL_DENY: tuple = (
     # made the agent substitute a WEAKER check instead of pretty-printing
     # its POST result).
     re.compile(
-        r"\b(?:curl|wget|fetch)\b[^|\n]+\|\s*(?:sudo\s+)?"
+        r"\b(?:curl|wget|fetch)\b(?:(?!\b(?:curl|wget|fetch)\b)[^|\n])*\|\s*(?:sudo\s+)?"
         r"(?:sh|bash|zsh|dash|ksh)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:curl|wget|fetch)\b[^|\n]+\|\s*(?:sudo\s+)?"
+        r"\b(?:curl|wget|fetch)\b(?:(?!\b(?:curl|wget|fetch)\b)[^|\n])*\|\s*(?:sudo\s+)?"
         r"(?:python[0-9.]*|perl|ruby|node|php)\s*(?:-\s*)?(?:\||;|&|$)",
         re.IGNORECASE | re.M,
     ),
@@ -287,8 +288,8 @@ _LIVE_DENY: tuple = (
     re.compile(r"\bshred\b\s+/dev/"),
     re.compile(r":\(\)\s*\{\s*:\|\s*:&\s*\}\s*;\s*:"),
     re.compile(r"\bchmod\b\s+(?:-R\s+)?(?:0?777|a\+rwx)\b\s+/(?:bin|etc|usr|sys|root)\b"),
-    re.compile(r"\b(?:curl|wget|fetch)\b[^|]+\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh)\b", re.IGNORECASE),
-    re.compile(r"\b(?:curl|wget|fetch)\b[^|]+\|\s*(?:sudo\s+)?(?:python[0-9.]*|perl|ruby|node|php)\s*(?:-\s*)?"
+    re.compile(r"\b(?:curl|wget|fetch)\b(?:(?!\b(?:curl|wget|fetch)\b)[^|])*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh)\b", re.IGNORECASE),
+    re.compile(r"\b(?:curl|wget|fetch)\b(?:(?!\b(?:curl|wget|fetch)\b)[^|])*\|\s*(?:sudo\s+)?(?:python[0-9.]*|perl|ruby|node|php)\s*(?:-\s*)?"
                r"(?:\||;|&|$)", re.IGNORECASE),
 )
 
