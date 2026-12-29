@@ -11425,15 +11425,16 @@ def _result_failure_shaped(str_res: str, res_is_error: bool, outcome) -> bool:
 
 
 def _salvage_vision_args(block: str) -> dict:
-    """`target` / `action` / `prompt` of a malformed vision_analysis call,
+    """`target` / `action` / `prompt` (§5BG: and `region`, `page`, `pages`) of a malformed vision_analysis call,
     each read from its OWN tag or JSON key; {} when no target is found."""
     out: dict = {}
-    for key in ("target", "action", "prompt"):
+    for key in ("target", "action", "prompt", "region", "page", "pages"):
         m = (re.search(rf"<{key}>(.*?)</{key}>", block or "", re.DOTALL | re.IGNORECASE)
              # each quote style closes only on ITS OWN quote: "Is the user's
              # avatar visible?" kept its apostrophe (review)
              or re.search(rf"[\"']{key}[\"']\s*:\s*\"((?:[^\"\\]|\\.)*)\"", block or "", re.DOTALL)
-             or re.search(rf"[\"']{key}[\"']\s*:\s*'((?:[^'\\]|\\.)*)'", block or "", re.DOTALL))
+             or re.search(rf"[\"']{key}[\"']\s*:\s*'((?:[^'\\]|\\.)*)'", block or "", re.DOTALL)
+             or (key.startswith("page") and re.search(rf"[\"']{key}[\"']\s*:\s*(\d+)", block or "")))
         if m and m.group(1).strip():
             out[key] = m.group(1).strip()
     return out if out.get("target") else {}

@@ -586,3 +586,20 @@ def test_the_file_ledger_reads_the_target_as_the_tool_does(monkeypatch, tmp_path
     (tmp_path / "web.png").write_bytes(b"w")
     assert origin("a.png, web.png") == "foreign" and origin("https://example.org/a.png") == "foreign"
     assert P._read_nothing("vision_analysis", {"target": "gone.png"}) and not P._read_nothing("vision_analysis", {"target": "photo.png"})
+
+
+def test_a_malformed_call_keeps_its_page_and_part():
+    """Fails where a broken call for page 6 is repaired into one for page 1: the scan is read from the start again."""
+    from ghost_agent.core.agent import _salvage_vision_args
+    got = _salvage_vision_args('{"action": "extract_text_pdf", "target": "scan.pdf", "page": 6, "pages": 2, "region": "top half"')
+    assert got == {"action": "extract_text_pdf", "target": "scan.pdf", "page": "6", "pages": "2", "region": "top half"}
+
+
+def test_the_tool_offers_what_it_takes():
+    """Fails where the model is never told of the page, the part or several pictures."""
+    from ghost_agent.tools.registry import get_active_tool_definitions
+    fn = next(t["function"] for t in get_active_tool_definitions(None) if t["function"]["name"] == "vision_analysis")
+    props = fn["parameters"]["properties"]
+    assert props["page"]["type"] == props["pages"]["type"] == "integer" and "several pictures" in fn["description"]
+    for form in re.findall(r"'([^']+)'", props["region"]["description"]):
+        assert form == "left,top,right,bottom" or V._region_box(form), form

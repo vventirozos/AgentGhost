@@ -60,7 +60,7 @@
   <p>There are two tools, one for each direction.</p>
   <ul>
     <li><strong>image_generation</strong> makes pictures. It sends your request to an image model on its own machine (Qwen-Image-2.1 Turbo; since 2026-12-23 on the Mac mini, before that on the Jetson). It can start from nothing, or from up to three pictures you give it. The finished image is saved in the agent's sandbox and shown in the reply, with one or two sentences saying what it drew.</li>
-    <li><strong>vision_analysis</strong> looks at pictures. It describes a photo, reads the text in a screenshot (OCR), pulls numbers out of a chart, reads the pages of a PDF, or answers one exact question about an image ("is the button green?").</li>
+    <li><strong>vision_analysis</strong> looks at pictures. It describes a photo, reads the text in a screenshot (OCR), pulls numbers out of a chart, reads the pages of a PDF, or answers one exact question about an image ("is the button green?"). It can compare up to eight pictures in one look, and it can look closely at one part of a picture.</li>
   </ul>
   <p>The interesting part is likeness. An image model cannot draw a real person from a name: ask for "Markos on a beach" with no photo and you get a stranger. So when you name a real, well-known subject, the tool itself goes and fetches a photo of that subject and uses it as the reference. The model never has to guess a face.</p>
 
@@ -75,6 +75,9 @@
       <tr><td>(upload <code>party.jpg</code> and <code>markos.jpg</code>) “Put the face from the second photo on the man in the first.”</td><td>A face swap. Only a square around the man's head is redrawn, enlarged, from the face in the second photo, then put back: the rest of <code>party.jpg</code> is the original photo.</td></tr>
       <tr><td>“Show a famous scientist and a famous painter playing chess in a park.”</td><td>With named public figures, the tool searches for a portrait of each one, joins them into one reference and draws ONE scene. If a photo cannot be found it draws nothing and asks you for one.</td></tr>
       <tr><td>(upload a screenshot) “What does this error say?”</td><td>vision_analysis reads the text in the picture and explains it.</td></tr>
+      <tr><td>“Which is sharper, a.jpg or b.jpg?”</td><td>Both pictures go into one look, in that order and with their names.</td></tr>
+      <tr><td>“What does the small print at the bottom of label.jpg say?”</td><td>The bottom part is cut from the full-size photo and read on its own.</td></tr>
+      <tr><td>(upload a 25-page scan) “What does this contract say?”</td><td>The pages are read five at a time, to the last one.</td></tr>
       <tr><td>“Describe the picture in this post” (a post link)</td><td>The agent opens the post, finds the image in it, and describes the image.</td></tr>
     </tbody>
   </table></div>
@@ -97,7 +100,10 @@
     <li>At most three reference pictures per call, joined into one strip. Several references can tempt the model to copy the side-by-side layout; the collage check catches most of these, not all.</li>
     <li>Subjects must be findable on Wikipedia. Private people (Elena, your neighbour) need a photo you upload. A wrong photo means a more specific name is needed.</li>
     <li>Because subject names are sent out in a public search, your own address and private details are removed from them.</li>
-    <li>vision_analysis reads only the first 10 pages of a PDF and refuses files over 50&nbsp;MB. For long documents use <a href="documents.html">Documents</a> instead.</li>
+    <li>vision_analysis reads a scanned PDF five pages at a time (ten when it only answers a question about it); each answer names the call for the next pages. It refuses files over 50&nbsp;MB. A PDF with real text is read faster and exactly by <a href="documents.html">Documents</a>.</li>
+    <li>The model sees at most about 3.2 million pixels of one picture. A larger one is shrunk, and the answer says so when it was seen at less than half its size. A very tall one, such as a screenshot of a whole page, is cut into up to eight strips instead.</li>
+    <li>An iPhone photo in HEIC format has to be converted first. The tool names the exact command and the agent runs it.</li>
+    <li>A picture you uploaded in a project is found by its name from anywhere when only one project has a file of that name.</li>
     <li>If the image machine is off, image requests fail with a clear error; nothing else in the agent is affected.</li>
     <li>A transparent background works for a single subject (a sticker, a logo). Asked for a whole scene, the model cuts out only part of the background.</li>
     <li>Every edit redraws the whole picture from its reference, so a long chain of edits slowly drifts: faces harden and texture coarsens even where nothing was asked to change (measured on a live chain: edge energy 8.7 → 10.3 → 11.6 over two edits). The edit result names the file it was made from, and a retry edits that file again rather than the failed result. For many changes, ask for them together in one edit. An automatic "paste the unchanged parts back" step was tried and rejected: it put a removed cloud back into the picture as a ghost, and it double-edges any render that shifted by a few pixels.</li>
