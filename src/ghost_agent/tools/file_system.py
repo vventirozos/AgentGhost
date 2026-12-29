@@ -1445,6 +1445,16 @@ def _get_safe_path_inner(sandbox_dir: Path, filename: str, *, allow_root: bool =
     if not within_sandbox(target_path, sandbox_dir):
         raise ValueError(f"Security Error: Path '{filename}' attempts to access outside sandbox.")
 
+    # 2c. §5BD: the browser's own folder holds its logins: no file operation reads, lists or changes it
+    from .browser_support import _BROWSER_PROFILE_DIR
+    try:
+        _top = target_path.relative_to(_pin_root(sandbox_dir)).parts[:1]
+    except ValueError:
+        _top = ()
+    if _top and _fold(_top[0]) == _BROWSER_PROFILE_DIR:
+        raise ValueError(f"Security Error: '{_BROWSER_PROFILE_DIR}' holds the browser's logins and is not a workspace "
+                         "file. browser(operation='close') clears it.")
+
     # 3. Ensure it's still inside the anchor root (Robust Pathlib Check).
     # ``anchor`` is the scoped sandbox dir normally, or the OUTER sandbox
     # root for explicitly root-anchored paths — both are inside the true
@@ -7842,8 +7852,8 @@ def _redirected_to_a_page(url, final_url, suffix: str) -> bool:
 
 
 def _download_receipt(url, filename, target_path: Path, total: int, ctype, head: bytes,
-                      final_url: Optional[str] = None) -> str:
-    """§4PE (F6): what landed — size and type — and a warning when a 200
+                      final_url: Optional[str] = None, holds: str = "") -> str:
+    """``holds``: the name the content fits, when it is not ``filename`` (a .gz that came unpacked). §4PE (F6): what landed — size and type — and a warning when a 200
     carried an HTML page under a binary name (the §4LL "saved the error page
     as the photo" incident). The write is stamped as this request's, so a
     retry under the same name is not refused as an unread rewrite."""
@@ -7881,7 +7891,7 @@ def _download_receipt(url, filename, target_path: Path, total: int, ctype, head:
     # r5: only when the body is a page (HTML or text) — a real PDF behind a download gateway is the file
     if sniff_kind(head) in ("html/xml", "text") and _redirected_to_a_page(url, final_url, suffix):
         _why = "the link redirected to a page, not the file"
-    _why = _why or body_mismatch(filename, ctype, head, total)
+    _why = _why or body_mismatch(holds or filename, ctype, head, total) or _packed_mismatch(filename, head)
     if _why:
         _code = ("download_html_body" if "HTML page" in _why else
                  "download_redirected_to_page" if "redirected" in _why else "download_wrong_type")
@@ -7894,9 +7904,73 @@ def _download_receipt(url, filename, target_path: Path, total: int, ctype, head:
             f"PARTIAL: {body} ⚠ {_why[:1].upper() + _why[1:]} — the site answered 200 with {_what}. "
             f"Do not use '{filename}' as the {suffix or 'file'}; try another source, and if none works, tell "
             f"the user.", world_changed=True, reason_code=_code)
-    _note = kind_note(filename, head)
+    _note = kind_note(holds or filename, head)
     return (f"SUCCESS: Downloaded '{_url_q}' to '{filename}' ({total:,} bytes, {ct}).{_via}"
             + (f" Note: {_note}." if _note else ""))
+
+
+def _packed_mismatch(name, head: bytes) -> str:
+    """§5BD: a .gz is stored as it was sent, so a login page the server packed on the way has the first bytes of a
+    real .gz: what is inside is looked at. "" for a page under a page's own name (index.html.gz)."""
+    if not _as_sent(name) or bytes(head or b"")[:2] != b"\x1f\x8b":
+        return ""
+    import zlib
+    from ..utils.content_check import sniff_kind
+    inner = Path(str(name)).stem.lower()
+    try:
+        first = zlib.decompressobj(47).decompress(bytes(head), 65536)
+    except zlib.error:
+        return ""
+    if sniff_kind(first) != "html/xml" or not re.match(rb"(?:\xef\xbb\xbf)?\s*(?:<!--.*?-->\s*)*<(?:!doctype\s+html|html|head|body)\b",
+                                                       first, re.I | re.S):
+        return ""
+    return "" if inner.endswith((".html", ".htm", ".xhtml")) else "the body is an HTML page, packed, not the file itself"
+
+
+def _too_large(url, size=None) -> str:
+    """§5BD: with a next step. The limit is the same for every way of fetching here, so none of them is one."""
+    return (f"Error: File is too large{f' ({size / 1e6:.1f} MB)' if size else ''}, over the 50MB cap for one "
+            "download. Nothing was saved, and calling again will not change that. Look "
+            "on the same site for a smaller file (a sample, a part, one month, a compressed or lower-quality version), "
+            "or tell the user the size and the address so that they can fetch it themselves.")
+
+
+def _answer_of(exc):
+    """§5BD: the answer that came although no byte of its body did: a known 404, redirect or "too large" was lost to
+    the retries and told as "did not answer on 3 circuits". None: there was no answer, or it is a file that stalls."""
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", 0)
+    if not isinstance(status, int) or not status:
+        return None
+    return resp if status != 200 or (_content_length(resp.headers) or 0) > _DOWNLOAD_MAX_BYTES else None
+
+
+#: §5BD: names whose file IS a gzip: a server that sends one with `Content-Encoding: gzip` means the file itself
+_GZIP_NAMES = (".gz", ".tgz", ".svgz")
+
+
+def _as_sent(name) -> bool:
+    """The body must be stored as it is sent: unpacked, `src.tar.gz` was a plain tar under that name."""
+    return str(name or "").lower().endswith(_GZIP_NAMES)
+
+
+def _as_sent_options(name):
+    from curl_cffi import CurlOpt
+    return {CurlOpt.HTTP_CONTENT_DECODING: 0} if _as_sent(name) else None
+
+
+def _as_sent_headers(name):
+    """`identity`: a server that packs on the way does not pack a file that is packed already."""
+    return {"Accept-Encoding": "identity"} if _as_sent(name) else None
+
+
+def _unpacked_note(name, headers, head: bytes) -> str:
+    """The name turned out to be a .gz only with the answer (its Content-Disposition), after curl had unpacked it."""
+    packed = str(headers.get("Content-Encoding") or "").strip()
+    if not _as_sent(name) or not packed or bytes(head or b"")[:2] == b"\x1f\x8b":
+        return ""
+    return (f"\n[The server sent this file with 'Content-Encoding: {packed[:20]}' and it was unpacked on arrival: "
+            f"'{Path(str(name)).name}' holds the content itself, it is NOT packed. Use it as it is, without unpacking.]")
 
 
 async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filename: str = None,
@@ -8000,14 +8074,21 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
                 async with curl_requests.AsyncSession(
                         impersonate=(None if _plain else _DOWNLOAD_IMPERSONATE),
                         headers=({"User-Agent": _PLAIN_PROFILE_UA} if _plain else None),
-                        proxies=proxies, timeout=_DOWNLOAD_STALL_S) as client:
+                        proxies=proxies, timeout=_DOWNLOAD_STALL_S,
+                        curl_options=_as_sent_options(filename)) as client:
                     # Manual redirect follow (auto-redirect OFF) so each hop's
                     # Location is SSRF-validated before we fetch it.
                     cur_url = url
                     resp = None
                     for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
                         _dial[0] = cur_url
-                        resp = await client.get(cur_url, stream=True, allow_redirects=False)
+                        try:                    # returns with the first byte of the BODY, not with the headers
+                            resp = await client.get(cur_url, stream=True, allow_redirects=False,
+                                                    headers=_as_sent_headers(filename))
+                        except Exception as exc:  # noqa: BLE001
+                            resp = _answer_of(exc)
+                            if resp is None:
+                                raise
                         _note_reach(cur_url, True)                    # §4VG: the server answered
                         _next, _rerr = _download_redirect_target(
                             resp.status_code, resp.headers, cur_url, _ssrf_check)
@@ -8044,7 +8125,7 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
                     _clen = _content_length(resp.headers)
                     if _clen is not None and _clen > _DOWNLOAD_MAX_BYTES:
                         await _aclose_curl(resp)
-                        return f"Error: File is too large ({_clen/1000000:.1f}MB). Download limit is 50MB."
+                        return _too_large(url, _clen)
 
                     if name_from_url:
                         _renamed = _landing_name(_name_from_response(_url_name, resp.headers, sandbox_dir))
@@ -8071,12 +8152,12 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
                         # queue until session teardown.
                         await _aclose_curl(resp)
                     if _overflow:
-                        return ("Error: download exceeded the 50MB cap (server omitted or exceeded "
-                                "Content-Length). Nothing was saved.")
+                        return _too_large(url)
                     return append_note(_download_receipt(url, filename, target_path, _total,
                                                          resp.headers.get("Content-Type"), _head,
                                                          final_url=_final_url),
-                                       _kept_note + _landing_note(name_from_url, filename))
+                                       _kept_note + _landing_note(name_from_url, filename)
+                                       + _unpacked_note(filename, resp.headers, _head))
             else:
                 # follow_redirects=False + manual hop loop so each Location is
                 # SSRF-validated before the fetch (see _download_redirect_target).
@@ -8086,7 +8167,7 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
                     cur_url = url
                     for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
                         _dial[0] = cur_url
-                        async with client.stream("GET", cur_url) as resp:
+                        async with client.stream("GET", cur_url, headers=_as_sent_headers(filename)) as resp:
                             _note_reach(cur_url, True)                # §4VG: the server answered
                             _next, _rerr = _download_redirect_target(
                                 resp.status_code, resp.headers, cur_url, _ssrf_check)
@@ -8104,7 +8185,7 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
 
                             _clen = _content_length(resp.headers)
                             if _clen is not None and _clen > _DOWNLOAD_MAX_BYTES:
-                                return f"Error: File is too large ({_clen/1000000:.1f}MB). Download limit is 50MB."
+                                return _too_large(url, _clen)
 
                             try:
                                 target_path = _get_safe_path(sandbox_dir, filename)
@@ -8115,11 +8196,10 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
                                 return _nr
                             await _keep_final(target_path, filename)
                             _total, _overflow, _head = await _save_download_stream(
-                                target_path, _guarded_chunks(resp.aiter_bytes(), url, _clen, _got, _clock),
+                                target_path, _guarded_chunks(resp.aiter_raw() if _as_sent(filename) else resp.aiter_bytes(), url, _clen, _got, _clock),
                                 root=_pin_root(sandbox_dir))
                             if _overflow:
-                                return ("Error: download exceeded the 50MB cap (server omitted or exceeded "
-                                        "Content-Length). Nothing was saved.")
+                                return _too_large(url)
                             return append_note(_download_receipt(url, filename, target_path, _total,
                                                                  resp.headers.get("Content-Type"), _head,
                                                                  final_url=cur_url),
@@ -8394,9 +8474,9 @@ async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None
         # flooded the head+tail cap and dropped the project's own hits (review)
         # §5BB: a text file named by path is searched past a NUL byte too; --crlf: `$` stands before `\r\n` as well.
         _rg = ("rg --line-number --no-heading --color=never --crlf --max-columns=300 "
-               "--hidden --glob '!.git' " + ("--no-ignore-vcs " if filename else "")
+               "--hidden --glob '!.git' --glob '!.browser_profile' " + ("--no-ignore-vcs " if filename else "")
                + ("--text " if kind in ("text", "not utf-8") else ""))
-        _rg_wide = ("rg --files-with-matches --color=never --crlf --hidden --glob '!.git' --no-ignore --text "
+        _rg_wide = ("rg --files-with-matches --color=never --crlf --hidden --glob '!.git' --glob '!.browser_profile' --no-ignore --text "
                     f"--max-filesize={_WIDE_MAX} ")
 
         def _run(flags: str, timeout: int = _SEARCH_TIMEOUT_S, where: str = escaped_path):

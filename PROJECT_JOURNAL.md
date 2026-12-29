@@ -64718,3 +64718,41 @@ Second reading (2 major, 7 minor), all fixed:
 - **Scopes:** `files:write`, `files:read`, `channels:history` and `im:history` are granted (inferred from what works today; not checked in Slack). `groups:history` is not known.
 - **Lesson:** Slack's own clock orders a conversation by when things were posted, not by what answers what. A history rebuilt from it needs a record of which question each reply belongs to, and removing a row is a statement too: a question without its notice reads as open.
 - **A name another file got since** belongs to that file; the older one counts as gone (its record stays, the newest record of a name decides). Dropping the older record, the third round's rule, brought a deleted `image.png` back.
+
+## §5BD — Web access, reviewed: search, reading pages, browser, downloads (operator 12-29: "yes to all")
+
+Decided by the operator: (1) logins last between browser calls; (2) a question a site asks because of Ghost's own click is answered yes and told; (3) uploads only from the workspace and only when the request calls for one. Two readers (14 MAJOR, 17 MINOR), two authors, four fresh readers in three rounds; most of the later MAJORs sat inside the fixes.
+
+**§5BD part s — web search and reading pages (12-29).** Findings: `findings_s.md` (M1-M6, m1-m9), all fixed.
+- **Page text has a layout** (`content_check._layout_text`): a line per block, ` | ` between cells with the empty ones kept, spans laid out, `<pre>` as written. Which parts of a page are chosen did not change. The walk follows the tags in order, not the tree: html.parser puts `<td>1<td>2` inside each other. Recognisers and size limits read `flat_text`.
+- **Every step over a page is one pass** (`_measure`, a skip set instead of `decompose`). 264 KB of nested banners: 25 s → 0.1 s. An ordinary 4.6 MB page takes 4.6 s instead of 3.3 s. Found beside it: `body_mismatch` matched comments with a nested pattern, 20 comments 0.07 s and double for each further one; now stepped over.
+- **What a body is** (`body_form`): declared type and first characters. Only markup is parsed; `text/plain` is parsed only when it starts as an HTML document (a README that starts with `<p align=center>` is text). Control characters over 1 % of the first 4 KB = binary.
+- **PDF:** all pages within 200,000 characters and 10 s, minus the wait in the queue; the `[PAGE]` line says pages read of total, a cut at 5 MB or at the read time, and the page a redirect led to. Lines of a PDF are kept.
+- **Plain curl retry:** deep_research gets it after a 403 only, when its 22 s have room for a second request as slow as the first; a 429 stays with its own fresh circuit (review: curl was refused where a browser on a new exit was served).
+- **Time:** the client's timeout only measures silence. Body 45 s, whole call 90 s; what arrived is kept and marked (KB ingest says PARTIAL).
+- **Fetch memory key:** urls, question, extra_queries, and for the browser offset, waits and the aliases css / query_selector / steps / sequence. The path keeps its capitals (`/aB` and `/ab` were one page). `deep_research(urls=…)` without a query had no key at all; now a page, 60 s.
+- **Dark web:** hosts compared for pages, clearnet decoding and extraction, focus windows, a `question` argument (without a query there was nothing to focus on), cached answers marked.
+- **Search that found nothing while engines refused** = "WEAK negative", engines named, one repeat let through by the memory.
+- The extractor's prompt is a user message, so page text in it was never defused; `extract_prompt` does it now.
+- Limits: a later window of a long table has no header row; div tables have no columns; PDF tables are not rebuilt; a KB ingest does not say that an address was redirected.
+- **Review round 2.** The memory key was not the last one: the repeat-failure guard and the no-progress count of the turn loop took the query alone, so `urls` [C] was "this exact call" after [A] and [B] failed. All three now use `fetch_memo.search_target`. Table spans follow the HTML rules (empty rows, parts of a table, no invented columns): 2,400 random tables equal to Chromium's cell positions. The library read "# comment" in a listing as a section title; web pages use the plain splitter.
+- **Review round 3.** `charset=bz2` unpacked 178 bytes to 200 MB (Python's byte codecs are refused now); a stream of empty chunks was never timed out; nested tables and long runs of backticks were quadratic; a reworded `question` got past the no-progress stop.
+
+**§5BD part w — browser and downloads (12-29).**
+
+- Logins: a cookie without a date was lost at the end of every call. The runner keeps them in `.browser_profile/.session_logins` (0600, every second and at the end, always the whole present set). The folder is refused by `file://`, the file tools and `/api/download`, and is in no backup, workspace save or kept copy of an erase.
+- New class `_Watch` in the runner: tabs, questions, files, late pages and the status of the page a step led to. What a step of Ghost causes is followed, answered or saved. What a page does by itself is only named.
+- Host side in `tools/browser_events.py`: files land with the checks of `file_system download` and never replace a file.
+- New steps `press`, `select`, `upload`, and the field `frame`. An upload after reading outside text needs the owner's own words (`memory/egress.py`).
+- Loopback: `<loopback>` in Playwright's bypass opened every port while a service ran (26 connections got through in the test page, now 0). Now raw Chromium arguments: the last rule that matches wins, and Playwright adds `<-loopback>` at the end, so its own option cannot name ports.
+- One plain 403 on a site that worked in the last hour does not close the site. A bot check still does.
+- Downloads: `.gz` stays packed, "too large" names the next step. A 404 whose body never comes is told as a 404: curl_cffi returns only with the first byte of the body, and its timeout error carries the status and headers. My first fix (a limit on the close) did nothing; a mutant that survived showed it.
+- Second round, after two readers. A step owns what happens from the moment it touches the page until 0.5 s later (longer only while its own request is open), not through the next `sleep` and not while a click waits for its button. Clicks run as Playwright's `trial`, then the click with `no_wait_after`: a POST without an answer read "never became clickable" and invited a second deletion. An error after the click says that the click was done.
+- `TargetClosedError` came also from a page that closed itself, and the click ran twice. Only an error of `launch_persistent_context` starts the runner again.
+- [fill, click "Terms" (a new tab), click "Send"]: a step whose element is only in the tab before goes back there. After `goto` the next step waits for `load`.
+- Files: 8 a call, 50 MB each, 200 MB together, each measured by its own path (Playwright has it in a private field; without it the whole folder counts).
+- Upload wall: the owner's message must ask for an upload or name the file; "don't upload anything" opens nothing.
+- `interact` cleared a site's record before the page was judged. Third plain 403 since the last load closes a site.
+- Cost, measured on a local page: about 0.15 s more per click, about 0.5 s more for a click followed by a read when nothing happens (up to 3 s when a request of the click hangs).
+- Lessons: Playwright has no frame for the first request of a new tab (ask for it and it raises). ERR_ABORTED on a click is often a download. A page that waits for an unanswered navigation cannot be read: `evaluate` hangs. The network guard of the tests refuses invented hosts for curl also through a local proxy; that is right (a local proxy may be Tor), the test asks its own 127.0.0.1 server instead.
+- Open: a question from a timer in the 0.5 s after a click counts as the click's. Code run in the sandbox can read the login file.

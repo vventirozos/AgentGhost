@@ -21,6 +21,7 @@ payload) or `[BROWSER_ERR] ` (error string) so the caller can parse
 reliably. Exits 0 on success, 1 on failure.
 """
 import asyncio
+import contextlib
 import ipaddress
 import json
 import os
@@ -30,6 +31,7 @@ import shutil
 import socket
 import sys
 import traceback
+import zlib
 from urllib.parse import urlparse, unquote
 
 from playwright.async_api import async_playwright
@@ -49,33 +51,28 @@ def _is_allowed_local_service(host, port):
             and port in ALLOWED_LOCAL_PORTS)
 
 
-def _proxy_bypass_for_ports(ports):
-    """Chromium proxy-bypass value so a supervised loopback service is reached
-    DIRECTLY instead of through the SOCKS/Tor proxy.
+def _proxy_args(proxy, ports):
+    """The raw Chromium arguments that send EVERY request to the SOCKS/Tor proxy, loopback included, except the
+    exact ports of the supervised services (Tor cannot route loopback: a service would be unreachable).
 
-    Returns the ``<loopback>`` token when any service port is allowed, else "".
-
-    Why `<loopback>` and not a `host:port` list: EMPIRICALLY VERIFIED
-    (2026-07-12, Playwright/Chromium against a dead SOCKS proxy) —
-
-        no bypass                                     -> ERR_PROXY (loopback IS proxied)
-        "127.0.0.1:PORT,localhost:PORT,[::1]:PORT"   -> ERR_PROXY (IGNORED)
-        "127.0.0.1"                                   -> REACHED
-        "<loopback>"                                  -> REACHED
-
-    Chromium's `--proxy-bypass-list` does NOT honour `host:port` entries for
-    the direct-vs-proxy decision — the first version of this fix (host:port)
-    silently did nothing, so every navigate to a hosted service still died
-    with ERR_SOCKS_CONNECTION_FAILED. `<loopback>` bypasses all loopback,
-    which is SAFE: loopback traffic never leaves the box (no Tor anonymity
-    concern), public traffic still goes through Tor, and PORT-LEVEL access is
-    still enforced by the in-runner SSRF interceptor (`_ssrf_should_block`,
-    installed on `ctx.route("**/*")`), which blocks any loopback request whose
-    port is not in ALLOWED_LOCAL_PORTS. So the proxy layer decides "direct vs
-    Tor" and the SSRF layer decides "allowed vs blocked" — two independent
-    gates, not one relying on the other.
-    """
-    return "<loopback>" if ports else ""
+    §5BD: raw, not Playwright's `proxy` option. Chromium applies the LAST bypass rule that matches, and Playwright
+    adds `<-loopback>` (no implicit loopback bypass) BEHIND the given rules, so a `127.0.0.1:PORT` in its `bypass`
+    never had an effect; `<loopback>`, used instead, opened every loopback port to what `ctx.route` does not see (a
+    WebSocket in a worker, a shared worker's requests, speculation rules, redirect hops). Here `<-loopback>` comes
+    first and the services' ports after it. The interceptor below stays as the second wall."""
+    if not proxy:
+        return []
+    try:                    # scheme, host and port only: Chromium refuses the rest (a slash, a name and password)
+        p = urlparse(str(proxy))
+        if p.hostname and p.port:
+            scheme = p.scheme.lower().replace("socks5h", "socks5")
+            host = f"[{p.hostname}]" if ":" in p.hostname else p.hostname
+            proxy = f"{scheme}://{host}:{p.port}"
+    except ValueError:
+        pass
+    rules = ["<-loopback>"] + [f"{host}:{int(p)}" for p in sorted(ports or ())
+                               for host in ("127.0.0.1", "localhost")]
+    return ["--proxy-server=" + str(proxy), "--proxy-bypass-list=" + ";".join(rules)]
 
 
 # ── SSRF guard (runner side) ──────────────────────────────────────────
@@ -84,8 +81,8 @@ def _proxy_bypass_for_ports(ports):
 # netns today — HOST networking in earlier versions), so a page navigated to an untrusted
 # public host that 302-redirects to an internal address — http://127.0.0.1:9051
 # (Tor control), 169.254.169.254 (cloud metadata), a LAN host — would reach
-# host-local services. Chromium does NOT re-vet redirects and bypasses the
-# proxy for loopback. This request interceptor runs at the navigation layer and
+# host-local services. Chromium does NOT re-vet redirects. With a proxy,
+# loopback goes to Tor too (`_proxy_args`), which refuses it; this request interceptor runs at the navigation layer and
 # aborts EVERY offending request, so it covers redirects, cross-origin
 # subresources (blind-SSRF <img>/<iframe>/fetch), and the .last_url
 # re-navigation. It enforces THREE rules (see _ssrf_should_block):
@@ -143,6 +140,10 @@ def _resolves_internal(host, port):
     return False
 
 
+#: the folder of the browser's own profile (cookies, §5BD the kept logins): no page and no step reads it
+_PROFILE_DIR = ""
+
+
 def _file_escapes_sandbox(path, sandbox_root):
     """True if a file:// path resolves OUTSIDE the sandbox subtree.
 
@@ -158,6 +159,10 @@ def _file_escapes_sandbox(path, sandbox_root):
     try:
         real = os.path.realpath(unquote(path or ""))
         root = os.path.realpath(sandbox_root)
+        if _PROFILE_DIR:                        # in any case of the letters: some mounts do not tell them apart
+            own = os.path.realpath(_PROFILE_DIR).casefold()
+            if os.path.commonpath([own, real.casefold()]) == own:
+                return True
         return os.path.commonpath([root, real]) != root
     except Exception:
         return True
@@ -222,7 +227,7 @@ async def _install_ssrf_guard(ctx, sandbox_root=None, anonymous=False):
     await ctx.route("**/*", _route)
 
     # §4PC: `route()` is HTTP only — a WebSocket to a loopback port that the
-    # proxy bypass makes reachable never met the guard (verified: a page's
+    # proxy bypass made reachable never met the guard (verified: a page's
     # `new WebSocket('ws://127.0.0.1:<other port>/')` reached the listener).
     # A blocked socket is simply never connected to a server.
     async def _ws_route(ws):
@@ -276,6 +281,13 @@ _SSRF_VIOLATIONS: list = []
 _EMIT_MAX_CHARS = 200_000
 
 
+def _count_next(holder, key):
+    """§5BD: where the next page of a long text starts, counted HERE on the text as the page has it. The host
+    counted it on its own copy, in which lines are quoted ("> "): 832 of 9,000 rows were skipped without a word."""
+    if key == "text" and "offset" in holder:
+        holder["next_offset"] = holder["offset"] + len(holder["text"])
+
+
 def _trim_payload(payload, limit=_EMIT_MAX_CHARS):
     """Shrink the largest text fields until the line fits; mark them."""
     def _fields(p):
@@ -297,10 +309,12 @@ def _trim_payload(payload, limit=_EMIT_MAX_CHARS):
             break
         holder[key] = cur[: max(0, len(cur) - (len(line) - limit) - 200)]
         holder["truncated"] = True
+        _count_next(holder, key)
         payload["payload_trimmed"] = True
     for holder, key in _fields(payload):          # still too long: drop the texts, keep the shape
         holder[key] = ""
         holder["truncated"] = True
+        _count_next(holder, key)
     payload["payload_trimmed"] = True
     return json.dumps(payload, ensure_ascii=False)
 
@@ -387,7 +401,7 @@ def _write_last_url(profile_dir, url):
     if disk write fails we still return the op's happy-path result
     (the caller either passed an explicit url next time, or gets a
     clear "no prior navigation recorded" error)."""
-    if not url:
+    if not url or str(url).startswith("chrome-error:"):
         return
     try:
         os.makedirs(profile_dir, exist_ok=True)
@@ -450,9 +464,7 @@ def _chromium_args(proxy):
         # localhost keeps a bare "localhost" name from being NOTFOUND-mapped,
         # and the proxy host must be excluded so Chromium can reach the SOCKS
         # server itself (else every navigation is ERR_PROXY_CONNECTION_FAILED).
-        # NOTE: this does NOT stop loopback traffic from being sent THROUGH the
-        # proxy — that is the launch-time `proxy.bypass` list (see
-        # _with_context), needed for supervised in-container services.
+        # Whether loopback traffic goes THROUGH the proxy is `_proxy_args`.
         excludes = ["EXCLUDE localhost"]
         try:
             from urllib.parse import urlparse
@@ -479,7 +491,7 @@ _MAX_CONSOLE_MSGS = 25
 _MAX_DIAG_CHARS = 600
 
 
-def _attach_diagnostics(page):
+def _attach_diagnostics(page, js_errors=None, console_msgs=None):
     """Wire console + uncaught-exception listeners onto ``page`` and
     return the (js_errors, console_msgs) lists they fill.
 
@@ -490,8 +502,8 @@ def _attach_diagnostics(page):
     console.* call. Capturing both turns blind "the page is just stuck"
     debugging into "here's the exact exception and line". Listeners are
     sync callbacks; they only append, so they can't raise into the op."""
-    js_errors: list = []
-    console_msgs: list = []
+    js_errors = [] if js_errors is None else js_errors              # a tab a step opened adds to the same lists
+    console_msgs = [] if console_msgs is None else console_msgs
 
     def _on_error(exc):
         if len(js_errors) >= _MAX_JS_ERRORS:
@@ -586,7 +598,713 @@ async def _settle_profile(profile_dir) -> float:
     return time.time() - t0
 
 
-async def _with_context(profile_dir, proxy, timeout_ms, op_fn, total_ms=None, on_timeout=None):
+# ── §5BD: logins, and what a step of Ghost sets off ───────────────────
+#: the session cookies of this profile. Chromium drops them when it closes, and it closes after every call; most
+#: logins are session cookies. The file sits IN the profile folder (whatever wipes or skips the profile covers it),
+#: mode 0600, and is packed so that a text search over the workspace never prints a login.
+_LOGINS_FILE = ".session_logins"
+_LOGINS_EVERY_S = 1.0
+_logins_written = None
+
+
+def _read_logins(profile_dir):
+    path = os.path.join(profile_dir, _LOGINS_FILE)
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            rows = json.loads(zlib.decompress(f.read()))
+        return [r for r in rows if isinstance(r, dict)]
+    except (OSError, ValueError, zlib.error):
+        return []
+
+
+def _write_logins(profile_dir, rows):
+    """Whole or not at all: a runner killed here leaves the file of before."""
+    path = os.path.join(profile_dir, _LOGINS_FILE)
+    tmp = f"{path}.{os.getpid()}"
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(zlib.compress(json.dumps(rows).encode("utf-8")))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        return False
+
+
+def _cookie_id(c):
+    return c.get("name"), c.get("domain"), c.get("path"), c.get("partitionKey")
+
+
+def _drop_half_logins(profile_dir):
+    """What a runner killed while it wrote the file left behind: old logins that nothing deletes."""
+    with contextlib.suppress(OSError):
+        for name in os.listdir(profile_dir):
+            if name.startswith(_LOGINS_FILE + "."):
+                with contextlib.suppress(OSError):
+                    os.unlink(os.path.join(profile_dir, name))
+
+
+async def _restore_logins(ctx, profile_dir):
+    """The session cookies of the last call, before the first page. One that Chromium itself kept (the site has
+    since given it a date) wins over ours: that one is newer."""
+    rows = _read_logins(profile_dir)
+    if not rows:
+        return
+    try:
+        there = {_cookie_id(c) for c in await ctx.cookies()}
+    except Exception:  # noqa: BLE001
+        there = set()
+    rows = [{k: v for k, v in r.items() if v is not None} for r in rows if _cookie_id(r) not in there]
+    try:
+        await ctx.add_cookies(rows)
+    except Exception:  # noqa: BLE001 — one that this Chromium refuses must not cost the others
+        for r in rows:
+            with contextlib.suppress(Exception):
+                await ctx.add_cookies([r])
+
+
+async def _save_logins(ctx, profile_dir):
+    """The session cookies as they are NOW, every time the whole set: what a site deleted, changed or gave a date
+    is not in the file any more, so a logout stays a logout. Nothing of it is ever printed."""
+    global _logins_written
+    try:
+        rows = [c for c in await asyncio.wait_for(ctx.cookies(), timeout=3.0) if c.get("expires", -1) == -1]
+    except Exception:  # noqa: BLE001 — the browser is gone: the last saved set stands
+        return
+    if rows != _logins_written and _write_logins(profile_dir, rows):
+        _logins_written = rows
+
+
+async def _keep_logins(ctx, profile_dir):
+    """While the call runs, so that a runner killed at its time limit loses at most the last second."""
+    while True:
+        await asyncio.sleep(_LOGINS_EVERY_S)
+        await _save_logins(ctx, profile_dir)
+
+
+#: a file a page sends arrives here; one behind a step of Ghost then waits in the second folder for the host, which
+#: checks and names it. Both are inside the profile and emptied at the next call.
+_ARRIVING_DIR = ".arriving"
+_STAGED_DIR = ".downloads"
+_DOWNLOAD_MAX = 50_000_000
+_MAX_FILES, _FILES_TOTAL = 8, 200_000_000       # taken in one call, all together
+_MORE_FILES_S = 0.3             # after a file: a page that sends several starts them one after the other
+_MAX_EVENTS = 8                 # of one kind, per step, and for the page itself
+_MAX_TABS = 5                   # tabs a page may open on its own before the rest is closed at once
+_MAX_YES = 5                    # questions of one step answered yes (`while (confirm(…))` never ends)
+#: how long after a step the page is watched before it is read (a script may leave the page 400 ms later), and
+#: before another step that is not a read
+_SETTLE_S = 0.5
+_OWN_S = 0.5                    # how long after its action a step is the cause of what happens
+_QUIET_S = 0.2                  # … and after the answer to a request it sent
+_SETTLE_SHORT_S = 0.1
+_PENDING_S = 3.0                # … and while a request the step sent (a form's fetch) is still open
+_LOAD_S = 3.0                   # past the milestone, for the rest of a new page
+#: steps that may set something off, and how long to look for it before the page is read
+_WATCHED = {"click": _SETTLE_S, "dblclick": _SETTLE_S, "press": _SETTLE_S, "select": _SETTLE_S,
+            "upload": _SETTLE_S, "goto": 0.0, "fill": 0.1, "evaluate": 0.1}
+_ONCE = frozenset({"click", "dblclick", "press"})      # done twice, these order twice
+_READING = frozenset({"extract_text", "evaluate", "screenshot"})
+_FRAME_STEPS = frozenset({"click", "dblclick", "press", "fill", "select", "upload", "extract_text",
+                          "wait_for_selector", "evaluate"})
+
+
+def _empty_dir(path):
+    if os.path.islink(path):
+        os.unlink(path)
+    shutil.rmtree(path, ignore_errors=True)
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def _dir_bytes(path):
+    n = 0
+    with contextlib.suppress(OSError), os.scandir(path) as it:
+        for e in it:
+            with contextlib.suppress(OSError):
+                n += e.stat(follow_symlinks=False).st_size
+    return n
+
+
+def _file_bytes(path):
+    """Of one file that arrives; Chromium writes it under this name, or beside it until it is whole."""
+    for name in (path, path + ".crdownload"):
+        with contextlib.suppress(OSError):
+            return os.stat(name, follow_symlinks=False).st_size
+    return 0
+
+
+def _flat(text, n=300):
+    return " ".join(str(text or "").split())[:n]
+
+
+class _Watch:
+    """§5BD: everything around the steps of ONE browser call that used to go unsaid — tabs, questions, files, pages
+    that come late and the status of the document the browser is on.
+
+    A thing belongs to a step of Ghost when it happens from the moment the step touches the page (not while it still
+    waits for its element) until `_OWN_S` later, longer only while a request it sent is open. Then a new tab is
+    followed, a question is answered yes (unless the step says otherwise) and a file is kept. Whatever a page does
+    outside of that is named and not acted on: a timer asks its question while a `sleep` runs."""
+
+    def __init__(self, ctx, page, profile_dir, timeout_ms, wait_until, max_bytes=None, diagnostics=None):
+        self.ctx, self.page = ctx, page
+        self.dir, self.timeout_s, self.milestone = profile_dir, float(timeout_ms) / 1000.0, wait_until or "load"
+        self.max = int(max_bytes or _DOWNLOAD_MAX)
+        self.steps, self.loose = [], []
+        self.step = None
+        self.first, self.docs, self.coming, self.tab_status, self.own_tabs = page, {}, {}, {}, 0
+        self.files, self.diagnostics = [], diagnostics
+        self.came_from, self.unloaded, self.deadline, self.waiting = {}, None, None, None
+        self._dress(page)
+        for event, fn in (("page", self._on_page), ("request", self._on_request), ("response", self._on_response),
+                          ("requestfailed", self._on_request_failed), ("requestfinished", self._on_request_done)):
+            with contextlib.suppress(Exception):
+                ctx.on(event, fn)
+
+    def _dress(self, page):
+        for event, fn in (("dialog", self._on_dialog), ("download", self._on_download),
+                          ("framenavigated", lambda f: self._on_document(page, f))):
+            with contextlib.suppress(Exception):
+                page.on(event, fn)
+
+    # -- the steps --
+
+    def begin(self, index, name, step=None):
+        step = step or {}
+        self.step = {"index": index, "name": name, "open": True, "events": [], "performed": False,
+                     # a script runs on while `evaluate` waits for its value: its first moment is the action
+                     "done": time.monotonic() if name == "evaluate" else None, "quiet": 0.0, "last_file": 0.0,
+                     "tabs": [], "files": [], "nav": "", "nav_url": "", "busy": set(), "tab_asked": False,
+                     "page": self.page, "new_document": False, "yes": 0, "dialog": str(step.get("dialog") or "").lower(),
+                     "prompt_text": step.get("prompt_text")}
+        self.steps.append(self.step)
+        return self.step
+
+    def _own(self, asks=False):
+        """The step that is the cause of what happens NOW. ``asks``: of a question; the page it leaves may still ask
+        one from a timer while the next page is on its way."""
+        st = self.step
+        if not st or not st["open"] or (asks and st["name"] == "goto"):
+            return None
+        since = 0.0 if st["done"] is None else time.monotonic() - st["done"]
+        if since <= _OWN_S or (st["nav"] == "asked" and not asks):
+            return st
+        waits = st["busy"] or time.monotonic() - st["quiet"] <= _QUIET_S
+        return st if waits and since <= _PENDING_S else None
+
+    def _note(self, step, **what):
+        rows = step["events"] if step else self.loose
+        same = next((r for r in rows if what == {k: v for k, v in r.items() if k not in ("times", "more")}), None)
+        if same and what.get("kind") != "file":
+            same["times"] = same.get("times", 1) + 1
+            return same
+        alike = [r for r in rows if (r.get("kind"), r.get("type"), r.get("answer")) ==      # nine messages hide
+                 (what.get("kind"), what.get("type"), what.get("answer"))]                  # no question that got a yes
+        if len(alike) < _MAX_EVENTS:
+            rows.append(what)
+        else:
+            alike[-1]["more"] = alike[-1].get("more", 0) + 1
+        return what
+
+    def events(self, index):
+        return [e for st in self.steps if st["index"] == index for e in st["events"]]
+
+    def attach(self, results):
+        for r in results:
+            ev = self.events(r.get("index"))
+            if ev and not r.get("events"):
+                r["events"] = ev
+
+    # -- what the browser reports --
+
+    def _on_page(self, tab):
+        self._dress(tab)
+        self.docs[tab] = self.tab_status.get(str(tab.url or "").split("#")[0])
+        with contextlib.suppress(Exception):
+            tab.set_default_timeout(self.timeout_s * 1000)
+            if self.diagnostics:
+                _attach_diagnostics(tab, *self.diagnostics)
+        st = self._own(asks=True)
+        if st:
+            st["tabs"].append(tab)
+            return
+        self.own_tabs += 1
+        self._note(None, kind="tab", url=_flat(tab.url), followed=False)
+        if self.own_tabs > _MAX_TABS:
+            self._later(tab.close())
+
+    def _main_of(self, req):
+        """The page whose main document this request loads; None: something else; "tab": a tab not reported yet."""
+        if not req.is_navigation_request():
+            return None
+        try:
+            frame = req.frame
+        except Exception:  # noqa: BLE001 — Playwright has no frame to give while a tab is being opened
+            return "tab"
+        return frame.page if frame.parent_frame is None else None
+
+    def _on_request(self, req):
+        st = self._own()
+        if not st:
+            return
+        try:
+            main = self._main_of(req)
+            if main == "tab":
+                st["tab_asked"] = True
+            elif main is self.page:
+                st["nav"], st["nav_url"] = "asked", req.url
+            elif main is None and req.resource_type in ("xhr", "fetch", "document"):
+                st["busy"].add(req)
+        except Exception:  # noqa: BLE001 — an event never breaks the call
+            pass
+
+    def _on_request_done(self, req):
+        if self.step and req in self.step["busy"]:
+            self.step["busy"].discard(req)
+            self.step["quiet"] = time.monotonic()
+
+    def _on_request_failed(self, req):
+        self._on_request_done(req)
+        try:
+            st, main = self._own(), self._main_of(req)
+            if st and st["name"] != "goto" and main is self.page and st["nav"] == "asked":
+                why = _flat(req.failure)
+                if "ERR_ABORTED" in why:                # it became a file (reported next), or another page overtook it
+                    st["nav"] = ""
+                    return
+                st["nav"] = "failed"
+                self._note(st, kind="failed_page", url=_flat(req.url), why=why)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_response(self, resp):
+        try:
+            main = self._main_of(resp.request)
+            if main == "tab":
+                self.tab_status[resp.url] = resp.status
+            if main is None or main == "tab":
+                return
+            if resp.status in (204, 205):               # an answer without a page: the browser stays where it is
+                if self.step and main is self.page:
+                    self.step["nav"] = "none"
+                return
+            self.coming[main] = resp.status
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_document(self, page, frame):
+        try:
+            if frame.parent_frame is not None:
+                return
+            if self.waiting is not None and page is self.page:      # it did answer, only later than was waited for
+                self.waiting["kind"], self.waiting = "late_page", None
+            if page in self.coming:
+                self.docs[page] = self.coming.pop(page)
+            elif str(frame.url or "").startswith(("http:", "https:")):
+                return                                  # the same document under another address (pushState, #part)
+            else:
+                self.docs[page] = None
+            if self.step and page is self.step["page"]:
+                self.step["new_document"] = True
+                self.step["nav"] = "there"
+        except Exception:  # noqa: BLE001
+            pass
+
+    def status(self, page, known=None):
+        """The HTTP status of the document this tab shows (not of the page before a click)."""
+        return self.docs.get(page, known if page is self.first else None)
+
+    # -- questions --
+
+    async def _on_dialog(self, d):
+        """`confirm` and `alert` that a step set off: yes. On load, from a timer, or asked before without a step: no."""
+        try:
+            kind, text = d.type, _flat(d.message)
+            st = self._own(asks=True)
+            if kind == "beforeunload":                  # "leave this page?" while Ghost leaves it
+                if st and st["dialog"] == "dismiss":
+                    self._note(st, kind="question", type=kind, text=text, answer="no")
+                    await d.dismiss()
+                else:
+                    await d.accept()
+                return
+            if st and (st["new_document"] or d.page is not st["page"]
+                       or any(e.get("text") == text and e.get("times", 1) > 1 for e in self.loose
+                              if e.get("kind") == "question")):
+                st = None                               # a new page asks on load, or a page keeps asking by itself
+            yes, give = False, None
+            if st and kind == "prompt":
+                yes, give = st["prompt_text"] is not None and st["dialog"] != "dismiss", str(st["prompt_text"])
+            elif st:
+                yes = st["dialog"] != "dismiss"
+            if yes and st["yes"] >= _MAX_YES:
+                yes = False
+            if yes and kind != "alert":                 # a message is no question: five of them used up every yes
+                st["yes"] += 1
+            self._note(st, kind="question", type=kind, text=text, answer="yes" if yes else "no",
+                       **({"gave": _flat(give)} if yes and kind == "prompt" else {}))
+            if yes and give is not None:
+                await d.accept(give)
+            elif yes:
+                await d.accept()
+            else:
+                await d.dismiss()
+        except Exception:  # noqa: BLE001 — the page went away with its question
+            pass
+
+    # -- files --
+
+    def _later(self, coro):
+        t = asyncio.ensure_future(coro)
+        t.add_done_callback(lambda f: f.cancelled() or f.exception())
+        return t
+
+    def _on_download(self, dl):
+        st = self._own()
+        if self.step and self.step["nav"] == "asked":
+            self.step["nav"] = "file"
+        self.coming.pop(self.page, None)
+        what = {"kind": "file", "url": _flat(dl.url, 500), "name": _flat(dl.suggested_filename, 200)}
+        with contextlib.suppress(Exception):            # where it comes from: the browser may be elsewhere at the end
+            what["pages"] = [str(p.url or "")[:500] for p in {self.page, dl.page}]
+        if not st:
+            self._note(None, **what, state="not_asked")
+            self._later(dl.cancel())
+            return
+        st["last_file"] = time.monotonic()
+        if len(self.files) >= _MAX_FILES:
+            left = next((e for e in st["events"] if e.get("kind") == "files_left"), None)
+            if left is None:
+                left = {"kind": "files_left", "count": 0, "names": [], "limit": _MAX_FILES}
+                st["events"].append(left)
+            left["count"] += 1
+            if len(left["names"]) < 20:
+                left["names"].append(what["name"])
+            self._later(dl.cancel())
+            return
+        ev = {**what, "state": "arriving"}
+        st["events"].append(ev)
+        self.files.append(ev)
+        st["files"].append(self._later(self._take(dl, ev)))
+
+    async def _take(self, dl, ev):
+        """The file, counted while it arrives (a link to an endless one wrote 3 GB in 4 s): it alone against the limit
+        of one file, and all files of the call together against theirs, where the newest gives way."""
+        arriving = os.path.join(self.dir, _ARRIVING_DIR)
+        t0 = time.monotonic()
+        end = t0 + max(1.0, min(self.timeout_s, self._left() - 1.0))        # in time to say so
+        own = ""
+        with contextlib.suppress(Exception):            # Playwright knows its name from the start, but does not say it
+            own = str(dl._impl_obj._artifact._initializer["absolutePath"])
+        whole = asyncio.ensure_future(dl.path())
+        why = ""
+        while not whole.done():
+            await asyncio.wait({whole}, timeout=0.05)
+            total = _dir_bytes(arriving)
+            size = _file_bytes(own) if own else total
+            coming = [e for e in self.files if e["state"] == "arriving"]
+            if size > self.max:
+                why = "too_big"
+            elif (total + _dir_bytes(os.path.join(self.dir, _STAGED_DIR)) > _FILES_TOTAL
+                    and coming and coming[-1] is ev):
+                why = "too_much"
+            elif time.monotonic() > end and not whole.done():
+                why = "too_slow"
+            if why:
+                with contextlib.suppress(Exception):
+                    await dl.cancel()
+                break
+        try:
+            path = await whole
+            size = os.path.getsize(path)
+            if not why and size <= self.max:
+                kept = os.path.join(self.dir, _STAGED_DIR, str(self.files.index(ev) + 1))
+                os.rename(path, kept)               # Playwright deletes its own copy when the browser closes
+                ev.update(state="here", staged=kept, bytes=size)
+                return
+            why = why or "too_big"
+            os.unlink(path)
+        except Exception as e:  # noqa: BLE001 — cancelled, or the connection broke
+            why = why or "broken"
+            ev["why"] = _flat(e, 120)
+        ev.update(state=why, limit=_FILES_TOTAL if why == "too_much" else self.max, waited_s=max(1, round(time.monotonic() - t0)))
+
+    # -- waiting --
+
+    async def before(self, name, step):
+        """The page the next step works on, after what the last one set off. A step that reads waits the whole
+        `_SETTLE_S` out; another one only when its element is not there yet (it may be on the page to come)."""
+        st = self.step
+        gone = name == "wait_for_selector" and step.get("state") in ("hidden", "detached")
+        if st and st["open"]:
+            if name == "goto":
+                await self.settle(False)
+                st["open"] = False
+            else:
+                whole = name in _READING
+                if not whole and step.get("selector") and not step.get("frame") and not gone:
+                    await self._look(st, min(_SETTLE_SHORT_S, _WATCHED.get(st["name"], 0.0)))
+                    whole = not await self._has(self._here(), step)
+                await self.settle(whole)
+        page = self._here()
+        if name not in ("goto", "sleep"):
+            await self.loaded(page)
+        if step.get("selector") and name != "goto" and not gone:
+            page = await self._where(page, step)
+        return page
+
+    async def loaded(self, page):
+        """§5BD: a page whose script starts at `load` did not hear a click that came at `domcontentloaded`."""
+        if self.unloaded is not page:
+            return
+        self.unloaded = None
+        with contextlib.suppress(Exception):
+            await page.wait_for_load_state("load", timeout=max(1.0, min(_LOAD_S, self._left()) * 1000))
+
+    async def _has(self, page, step):
+        """Is the step's element on this page (in the frame it names)?"""
+        try:
+            root = await _in_frame(page, step["frame"], 0) if step.get("frame") else page
+            return await root.query_selector(step["selector"]) is not None
+        except Exception:  # noqa: BLE001 — a page on its way out, no such frame, or a selector the step will refuse
+            return False
+
+    async def _where(self, page, step):
+        """[fill the form, click "Terms" (a new tab), click "Send"]: a step whose element is not in the tab that
+        was followed, but in the one it came from, works there."""
+        back = self.came_from.get(page)
+        while back is not None and back.is_closed():
+            back = self.came_from.get(back)
+        if back is None or await self._has(page, step) or not await self._has(back, step):
+            return page
+        end = time.monotonic() + 1.5                    # the new page may still build it
+        while time.monotonic() < end:
+            await asyncio.sleep(0.1)
+            if await self._has(page, step):
+                return page
+        self._note(self.step, kind="tab_back", url=_flat(back.url), left=_flat(page.url),
+                   selector=_flat(step["selector"], 120))
+        self.page = back
+        with contextlib.suppress(Exception):
+            await back.bring_to_front()
+        return back
+
+    def _here(self):
+        """The tab the browser is on; one that closed itself (a sign-in window) gives way to the one it came from."""
+        if self.page.is_closed():
+            back = self.came_from.get(self.page)
+            while back is not None and back.is_closed():
+                back = self.came_from.get(back)
+            left = [p for p in self.ctx.pages if not p.is_closed()]
+            if back is not None or left:
+                self.page = back or left[-1]
+                self._note(self.step, kind="tab_closed", url=_flat(self.page.url))
+        return self.page
+
+    def _left(self):
+        """Seconds until the call's own clock ends it."""
+        return 1e9 if self.deadline is None else max(0.0, self.deadline - time.monotonic())
+
+    async def _look(self, st, least, pending=False):
+        """Until something shows, or ``least`` seconds after the step. ``pending`` (before the page is read): and
+        nothing it asked for is open any more."""
+        t0 = st["done"] or time.monotonic()
+        while True:
+            now = time.monotonic()
+            if st["nav"] in ("asked", "there", "file", "failed") or st["tabs"] or st["tab_asked"] or st["files"]:
+                return True
+            waits = pending and least and (st["busy"] or now - st["quiet"] <= _QUIET_S)
+            if now - t0 >= least and (not waits or now - t0 >= _PENDING_S):
+                return False
+            await asyncio.sleep(0.02)
+
+    async def settle(self, whole=True):
+        """Wait for what the last step set off, follow it, and return the page to go on with."""
+        st = self.step
+        if not st or not st["open"]:
+            return self._here()
+        least = _WATCHED.get(st["name"], 0.0)
+        for _ in range(4):                      # a page that sends on to another page ("signing you in…")
+            if not await self._look(st, least if whole else min(_SETTLE_SHORT_S, least), whole):
+                break
+            if not await self._arrive(st):
+                break
+            st["busy"].clear()
+            least = _SETTLE_SHORT_S
+            st["done"] = time.monotonic()
+        await self._files_in(st)
+        if whole:
+            st["open"] = False
+        return self._here()
+
+    async def _files_in(self, st):
+        end = time.monotonic() + min(self.timeout_s + 1, self._left())
+        while st["files"] and time.monotonic() < end:
+            open_ = [f for f in st["files"] if not f.done()]
+            if not open_ and time.monotonic() - st["last_file"] >= _MORE_FILES_S:
+                break
+            await asyncio.wait(open_ or {asyncio.ensure_future(asyncio.sleep(0.05))}, timeout=0.2)
+
+    async def _arrive(self, st):
+        """Through ONE new page: the document of this tab, or the tab the step opened. False: no new page."""
+        end = time.monotonic() + min(self.timeout_s, self._left())
+
+        async def _answered():
+            while (st["nav"] == "asked" or (st["tab_asked"] and not st["tabs"] and not st["files"])) \
+                    and time.monotonic() < end:
+                await asyncio.sleep(0.02)
+        await _answered()
+        st["tab_asked"] = False
+        tabs, st["tabs"], opened = st["tabs"], [], []
+        for tab in tabs:
+            loaded = self._later(tab.wait_for_load_state(
+                "domcontentloaded", timeout=max(1.0, (end - time.monotonic()) * 1000)))
+            while not loaded.done() and not (st["files"] and tab.url in ("", "about:blank")):
+                await asyncio.wait({loaded}, timeout=0.05)
+            loaded.cancel()
+            url = "" if tab.is_closed() else str(tab.url or "")
+            if not url or (url == "about:blank" and (st["files"] or len(tabs) > 1)):    # it only carried a file
+                continue
+            opened.append(tab)
+        await _answered()                       # `window.open(advert); location = the page`: its own tab went on too
+        came = st["nav"] == "there"
+        if st["nav"] == "asked":                # the request is out: the step is done, only its answer is missing
+            self.waiting = self._note(
+                st, kind="failed_page", url=_flat(st["nav_url"]), sent=True,
+                why=f"no answer after {max(1, round(time.monotonic() - (st['done'] or end)))} s")
+        st["nav"] = ""
+        for tab in opened:
+            on_it = not came and tab is opened[-1]
+            self._note(st, kind="tab", url=_flat(tab.url), followed=on_it)
+            if on_it:
+                self.came_from[tab] = self.page
+                self.page = tab
+        came = came or bool(opened)
+        if came:
+            for state, left in ((self.milestone, end - time.monotonic()), ("load", min(_LOAD_S, self._left()))):
+                with contextlib.suppress(Exception):
+                    if state != "commit":
+                        await self.page.wait_for_load_state(state, timeout=max(1.0, left * 1000))
+            passed = await _await_challenge_pass(self.page, _challenge_budget_s(self.timeout_s * 1000,
+                                                                                time.monotonic()))
+            if passed is not None:
+                self.docs[self.page] = passed
+            st["page"], st["new_document"] = self.page, True
+            _write_last_url(self.dir, self.page.url)
+        return came
+
+
+#: the watch of the call that runs (one call per runner process); None where no browser was started
+_WATCH = None
+
+
+@contextlib.contextmanager
+def _acting(index, name, step=None):
+    """Around the ONE call that touches the page: from here on, what happens belongs to this step."""
+    st = _WATCH.begin(index, name, step) if _WATCH is not None else None
+    try:
+        yield
+        if st:
+            st["performed"] = True
+    except Exception as e:
+        # Playwright's own record tells a click that waited for its button from one whose answer did not come
+        if st:
+            st["performed"] = (name == "press" or f"performing {name} action" in str(e)
+                               or "has been closed" in str(e))          # the click closed its own page
+        raise
+    finally:
+        if st:
+            st["done"] = st["done"] or time.monotonic()
+
+
+async def _mouse(root, sel, index, name, step, timeout_ms):
+    """A click or double click. It waits for its element BEFORE it is an action of Ghost (a trial run: everything but
+    the click), and it does not wait for the page that follows: a POST that was sent and got no answer in time read
+    "never became clickable", and was sent again. `_Watch.settle` waits for that page."""
+    do, force = getattr(root, name), bool(step.get("force"))
+    if not force:
+        await do(sel, trial=True, timeout=timeout_ms)
+    with _acting(index, name, step):
+        await do(sel, no_wait_after=True, timeout=min(3000, timeout_ms), **({"force": True} if force else {}))
+
+
+async def _ready(root, sel, state, timeout_ms):
+    """For the steps that have no trial run: the element's own readiness, before the step begins."""
+    el = await root.query_selector(sel)
+    if el is not None and hasattr(el, "wait_for_element_state"):
+        await el.wait_for_element_state(state, timeout=timeout_ms)
+
+
+def _was_done(index):
+    """Did this step reach the page with something that must not be done twice?"""
+    return _WATCH is not None and any(st["index"] == index and st["performed"] and st["name"] in _ONCE
+                                      for st in _WATCH.steps)
+
+
+async def _soon(coro, default, seconds=3.0):
+    """A look at a page that may be frozen or gone."""
+    try:
+        return await asyncio.wait_for(coro, timeout=seconds)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+async def _in_frame(page, want, timeout_ms):
+    """The iframe a step names: its name, a CSS selector of the iframe, or a part of its address."""
+    want, end = str(want), time.monotonic() + min(5.0, float(timeout_ms) / 1000.0)
+    while True:
+        frames = [f for f in page.frames if f is not page.main_frame]
+        found = next((f for f in frames if f.name == want), None)
+        if found is None:
+            with contextlib.suppress(Exception):
+                el = await page.query_selector(want)
+                found = await el.content_frame() if el else None
+        found = found or next((f for f in frames if want in (f.url or "")), None)
+        if found is not None:
+            return found
+        if time.monotonic() >= end:
+            named = "; ".join(f.name or f.url for f in frames[:8]) or "none"
+            raise ValueError(f"frame {want!r} is not on this page. Frames here: {named}")
+        await asyncio.sleep(0.2)
+
+
+async def _frames_unread(page):
+    """The iframes a reader of the page sees with text in them that `innerText` of the page does not hold. All are
+    asked at once; one that does not answer (its page is still on its way) is named without a number."""
+    async def _one(f):
+        box = await (await f.frame_element()).bounding_box()
+        if not box or box["width"] < 50 or box["height"] < 20:
+            return 0
+        return int(await f.evaluate("() => document.body ? document.body.innerText.trim().length : 0"))
+
+    async def _asked(f):
+        try:
+            n = await asyncio.wait_for(_one(f), timeout=0.8)
+        except asyncio.TimeoutError:
+            n = None
+        except Exception:  # noqa: BLE001 — a frame that went away
+            n = 0
+        return None if n == 0 else {"frame": _flat(f.name or f.url or "(no name)", 200), "chars": n}
+    try:
+        return [r for r in await asyncio.gather(*(_asked(f) for f in list(page.frames)[1:13])) if r][:5]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+_OPTIONS_JS = """(e) => e.tagName !== 'SELECT' ? null
+  : Array.from(e.options).map(o => ({value: o.value, text: (o.label || o.text || '').trim()}))"""
+
+
+async def _with_context(profile_dir, proxy, timeout_ms, op_fn, total_ms=None, on_timeout=None,
+                        wait_until="load", download_max=None):
     """Open a persistent context, run op_fn(page), close cleanly.
 
     ``total_ms`` is the whole op's wall clock when it differs from the
@@ -600,43 +1318,24 @@ async def _with_context(profile_dir, proxy, timeout_ms, op_fn, total_ms=None, on
     with ``js_errors`` and ``console`` keys (only when non-empty) so the
     agent can SEE a silent JS crash instead of guessing at a frozen page.
     """
+    global _WATCH, _PROFILE_DIR
     os.makedirs(profile_dir, exist_ok=True)
+    _PROFILE_DIR = profile_dir
+    arriving = _empty_dir(os.path.join(profile_dir, _ARRIVING_DIR))
+    _empty_dir(os.path.join(profile_dir, _STAGED_DIR))      # what a killed call left
+    _drop_half_logins(profile_dir)
     _waited = await _settle_profile(profile_dir)           # §4SK
     async with async_playwright() as p:
         launch_kwargs = dict(
             user_data_dir=profile_dir,
             headless=True,
-            args=_chromium_args(proxy),
+            args=_chromium_args(proxy) + _proxy_args(proxy, ALLOWED_LOCAL_PORTS),
             # §4PC: `route()` never sees a service worker's fetches — a page
             # could register one in the shared profile and fetch past the
             # guard on later turns
             service_workers="block",
+            downloads_path=arriving,
         )
-        if proxy:
-            launch_kwargs["proxy"] = {"server": proxy}
-            # PROXY BYPASS for supervised sandbox services (2026-07-12).
-            #
-            # `--proxy-server` routes EVERY http(s) request through SOCKS —
-            # including `http://127.0.0.1:<port>`. Tor cannot route loopback,
-            # so navigating to a service the agent itself started died with
-            # `net::ERR_SOCKS_CONNECTION_FAILED`, which broke the whole
-            # "host an app, then drive it with the browser" capability under
-            # --mandatory-tor (observed live: the chess-coach service came up
-            # on :8100 and every navigate failed).
-            #
-            # `--host-resolver-rules=… EXCLUDE localhost` did NOT cover this:
-            # that flag governs DNS RESOLUTION only, never proxy routing. (The
-            # self-play fixtures appeared to work solely because they are
-            # file:// URLs, which never touch the proxy.)
-            #
-            # Bypass the proxy for loopback when a supervised service is
-            # running, so the browser can reach it directly (Tor can't route
-            # loopback). Port-level access stays enforced by the in-runner
-            # SSRF interceptor — see _proxy_bypass_for_ports for the empirical
-            # reason `<loopback>` is used rather than a host:port list.
-            _bypass = _proxy_bypass_for_ports(ALLOWED_LOCAL_PORTS)
-            if _bypass:
-                launch_kwargs["proxy"]["bypass"] = _bypass
         ctx = await p.chromium.launch_persistent_context(**launch_kwargs)
         # Install the redirect/subresource SSRF guard BEFORE any navigation so
         # it covers the very first goto (and its redirect chain). The sandbox
@@ -645,10 +1344,15 @@ async def _with_context(profile_dir, proxy, timeout_ms, op_fn, total_ms=None, on
         # re-resolution so the guard itself leaks no query.
         sandbox_root = os.path.dirname(os.path.abspath(profile_dir))
         await _install_ssrf_guard(ctx, sandbox_root=sandbox_root, anonymous=bool(proxy))
+        keeper = None
         try:
+            await _restore_logins(ctx, profile_dir)
+            keeper = asyncio.ensure_future(_keep_logins(ctx, profile_dir))
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             page.set_default_timeout(timeout_ms)
             js_errors, console_msgs = _attach_diagnostics(page)
+            _WATCH = _Watch(ctx, page, profile_dir, timeout_ms, wait_until, download_max,
+                            (js_errors, console_msgs))
             # §4PC: one wall-clock budget for the WHOLE op. Per-step waits
             # summed past the exec kill (goto 30 s + probe + click + load
             # 30 s), and `page.evaluate` honours no default timeout at all —
@@ -659,6 +1363,7 @@ async def _with_context(profile_dir, proxy, timeout_ms, op_fn, total_ms=None, on
             # used to be the clock for the whole sequence (21 actions got
             # 27 s of a 570 s budget, live 43fe95a2/ff6c2096).
             budget_ms = int(total_ms) if total_ms else int(timeout_ms)
+            _WATCH.deadline = time.monotonic() + budget_ms / 1000.0
             try:
                 result = await asyncio.wait_for(op_fn(page), timeout=max(1.0, budget_ms / 1000.0 + 5.0))
             except asyncio.TimeoutError:
@@ -687,6 +1392,8 @@ async def _with_context(profile_dir, proxy, timeout_ms, op_fn, total_ms=None, on
                     await page.wait_for_timeout(50)
                 except Exception:
                     pass
+                if _WATCH.loose:                # §5BD: what the page did on its own
+                    result.setdefault("page_events", _WATCH.loose)
                 if js_errors:
                     result.setdefault("js_errors", js_errors)
                 if console_msgs:
@@ -695,6 +1402,10 @@ async def _with_context(profile_dir, proxy, timeout_ms, op_fn, total_ms=None, on
                     result.setdefault("profile_settle_s", round(_waited, 1))
             return result
         finally:
+            if keeper is not None:
+                keeper.cancel()
+                await _save_logins(ctx, profile_dir)
+            _WATCH = None
             try:
                 await ctx.close()
             except Exception:
@@ -841,6 +1552,8 @@ async def _body_excerpt(page, max_chars: int):
 _PASSING_CHALLENGE_RE = re.compile(
     r"^\s*(?:just a moment|checking your browser|making sure you(?:'|\u2019)?re not a bot|one moment, please|"
     r"please wait|ddos-guard\s*$|security check\b|verifying)", re.I)
+#: §5BD: Chromium's own title while the next page is on its way: the check is not behind us yet
+_LEAVING_RE = re.compile(r"^Loading https?://")
 CHALLENGE_WAIT_S = 8.0
 #: r1: the title is polled at this period (expect_navigation held the whole budget when no navigation came)
 CHALLENGE_POLL_S = 0.5
@@ -890,7 +1603,7 @@ async def _await_challenge_pass(page, budget_s=CHALLENGE_WAIT_S):
                 title = await page.title() or ""
             except Exception:
                 continue                     # mid-navigation: the context is being replaced
-            if not _PASSING_CHALLENGE_RE.match(title):
+            if not _PASSING_CHALLENGE_RE.match(title) and not _LEAVING_RE.match(title):
                 try:
                     await page.wait_for_load_state(
                         "load", timeout=max(100, int((deadline - time.monotonic()) * 1000)))
@@ -902,6 +1615,43 @@ async def _await_challenge_pass(page, budget_s=CHALLENGE_WAIT_S):
             page.remove_listener("response", _on_response)
         except Exception:
             pass
+
+
+async def _goto(page, url, wait_until, timeout_ms):
+    """THE way every operation and step opens an address: load it, let a self-passing check pass, and return the
+    HTTP status of the document it ended on. §5BD: interact, click and screenshot did not wait for the check, so a
+    page `navigate` read was BLOCKED there."""
+    t0 = time.monotonic()
+    resp = await page.goto(url, wait_until=wait_until)
+    if _WATCH is not None and wait_until in ("domcontentloaded", "commit"):
+        _WATCH.unloaded = page
+    passed = await _await_challenge_pass(page, _challenge_budget_s(timeout_ms, t0))
+    return passed if passed is not None else getattr(resp, "status", None)
+
+
+async def _goto_or_file(page, url, wait_until, timeout_ms, index):
+    """`_goto` for an address Ghost itself opens: (status, []) for a page, (None, its events) when it is a file —
+    that file was asked for and is kept like one a click brings."""
+    if _WATCH is None:
+        return await _goto(page, url, wait_until, timeout_ms), []
+    st = _WATCH.begin(index, "goto")
+    try:
+        return await _goto(page, url, wait_until, timeout_ms), []
+    except Exception as e:
+        if "ownload is starting" not in str(e) and "ERR_ABORTED" not in str(e):
+            raise
+        end = time.monotonic() + 1.0
+        while not st["files"] and time.monotonic() < end:
+            await asyncio.sleep(0.02)
+        if not st["files"]:
+            raise
+        await _WATCH._files_in(st)
+        return None, st["events"]
+    finally:
+        st["open"] = False
+
+
+_A_FILE = "(a file, not a page)"
 
 
 async def op_navigate(op):
@@ -921,12 +1671,9 @@ async def op_navigate(op):
     _write_last_url(op["profile_dir"], url)
 
     async def run(page):
-        _t_run = time.monotonic()
-        resp = await page.goto(url, wait_until=wait_until)
-        status = resp.status if resp else None
-        _passed = await _await_challenge_pass(page, _challenge_budget_s(op["timeout_ms"], _t_run))  # §4UN-fetch
-        if _passed is not None:
-            status = _passed
+        status, came = await _goto_or_file(page, url, wait_until, op["timeout_ms"], 0)
+        if came:
+            return {"status": None, "url": url, "title": _A_FILE, "events": came}
         final_url = page.url
         title = await page.title()
         _write_last_url(op["profile_dir"], final_url)
@@ -934,10 +1681,12 @@ async def op_navigate(op):
         result["links"] = await _page_links(page)
         if nav_text_chars > 0:
             text, truncated, full_len = await _body_excerpt(page, nav_text_chars)
+            result["length"], result["truncated"] = full_len, truncated     # 0 too: "no text" is said, not left out
             if text:
                 result["text"] = text
-                result["length"] = full_len
-                result["truncated"] = truncated
+            frames = await _frames_unread(page)
+            if frames:
+                result["unread_frames"] = frames
         probe = await _probe_pre_interaction(page)
         if probe.get("pre_interaction"):
             result["pre_interaction"] = probe
@@ -963,12 +1712,7 @@ async def op_extract_text(op):
         # §4HH: keep the DOCUMENT's response status — a 403 challenge page
         # read as STATUS: OK for 12.8% of corpus fetches because this op
         # threw the response away (op_navigate never did).
-        _t_run = time.monotonic()
-        resp = await page.goto(url, wait_until=wait_until)
-        status = resp.status if resp else None
-        _passed = await _await_challenge_pass(page, _challenge_budget_s(op["timeout_ms"], _t_run))  # §4UN-fetch
-        if _passed is not None:
-            status = _passed
+        status = await _goto(page, url, wait_until, op["timeout_ms"])
         if selector:
             el = await page.query_selector(selector)
             if not el:
@@ -996,6 +1740,8 @@ async def op_extract_text(op):
             "text": text,
             "truncated": truncated,
             "offset": offset,
+            "next_offset": offset + len(text),
+            **({"unread_frames": _uf} if not selector and (_uf := await _frames_unread(page)) else {}),
             "links": await _page_links(page),
             # Report the TRUE page length, not the capped length — else
             # `length` always equals max_chars on truncation, hiding how
@@ -1666,10 +2412,10 @@ async def op_click(op):
         raise ValueError("click requires 'selector'")
     url, used_fallback = _resolve_url_or_error(op, "click")
     wait_until = op.get("wait_until", "load")
+    result = {}
 
     async def run(page):
-        _cresp = await page.goto(url, wait_until=wait_until)
-        _cstatus = _cresp.status if _cresp else None        # §4PC: a 403 landed by click read as OK
+        status = start_status = await _goto(page, url, wait_until, op["timeout_ms"])        # §4PC: a 403 read as OK
         # FAIL-FAST SELECTOR PROBE (2026-07-14). Every atomic op runs in a
         # fresh context and re-navigates, so DOM created by a PREVIOUS click
         # (an opened window/menu/dialog) does not exist on this freshly
@@ -1705,47 +2451,76 @@ async def op_click(op):
         # '.start-menu-item:nth-child(1)' on a freshly-loaded page whose
         # menu was closed). Bound the actionability wait like the probe
         # and NAME the op='interact' escape on timeout.
+        trouble = ""
         try:
-            await page.click(selector, timeout=probe_ms)
+            if _WATCH is not None:
+                await _WATCH.loaded(page)
+            await _mouse(page, selector, 0, "click", {}, probe_ms)
         except Exception as _ce:
+            if _was_done(0):
+                trouble = _flat(_ce)
             # Type-name check ONLY (playwright raises TimeoutError): a
             # message-content check matched unrelated errors that merely
             # mention the word (e.g. a TypeError about the timeout kwarg).
-            if "Timeout" not in type(_ce).__name__:
+            elif "Timeout" not in type(_ce).__name__:
                 raise
-            raise RuntimeError(
-                f"selector {selector!r} is in the DOM but never became "
-                f"clickable within {probe_ms}ms — it is likely HIDDEN until "
-                f"an opener (menu/dialog/dropdown) is clicked first, and "
-                f"this atomic op reloaded the page so that opened state is "
-                f"gone. Run the whole flow in ONE context with "
-                f"op='interact', e.g. actions=[{{\"action\":\"click\","
-                f"\"selector\":\"<the opener>\"}}, {{\"action\":\"click\","
-                f"\"selector\":\"{selector}\"}}]."
-            )
-        # Wait for any navigation triggered by the click to settle.
-        try:
-            await page.wait_for_load_state("load", timeout=op["timeout_ms"])
-        except Exception:
-            # Not every click navigates; a load-state timeout here is
-            # benign and shouldn't fail the op.
-            pass
-        final_url = page.url
-        _write_last_url(op["profile_dir"], final_url)
-        result = {"url": final_url, "title": await page.title(), "used_last_url": used_fallback,
-                  "status": _cstatus}
-        # Post-click page text, same rationale as navigate — the state after a
-        # click is usually what the model wants to read next.
-        nav_text_chars = int(op.get("nav_text_chars", 8 * 1024))
-        if nav_text_chars > 0:
-            text, truncated, full_len = await _body_excerpt(page, nav_text_chars)
-            if text:
-                result["text"] = text
-                result["length"] = full_len
-                result["truncated"] = truncated
+            else:
+                raise RuntimeError(
+                    f"selector {selector!r} is in the DOM but never became "
+                    f"clickable within {probe_ms}ms — it is likely HIDDEN until "
+                    f"an opener (menu/dialog/dropdown) is clicked first, and "
+                    f"this atomic op reloaded the page so that opened state is "
+                    f"gone. Run the whole flow in ONE context with "
+                    f"op='interact', e.g. actions=[{{\"action\":\"click\","
+                    f"\"selector\":\"<the opener>\"}}, {{\"action\":\"click\","
+                    f"\"selector\":\"{selector}\"}}]."
+                )
+        # §5BD: the click IS done. What it set off (a page, a tab, a question, a file) and the page now: whatever
+        # goes wrong from here on is told beside it, never in its place.
+        result.update(url=page.url, title="", used_last_url=used_fallback, status=status, start_status=start_status)
+        for _ in range(2):
+            try:
+                if _WATCH is not None:
+                    page = await _WATCH.settle()
+                    result["status"] = _WATCH.status(page, status)
+                result["url"] = page.url
+                if _WATCH is not None and _WATCH.waiting is not None:
+                    break                       # the browser shows nothing of a page it is leaving
+                _write_last_url(op["profile_dir"], page.url)
+                result["title"] = await asyncio.wait_for(page.title(), timeout=3.0)
+                # Post-click page text, same rationale as navigate — the state after a
+                # click is usually what the model wants to read next.
+                nav_text_chars = int(op.get("nav_text_chars", 8 * 1024))
+                if nav_text_chars > 0:
+                    text, truncated, full_len = await _body_excerpt(page, nav_text_chars)
+                    result["length"], result["truncated"] = full_len, truncated     # 0 too: "no text" is said
+                    if text:
+                        result["text"] = text
+                    frames = await _frames_unread(page)
+                    if frames:
+                        result["unread_frames"] = frames
+                break
+            except Exception as e:  # noqa: BLE001 — a tab that closed itself meanwhile: once more, on the one before
+                if not page.is_closed():
+                    trouble = trouble or _flat(f"{type(e).__name__}: {e}")
+                    break
+        if trouble:
+            result["unfinished"] = trouble
+        if _WATCH is not None and _WATCH.events(0):
+            result["events"] = _WATCH.events(0)
         return result
 
-    return await _with_context(op["profile_dir"], op.get("proxy"), op["timeout_ms"], run)
+    def done_but_late(page, budget_ms):
+        """The call's time ran out after the click: that it was done is the news."""
+        if not _was_done(0):
+            return None
+        result.setdefault("url", _WATCH.page.url)
+        result.update(unfinished=f"the time of the call ({budget_ms} ms) ran out", events=_WATCH.events(0))
+        return result
+
+    return await _with_context(op["profile_dir"], op.get("proxy"), op["timeout_ms"], run,
+                               on_timeout=done_but_late, wait_until=wait_until,
+                               download_max=op.get("download_max_bytes"))
 
 
 async def op_screenshot(op):
@@ -1760,8 +2535,7 @@ async def op_screenshot(op):
     click_center = bool(op.get("click_center"))
 
     async def run(page):
-        resp = await page.goto(url, wait_until=wait_until)
-        status = resp.status if resp else None   # §4HH: the document's status
+        status = await _goto(page, url, wait_until, op["timeout_ms"])   # §4HH: the document's status
         # Interaction-gated content (e.g. a pointer-lock WebGL game that only
         # starts rendering after a click, or a scene that needs a beat to
         # paint) is invisible to a bare goto→shoot. settle_ms waits for the
@@ -1772,15 +2546,21 @@ async def op_screenshot(op):
         if click_center:
             try:
                 vp = page.viewport_size or {"width": 1280, "height": 720}
-                await page.mouse.click(vp["width"] // 2, vp["height"] // 2)
+                with _acting(0, "click"):
+                    await page.mouse.click(vp["width"] // 2, vp["height"] // 2)
                 await page.wait_for_timeout(int(op.get("post_click_ms") or 800))
             except Exception:
                 pass
+            if _WATCH is not None:
+                page = await _WATCH.settle()
+                status = _WATCH.status(page, status)
         await _save_screenshot(page, out_path, full_page)
         final_url = page.url
         _write_last_url(op["profile_dir"], final_url)
         result = {"path": out_path, "url": final_url, "status": status,
                   "used_last_url": used_fallback}
+        if _WATCH is not None and _WATCH.events(0):
+            result["events"] = _WATCH.events(0)
         try:
             result["title"] = await page.title()
         except Exception:
@@ -1806,7 +2586,8 @@ async def op_screenshot(op):
             result["pre_interaction"] = probe
         return result
 
-    return await _with_context(op["profile_dir"], op.get("proxy"), op["timeout_ms"], run)
+    return await _with_context(op["profile_dir"], op.get("proxy"), op["timeout_ms"], run,
+                               wait_until=wait_until, download_max=op.get("download_max_bytes"))
 
 
 async def op_close(op):
@@ -1837,7 +2618,7 @@ async def op_interact(op):
 
     Each action is a dict with an "action" field and action-specific
     params:
-      {"action": "goto", "url": "...", "wait_until": "load"}
+      {"action": "goto", "url": "..."}   # waits like `navigate`
       {"action": "click", "selector": "..."}
       {"action": "dblclick", "selector": "..."}  # required for
           # ondblclick-bound UIs (desktop-icon launchers etc.)
@@ -1847,6 +2628,13 @@ async def op_interact(op):
       {"action": "screenshot", "out_path": "..."}
       {"action": "sleep", "ms": N}
       {"action": "evaluate", "js": "...", "max_chars": N}
+      {"action": "press", "key": "Enter", "selector": "..."}   # no selector: where the focus is
+      {"action": "select", "selector": "...", "value": "..."}  # the option's value or its text
+      {"action": "upload", "selector": "...", "path": "/workspace/..."}
+
+    A step with ``frame`` (an iframe's CSS selector, name or part of its URL)
+    works inside that iframe. ``dialog: "dismiss"`` answers no to a question
+    the step sets off, ``prompt_text`` answers a prompt() (§5BD; see _Watch).
 
     ``evaluate`` runs a JS expression (or arrow function) in the page and
     returns its JSON-serialised value. This is the ground-truth probe for
@@ -1907,7 +2695,10 @@ async def op_interact(op):
         if initial_url is not None:
             _write_last_url(op["profile_dir"], initial_url)       # §4LN: the page asked for
             try:
-                _iresp = await page.goto(initial_url, wait_until=initial_wait_until)
+                _istatus, _came = await _goto_or_file(page, initial_url, initial_wait_until, op["timeout_ms"], -1)
+                if _came:
+                    results.append({"index": -1, "action": "goto", "ok": True, "url": initial_url, "title": _A_FILE,
+                                    "events": _came})
                 _write_last_url(op["profile_dir"], page.url)
                 # §4PC: the implicit goto used to discard its response, so a
                 # 403 challenge page read as STATUS: OK through `interact`
@@ -1915,7 +2706,7 @@ async def op_interact(op):
                     _ititle = await asyncio.wait_for(page.title(), timeout=3.0)
                 except Exception:
                     _ititle = ""
-                initial_goto = {"status": (_iresp.status if _iresp else None), "url": page.url, "title": _ititle}
+                initial_goto = {"status": _istatus, "url": page.url, "title": _ititle}
                 progress["initial_goto"] = initial_goto
             except Exception as e:
                 return {
@@ -1943,14 +2734,18 @@ async def op_interact(op):
                 continue
             name = step.get("action")
             try:
+                if _WATCH is not None:          # §5BD: what the step before set off comes first (a page, a tab)
+                    page = await _WATCH.before(name, step)
+                root = (await _in_frame(page, step["frame"], op["timeout_ms"])
+                        if step.get("frame") and name in _FRAME_STEPS else page)
                 if name == "goto":
                     url = step.get("url")
                     if not url:
                         raise ValueError("goto requires 'url'")
-                    wu = step.get("wait_until", "load")
+                    wu = step.get("wait_until") or initial_wait_until     # §5BD: the milestone `navigate` uses
                     _write_last_url(op["profile_dir"], url)        # §4LN: the page asked for
                     try:
-                        _resp = await page.goto(url, wait_until=wu)
+                        _gstatus, _came = await _goto_or_file(page, url, wu, op["timeout_ms"], idx)
                     except Exception as nav_exc:
                         # A failed navigation is terminal for the whole
                         # sequence — see the docstring above. Record
@@ -1965,6 +2760,10 @@ async def op_interact(op):
                             "aborted_sequence": True,
                         })
                         break
+                    if _came:
+                        results.append({"index": idx, "action": "goto", "ok": True, "url": url, "title": _A_FILE,
+                                        "events": _came})
+                        continue
                     _write_last_url(op["profile_dir"], page.url)
                     # §4LN: the document status, so the host can tell a 403 /
                     # challenge page from the page itself (interact had no
@@ -1972,7 +2771,7 @@ async def op_interact(op):
                     results.append({
                         "index": idx, "action": "goto", "ok": True,
                         "url": page.url, "title": await page.title(),
-                        "status": getattr(_resp, "status", None),
+                        "status": _gstatus,
                     })
                 elif name == "click":
                     sel = step.get("selector")
@@ -1995,7 +2794,7 @@ async def op_interact(op):
                     wait_for_hidden = step.get("wait_for_hidden")
                     if wait_for_hidden:
                         try:
-                            await page.wait_for_selector(
+                            await root.wait_for_selector(
                                 wait_for_hidden,
                                 state="hidden",
                                 timeout=int(step.get(
@@ -2022,17 +2821,14 @@ async def op_interact(op):
                     # a CSS transition that Playwright deems "not
                     # stable" but whose target is still the right
                     # element — explicit LLM-driven escape hatch.
-                    await _require_selector(page, sel, op["timeout_ms"])
-                    _cover = (await _covered_note(page, sel, "click")
+                    await _require_selector(root, sel, op["timeout_ms"])
+                    _cover = (await _covered_note(root, sel, "click")
                               if step.get("force") else "")
-                    _dbl = (not _cover) and await _dblclick_only(page, sel)
-                    _before = await _page_sig(page) if _dbl else None
-                    if step.get("force"):
-                        await page.click(sel, force=True)
-                    else:
-                        await page.click(sel)
+                    _dbl = (not _cover) and await _dblclick_only(root, sel)
+                    _before = await _page_sig(root) if _dbl else None
+                    await _mouse(root, sel, idx, name, step, op["timeout_ms"])
                     _r = {"index": idx, "action": "click", "ok": True, "selector": sel}
-                    _note = _cover or (await _dblclick_only_effect(page, sel, _before, _dbl) if _dbl else "")
+                    _note = _cover or (await _dblclick_only_effect(root, sel, _before, _dbl) if _dbl else "")
                     if _note:
                         _r["no_effect"] = _note
                     elif _dbl:
@@ -2055,7 +2851,7 @@ async def op_interact(op):
                     wait_for_hidden = step.get("wait_for_hidden")
                     if wait_for_hidden:
                         try:
-                            await page.wait_for_selector(
+                            await root.wait_for_selector(
                                 wait_for_hidden,
                                 state="hidden",
                                 timeout=int(step.get(
@@ -2069,13 +2865,10 @@ async def op_interact(op):
                                 f"timed out before dblclick({sel!r}): "
                                 f"{type(wait_exc).__name__}: {wait_exc}"
                             )
-                    await _require_selector(page, sel, op["timeout_ms"])
-                    _cover = (await _covered_note(page, sel, "dblclick")
+                    await _require_selector(root, sel, op["timeout_ms"])
+                    _cover = (await _covered_note(root, sel, "dblclick")
                               if step.get("force") else "")
-                    if step.get("force"):
-                        await page.dblclick(sel, force=True)
-                    else:
-                        await page.dblclick(sel)
+                    await _mouse(root, sel, idx, name, step, op["timeout_ms"])
                     _r = {"index": idx, "action": "dblclick", "ok": True, "selector": sel}
                     _note = _cover
                     if _note:
@@ -2085,16 +2878,21 @@ async def op_interact(op):
                     sel = step.get("selector")
                     max_chars = int(step.get("max_chars", 64 * 1024))
                     if sel:
-                        el = await page.query_selector(sel)
+                        el = await root.query_selector(sel)
                         if not el:
                             raise ValueError(
                                 f"selector {sel!r} did not match any element"
                             )
                         text = (await el.inner_text()).strip()
                     else:
-                        text = await page.evaluate(
-                            "() => document.body ? document.body.innerText : ''"
-                        )
+                        _w = _WATCH.waiting if _WATCH is not None else None       # it was waited for already
+                        try:
+                            text = await asyncio.wait_for(
+                                root.evaluate("() => document.body ? document.body.innerText : ''"),
+                                min(op["timeout_ms"] / 1000.0, 3.0 if _w else 1e9))
+                        except asyncio.TimeoutError:
+                            raise RuntimeError("timed out: the page could not be read" + (
+                                f" while the browser still waits for {_w['url']}" if _w else ""))
                     full_len = len(text)  # capture BEFORE truncating
                     truncated = False
                     if len(text) > max_chars:
@@ -2105,6 +2903,8 @@ async def op_interact(op):
                         "selector": sel, "text": text,
                         # True length, not the capped length (see extract_text above).
                         "length": full_len, "truncated": truncated,
+                        **({"unread_frames": _uf} if not sel and root is page
+                           and (_uf := await _frames_unread(page)) else {}),
                     })
                 elif name == "fill":
                     sel = step.get("selector")
@@ -2114,7 +2914,7 @@ async def op_interact(op):
                     wait_for_hidden = step.get("wait_for_hidden")
                     if wait_for_hidden:
                         try:
-                            await page.wait_for_selector(
+                            await root.wait_for_selector(
                                 wait_for_hidden,
                                 state="hidden",
                                 timeout=int(step.get(
@@ -2128,8 +2928,10 @@ async def op_interact(op):
                                 f"timed out before fill({sel!r}): "
                                 f"{type(wait_exc).__name__}: {wait_exc}"
                             )
-                    await _require_selector(page, sel, op["timeout_ms"])
-                    await page.fill(sel, text)
+                    await _require_selector(root, sel, op["timeout_ms"])
+                    await _ready(root, sel, "editable", op["timeout_ms"])
+                    with _acting(idx, name, step):
+                        await root.fill(sel, text)
                     results.append({
                         "index": idx, "action": "fill", "ok": True,
                         "selector": sel, "length": len(text),
@@ -2159,7 +2961,7 @@ async def op_interact(op):
                         )
                     if not sel:
                         raise ValueError("wait_for_selector requires 'selector'")
-                    await page.wait_for_selector(sel, state=state, timeout=timeout_ms)
+                    await root.wait_for_selector(sel, state=state, timeout=timeout_ms)
                     results.append({
                         "index": idx, "action": "wait_for_selector", "ok": True,
                         "selector": sel, "state": state,
@@ -2196,8 +2998,9 @@ async def op_interact(op):
                     _eval_timeout_s = max(
                         1.0, int(step.get("timeout_ms", op["timeout_ms"])) / 1000.0)
                     try:
-                        value = await asyncio.wait_for(
-                            page.evaluate(js), timeout=_eval_timeout_s)
+                        with _acting(idx, name, step):
+                            value = await asyncio.wait_for(
+                                root.evaluate(js), timeout=_eval_timeout_s)
                     except asyncio.TimeoutError:
                         raise RuntimeError(
                             f"evaluate timed out after {_eval_timeout_s:.0f}s — "
@@ -2225,20 +3028,70 @@ async def op_interact(op):
                         "value": as_json,
                         "length": full_len, "truncated": truncated,
                     })
+                elif name == "press":
+                    key, sel = step.get("key"), step.get("selector")
+                    if not key:
+                        raise ValueError("press requires 'key', e.g. \"Enter\"")
+                    if sel or root is not page:
+                        sel = sel or "body"
+                        await _require_selector(root, sel, op["timeout_ms"])
+                    with _acting(idx, name, step):
+                        await asyncio.wait_for(
+                            root.press(sel, str(key), no_wait_after=True) if sel else page.keyboard.press(str(key)),
+                            timeout=op["timeout_ms"] / 1000.0)
+                    results.append({"index": idx, "action": "press", "ok": True, "selector": sel, "key": str(key)})
+                elif name == "select":
+                    sel, want = step.get("selector"), step.get("value")
+                    if not sel or want is None:
+                        raise ValueError("select requires 'selector' and 'value' (the option's value or its text)")
+                    await _require_selector(root, sel, op["timeout_ms"])
+                    want = [str(v) for v in (want if isinstance(want, list) else [want])]
+                    have = await root.eval_on_selector(sel, _OPTIONS_JS)
+                    if have is None:
+                        raise ValueError(f"{sel!r} is not a <select>: use click (a drop-down made of other elements "
+                                         "opens and is chosen by clicks) or fill")
+                    if [v for v in want if not any(v in (o["value"], o["text"]) for o in have)]:
+                        raise ValueError(f"{sel!r} has no option {want}. Its options: "
+                                         + "; ".join(o["text"] or o["value"] for o in have[:30]))
+                    # an option's value before the text of another: <option value=0>1</option><option value=1>2</option>
+                    pick = [next((i for i, o in enumerate(have) if v == o["value"]),
+                                 next((i for i, o in enumerate(have) if v == o["text"]), 0)) for v in want]
+                    await _ready(root, sel, "enabled", op["timeout_ms"])
+                    with _acting(idx, name, step):
+                        got = await root.select_option(sel, index=pick, no_wait_after=True)
+                    results.append({"index": idx, "action": "select", "ok": True, "selector": sel, "value": got})
+                elif name == "upload":
+                    sel, path = step.get("selector"), str(step.get("path") or "")
+                    if not sel or not path:
+                        raise ValueError("upload requires 'selector' (the file input) and 'path' (a workspace file)")
+                    # the host vetted the path; a program in the container may have swapped the file since
+                    if (_file_escapes_sandbox(path, os.path.dirname(os.path.abspath(op["profile_dir"])))
+                            or os.path.realpath(path) != os.path.normpath(path) or not os.path.isfile(path)):
+                        raise ValueError(f"{path} is not a regular file of the workspace: not uploaded")
+                    await _require_selector(root, sel, op["timeout_ms"])
+                    with _acting(idx, name, step):
+                        await root.set_input_files(sel, path)
+                    results.append({"index": idx, "action": "upload", "ok": True, "selector": sel, "path": path,
+                                    "site": urlparse(root.url or "").netloc or root.url})
                 else:
                     raise ValueError(
                         f"unknown action {name!r}; valid: "
-                        "goto, click, dblclick, extract_text, fill, "
+                        "goto, click, dblclick, press, fill, select, upload, extract_text, "
                         "wait_for_selector, screenshot, sleep, evaluate"
                     )
             except Exception as e:
+                _done = (f"the {name} WAS done, only what followed failed: do not repeat it before you have looked at "
+                         "the page. " if _was_done(idx) else "")
                 results.append({
                     "index": idx, "action": name, "ok": False,
-                    "error": f"{type(e).__name__}: {e}",
+                    "error": f"{_done}{type(e).__name__}: {e}",
                 })
                 if stop_on_error:
                     break
 
+        if _WATCH is not None:                  # §5BD: what the last step set off
+            page = await _WATCH.settle()
+            _WATCH.attach(results)
         progress["idx"] = len(actions)          # §4RX review: every step ran; only the snapshot is left
         # Final snapshot so the caller doesn't need a trailing no-op
         # action just to learn where the sequence landed.
@@ -2258,11 +3111,12 @@ async def op_interact(op):
             "actions": results,
             **({"covered_controls": _covered} if _covered else {}),
             "final_url": final_url,
-            "final_title": await page.title(),
+            "final_title": "" if _WATCH is not None and _WATCH.waiting else await _soon(page.title(), ""),
             "used_last_url": used_fallback,
             "aborted": aborted,
             "abort_reason": "goto_failed" if aborted else None,
             **({"initial_goto": initial_goto} if initial_goto else {}),
+            **({"final_status": _WATCH.status(page)} if _WATCH is not None and not aborted else {}),
         }
 
     def budget_partial(page, budget_ms):
@@ -2278,13 +3132,18 @@ async def op_interact(op):
         if in_flight and not (results and results[-1].get("index") == idx):
             # "timed out" keeps an in-flight evaluate out of §4RJ's "your
             # script threw" bucket (review: it read STATUS: OK)
-            _maybe = (" — it may already have taken effect"
-                      if progress["name"] in ("click", "dblclick", "fill", "evaluate", "goto") else "")
+            _maybe = (" — it WAS done: do not repeat it before you have looked at the page" if _was_done(idx) else
+                      " — it may already have taken effect"
+                      if progress["name"] in ("click", "dblclick", "fill", "evaluate", "goto", "press", "select",
+                                                      "upload") else "")
             results.append({
                 "index": idx, "action": progress["name"], "ok": False,
                 "error": (f"TimeoutError: timed out — the sequence ran out of its {budget_ms} ms "
                           f"total budget during this step{_maybe}"),
             })
+        if _WATCH is not None:
+            page = _WATCH.page
+            _WATCH.attach(results)
         final_url = page.url
         if progress["name"] != "goto" or not in_flight:     # an in-flight goto already wrote the page it asked for (§4LN)
             _write_last_url(op["profile_dir"], final_url)
@@ -2303,7 +3162,8 @@ async def op_interact(op):
         }
 
     return await _with_context(op["profile_dir"], op.get("proxy"), op["timeout_ms"], run,
-                               total_ms=op.get("total_timeout_ms"), on_timeout=budget_partial)
+                               total_ms=op.get("total_timeout_ms"), on_timeout=budget_partial,
+                               wait_until=initial_wait_until, download_max=op.get("download_max_bytes"))
 
 
 OPS = {

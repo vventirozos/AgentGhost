@@ -828,6 +828,34 @@ SITES = {
         'the skills dir under GHOST_HOME',
     ('tools/acquired_skills.py', 'AcquiredSkillManager.save_skill', '.write_text'):
         'the skills dir under GHOST_HOME',
+    ('tools/browser_runner.py', '_Watch._take', 'os.path.getsize (stat)'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_Watch._take', 'os.rename'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_Watch._take', 'os.unlink'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_dir_bytes', 'os.scandir (listing)'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_drop_half_logins', 'os.listdir (listing)'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_drop_half_logins', 'os.unlink'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_empty_dir', 'os.makedirs'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_empty_dir', 'os.unlink'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_empty_dir', 'shutil.rmtree'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_read_logins', 'os.open'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_write_logins', 'os.open'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_write_logins', 'os.replace'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_write_logins', 'os.unlink'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', 'op_interact.run', 'os.path.isfile (stat)'):
+        "§5BD: in the container: the upload's file, vetted on the host by `browser_events.upload_source` (pinned walk)",
     ('tools/browser_runner.py', '_profile_holders', 'open'):
         'runs INSIDE the sandbox container (shipped into it as a file) — not host code',
     ('tools/browser_runner.py', '_read_last_url', 'open'):

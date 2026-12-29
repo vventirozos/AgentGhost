@@ -18,7 +18,8 @@ _PROTECTED_IMAGE_NAME_RE = re.compile(r"^(?:gen_[0-9a-f]{8}|vision_[0-9a-f]{12})
 
 #: §4SH: interact sub-actions that are not operations of their own — named as
 #: the operation, the call runs as interact (click/extract_text/screenshot ARE ops)
-_INTERACT_ONLY_ACTIONS = frozenset({"evaluate", "fill", "dblclick", "wait_for_selector", "sleep", "goto"})
+_INTERACT_ONLY_ACTIONS = frozenset({"evaluate", "fill", "dblclick", "wait_for_selector", "sleep", "goto", "press",
+                                   "select", "upload"})
 
 
 def _as_interact_actions(operation, actions, kwargs):
@@ -334,6 +335,9 @@ def _runner_failure_hint(err: str) -> str:
     if "net::ERR_BLOCKED_BY_CLIENT" in e or "redirected to a non-public address" in e:
         parts.append("Policy refused that address (an internal, loopback or metadata host, possibly reached "
                      "by a redirect) — it cannot be read from here; use a different, public source.")
+    if "net::ERR_PROXY_CONNECTION_FAILED" in e:            # §5BD
+        parts.append("Tor itself is down on this machine (its proxy refused the connection): no address loads until "
+                     "it is back, this one or another. Do not retry; tell the user that Tor is down.")
     if "net::ERR_SOCKS_CONNECTION_FAILED" in e:            # §4RX: no route; 37 of 80 failures
         parts.append("Tor could not connect to that host — over Tor this is how an address that does "
                      "not exist fails (a guessed or misspelled domain), or a site that refuses Tor. Take "

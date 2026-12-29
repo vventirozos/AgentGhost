@@ -277,7 +277,7 @@ def _build_op_payload(
     if _nn:
         payload["nonce"] = _nn                    # §4PC: the sentinel frame nobody else can write
     if offset is not None:
-        payload["offset"] = max(0, int(offset))
+        payload["offset"] = max(0, _safe_int(offset, 0))
     if url is not None:
         payload["url"] = url
     if selector is not None:
@@ -446,7 +446,7 @@ def _mark_onion_dead(url: str, cause: str) -> None:
 from .host_reach import note_asked_reach, note_browser_reach  # noqa: E402
 from .host_memo import (  # noqa: E402
     _clearnet_host, _mark_host_failed, _mark_host_ok, _dead_host_notice,
-    _retired_onion_notice, ONION_FIRST_FAILURE_HINT)
+    _retired_onion_notice, note_host_loaded, ONION_FIRST_FAILURE_HINT)
 
 
 def _dead_onion_notice(url: str):
@@ -698,6 +698,9 @@ def webgl_denial_note(page_text: str) -> str:
     return WEBGL_CAPABILITY_NOTE if _WEBGL_DENIAL_RE.search(page_text or "") else ""
 
 
+from .browser_events import (  # noqa: E402  §5BD
+    RENDER_NOT_CHECKED, around, ended_on_nothing, event_lines, frame_lines, land_files, landed_hint, landed_view, unfinished_line,
+    no_text_line, upload_source)
 from .browser_tailnet import tailnet_refusal  # noqa: E402  §4UU-4
 
 
@@ -766,7 +769,7 @@ async def tool_browser(
         max_chars = max(256, min(_asked_chars, _MAX_TEXT_CHARS))
         if _asked_chars > _MAX_TEXT_CHARS:
             _max_chars_note = (f"\nNOTE: max_chars is capped at {_MAX_TEXT_CHARS}; to read further, call again "
-                               f"with offset={_MAX_TEXT_CHARS} (then {2 * _MAX_TEXT_CHARS}, …).")
+                               "with the offset the NEXT line gives.")
 
     def _err(msg: str, hint: str = None, ran: bool = False) -> "ToolOutcome":
         """A browser failure — and it says so.
@@ -977,6 +980,12 @@ async def tool_browser(
                 _note_shot(host_sub)
                 new_step["out_path"] = _to_container_path(sandbox_dir, host_sub)
                 _interact_shot_hosts[new_step["out_path"]] = host_sub
+            if new_step.get("action") == "upload":           # §5BD: a file leaves the workspace
+                new_step["path"], _why = upload_source(sandbox_dir, new_step.get("path"))
+                if _why:
+                    return _reject(f"actions[{idx}]: {_why}")
+                pretty_log("Browser Upload", f"{new_step['path']} to the page's {new_step.get('selector')!r} "
+                           f"({url or 'the page this call opens'})", icon=Icons.TOOL_BROWSER)
             # Heal a goto/navigate sub-action's file:// URL the same way the
             # top-level url is healed (so scoped files resolve mid-sequence).
             if new_step.get("action") in ("goto", "navigate") and new_step.get("url"):
@@ -1123,6 +1132,8 @@ async def tool_browser(
                 timeout=_first_t,
                 **_wd_kw
             )
+            ok, parsed = _parse_runner_output(output or "", str(payload.get("nonce") or ""))
+            _file_short = ok and await land_files(parsed, sandbox_dir)       # §5BD: before the next call empties its folder
     except Exception as e:
         pretty_log("Browser Failed", f"{operation}: {type(e).__name__}: {e}",
                    icon=Icons.FAIL, level="ERROR")
@@ -1136,7 +1147,6 @@ async def tool_browser(
     if "[SANDBOX INFRA ERROR" in (output or ""):
         _note_sandbox_down()
         return _sandbox_down_result()
-    ok, parsed = _parse_runner_output(output or "", _nonce)
 
     # Chromium launch-race retry (2026-07-31, probe req 68033190). The first
     # atomic op after recent browser activity can hit `TargetClosedError:
@@ -1146,7 +1156,8 @@ async def tool_browser(
     # serialises our runner subprocesses, not Chromium's own shutdown. One
     # bounded retry after a short settle absorbs it; without this the agent
     # self-heals but burns ~2 turns and an error strike doing so.
-    if not ok and "TargetClosedError" in str(parsed):
+    # §5BD: only when the browser did not START. The same error from a page that closed itself ran the click twice.
+    if not ok and "TargetClosedError" in str(parsed) and "launch_persistent_context" in str(parsed):
         log_launch_race(pretty_log, operation, parsed)           # §4SK: INFO, with the runner's text
         await asyncio.sleep(1.5)
         _retry_t = _exec_timeout_for(_deadline, subprocess_timeout)
@@ -1164,7 +1175,8 @@ async def tool_browser(
                         sandbox_manager.execute, cmd,
                         timeout=_retry_t, **_wd_kw
                     )
-                ok, parsed = _parse_runner_output(output or "", _nonce)
+                    ok, parsed = _parse_runner_output(output or "", _nonce)
+                    _file_short = ok and await land_files(parsed, sandbox_dir)
                 if not ok:
                     log_launch_race(pretty_log, operation, parsed, retry_failed=True)
             except Exception as e:
@@ -1207,7 +1219,8 @@ async def tool_browser(
                         sandbox_manager.execute, retry_cmd,
                         timeout=_retry_t, **_wd_kw
                     )
-                ok, parsed = _parse_runner_output(output or "", _nonce)
+                    ok, parsed = _parse_runner_output(output or "", _nonce)
+                    _file_short = ok and await land_files(parsed, sandbox_dir)
             except Exception as e:
                 logger.debug("navigate commit-retry failed: %s", e)
     if ok and operation not in ("interact", "close"):
@@ -1385,6 +1398,12 @@ async def tool_browser(
     # Pretty-print the success result for the LLM. Keep each op's
     # return shape deterministic so downstream prompts can rely on it.
     header = f"--- BROWSER RESULT ---\nSTATUS: OK\nOP: {operation}"
+    # §5BD: files the steps brought are stored now; one that is not there, or a next page that did not load, is not OK
+    _short = ("a file was not saved, or is not what its name says" if _file_short else
+              "the page this led to did not load" if ended_on_nothing(parsed) else
+              "the click was done, what followed is not known" if parsed.get("unfinished") else "")
+    if _short and operation != "interact":
+        header = header.replace("STATUS: OK", f"STATUS: PARTIAL ({_short})", 1)
     # §4HH: a document that answered 4xx/5xx, or a bot-challenge interstitial
     # with no article behind it, is a fetch that DID NOT read the page. It
     # was labelled OK (12.8% of corpus fetches) and the model cited the
@@ -1393,10 +1412,13 @@ async def tool_browser(
     if _blocked:
         header = (f"--- BROWSER RESULT ---\nSTATUS: BLOCKED ({_blocked})\nOP: {operation}"
                   f"\nHINT: {blocked_page_hint(_blocked, parsed.get('url') or _nav_url)}")
-        _mark_host_failed(_nav_url, f"blocked: {_blocked}")      # the memo decides (host_level_block)
+        _refused_url = _nav_url
+        if operation == "click":                                 # §5BD: the page it LED to refused, not the one it is on
+            _refused_url = parsed.get("url") or _nav_url
+            note_host_loaded(_nav_url, parsed.get("start_status"))
+        _mark_host_failed(_refused_url, f"blocked: {_blocked}")  # the memo decides (host_level_block)
         note_browser_reach(_nav_url, True)                       # §4VG: a refusal is an answer
-    elif ok and operation in ("navigate", "extract_text", "click", "screenshot", "interact") and not (
-            operation == "interact" and _interact_read_failed(parsed)):   # §4RX r2: an aborted goto proves nothing
+    elif ok and operation in ("navigate", "extract_text", "click", "screenshot"):     # interact: judged below
         _mark_host_ok(_nav_url)                                  # §4PC: any clean load clears it
         note_browser_reach(_nav_url, True)                       # §4VG
     if _nav_suggestion:
@@ -1421,6 +1443,8 @@ async def tool_browser(
         # §4LN: a success is DECLARED — the page's own text ("TypeError: …",
         # "Exception handling", a CI log's "EXIT CODE: 1") is content, and
         # every text sniffer re-read it as this call failing.
+        if _short:
+            return ToolOutcome.partial(text, world_changed=True, reason_code="browser_partial")
         return ToolOutcome.ok(text)
     js_diag = _format_js_diagnostics(parsed)
 
@@ -1430,19 +1454,20 @@ async def tool_browser(
         return _declared(
             f"{header}\nURL: {parsed.get('url')}\n"
             f"HTTP_STATUS: {parsed.get('status')}\n"
-            f"TITLE: {parsed.get('title')}{js_diag}{_pre_interaction_line(parsed)}"
+            f"TITLE: {parsed.get('title')}{js_diag}{_pre_interaction_line(parsed)}{around(parsed)}{no_text_line(parsed)}"
             f"{_main_image_line(parsed)}{_text_block(parsed)}{_links_block(parsed)}"
         )
     if operation == "extract_text":
         body = parsed.get("text", "")
         trunc = " (truncated)" if parsed.get("truncated") else ""
         _http = f"\nHTTP_STATUS: {parsed.get('status')}" if parsed.get("status") is not None else ""
-        _off = int(parsed.get("offset") or 0)
-        _next = (f"\nNEXT: offset={_off + len(body)} reads the rest" if parsed.get("truncated") else "")
+        _off = int(parsed.get("offset") or 0)                    # §5BD: NEXT is counted by the runner, on the raw text
+        _next = f"\nNEXT: offset={parsed.get('next_offset', _off + len(body))} reads the rest" if parsed.get("truncated") else ""
         return _declared(
             f"{header}\nURL: {parsed.get('url')}{_http}\n"
             f"TITLE: {parsed.get('title')}\n"
             f"LENGTH: {parsed.get('length')}{trunc}{(' OFFSET: ' + str(_off)) if _off else ''}{_next}{_max_chars_note}{js_diag}"
+            f"{around(parsed)}{no_text_line(dict(parsed, selector=selector))}"
             f"{_main_image_line(parsed)}{_links_block(parsed)}\n"
             f"--- TEXT ---\n{body}"
         )
@@ -1452,7 +1477,7 @@ async def tool_browser(
         # crashed page JS looked identical to one that worked.
         return _declared(
             f"{header}\nURL: {parsed.get('url')}\n"
-            f"TITLE: {parsed.get('title')}{js_diag}"
+            f"TITLE: {parsed.get('title')}{js_diag}{unfinished_line(parsed)}{around(parsed)}{no_text_line(parsed)}"
             f"{_text_block(parsed)}"
         )
     if operation == "screenshot":
@@ -1466,7 +1491,9 @@ async def tool_browser(
         render_line = ""
         try:
             probe = analyze_screenshot_render(screenshot_host_path, sandbox_dir=sandbox_dir)
-            if probe:
+            if probe is None:
+                render_line = RENDER_NOT_CHECKED
+            else:
                 render_line = (
                     f"\nRENDER_CHECK: {probe['verdict'].upper()} "
                     f"(dominant_colour={probe['dominant_pct']:.0%}, "
@@ -1493,7 +1520,7 @@ async def tool_browser(
         return _declared(
             f"{header}\nURL: {parsed.get('url')}\n"
             f"SAVED: {host_rel}\n"
-            f"DOWNLOAD: /api/download/{host_rel}{_fresh_shot_note}{js_diag}{render_line}{dom_line}"
+            f"DOWNLOAD: /api/download/{host_rel}{_fresh_shot_note}{js_diag}{around(parsed)}{render_line}{dom_line}"
             f"{_fresh_load_line(parsed)}"
             f"{_pre_interaction_line(parsed)}"
             f"{_UNSEEN_SCREENSHOT_NOTE}"
@@ -1528,11 +1555,20 @@ async def tool_browser(
                            if r.get("action") == "goto" and r.get("ok")), None)
         if _last_goto is None and isinstance(parsed.get("initial_goto"), dict):
             _last_goto = parsed["initial_goto"]                      # §4PC: the implicit first navigation
-        _ib = (blocked_page_reason(goto_page_view(action_results, _last_goto)) if _last_goto else "")
+        for _g in [parsed.get("initial_goto")] + action_results:        # §5BD: pages that loaded: these sites work
+            if isinstance(_g, dict) and _g.get("url") and not blocked_page_reason(_g):
+                note_host_loaded(_g["url"], _g.get("status"))
+        _landed = landed_view(parsed, action_results, _last_goto)        # §5BD: a step (not a goto) led further
+        _gb = blocked_page_reason(goto_page_view(action_results, _last_goto)) if _last_goto else ""
+        _ib = blocked_page_reason(_landed) if _landed else _gb
+        if not _gb and not _interact_read_failed(parsed):            # §4RX r2: an aborted goto proves nothing. §5BD: and
+            _mark_host_ok(_nav_url)                                  # only once it is judged: a refusing site was cleared
+        note_browser_reach(_nav_url, True) if not _interact_read_failed(parsed) else None           # §4VG
         if _ib:
-            _ib_url = _last_goto.get("url") or ""
+            _ib_url = (_landed or _last_goto).get("url") or ""
             header = header.replace(
-                "STATUS: OK", f"STATUS: BLOCKED ({_ib})\nHINT: {blocked_page_hint(_ib, _ib_url)}", 1)
+                "STATUS: OK", f"STATUS: BLOCKED ({_ib})\nHINT: "
+                f"{landed_hint(_ib) if _landed else blocked_page_hint(_ib, _ib_url)}", 1)
             _interact_status = "blocked"
             if not _is_own_host_url(_ib_url):
                 _mark_host_failed(_ib_url, f"blocked: {_ib}")
@@ -1541,6 +1577,9 @@ async def tool_browser(
                 "STATUS: OK",
                 "STATUS: ERROR (every action failed)" if _interact_status == "failed"
                 else f"STATUS: PARTIAL ({err_count} of {len(action_results)} actions failed)", 1)
+        elif _short:
+            _interact_status = "partial"
+            header = header.replace("STATUS: OK", f"STATUS: PARTIAL ({_short})", 1)
         lines = [
             header,
             f"FINAL_URL: {parsed.get('final_url')}",
@@ -1563,6 +1602,7 @@ async def tool_browser(
             )
         if parsed.get("budget_exhausted"):
             lines.append(budget_used_up_line(parsed))                # §4RX
+        lines += event_lines(parsed.get("page_events"), own=False).split("\n")[1:]      # §5BD
         if js_diag:
             # Surface uncaught exceptions / console errors collected across
             # the whole interact sequence — strip the leading newline the
@@ -1586,7 +1626,7 @@ async def tool_browser(
                     # §4LN: the whole text (already capped runner-side at the
                     # action's max_chars) — a 500-char teaser hid what the
                     # model asked to read, and it re-read in a loop.
-                    lines.append(f"      TEXT: {text}")
+                    lines.append(f"      TEXT: {text}" + frame_lines(r, "      ") + no_text_line(r, "      "))
                 elif act in ("click", "dblclick"):
                     lines.append(f"  [{idx}] {status} {act} {r.get('selector')!r}" + no_effect_line(r))
                 elif act == "goto":
@@ -1607,7 +1647,9 @@ async def tool_browser(
                     try:
                         _hp = _interact_shot_hosts.get(r.get("path", ""))
                         probe = analyze_screenshot_render(_hp, sandbox_dir=sandbox_dir) if _hp else None
-                        if probe:
+                        if _hp and probe is None:
+                            lines.append("      " + RENDER_NOT_CHECKED.strip())
+                        elif probe:
                             lines.append(
                                 f"      RENDER_CHECK: {probe['verdict'].upper()} "
                                 f"(dominant_colour={probe['dominant_pct']:.0%}, "
@@ -1625,6 +1667,10 @@ async def tool_browser(
                     lines.append(
                         f"  [{idx}] {status} wait_for_selector {r.get('selector')!r}"
                     )
+                elif act in ("press", "select", "upload"):
+                    _w = {"press": r.get("key"), "select": r.get("value"), "upload": r.get("path")}[act]
+                    lines.append(f"  [{idx}] {status} {act} {_w!r} in {r.get('selector') or 'the focused element'!r}"
+                                 + (f" on {r.get('site')}" if act == "upload" else ""))
                 elif act == "sleep":
                     lines.append(f"  [{idx}] {status} sleep {r.get('ms')}ms")
                 elif act == "evaluate":
@@ -1641,6 +1687,7 @@ async def tool_browser(
                 lines.append(
                     f"  [{idx}] {status} {act}: {r.get('error')}"
                 )
+            lines += event_lines(r.get("events"), indent="      ").split("\n")[1:]                 # §5BD
         _txt = "\n".join(lines)
         if _interact_status == "ok":
             return ToolOutcome.ok(_txt, world_changed=True)

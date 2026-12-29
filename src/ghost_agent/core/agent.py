@@ -5229,7 +5229,7 @@ def _has_interaction_evidence(tools_run: Optional[list]) -> bool:
         if re.search(r"^OP: interact\b", content, re.MULTILINE) and (
                 "⚠ NO EFFECT" not in content
                 # §4NW: an interact counts unless EVERY click in it missed
-                or re.search(r"^\s+\[\d+\] OK (?:click|dblclick|fill)\b[^\n]*\n(?!\s+⚠ NO EFFECT)",
+                or re.search(r"^\s+\[\d+\] OK (?:click|dblclick|fill|press|select|upload)\b[^\n]*\n(?!\s+⚠ NO EFFECT)",
                              content + "\n", re.MULTILINE)):
             return True
     return False

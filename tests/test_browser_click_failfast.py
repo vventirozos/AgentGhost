@@ -47,7 +47,9 @@ class _FakePage:
         self.url = url
         return None
 
-    async def click(self, selector, force=False, timeout=None):
+    async def click(self, selector, force=False, timeout=None, **kw):
+        if kw.get("trial"):          # §5BD: waits for the element, does not click
+            return
         self.click_calls.append(selector)
 
     async def wait_for_selector(self, selector, state="visible", timeout=None):

@@ -43,6 +43,31 @@ _LAST_CLEARNET_OK = [0.0]
 _TOR_OK_WINDOW_S = 600.0
 
 
+#: §5BD: when a page of each host last loaded. One refused page of a site that just worked (a members' area, a
+#: forbidden link) is that PAGE's answer: it closed the whole site for 6 h.
+_LOADED: Dict[str, float] = {}
+_LOADED_WINDOW_S = 3600.0
+#: … but not for ever: refused pages since the last one that loaded, by memo key (a probe's are its own)
+_REFUSED_SINCE: Dict[str, int] = {}
+_REFUSALS_OF_PAGES = 2
+
+
+def note_host_loaded(url: str, status=None) -> None:
+    """A page of this host loaded (``status``: its HTTP status, None when it is not known)."""
+    host = _clearnet_host(url)
+    if host and not (isinstance(status, int) and status >= 400):
+        _LOADED.pop(host, None)
+        _LOADED[host] = time.monotonic()
+        for k in [k for k in _REFUSED_SINCE if k.split(_PROBE_SEP)[-1] == host]:
+            _REFUSED_SINCE.pop(k, None)
+        while len(_LOADED) > 512:
+            _LOADED.pop(next(iter(_LOADED)))
+
+
+def _loaded_recently(host: str) -> bool:
+    return host in _LOADED and time.monotonic() - _LOADED[host] < _LOADED_WINDOW_S
+
+
 def tor_recently_ok(window: float = _TOR_OK_WINDOW_S) -> bool:
     """A clearnet page loaded through the browser in the last `window` s."""
     return _LAST_CLEARNET_OK[0] > 0 and (time.monotonic() - _LAST_CLEARNET_OK[0]) < window
@@ -127,6 +152,12 @@ def _mark_host_failed(url: str, cause: str) -> None:
     if c.startswith("blocked:"):
         if not host_level_block(c[len("blocked:"):].strip()):
             return
+        if "HTTP 403" in c and "bot challenge" not in c and _loaded_recently(host):
+            _REFUSED_SINCE[key] = _REFUSED_SINCE.get(key, 0) + 1
+            while len(_REFUSED_SINCE) > 512:
+                _REFUSED_SINCE.pop(next(iter(_REFUSED_SINCE)))
+            if _REFUSED_SINCE[key] <= _REFUSALS_OF_PAGES:
+                return                                       # §5BD: the page, not the site
         kind = "block"
     elif ("page.goto" in lc or "net::err_" in lc) and any(m in lc for m in _HOST_FAIL_MARKERS):
         kind = "http2" if "http2" in lc else "timeout"     # socks: the short TTL too
@@ -153,6 +184,7 @@ def _mark_host_failed(url: str, cause: str) -> None:
 def _mark_host_ok(url: str) -> None:
     host = _clearnet_host(url)
     if host:
+        note_host_loaded(url)
         _HOST_FAILS.pop(host, None)
         for k in [k for k in _PROBE_HOST_FAILS if k.endswith(_PROBE_SEP + host)]:
             _PROBE_HOST_FAILS.pop(k, None)                   # the site loads: every probe's record of it goes too

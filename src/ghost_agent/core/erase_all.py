@@ -699,8 +699,11 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
             er.remove(child)
 
     def sweep_box():
-        if aside is not None:
-            return                              # what is still there is not in the copy
+        if aside is not None:                   # what is still there is not in the copy: only what never has one goes
+            for name in (k for k in EC.NOT_KEPT if k.startswith("sandbox/")):
+                if os.path.lexists(home / name):
+                    er.workspace(home / name)
+            return
         for p in ([q for q, base in EC.parked(home) if base == "sandbox"] if not files else []):
             er.workspace(p)
         for p in er.listing(box) if files else [box / n for n in SANDBOX_RECORDS]:

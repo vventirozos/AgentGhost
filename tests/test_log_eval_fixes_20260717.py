@@ -169,7 +169,7 @@ class TestSourcePins:
     def test_browser_runner_click_is_bounded_with_interact_steer(self):
         from ghost_agent.tools.browser import _runner_script
         src = _runner_script()
-        assert "page.click(selector, timeout=probe_ms)" in src
+        assert '_mouse(page, selector, 0, "click", {}, probe_ms)' in src
         assert "HIDDEN until" in src
         # The steer names the escape hatch.
         assert src.count("op='interact'") >= 2
