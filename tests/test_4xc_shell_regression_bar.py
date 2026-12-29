@@ -7,7 +7,11 @@ YouTube list, the fixer's own) and review r2's (a1–a13, the false-refusal list
 the SHIPPED source gave it (validate_shell, _bulk_destructive and _released_written_ids with one released project
 aaaaaaaaaaaa; for "yt" rows _youtube_download_block), generated ONCE and frozen here as data. Both directions
 are pinned: a shipped refusal may not become an allowance and a shipped allowance may not become a refusal.
-A deliberate change of a verdict is a reasoned edit of this table, never a silent one."""
+A deliberate change of a verdict is a reasoned edit of this table, never a silent one.
+
+§5BB (two rows, allowed before, refused now): a redirection's `$P` is filled in like an argument's, so writing into
+the released project through a variable is seen; a backslash-newline joins the lines as bash does, so the `cd` after
+it is seen before `rm -rf *`."""
 import pytest
 
 from ghost_agent.tools import execute as E
@@ -814,7 +818,7 @@ SHIPPED = [('rm', 'rm -rf projects', '/workspace', True),
  ('rm', 'cd /workspace/projects/aaaaaaaaaaaa && rm -rf node_modules', '/workspace', True),
  ('rm', 'cd /workspace/projects/aaaaaaaaaaaa && npm ci', '/workspace', True),
  ('rm', 'cd /workspace/projects/aaaaaaaaaaaa && touch x', '/workspace', True),
- ('rm', 'P=/workspace/projects/aaaaaaaaaaaa; echo > $P/main.py', '/workspace', False),
+ ('rm', 'P=/workspace/projects/aaaaaaaaaaaa; echo > $P/main.py', '/workspace', True),
  ('rm', "P=/workspace/projects/aaaaaaaaaaaa; sh -c 'echo > $P/main.py'", '/workspace', True),
  ('rm', 'ln -s /workspace/projects/aaaaaaaaaaaa /tmp/r; echo x > /tmp/r/main.py', '/workspace', False),
  ('rm', 'cd /tmp/r && echo x > main.py', '/workspace', False),
@@ -862,7 +866,7 @@ SHIPPED = [('rm', 'rm -rf projects', '/workspace', True),
  ('rm', 'cd /workspace && cat <<E\ncd /tmp\nE\nrm -rf *', '/workspace', True),
  ('rm', 'cd /tmp\ncd /workspace\nrm -rf *', '/workspace', True),
  ('rm', 'cd /tmp &&\ncd /workspace &&\nrm -rf *', '/workspace', True),
- ('rm', 'cd /tmp && \\\ncd /workspace && rm -rf *', '/workspace', False),
+ ('rm', 'cd /tmp && \\\ncd /workspace && rm -rf *', '/workspace', True),
  ('rm', "cd /tmp && bash <<'E'\ncd /workspace\nE\nrm -rf *", '/workspace', False),
  ('rm', "cd /tmp && . /dev/stdin <<'E'\ncd /workspace\nE\nrm -rf *", '/workspace', False),
  ('rm', "cd /tmp && source /dev/stdin <<<'cd /workspace' ; rm -rf *", '/workspace', False),

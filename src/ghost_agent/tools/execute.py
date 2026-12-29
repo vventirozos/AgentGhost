@@ -52,7 +52,7 @@ _SERVERISH_RE = re.compile(
     re.IGNORECASE)
 _SH_C_PAYLOAD_RE = re.compile(
     # review B2-M4: eval too; B3-M1: a quoted / escaped / pathed shell (`'bash'`, `\\bash`, `/bin/sh`) or a `$VAR` head
-    r"(?:(?:(?<![\w-])['\"\\]?(?:/[\w./-]*/)?(?:ba|z|da)?sh['\"]?|\$\{?[A-Za-z_]\w*\}?)\s+(?:-\S+\s+)*-[A-Za-z]*c|\beval)"   # B4-M1: `-lc`, `-ec`
+    r"(?:(?:(?<![\w./~-])['\"\\]?(?:[\w./~-]*/)?(?:ba|z|da)?sh['\"]?|\$\{?[A-Za-z_]\w*\}?)\s+(?:-\S+\s+)*-[A-Za-z]*c|\beval)"   # B4-M1: `-lc`, `-ec`
     r"\s+(?:'([^']*)'|\"([^\"]*)\")")
 _QUOTED_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
 _DAEMON_BLOCK_MSG = (
@@ -81,7 +81,7 @@ _NOT_A_SERVER_HEADS = frozenset(
 def _names_a_server(text: str) -> bool:
     """§5BB: one of the simple commands in ``text`` runs a server — read by its own program, not by a word of it."""
     return bool(_SERVERISH_RE.search(text)) and any(
-        _SERVERISH_RE.search(part) and _command_head(part) not in _NOT_A_SERVER_HEADS
+        _SERVERISH_RE.search(part) and (_command_head(part) not in _NOT_A_SERVER_HEADS or " -exec" in part)
         for part in re.split(r"[;|\n]|(?<![<>])&(?!>)", text))
 
 
@@ -234,7 +234,7 @@ _FN_DEF_RE = re.compile(r"(?:^|[\s;&|(])(?:function\s+([\w.:-]+)|([\w.:-]+)\s*\(
 _UNPROVEN_HEADS = frozenset("bash sh zsh dash ksh fish eval source . time sudo setsid xargs watch command builtin "
                             "if then elif else fi while until for do done case esac select function ! [[ coproc".split())
 _SUBST_RE = re.compile(r"\$\(\([^()]*\)\)|\$\([^()]*\)|\$\{[^{}]*\}")       # `$((…))`, `$(…)`, `${…}`: words
-_REDIR_AMP_RE = re.compile(r"\d*>&\d*-?|&>>?|<&\d*")
+_REDIR_AMP_RE = re.compile(r"(?:(?<!\d)\d+)?>&\d*-?|&>>?|<&\d*")
 _GROUP_RE = re.compile(r"^([({])(.*)([)}])((?:\s*(?:\d*>>?|&>>?|\d*<)\s*&?\d*\s*[^\s()<>&|;]*)*)\s*$", re.S)
 
 
@@ -244,9 +244,10 @@ def _defined_functions(view: str) -> set:
 
 def _plain(cmd: str) -> str:
     """Redirect `&`s blanked and substitutions (`$(…)` nested, `` `…` ``, `${…}`) made one word `v`."""
-    prev = None
-    while prev != cmd:
+    for _ in range(40):                               # deeper nesting stays unread: such a head proves nothing
         prev, cmd = cmd, _SUBST_RE.sub("v", cmd)
+        if prev == cmd:
+            break
     return _REDIR_AMP_RE.sub(" ", re.sub(r"`[^`]*`", "v", cmd))
 
 
@@ -324,13 +325,10 @@ def _job_kind(job: str, fns) -> str:
     return "own" if _is_one_program(j, fns) else ""
 
 
-_HEREDOC_ANY_RE = re.compile(r"(<<-?\s*(['\"]?)(\w+)\2[^\n]*)\n.*?\n[ \t]*\3[ \t]*(?=\n|$)", re.S)
-
-
 def _ends_its_background(cmd: str) -> bool:
     """Does `cmd` end EVERY server it backgrounds, after starting it (see `_SMOKE_FORMS`)?"""
     # review B2-M3: every heredoc body is data to this reading (an apostrophe in it would open a "quote")
-    text = _HEREDOC_ANY_RE.sub(lambda m: m.group(1), str(cmd or ""))
+    text = _strip_bodies(cmd)[0]
     view = _shape_view(text)                          # quotes / comments / continuations read as shape only
     starts = [(a, e, text[a:e]) for a, e, _seg in _background_starts(view)]
     if not starts:
@@ -433,7 +431,7 @@ def _daemonized_server_block(command: str):
 #: owns those) and `--help`/`--version` pass.
 _END = r"(?=\s|$|[;&|)])"
 _FG_SERVER_RE = re.compile(
-    r"^(?:sudo\s+(?:-[A-Za-z]\s+\S+\s+|-\S+\s+)*|env\s+(?:\S+=\S*\s+)*|nohup\s+|exec\s+|time\s+|nice\s+(?:-n\s*-?\d+\s+)?|[A-Za-z_]\w*=\S*\s+)*"
+    r"^(?:sudo\s+(?:-[A-Za-z]\s+\S+\s+|-\S+\s+)*|env\s+(?:[^\s=]+=\S*\s+)*|nohup\s+|exec\s+|time\s+|nice\s+(?:-n\s*-?\d+\s+)?|[A-Za-z_]\w*=\S*\s+)*"
     r"(?:python[\d.]*\s+-m\s+(?:http\.server|SimpleHTTPServer|flask\s+run|uvicorn|gunicorn)" + _END +
     r"|python[\d.]*\s+-m\s+streamlit\s+run" + _END +
     # §4UY C14: `flask --app x run`, `fastapi dev|run`, `nodemon`; `gunicorn --daemon` detaches (the §4G guard's)
@@ -464,7 +462,7 @@ def _foreground_server_block(command: str):
     if not cmd or (_ends_its_background(cmd) and re.search(r"[^&]&(?!&)", cmd)):
         return None
     # final review: EVERY heredoc body is data to this guard (a python body's `serve = …` is not a shell line)
-    cmd = re.sub(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n[ \t]*\2[ \t]*(?=\n|$)", "<<HEREDOC", cmd, flags=re.S)
+    cmd = _strip_bodies(cmd)[0]
     for m in _SH_C_PAYLOAD_RE.finditer(cmd):            # `bash -c 'python3 -m http.server'` is a command too
         inner = m.group(1) or m.group(2) or ""
         if inner and _foreground_server_block(inner):
@@ -480,7 +478,7 @@ def _foreground_server_block(command: str):
         seg = re.sub(r"^(?:cd\s+\S+\s*)", "", seg)
         _usage = r"\s(?:--help|--version|-V)(?:\s|$)" if re.search(r"\bflask\s+run\b", seg) else \
             r"\s(?:--help|-h|--version|-V)(?:\s|$)"                    # flask's `-h` is --host
-        if re.match(r"^(?:\S+=\S*\s+)*timeout\b", seg) or re.search(_usage, seg):
+        if re.match(r"^(?:[^\s=]+=\S*\s+)*timeout\b", seg) or re.search(_usage, seg):
             continue                          # bounded by the model itself / only prints its usage
         if _FG_SERVER_RE.search(seg):
             return _FG_SERVER_BLOCK_MSG
@@ -492,8 +490,8 @@ def _foreground_server_block(command: str):
 #: bot-walled and the attempt becomes a 600 s promoted job (the 2026-08-11
 #: loop in sandbox/jobs.py). Refused, with the route it should use.
 _YT_NAMES = r"(?:yt-dlp|yt_dlp|youtube-dl|youtube_dl|pytube|pytubefix)"
-#: the package as an installer names it: `yt-dlp`, `yt-dlp[default]`, `yt-dlp==2026.1`
-_YT_PACKAGE_RE = re.compile(_YT_NAMES + r"(?:\[[^\]]*\])?(?:\s*[<>=!~@].*)?", re.I | re.S)
+#: the package as an installer names it: `yt-dlp`, `yt-dlp[default]`, `yt-dlp==2026.1`, `git+https://…/yt-dlp`
+_YT_PACKAGE_RE = re.compile(r"(?:(?:git\+)?\w+://\S*/)?" + _YT_NAMES + r"(?:\[[^\]]*\]|\.git)?(?:\s*[<>=!~@#/].*)?", re.I | re.S)
 _YT_INSTALL_VERB_RE = re.compile(r"install|download|add|run|inject")
 _YT_INSTALLER_RE = re.compile(r"pip[\d.]*|pipx|uvx?|poetry|conda|mamba|apt|apt-get|brew", re.I)
 _YT_BLOCK_MSG = (
@@ -518,7 +516,7 @@ def _youtube_download_block(command: str):
     if not re.search(_YT_NAMES, cmd, re.I):
         return None
     try:
-        for head, args, raw, _x in _shell_segments(cmd):
+        for head, args, raw, _x in programs(cmd):
             if re.search(r"\bcommand\s+-[vV]\b", raw):
                 continue                                  # `command -v yt-dlp`: is it there?
             if re.fullmatch(r"python[\d.]*", head):
@@ -541,7 +539,8 @@ def _youtube_download_block(command: str):
     return None
 
 
-from .shell_analysis import (_shell_segments, _bulk_destructive, _released_written_ids, heredocs,  # noqa: E402
+from .shell_analysis import (_shell_segments, _bulk_destructive, _released_written_ids, heredocs, programs,  # noqa: E402
+                             _strip_heredocs as _strip_bodies,
                              _written_paths, _destructive_targets, _norm_shell_arg, _expand_braces, _subst_vars)
 
 
@@ -650,6 +649,7 @@ _SUPERVISOR_REL_RE = re.compile(r"""(?:^|[\s'"=:;&|(<>`])(?:\./)?\.services(?![\
 _SUPERVISOR_CODE_WRITE_RE = re.compile(
     r"""\b(?:rmtree|rmSync|removedirs|unlink(?:Sync)?|write_text|write_bytes|writeFile(?:Sync)?|appendFile(?:Sync)?)\b"""
     r"""|\bos\.(?:remove|rename|replace)\b|\.unlink\("""
+    r"""|\.open\(\s*(?:mode\s*=\s*)?['"][wax]b?\+?['"]"""
     r"""|\bopen\(\s*(?:[^'")]*['"][^'"]*\.services[^)]*|[A-Za-z_][^)'"]*),\s*(?:mode\s*=\s*)?['"][wax]b?\+?['"]""")
 
 
@@ -674,20 +674,20 @@ def _supervisor_files_block(command: str, workdir: str = "") -> str:
         return ""
     wd = str(workdir or "").rstrip("/")
     cwd = "/workspace" if wd in ("", ".") else wd.lower()
+    maybe = set()                                       # where a `cd` that may have failed would lead (`if cd …`)
     names = bool(_SUPERVISOR_ABS_RE.search(cmd)) or (cwd == "/workspace" and bool(_SUPERVISOR_REL_RE.search(cmd)))
     home, loops = "/workspace/.services", {}
-    env = {m.group(1): m.group(2).strip("'\"") for m in re.finditer(r"(?:^|[\s;&|(])(\w+)=([^\s;&|()$`]+)", cmd)}
+    env = {"HOME": "/root"}                             # the sandbox runs as root
 
     def _inside(path: str) -> bool:
         for one in _expand_braces(_subst_vars(str(path), env)):
-            p = _norm_shell_arg(one)
-            if not p.startswith("/"):
-                if not cwd:
+            p = _norm_shell_arg(re.sub(r"^~(?=/|$)", "/root", one))
+            for base in [""] if p.startswith("/") else [cwd, *maybe]:
+                if not base and not p.startswith("/"):
                     continue
-                p = cwd + "/" + p
-            p = re.sub(r"^/+", "/", os.path.normpath(p))
-            if p == home or p.startswith(home + "/"):
-                return True
+                full = re.sub(r"^/+", "/", os.path.normpath(base + "/" + p if base else p))
+                if full == home or full.startswith(home + "/"):
+                    return True
         return False
 
     def _codes():
@@ -696,9 +696,13 @@ def _supervisor_files_block(command: str, workdir: str = "") -> str:
                 yield body
 
     try:
-        for head, args, raw, via_xargs in _shell_segments(cmd):
-            while head in ("if", "elif", "while", "until") and args:
-                head, args = args[0].lower().rsplit("/", 1)[-1], args[1:]
+        for head, args, raw, via_xargs in programs(cmd):
+            if head in ("if", "elif", "while", "until") and args[:1] == ["!"]:
+                args = args[1:]
+            if head in ("if", "elif", "while", "until") and args[:1] in (["cd"], ["pushd"]):
+                t = _norm_shell_arg(next((a for a in args[1:] if not a.startswith("-")), "~"))
+                maybe.add(t if t.startswith("/") else os.path.normpath((cwd or "/workspace") + "/" + t))
+                continue
             if head == "for" and args[1:2] == ["in"]:
                 loops[args[0]] = args[2:]
                 continue
@@ -880,7 +884,7 @@ _ERR_TRAP = ('__g_lp=("$?" "${PIPESTATUS[@]}"); printf -v __g_ps "%s," "${__g_lp
 
 #: the command reads statuses itself — our trap would change what it sees (PIPESTATUS is reset by the trap's own
 #: commands) or fight its own handling: no trap, the shell's status stands
-_CMD_POS = r"(?:^|[;&|(){]|\b(?:then|do|else)\b)\s*"          # a word in command position
+_CMD_POS = r"(?:^|[;&|(){]|\b(?:then|do|else)\b)[ \t]*"          # a word in command position
 #: an environment activator sets no traps and reads no statuses — sourcing one keeps the status rule
 #: (`. .venv/bin/activate`, `source venv/bin/activate.sh`, conda's `…/etc/profile.d/conda.sh`)
 _ACTIVATE_SCRIPT = (r"['\"]?(?:\S*/)?(?:bin/activate(?:\.sh|\.bash)?|etc/profile\.d/conda\.sh)['\"]?"
@@ -1129,7 +1133,10 @@ def _subshell_groups(command: str) -> list:
             depth += 1
         elif c == ")" and depth:
             depth -= 1
-            before = view[:start].rstrip(" \t") if depth == 0 else ""
+            k = start
+            while depth == 0 and k and view[k - 1] in " \t":
+                k -= 1
+            before = view[max(0, k - 12):k] if depth == 0 else ""
             if depth or (before and before[-1] not in ";&|\n{" and not re.search(r"\b(?:then|do|else)$", before)):
                 continue
             if view[start - 1:start] in ("<", ">", "$") or re.match(
@@ -1145,7 +1152,7 @@ def _settle_subshells(command: str, failures: list) -> list:
     records the `( … )` itself under the name of the command BEFORE it, so that echo is dropped, not blamed."""
     if not any(isinstance(f[-1], _SubshellText) for f in failures if f):
         return failures
-    text = _HEREDOC_ANY_RE.sub(lambda m: m.group(1), str(command or ""))
+    text = _strip_bodies(command)[0]
     groups = _subshell_groups(text)
     out, last = [], None                                 # last: (code, end of its group) of a subshell failure
     for item in failures:
@@ -1167,7 +1174,7 @@ def _settle_subshells(command: str, failures: list) -> list:
 
 def _awaited_job(command: str, wait_text: str) -> str:
     """The program a failed `wait $!` / `wait $PID` / `wait %1` waited for, or ""."""
-    text = _HEREDOC_ANY_RE.sub(lambda m: m.group(1), str(command or ""))
+    text = _strip_bodies(command)[0]
     args = [a.strip("'\"") for a in str(wait_text).split()[1:] if not a.startswith("-")]
     view = _shape_view(text)
     starts = _background_starts(view)
@@ -1958,12 +1965,11 @@ def _command_probes_agent_port(command: str) -> bool:
         return bool(_AGENT_PORT_PROBE_RE.search(code) and _NET_CLIENT_RE.search(code))
 
     outside = _AGENT_PORT_PROBE_RE.search(_strip_data_heredocs(cmd))
-    for head, args, _raw, _x in _shell_segments(cmd):
-        while head in ("if", "elif", "while", "until", "!") and args:     # `until curl -s localhost:8000; do …`
-            head, args = args[0].lower().rsplit("/", 1)[-1], args[1:]
+    for head, args, _raw, via_xargs in programs(cmd):
         if head in _NET_CLIENT_HEADS:
             words = " ".join(args)
-            if _AGENT_PORT_PROBE_RE.search(words) or (outside and re.search(r"\$\{?[A-Za-z_]", words)):
+            # (`echo localhost:8000 | xargs curl`: its address comes from elsewhere in the command)
+            if _AGENT_PORT_PROBE_RE.search(words) or (outside and (via_xargs or re.search(r"\$\{?[A-Za-z_]", words))):
                 return True                               # `export U=http://localhost:8000; curl $U/x`
         elif re.fullmatch(r"python[\d.]*|node(?:js)?|ruby|perl|php", head) and _code_probes(" ".join(args)):
             return True
@@ -2096,7 +2102,8 @@ _AGENT_PORT_FILE_NOTE = (
 #: programs of a command that change nothing, so running it a second time is safe
 _NO_EFFECT_HEADS = frozenset(
     "cd pushd popd pwd ls cat head tail grep egrep fgrep rg wc cut tr sort uniq echo printf true false : test [ [[ "
-    "export unset set shopt sleep date which type file stat tac nl column for done fi".split())
+    "export unset set shopt sleep date which type file stat tac nl column "
+    "diff cmp du md5sum sha256sum less more jq for done fi".split())
 _VALUED_FLAGS = {"python": ("-W", "-X"), "node": ("-r", "--require", "--import"), "bash": ("-o", "-O", "+o", "+O")}
 
 
@@ -2156,6 +2163,85 @@ def _never_started(command: str, out) -> str:
             return ""
         missing = script
     return missing
+
+
+#: Python modules that only take PATHS and do nothing when one is missing
+_PATH_MODULES = frozenset(("pytest", "py_compile", "json.tool"))
+
+
+def _only_looked(command: str, out) -> bool:
+    """The failed command changed nothing, whatever it managed to do: every program only reads, or is a test run
+    that ended because the path it was given does not exist."""
+    try:
+        segs = _shell_segments(str(command or ""))
+    except Exception:  # noqa: BLE001
+        return False
+    for head, args, raw, _x in segs:
+        if any(not str(w).startswith("/dev/") for w in _written_paths(head, args, raw)):
+            return False
+        if head in _NO_EFFECT_HEADS or (head == "sed" and not re.search(r"[ew]\b|(?:^| )-\w*i|--in-place", " ".join(args))) \
+                or (head == "find" and not any(re.match(r"-(?:exec|ok|delete|fprint|fls)", a) for a in args)):
+            continue
+        if re.fullmatch(r"python[\d.]*", head) and "-m" in args[:-1]:
+            head = args[args.index("-m") + 1]
+        if head not in _PATH_MODULES or not re.search(
+                r"file or directory not found: |No such file or directory: ", str(out or "")):
+            return False
+    return bool(segs)
+
+
+def _named_paths(command: str, cwd: str, script: str = ""):
+    """(the container paths ``command`` names when it starts in ``cwd``, the folders it enters) with `cd` followed —
+    only the script when ``script`` is given; None when a folder is not known."""
+    paths, folders = [], []
+    for head, args, raw, _x in _shell_segments(command):
+        if head in ("cd", "pushd", "popd"):
+            to = next((a for a in args if not a.startswith("-")), "$")
+            if head == "popd" or re.search(r"[$~*?<]", to):
+                return None
+            cwd = os.path.normpath(os.path.join(cwd, to))
+            folders.append(cwd)
+            continue
+        got = _script_of(head, args, raw) if script else None
+        for a in ([got[1]] if got else [] if script else args):
+            if a and len(a) < 500 and not a.startswith("-") and not re.search(r"[$~*?<>\n]", a):
+                paths.append(os.path.normpath(os.path.join(cwd, a)))
+    return paths, folders
+
+
+def _found_elsewhere(command: str, out, sandbox_dir, cwd: str, retry: str, retry_cwd: str) -> str:
+    """The path that is missing where ``command`` ran and exists where ``retry`` would look for it, or "" — asked of
+    the workspace on the host BEFORE anything runs again (§5BB review: `cd src && python3 game.py` was rerun from
+    the root although game.py stood in the project's own top, and the rerun's `cd` error replaced the true one).
+
+    "" as well when the first run may have had an effect, when a folder the command enters does not exist there, or
+    when a file it did find would be missing there. Blocking file work: call it in a thread."""
+    from ..utils.host_paths import outer_root, stat_agent_path
+    root = outer_root(sandbox_dir)
+
+    def _there(p: str) -> bool:
+        if p != "/workspace" and not p.startswith("/workspace/"):
+            return False
+        try:
+            stat_agent_path(root / p[len("/workspace"):].lstrip("/"), sandbox_dir)
+            return True
+        except (OSError, ValueError):
+            return False
+
+    try:
+        script = _never_started(command, out)
+        if not script and not _only_looked(command, out):
+            return ""
+        now, then = _named_paths(command, cwd, script), _named_paths(retry, retry_cwd, script)
+        if not now or not then or len(now[0]) != len(then[0]) or not all(_there(d) for d in then[1]):
+            return ""
+        pairs = [(_there(a), _there(b), b) for a, b in zip(now[0], then[0])]
+        if any(a and not b for a, b, _p in pairs):
+            return ""
+        return next((p for a, b, p in pairs if b and not a), "")
+    except Exception:  # noqa: BLE001 — no evidence, no second run
+        logging.getLogger("GhostAgent").debug("retry check skipped", exc_info=True)
+        return ""
 
 
 def _first_attempt(out, where: str) -> str:
@@ -2287,6 +2373,13 @@ def _self_loading_overwrite(filename, content, host_path, sandbox_dir=None) -> s
     return _SELF_OVERWRITE_MSG.format(filename=filename, base=base)
 
 
+def _only_zero_counts(text: str) -> bool:
+    """`grep -c` that found nothing: every line is `0` or `file:0`. Read line by line, no pattern: one with a
+    repeated group took 11 s on a line of 28 `"k":0` (§5BB review), on every command's output."""
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()] if text[-1:] == "0" else []
+    return bool(lines) and all(ln == "0" or ln.endswith(":0") for ln in lines)
+
+
 def _search_found_nothing(command: str, exit_code, pipe_codes, failures) -> str:
     """The name of the search (`grep`, `rg`, `pgrep`) whose own status 1 is the command's, or "" when that is not
     KNOWN (§5BB) — then the real exit code is shown.
@@ -2362,17 +2455,40 @@ def _imports_native_tool(code: str, near=()) -> str:
     return ""
 
 
+def _prose_around_a_fence(text: str) -> bool:
+    """A shell script cannot hold a Markdown fence line as a COMMAND: outside quotes and heredocs three backticks are
+    an empty substitution. True for `Here is the code:` + a fenced block (a content that is one whole fence is
+    unwrapped, and a script WRITING a fence has it in a heredoc or quotes)."""
+    if "```" not in text or text.strip().startswith("```"):
+        return False
+    code = _strip_bodies(text)[0]
+    if not re.search(r"(?m)^[ \t]*```", code):
+        return False
+    view = _shape_view(code)
+    if re.search(r"(?m)^[ \t]*```", view):
+        return True
+    # the fence lies in what reads as a quote; an apostrophe of the prose (`Here's the code:`) never closes
+    try:
+        shlex.split(code)
+        return False
+    except ValueError:
+        return True
+
+
 def _repair_note(sent: str, saved: str, filename: str) -> str:
     """What was changed in the code before it was saved, line by line, or "" (§5BB: an unmatched `)` left the file
     without a word to the model)."""
     import difflib
     if sent.strip() == saved.strip():
         return ""
+    from ..utils.sanitizer import cleaned_only
+    how = ("was cleaned before it ran (a fence, an envelope or control characters around or in it)"
+           if cleaned_only(sent, saved, filename) else "did not parse and was repaired before it ran")
     changed = [ln[:160] for ln in difflib.unified_diff(sent.strip().splitlines(), saved.strip().splitlines(),
                                                        lineterm="", n=0)
                if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
     more = f"\n… and {len(changed) - 8} more" if len(changed) > 8 else ""
-    return (f"\n\n[NOTE: the code you sent did not parse and was repaired before it ran; '{filename}' differs from "
+    return (f"\n\n[NOTE: the code you sent {how}; '{filename}' differs from "
             f"what you sent (- sent, + saved):\n" + "\n".join(changed[:8]) + more + "]")
 
 
@@ -2660,50 +2776,47 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
             exit_code = _normalise_exit(command, exit_code, output)
         if promoted_job is None and _bg_detached(command):
             output = str(output or "") + _BG_NOTE                        # §4PH (R2-4)
-        # A script looked for in the wrong folder (§5BB: `_never_started` — ONLY when nothing of the command took
-        # effect; a command that may have had effects is never run twice). Three folders are possible:
+        # A file looked for in the wrong folder. A command runs a second time only when the first run changed nothing
+        # AND the file it did not find stands where the second run looks (§5BB: `_found_elsewhere`). Three places:
         #   * no workdir on this call while a project is bound (a stateful session, a scope change): the project;
         #   * the command names /workspace/… while the file is the active project's: the same paths there;
-        #   * a file written to the workspace root just before the switch into the project: the root.
-        # The other run is adopted unless it could not find the script either, and its note carries what the
-        # first attempt said.
-        if promoted_job is None and exit_code != 0 and exit_code not in _TIMEOUT_KILL_CODES \
-                and _never_started(command, output):
-            _retry, _retry_kw, _note = command, {}, ""
+        #   * a file of the workspace root, looked for inside the project: the root.
+        if promoted_job is None and exit_code != 0 and exit_code not in _TIMEOUT_KILL_CODES:
+            _here, _places = container_workdir or "/workspace", []             # (command, its folder, the note)
             if not _workdir_kw:
                 _flap_pid = str(getattr(workspace_model, "current_project_id", "") or "").strip().lower()
                 # Canonical 12-hex project ids only — a mocked/garbage mirror
                 # must not fabricate a workdir.
                 if re.fullmatch(r"[0-9a-f]{12}", _flap_pid):
-                    _proj_wd = f"/workspace/projects/{_flap_pid}"
-                    _retry_kw = {"workdir": _proj_wd}
-                    _note = (f"this call opted out of project scoping (most often stateful=true — the kernel session "
-                             f"is pinned to /workspace), so the command ran again from {_proj_wd} (the active "
-                             f"project): that is the output above. For project files either drop stateful, or use the "
-                             f"absolute project path.")
-            elif (container_workdir != "/workspace" and container_workdir not in command
-                    and re.search(r"/workspace(?![\w-])", command)):
-                _retry, _retry_kw = re.sub(r"/workspace(?![\w-])", container_workdir, command), _workdir_kw
-                _note = (f"paths under /workspace were remapped to {container_workdir} (the active project's "
-                         f"workspace) and the command ran there: that is the output above. Reference project files "
-                         f"by BARE relative path instead.")
+                    _places.append((command, f"/workspace/projects/{_flap_pid}",
+                                    "this call opted out of project scoping (most often stateful=true — the kernel "
+                                    "session is pinned to /workspace). For project files either drop stateful, or use "
+                                    "the absolute project path."))
             else:
-                _note = ("the script is not in the active project's workspace; the command ran again from the sandbox "
-                         "ROOT (/workspace): that is the output above. Reference it as /workspace/<path>, or move it "
-                         "into the project.")
-            if _note:
-                pretty_log("Project Path Retry", f"script not found, nothing ran — trying again from "
-                           f"{_retry_kw.get('workdir', '/workspace')}: {_retry[:80]}", icon=Icons.SHIELD)
+                if (container_workdir != "/workspace" and container_workdir not in command
+                        and re.search(r"/workspace(?![\w-])", command)):
+                    _places.append((re.sub(r"/workspace(?![\w-])", lambda _m: container_workdir, command),
+                                    container_workdir, "paths under /workspace were remapped to the active project's "
+                                    "folder. Reference project files by BARE relative path instead."))
+                _places.append((command, "/workspace", "/workspace is the sandbox ROOT, outside the active project. "
+                                "Reference the file by that absolute path, or move it into the project."))
+            for _retry, _place, _note in _places:
+                _found = await asyncio.to_thread(_found_elsewhere, command, output, sandbox_dir, _here, _retry, _place)
+                if not _found:
+                    continue
+                pretty_log("Project Path Retry", f"not found there, nothing changed; {_found} exists — running again "
+                           f"from {_place}: {_retry[:80]}", icon=Icons.SHIELD)
                 _re_cmd = _bash_c(_retry)
                 _re_out, _re_code = await asyncio.to_thread(
                     sandbox_manager.execute, _re_cmd, timeout=_EXEC_TIMEOUT_S,
-                    spill_large_output=True, **_retry_kw)
+                    spill_large_output=True, **({"workdir": _place} if _place != "/workspace" else {}))
                 _re_fail = await _run_failures(_re_cmd, sandbox_manager)
                 _re_code, _re_out, _re_pipe = _read_shell_run(_retry, _re_code, _re_out, _re_fail)
-                if _re_code == 0 or not _never_started(_retry, _re_out):
-                    _first = _first_attempt(output, container_workdir or "/workspace")
-                    output, exit_code, _pipe_codes, _failures = (
-                        str(_re_out or "") + f"\n[SYSTEM NOTE: {_note} {_first}]", _re_code, _re_pipe, _re_fail)
+                output, exit_code, _pipe_codes, _failures = (
+                    str(_re_out or "") + f"\n[SYSTEM NOTE: the command did not find its file from {_here}; {_found} "
+                    f"exists, so it ran again from {_place}: that is the output above. {_note} "
+                    f"{_first_attempt(output, _here)}]", _re_code, _re_pipe, _re_fail)
+                break
         _dt = _time.time() - _t0
 
         # Budget reached with the command still alive and still working: it
@@ -2737,7 +2850,7 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                       or _out_stripped == f"[SYSTEM ERROR]: Process failed (Exit {exit_code}) with no output.")
         # §5BB: and only when it is KNOWN that the search ran and the 1 is its own (`_search_found_nothing`):
         # behind `python3 build.py && grep …` a failed build was told "no matches", exit 0.
-        _counted_zero = bool(re.fullmatch(r"(?:(?:[^\n]*:)?0\s*)+", _out_stripped))      # `grep -c` prints its 0
+        _counted_zero = exit_code == 1 and _only_zero_counts(_out_stripped)
         _tail_head = (_search_found_nothing(command, exit_code, _pipe_codes, _failures)
                       if _no_output or _counted_zero else "")
         if _tail_head or (exit_code == 1 and _no_output
@@ -2888,6 +3001,14 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
 
     # 1. Holistic Sanitization
     _sent_code = str(content)
+    if is_new_code and ext == "sh" and _prose_around_a_fence(_sent_code):
+        # §5BB: a shell runs line by line, so the text before the fence would run as commands
+        pretty_log("Execution Blocked", f"'{filename}' is text with a code block in it, not a script",
+                   level="WARNING", icon=Icons.SHIELD)
+        return ToolOutcome.rejected(_format_error(
+            f"SYSTEM ERROR: '{filename}' was NOT saved or run: the content is prose with a Markdown code block in it "
+            f"(a ``` line stands outside any quotes or heredoc). Send only the script itself as `content`."),
+            reason_code="prose_around_code")
     content, syntax_error = await asyncio.to_thread(sanitize_code, content, str(filename))
     if is_new_code and not syntax_error:
         _probe_note += _repair_note(_sent_code, content, str(filename))
@@ -3732,7 +3853,7 @@ def _note_execute_project_writes(kwargs, result) -> str:
     return ""
 
 
-_LATER_CD_RE = re.compile(r"(?:^|[;&|(\n]|\bthen|\bdo)\s*(?:builtin\s+)?(?:cd|pushd|popd)\b")
+_LATER_CD_RE = re.compile(r"(?:^|[;&|(\n]|\bthen|\bdo)[ \t]*(?:builtin\s+)?(?:cd|pushd|popd)\b")
 
 
 def _leading_cd_base(command: str) -> Optional[str]:

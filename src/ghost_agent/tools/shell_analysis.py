@@ -173,6 +173,24 @@ def _span_end(s: str, i: int) -> int:
 _REDIR_OP_RE = re.compile(r"(?:\{\w+\}|\d+|&)?(?:>>|>\||>&|<<<|<<-?|<>|<&|>|<)")
 
 
+_TEST_OPEN_RE = re.compile(r"\s*(?:(?:if|elif|while|until|then|do|else|!|\{)\s+)*\[\[(?=\s)")
+#: outside single quotes a backslash-newline is nothing at all (`echo x > \⏎ f` writes f)
+_CONTINUATION_RE = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.""", re.S)
+
+
+def _join_continued(text: str) -> str:
+    if "\\\n" not in text:
+        return text
+    return _CONTINUATION_RE.sub(
+        lambda m: m.group(0) if m.group(0)[0] == "'" else
+        re.sub(r"\\(.)", lambda e: "" if e.group(1) == "\n" else e.group(0), m.group(0), flags=re.S), text)
+
+
+class _Segment(str):
+    """The text of one simple command; ``targets``: the files its redirections write, variables filled in."""
+    targets: list = []
+
+
 def split_redirects(seg: str):
     """THE reader of redirections (§5BB): ``(the simple command without the writing ones, [files they WRITE])``.
 
@@ -183,8 +201,12 @@ def split_redirects(seg: str):
     and passed the wall of a released project.)"""
     import shlex
     out, targets, i, n, word = [], [], 0, len(seg), 0        # `word`: where the current word starts in seg
-    if re.match(r"\s*\[\[(?=\s)", seg):
-        return seg, []
+    if _TEST_OPEN_RE.match(seg):                            # `[[ a > b ]] > f`: only what follows `]]` redirects
+        end = re.search(r"\s\]\](?=[\s<>]|$)", seg)
+        if not end:
+            return seg, []
+        out.append(seg[:end.end()])
+        i = word = end.end()
     while i < n:
         j = i + len(_UNKNOWN) if seg.startswith(_UNKNOWN, i) else _span_end(seg, i)   # our own marker is a word
         if j > i:
@@ -207,7 +229,7 @@ def split_redirects(seg: str):
             i = i + len(_UNKNOWN) if seg.startswith(_UNKNOWN, i) else max(i + 1, _span_end(seg, i))
         raw = seg[start:i]
         word = i
-        if op.startswith("<"):
+        if op.startswith("<") and op != "<>":                # `<>` opens the file for writing too
             out.append(f" {op} {raw}")                       # an input stays among the words (`tar xz < a.tgz`)
             continue
         out.append(" ")
@@ -232,6 +254,10 @@ _WRAPPERS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-U"}, "doas": {"-u", "-C"},
              "xargs": {"-I", "-i", "-n", "-P", "-L", "-l", "-d", "-E", "-e", "-s", "-a", "--max-args", "--max-procs",
                        "--delimiter", "--arg-file", "--replace", "--max-lines"},
              "busybox": set(), "do": set(), "then": set(), "else": set(), "{": set(), "!": set(), "}": set()}
+#: a compound command's own words before the program it runs (`if yt-dlp …`, `until curl …`). Not skipped before a
+#: `cd`: that one may fail, so the guards that follow the directory must not follow it.
+_LEAD_WORDS = {"if", "elif", "while", "until"}
+_CD_HEADS = {"cd", "pushd", "popd"}
 _SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "ash"}
 _UNKNOWN = "<unknown>"
 
@@ -289,6 +315,7 @@ def _shell_segments(cmd: str, _depth: int = 0) -> list:
     if "$'" in text or '$"' in text:
         from .validators import _ansi_c_unquote
         text = _ansi_c_unquote(text)                     # `> $'a b.txt'` names `a b.txt`
+    text = _join_continued(text)
     out = []
     # code quoted as text (a lesson's fix, an inline snippet): the
     # parenthesis split below would cut `shutil.rmtree('projects')` apart
@@ -296,6 +323,7 @@ def _shell_segments(cmd: str, _depth: int = 0) -> list:
     if re.search(r"\b(?:rmtree|rmSync|rmdirSync|os\.system|subprocess\.|execSync|fs\.rm)\b", _bare):
         out.extend(_interpreter_segments(_bare, _depth))
     env: dict = {}
+    loops: dict = {}                                     # `for f in a b`: f stands for every one of them
     prev = None                                          # (head, args) of the segment before
     for seg, sep in _split_shell_sep(text):
         extra: list = []
@@ -309,7 +337,21 @@ def _shell_segments(cmd: str, _depth: int = 0) -> list:
             toks = plain_seg.split()
         via_xargs = False
         assigns = {}
+
+        def _values(tok, names):
+            """What ``tok`` may stand for: known variables filled in, one word per value of a loop's variable."""
+            done = [_subst_vars(tok, names)]
+            for v, vals in loops.items():
+                if v not in names and re.search(r"\$(?:\{%s\}|%s(?!\w))" % (v, v), done[0]):
+                    done = [_subst_vars(d, {v: x}) for d in done for x in vals]
+                    if len(done) > _MAX_LOOP_VALUES:
+                        return [_subst_vars(tok, names)]
+            return done
+
         while toks:
+            if toks[0] in _LEAD_WORDS and next((t for t in toks[1:] if t != "!"), "cd") not in _CD_HEADS:
+                toks = toks[1:]
+                continue
             am = re.match(r"^([A-Za-z_]\w*)=(.*)$", toks[0], re.S)
             if am:
                 assigns[am.group(1)] = _subst_vars(am.group(2), env)
@@ -330,13 +372,27 @@ def _shell_segments(cmd: str, _depth: int = 0) -> list:
                 toks = toks[1:]
             if w == "nice" and toks and re.fullmatch(r"-?\d+", toks[0]):
                 toks = toks[1:]
+        seg = _Segment(seg)
+        # (a redirection is expanded before the command's own `X=…` takes effect)
+        seg.targets = [v for t in redirected for v in _values(t, env)]
         if not toks:
             env.update(assigns)                          # `D=projects; rm -rf $D`
             if redirected:
                 out.append((":", [], seg, False))        # `> app.py` alone empties the file
             continue
         local_env = dict(env, **assigns)
-        toks = [_subst_vars(t, local_env) for t in toks]
+        if toks[0] == "for" and toks[2:3] == ["in"] and re.fullmatch(r"[A-Za-z_]\w*", toks[1]):
+            env.pop(toks[1], None)
+            loops.pop(toks[1], None)
+            vals = [_subst_vars(t, local_env) for t in toks[3:]]
+            if vals and not any("$" in v or _UNKNOWN in v for v in vals):
+                loops[toks[1]] = vals
+            toks = toks[:3] + vals
+        else:
+            toks = [v for t in toks for v in _values(t, local_env)]
+            if toks[0] in ("export", "declare", "local", "readonly", "typeset") \
+                    and not any(re.match(r"-\w*n", t) for t in toks[1:]):               # `declare -n R=P`: another name for P
+                env.update(t.split("=", 1) for t in toks[1:] if re.match(r"[A-Za-z_]\w*=", t))
         head = toks[0].lower().rsplit("/", 1)[-1]
         args = toks[1:]
         if head in _SHELLS:
@@ -346,12 +402,16 @@ def _shell_segments(cmd: str, _depth: int = 0) -> list:
                 rest = [a for a in args[k + 1:] if a != "--"]
                 if rest:
                     out.extend(_shell_segments(rest[0], _depth + 1))
+                    if redirected:                       # `bash -c '…' > f`: the outer shell's own redirection
+                        out.append((":", [], seg, False))
                     prev = (head, args)
                     continue
             if sep == "|" and prev and prev[0] in ("echo", "printf") and not [a for a in args if not a.startswith("-")]:
                 out.extend(_shell_segments(" ".join(a for a in prev[1] if not a.startswith("-")), _depth + 1))
         if head == "eval" and args:
             out.extend(_shell_segments(" ".join(args), _depth + 1))
+            if redirected:
+                out.append((":", [], seg, False))
             prev = (head, args)
             continue
         if head in _INTERPRETERS:
@@ -366,6 +426,37 @@ def _shell_segments(cmd: str, _depth: int = 0) -> list:
             out.extend(_shell_segments(body, _depth + 1))
         elif reader in _INTERPRETERS:
             out.extend(_interpreter_segments(body, _depth))
+    return out
+
+
+#: past this many values a loop's variable stays unknown (`$f`)
+_MAX_LOOP_VALUES = 200
+
+
+def programs(cmd: str, _depth: int = 0) -> list:
+    """`_shell_segments` and the programs those run for others: `find … -exec PROG …`, `parallel PROG`, `watch PROG`
+    (`xargs PROG`, `timeout 5 PROG`, `if PROG` are unwrapped by the reader itself). For the guards that ask WHICH
+    program runs — the removal guards read a `find` by its own rules."""
+    import shlex
+    out = []
+    for item in _shell_segments(cmd):
+        out.append(item)
+        head, args = item[0], item[1]
+        subs = []
+        if head == "find":
+            for k, a in enumerate(args):
+                if a in ("-exec", "-execdir", "-ok", "-okdir"):
+                    end = next((j for j in range(k + 1, len(args)) if args[j] in (";", "\\;", "+")), len(args))
+                    subs.append(args[k + 1:end])
+        elif head in ("parallel", "watch"):
+            k = 0
+            while k < len(args) and args[k].startswith("-"):
+                k += 2 if args[k] in ("-j", "-n", "-N", "-d", "--jobs", "--interval") else 1
+            subs.append(args[k:])
+        if _depth < 3:
+            for sub in subs:
+                out.extend((h, a, r, True) for h, a, r, _x in programs(
+                    sub[0] if len(sub) == 1 else shlex.join(sub), _depth + 1))
     return out
 
 
@@ -414,10 +505,18 @@ def _norm_shell_arg(arg: str) -> str:
 
 
 def _expand_braces(arg: str) -> list:
-    m = re.match(r"^(.*?)\{([^{}]*,[^{}]*)\}(.*)$", arg)
-    if not m:
-        return [arg]
-    return [x for part in m.group(2).split(",") for x in _expand_braces(m.group(1) + part + m.group(3))]
+    """The words of a brace expansion. Past 256 of them the rest is one unknown word (the count doubles per group)."""
+    out, todo = [], [arg]
+    while todo:
+        a = todo.pop()
+        m = next((m for m in re.finditer(r"\{([^{}]*)\}", a) if "," in m.group(1)), None)
+        if not m:
+            out.append(a)
+        elif len(out) + len(todo) > 256:
+            return out + [_UNKNOWN]
+        else:
+            todo += [a[:m.start()] + part + a[m.end():] for part in reversed(m.group(1).split(","))]
+    return out
 
 
 _GLOB_CHARS = "*?["
@@ -894,7 +993,7 @@ def _written_paths(head: str, args: list, raw: str) -> list:
     Sources of a copy are read, not written (fourth review); `find -exec
     grep`, `tar -czf /tmp/x.tgz .`, a `>` inside `$(( ))` or a heredoc body
     are no writes (fifth review)."""
-    out = split_redirects(raw)[1]
+    out = list(raw.targets) if isinstance(raw, _Segment) else split_redirects(raw)[1]
     plain = [a for a in args if not a.startswith("-")]
     if head in ("cp", "install", "ln", "rsync", "scp"):
         if "-t" in args and args.index("-t") + 1 < len(args):

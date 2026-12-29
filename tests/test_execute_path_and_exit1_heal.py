@@ -39,6 +39,12 @@ import pytest
 from ghost_agent.tools.execute import tool_execute
 
 
+def _exists(root, rel):
+    """The file as it stands in the workspace on the host: a second run needs that evidence (§5BB)."""
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (root / rel).write_text("x\n")
+
+
 def _mock_mgr(returns=("ok", 0)):
     mgr = MagicMock()
     if isinstance(returns, list):
@@ -99,6 +105,7 @@ async def test_traversal_still_blocked(tmp_path):
 async def test_workspace_abs_path_remapped_into_project_on_fnf(tmp_path):
     """`python3 /workspace/game.py` fails file-not-found under a project scope
     → retried once with /workspace remapped to the scoped workdir."""
+    _exists(tmp_path, "projects/77adb3005a92/game.py")
     fnf = ("python3: can't open file '/workspace/game.py': "
            "[Errno 2] No such file or directory", 2)
     mgr = _mock_mgr(returns=[fnf, ("board printed", 0)])
@@ -116,6 +123,7 @@ async def test_workspace_abs_path_remapped_into_project_on_fnf(tmp_path):
 async def test_cd_workspace_prefix_remapped_on_fnf(tmp_path):
     """`cd /workspace && python3 game.py` — the bare `/workspace` cd target is
     remapped too (word-boundary match, no trailing slash required)."""
+    _exists(tmp_path, "projects/77adb3005a92/game.py")
     fnf = ("python3: can't open file '/workspace/game.py': "
            "[Errno 2] No such file or directory", 2)
     mgr = _mock_mgr(returns=[fnf, ("ok", 0)])
@@ -127,9 +135,9 @@ async def test_cd_workspace_prefix_remapped_on_fnf(tmp_path):
     assert "cd /workspace/projects/77adb3005a92 && python3 game.py" in retry_cmd
 
 
-async def test_remap_skipped_when_command_already_scoped(tmp_path):
-    """A command that already names the scoped dir is NOT remapped (that would
-    double the prefix); the pre-existing root-cwd retry runs instead."""
+async def test_a_command_that_names_the_scoped_dir_runs_once(tmp_path):
+    """It is not remapped (that would double the prefix), and the root holds no other file of that absolute path:
+    nothing runs a second time (§5BB)."""
     fnf = ("python3: can't open file "
            "'/workspace/projects/abc/x.py': [Errno 2] No such file or directory", 2)
     mgr = _mock_mgr(returns=[fnf, fnf])
@@ -137,11 +145,7 @@ async def test_remap_skipped_when_command_already_scoped(tmp_path):
         command="python3 /workspace/projects/abc/x.py",
         sandbox_dir=tmp_path, sandbox_manager=mgr,
         container_workdir="/workspace/projects/abc")
-    assert mgr.execute.call_count == 2
-    retry_cmd = mgr.execute.call_args_list[1][0][0]
-    assert "/workspace/projects/abc/projects/abc" not in retry_cmd
-    # root retry re-runs the SAME command (workdir dropped, not rewritten)
-    assert "python3 /workspace/projects/abc/x.py" in retry_cmd
+    assert mgr.execute.call_count == 1
 
 
 async def test_remap_failure_keeps_original_error(tmp_path):
@@ -234,6 +238,7 @@ async def test_remap_note_rides_failed_runs_too(tmp_path):
     model's parser crashing) the model was never told about the rewrite
     and kept misaddressing /workspace for 22 straight turns. The note is
     about the PATH, not the outcome — it must ride every adopted remap."""
+    _exists(tmp_path, "projects/77adb3005a92/parser.py")
     fnf = ("python3: can't open file '/workspace/parser.py': "
            "[Errno 2] No such file or directory", 2)
     crash = ("Traceback (most recent call last):\n"
@@ -257,6 +262,7 @@ async def test_remap_note_rides_failed_runs_too(tmp_path):
 # kwarg, i.e. disabled exactly when this happens.)
 
 async def test_no_workdir_fnf_retries_from_bound_project(tmp_path):
+    _exists(tmp_path, "projects/7c990a4baf59/extract_data.py")
     fnf = ("python3: can't open file '/workspace/extract_data.py': "
            "[Errno 2] No such file or directory", 2)
     mgr = _mock_mgr(returns=[fnf, ("extracted 155 sprites", 0)])
@@ -305,7 +311,7 @@ async def test_no_workdir_non_fnf_failure_no_retry(tmp_path):
     assert mgr.execute.call_count == 1
 
 
-async def test_no_workdir_fnf_retry_still_fnf_keeps_original_error(tmp_path):
+async def test_no_workdir_fnf_of_a_file_that_exists_nowhere_runs_once(tmp_path):
     fnf1 = ("python3: can't open file '/workspace/x.py': "
             "[Errno 2] No such file or directory", 2)
     fnf2 = ("python3: can't open file "
@@ -316,6 +322,6 @@ async def test_no_workdir_fnf_retry_still_fnf_keeps_original_error(tmp_path):
     wm.current_project_id = "7c990a4baf59"
     result = await tool_execute(command="python3 x.py", sandbox_dir=tmp_path,
                                 sandbox_manager=mgr, workspace_model=wm)
-    assert mgr.execute.call_count == 2
+    assert mgr.execute.call_count == 1          # §5BB: no evidence, no second run
     # the file genuinely doesn't exist anywhere — no misleading note
     assert "opted out of project scoping" not in result
