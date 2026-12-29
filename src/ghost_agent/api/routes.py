@@ -4234,9 +4234,20 @@ async def sessions_delete(request: Request, session_id: str):
     agent = get_agent(request)
     from ..core.sessions import _ID_RE
     from ..core.turns import get_turn_registry
-    if not _ID_RE.match(session_id):             # a Slack conversation key, or no session id at all
-        raise HTTPException(status_code=404, detail="session not found")
     turns = get_turn_registry(agent)
+    if is_conversation_key_only(session_id):
+        # §5BE K4: `/clear` in the owner's Slack DM. The messages are Slack's; the notes under the key are here
+        if _caller_kind(request.headers) == _PROBE:
+            raise HTTPException(status_code=403, detail="this conversation is the owner's: not open to a probe request")
+        if turns.in_session(session_id):
+            raise HTTPException(status_code=409, detail="a request is still running in this session; stop it first")
+        try:
+            await _store_call(_forget_conversation, agent.context, session_id)
+        except StoreCallTimeout as e:
+            return _store_timeout_response(e)
+        return JSONResponse({"deleted": True, "id": session_id})
+    if not _ID_RE.match(session_id):
+        raise HTTPException(status_code=404, detail="session not found")
     if _caller_kind(request.headers) != _PROBE:
         await _end_left_turns(turns, session_id)
     if turns.in_session(session_id):             # its end would store the request and its notes again
@@ -5013,6 +5024,23 @@ def _record_upload_change(agent, file_path: Path, replaced: bool, kept) -> None:
         logger.warning("upload: project change not recorded", exc_info=True)
 
 
+@router.get("/api/upload", dependencies=[Security(verify_api_key)])
+async def upload_place(request: Request):
+    """§5BE: where an upload of the owner's in this conversation goes (``project``, "" for the root), and which of
+    the ``?name=…`` files lie there now. The Slack bot asks before it sends a file again."""
+    agent = get_agent(request)
+    from ..tools.file_system import project_scoped_sandbox
+    pid = _session_focus_pid(agent, request)
+    pid = pid if pid and _project_exists(agent, pid) else None
+    folder = project_scoped_sandbox(agent.context, explicit_project_id=pid)[0]
+
+    def _there(name) -> bool:
+        path = (folder / name).resolve()
+        return _is_within(folder, path) and path.is_file()
+    names = [n for n in request.query_params.getlist("name")[:100] if _transfer_name_ok(n)]
+    return {"project": pid or "", "there": await asyncio.to_thread(lambda: [n for n in names if _there(n)])}
+
+
 @router.post("/api/upload", dependencies=[Security(verify_api_key)])
 async def upload_file(request: Request, file: UploadFile = File(...)):
     agent = get_agent(request)
@@ -5050,7 +5078,9 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         stored_name = file.filename
         # §4XY: `?on_conflict=rename` (the dashboard) keeps a file that is already there and
         # stores this one beside it as `name-2.ext`; without it an upload replaces, as before
+        # §5BE: `?foreign=1` (the Slack bot): another person's file, handed on by the owner
     _rename = str((_qp.get("on_conflict") if _qp else None) or "").strip().lower() == "rename" and not _member_upload
+    _foreign = str((_qp.get("foreign") if _qp else None) or "").strip() == "1"
     file_path = (sandbox_dir / stored_name).resolve()
     # ⚠ Containment is checked against the TRUE sandbox root, not against
     # `sandbox_dir`. `sandbox_dir` is DERIVED from the client-supplied
@@ -5105,8 +5135,11 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
                 raise HTTPException(status_code=507, detail="The disk is full: the file was not stored.") from exc
             raise HTTPException(status_code=400, detail="Invalid filename")
     if not _member_upload and not _probe_upload:
-        from ..utils.provenance import note_owner_upload      # §5BA: what is in it is the owner's own
-        await asyncio.to_thread(note_owner_upload, Path(agent.context.sandbox_dir), file_path)
+        from ..utils.provenance import note_outside_file, note_owner_upload
+        if _foreign:
+            await asyncio.to_thread(note_outside_file, file_path, "a message the owner forwarded")
+        else:                                                  # §5BA: what is in it is the owner's own
+            await asyncio.to_thread(note_owner_upload, Path(agent.context.sandbox_dir), file_path)
         await asyncio.to_thread(_record_upload_change, agent, file_path, _replaced, _kept)
     if _member_upload:
         try:

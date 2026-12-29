@@ -293,7 +293,9 @@ def test_a_failed_later_page_keeps_the_pages_already_read(bot, monkeypatch):
          "response_metadata": {"next_cursor": "c2"}},
         RuntimeError("ratelimited")]
     msgs = _run(bot.build_thread_context("C1", "1.0", "3.0", requester=OWNER, current_text="follow"))
-    assert [m["content"] for m in msgs] == ["parent q", "ans", "follow"]
+    assert [m["content"] for m in msgs[:2]] == ["parent q", "ans"]
+    # §5BE K2: that a page is missing is said to the model
+    assert len(msgs) == 3 and msgs[2]["content"] == "follow\n\n" + bot._UNREAD_NOTE
 
 
 # §4NT r5: the picture's upload puts its link back on the reply — on Slack the

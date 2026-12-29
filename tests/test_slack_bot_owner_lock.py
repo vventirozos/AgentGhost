@@ -629,7 +629,7 @@ def test_format_notification_fresh_record_has_no_age(bot):
 def test_upload_cache_hit_skips_network(bot, monkeypatch):
     import time as _time
     monkeypatch.setattr(bot, "_UPLOADED_FILE_IDS",
-                        {"F123": ("doc.pdf", _time.time())})
+                        {("F123", "member", ""): ("doc.pdf", _time.time())})
 
     class _Boom:
         def __init__(self, *a, **kw):
@@ -673,8 +673,8 @@ def test_upload_populates_cache_on_success(bot, monkeypatch):
         {"id": "F777", "name": "data.csv",
          "url_private_download": "http://x/data"}))
     assert got == "data.csv"
-    assert set(bot._UPLOADED_FILE_IDS) == {"F777"}
-    name, ts = bot._UPLOADED_FILE_IDS["F777"]
+    assert set(bot._UPLOADED_FILE_IDS) == {("F777", "member", "")}
+    name, ts = bot._UPLOADED_FILE_IDS[("F777", "member", "")]
     assert name == "data.csv" and ts > 0
 
 
@@ -685,7 +685,7 @@ def test_upload_cache_expires_after_ttl(bot, monkeypatch):
     import time as _time
     stale_ts = _time.time() - bot._UPLOAD_CACHE_TTL_S - 60
     monkeypatch.setattr(bot, "_UPLOADED_FILE_IDS",
-                        {"F123": ("doc.pdf", stale_ts)})
+                        {("F123", "member", ""): ("doc.pdf", stale_ts)})
 
     class _Resp:
         status_code = 200
@@ -715,7 +715,7 @@ def test_upload_cache_expires_after_ttl(bot, monkeypatch):
         {"id": "F123", "name": "doc.pdf",
          "url_private_download": "http://x/doc"}))
     assert got == "doc.pdf"
-    name, ts = bot._UPLOADED_FILE_IDS["F123"]   # refreshed entry
+    name, ts = bot._UPLOADED_FILE_IDS[("F123", "member", "")]   # refreshed entry
     assert name == "doc.pdf" and ts > stale_ts
 
 

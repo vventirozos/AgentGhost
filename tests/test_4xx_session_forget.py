@@ -68,7 +68,8 @@ async def test_the_notes_go_even_when_no_message_was_stored(ctx):
     assert e.value.status_code == 404 and _kept(ctx, "mine") == (False, False, False)
 
 
-@pytest.mark.parametrize("sid", ["slack:dm:U1", " slack:dm:U1", " other"])
+# (§5BE K4: the exact key of a Slack conversation is one since `/clear` works in a DM — test_5be_slack.py)
+@pytest.mark.parametrize("sid", [" slack:dm:U1", " other"])
 async def test_an_id_that_is_no_session_forgets_nothing(ctx, sid):
     with pytest.raises(HTTPException) as e:
         await R.sessions_delete(_REQ, sid)
