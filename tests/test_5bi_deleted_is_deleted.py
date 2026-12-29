@@ -5,6 +5,7 @@ import asyncio
 import json
 import re
 import sqlite3
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -495,3 +496,136 @@ def test_a_hidden_value_is_not_quoted(w):
     w.vm.add("The parcel went to the address Kaledonias 83.", {"type": "auto", "timestamp": "2026-12-01T10:00:00Z", "req_id": "r"})
     out = request(w, "req-3", "Forget my address.", (("root", "address"), "", True))
     assert "STILL STORED" in out and "Kaledonias" not in out.split("STILL STORED")[1], out
+
+
+# ── through the agent's own paths ────────────────────────────────────────────
+def _reader(w, on_call=lambda label: None, value="Vesper", fact="The user's sister has a boat called Vesper."):
+    """A `GhostAgent` over the stores whose model takes ``value`` and ``fact`` out of a message."""
+    from unittest.mock import AsyncMock, MagicMock
+    from ghost_agent.core.agent import GhostAgent, GhostContext
+    ctx = MagicMock(spec=GhostContext)
+    ctx.args, ctx.memory_system, ctx.graph_memory, ctx.profile_memory = MagicMock(smart_memory=0.5), w.vm, w.gm, w.pm
+    ctx.journal, ctx.llm_client, ctx.episodic_memory = w.journal, MagicMock(), w.ep
+    ctx.adaptive_threshold = ctx.project_store = ctx.current_project_id = None
+
+    async def chat(payload, **kw):
+        await asyncio.to_thread(on_call, kw["task_label"])
+        body = ({"score": 0.95, "fact": fact, "profile_update": dict(zip(("category", "key", "value"), (*NAME, value)))}
+                if kw["task_label"] == "memory extract" else {"same_as": 0, "ongoing": False, "lasting": True})
+        return {"choices": [{"message": {"content": json.dumps(body)}}]}
+    ctx.llm_client.chat_completion = AsyncMock(side_effect=chat)
+    return GhostAgent(ctx)
+
+
+def _gone(w, rid="req-3"):
+    """The entry is deleted, in full, from another thread."""
+    if w.pm.load().get("relationships", {}).get(NAME[1]):
+        request(w, rid, FORGET, (NAME, "", True))
+
+
+HEARD = "Remember that my sister's boat is called Vesper."
+
+
+@pytest.mark.parametrize("when", ["memory extract", "memory matter", "never"])
+def test_the_extraction_does_not_write_a_deleted_value_back(w, when):
+    """Fails where the reader's check looks at waiting messages only: it was already reading, and stored the note, the
+    entry and the relation again."""
+    request(w, "req-1", HEARD, (NAME, "Vesper"))
+    agent = _reader(w, lambda label: _gone(w) if label == when else None)
+    asyncio.run(agent.run_smart_memory_task(f"USER: {HEARD}", "m", 0.5, as_of=1.0, req_id="req-1", owner_text=HEARD))
+    left = _with(w, "Vesper")
+    assert (left == {}) if when != "never" else {"notes", "profile", "graph"} <= set(left), left
+    if when == "never":                      # its note knows the request it came from
+        assert [m["req_id"] for t, m in _notes(w) if m["type"] == "auto"] == ["req-1"]
+        request(w, "req-3", FORGET, (NAME, "", True))
+        assert _with(w, "Vesper") == {}
+
+
+def test_an_older_message_does_not_fill_the_deleted_entry_a_later_one_does(w):
+    """Fails where the owner had said it twice and only the first message was known, or where it can never be learned again."""
+    request(w, "req-1", HEARD, (NAME, "Vesper"))
+    _gone(w)
+    agent = _reader(w)
+    asyncio.run(agent.run_smart_memory_task(f"USER: {HEARD}", "m", 0.5, as_of=1.0, req_id="req-0", owner_text=HEARD))
+    assert _with(w, "Vesper") == {}
+    asyncio.run(agent.run_smart_memory_task(f"USER: {HEARD}", "m", 0.5, as_of=time.time() + 60, req_id="req-8", owner_text=HEARD))
+    assert w.pm.load()["relationships"]["sister_boat_name"] == "Vesper" and "notes" in _with(w, "Vesper")
+    # …and what the reader learned has an origin like any other
+    turn_rows(w, "req-8", HEARD, "Noted.", "c1")
+    request(w, "req-9", FORGET, (NAME, "", True))
+    assert _with(w, "Vesper") == {}
+
+
+def test_a_value_deleted_while_it_was_being_written_is_taken_out_again(w, monkeypatch):
+    """Fails where the deletion fell between the reader's check and its write."""
+    request(w, "req-1", HEARD, (NAME, "Vesper"))
+    real_add, real_only = w.vm.add, w.pm.add_only
+
+    def add_only(*a, **k):
+        _gone(w)
+        return real_only(*a, **k)
+    monkeypatch.setattr(w.pm, "add_only", add_only)
+    asyncio.run(_reader(w).run_smart_memory_task(f"USER: {HEARD}", "m", 0.5, as_of=1.0, req_id="req-1", owner_text=HEARD))
+    assert _with(w, "Vesper").keys() <= {"history"} and "sister_boat_name" not in json.dumps(w.pm.load())
+    monkeypatch.undo()
+    request(w, "req-5", HEARD, (NAME, "Vesper"))
+
+    def add(text, meta, **k):
+        out = real_add(text, meta, **k)
+        if meta.get("type") == "auto":
+            _gone(w, "req-6")
+            real_add(text, meta, **k)
+        return out
+    monkeypatch.setattr(w.vm, "add", add)
+    asyncio.run(_reader(w).run_smart_memory_task(f"USER: {HEARD}", "m", 0.5, as_of=time.time(), req_id="req-5", owner_text=HEARD))
+    assert "notes" not in _with(w, "Vesper")
+
+
+def test_the_past_request_of_the_deletion_itself(w):
+    """Fails where the row written after the deletion still quoted what was deleted."""
+    request(w, "req-1", HEARD, (NAME, "Vesper"))
+    _gone(w)
+    ask = "Forget Vesper. What time is it in Kos?"
+    asyncio.run(_reader(w)._record_episode_safe(ask, [{"name": "system_utility", "content": "ok"}], "Vesper is forgotten. It is noon.",
+                                                req_id="req-3"))
+    got = stores(w)["episodes"]
+    assert got and "It is noon." in got[-1] and "Vesper" not in got[-1], got
+
+
+def test_the_tool_the_model_is_given_reaches_every_store(w):
+    """Fails where the registered tool lacks the context: only the profile, notes and graph were cleaned."""
+    from unittest.mock import MagicMock
+    from ghost_agent.tools.registry import TOOL_DEFINITIONS, get_available_tools
+    _tell(w)
+    ctx = MagicMock()
+    for k, v in vars(w.ctx).items():
+        setattr(ctx, k, v)
+    ctx.memory_bus, ctx.agent, ctx.sandbox_dir, ctx.memory_dir = None, None, w.root / "box", w.root
+    tool = get_available_tools(ctx)["update_profile"]
+    out = _in("req-3", lambda: tool(category=NAME[0], key=NAME[1], value="", forget=True), FORGET)
+    assert "Removed with it" in out and "past requests: 1" in out and "diary: 1" in out, out
+    assert not [t for texts in _with(w, "Vesper").values() for t in texts]
+    params = next(t for t in TOOL_DEFINITIONS if t["function"]["name"] == "update_profile")["function"]["parameters"]
+    assert params["properties"]["forget"]["type"] == "boolean" and "forget" not in params["required"]
+
+
+def test_undo_copies_leave_after_thirty_days(w):
+    """Fails where the undo file of a deletion is kept for ever."""
+    from ghost_agent.core.dream import Dreamer
+    p = w.root / O.ARCHIVE
+    p.write_text('{"removed_at": 1.0, "row": "old"}\n{"removed_at": 9e12, "row": "new"}\n')
+    d = Dreamer.__new__(Dreamer)
+    d.context = SimpleNamespace(memory_dir=w.root, episodic_memory=None)
+    d._purge_forget_archives()
+    assert "new" in p.read_text() and "old" not in p.read_text()
+
+
+def test_reset_all_takes_the_history_and_the_queue(w):
+    """Fails where a wiped fact came back from its history or a waiting message."""
+    _tell(w)
+    w.gm.add_triplets([{"subject": "Vesper", "predicate": "IS_BOAT_OF", "object": "Danae"}])
+    out = str(_in("req-3", lambda: M.tool_knowledge_base(
+        action="reset_all", sandbox_dir=w.root / "box", memory_system=w.vm, profile_memory=w.pm, graph_memory=w.gm,
+        journal=w.journal, episodic_memory=w.ep), "Reset all."))
+    assert "KEPT: the profile" in out, out
+    assert w.journal.load() == [] and _rows(w.led.path, "SELECT id FROM ledger WHERE store = 'graph'") == []

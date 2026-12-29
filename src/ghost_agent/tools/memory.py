@@ -4866,8 +4866,8 @@ async def forget_preview(target, sandbox_dir=None, memory_system=None, profile_m
             out[0] = out[0].replace("nothing removed yet; nothing matches it by name.",
                                     "no stored fact matches it by name, but its words were removed (below).")
         if len(str(target).strip()) < 3:
-            out[0] = out[0].replace("nothing matches it by name. Stored, related to it",
-                                    "Stored values with exactly this name")
+            out[0] = out[0].replace("nothing removed yet; nothing matches it by name. Stored, related to it",
+                                    "nothing was deleted. Stored values with exactly this name")
         out += extra + _words + (["Notes from the search:"] + warn if warn else [])
         _text = "\n".join(out)
         return ToolOutcome.ok(_text, world_changed=True) if any(ln.startswith("✅") for ln in _words) else _text
