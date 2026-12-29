@@ -255,6 +255,27 @@ def test_splash_is_told_which_call_goes_first(owner, monkeypatch):
     assert [b.get("priority") for b in srv.bodies] == ["foreground", None, "background", "background", None]
 
 
+def test_a_streamed_step_goes_first_too_and_another_server_is_not_told(owner):
+    """Fails where only the plain calls carry the order: the turn's steps are streams."""
+    _on(MUSE)
+    bodies = []
+
+    async def answer(req):
+        bodies.append((req.url.host, json.loads(req.content)))
+        return httpx.Response(200, content=b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+
+    async def go():
+        c = L.LLMClient(MAIN, coding_nodes=[{"url": "http://192.0.2.1:8081", "model": "x"}])
+        c.http_client = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url=MAIN)
+        c.coding_clients[0]["client"] = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="http://192.0.2.1:8081")
+        for kw in ({}, {"side_main": True}, {"is_background": True}, {"use_coding": True}):
+            async for _ in c.stream_chat_completion({**_p(), "stream": True}, **kw):
+                pass
+    asyncio.run(go())
+    assert [(h, b.get("priority")) for h, b in bodies] == [
+        ("127.0.0.1", "foreground"), ("127.0.0.1", None), ("127.0.0.1", "background"), ("192.0.2.1", None)]
+
+
 def test_llama_server_never_gets_a_priority(owner):
     """Fails where the field goes to an engine that does not know it, or to another server than the main one."""
     E.set_main("llama")

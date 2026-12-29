@@ -472,8 +472,9 @@ def from_dict(d: Mapping[str, Any], known: Optional[Mapping[str, ModelProfile]] 
     if kw["think_off_request"] and kw["engine"]:
         other = {k for k in kw["think_off_request"] if (k == SPLASH_BUDGET) != (kw["engine"] == "splash")}
         if other:
-            logger.warning("model profile %s: %s does not read %s — not sent", name, kw["engine"],
-                           ", ".join(sorted(other)))
+            if "think_off_request" in d:        # its own words, not what it inherited
+                logger.warning("model profile %s: %s does not read %s — not sent", name, kw["engine"],
+                               ", ".join(sorted(other)))
             kept = {k: v for k, v in kw["think_off_request"].items() if k not in other}
             kw["think_off_request"] = kept or ({SPLASH_BUDGET: 0} if kw["engine"] == "splash" else {})
     if "effort" in d:
