@@ -23,8 +23,10 @@ _REQ = itertools.count()
 def box(tmp_path):
     root = tmp_path / "sandbox"
     root.mkdir()
+    before = request_id_context.get()
     _next_request()
-    return root
+    yield root
+    request_id_context.set(before)          # the files run after this one have no request of ours
 
 
 def _next_request():

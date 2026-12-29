@@ -878,8 +878,8 @@ arguments - Unterminated string", so it regenerated the same full-size write. Th
   noted ("More parts follow … checked when you write the LAST part"), never booked as a failure — part 1 of a
   <code>.py</code> is never complete. The last part is checked like any write
   (<code>written_but_syntax_failed</code>). An <code>edit</code>/<code>replace</code> on a file still written in parts keeps its syntax note (an edit may be the step that finishes the file) but carries <code>syntax_failed_file_in_parts</code> instead, so it is not read as "the edit broke it" (§4RB r2: the xhigh escalation). <code>tool_append_file</code>: it stays operation <code>write</code>, so every write
-  guard applies unchanged (sandbox containment, released projects, the projects folder); the new file is written
-  tmp-then-rename; the target must exist (<code>append_target_missing</code>); a part of 200+ characters that the file
+  guard applies unchanged (sandbox containment, released projects, the projects folder); the part is written
+  in place (&sect;5BB); the target must exist (<code>append_target_missing</code>); a part of 200+ characters that the file
   already ENDS with is refused (<code>duplicate_append</code> — a re-send after a cut-off or a "continue" landed twice);
   "None", the held-content token and empty parts are refused; a dict/list part is written as JSON; a file over 64 MB is
   refused (use a script). <code>write</code> strips the trailing newline of a code file, so an append to a file not
