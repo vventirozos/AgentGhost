@@ -1,6 +1,7 @@
 """§5BI: the connection to the model. What Splash 1.9.3 is sent (thinking off, date, order, samplers), how many calls it
 gets at once, and when the agent notices another model. llama-server keeps what it had."""
 import asyncio
+import base64
 import copy
 import http.server
 import json
@@ -30,6 +31,7 @@ QWEN4 = {"name": "qwen4-s", "extends": "qwen38", "match": ["qwen4"], "engine": "
          "think_off": {"enable_thinking": False}, "think_off_request": None,
          "effort": {"levels": {"low": "low", "medium": "high", "xhigh": "xhigh"}, "unmarked": "medium", "in_head": True}}
 MAIN = "http://127.0.0.1:18088"
+TOOL = [{"type": "function", "function": {"name": "t", "parameters": {"type": "object"}}}]
 SYS = [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
 
 
@@ -68,7 +70,7 @@ def test_thinking_off_is_the_budget_and_never_another_head(prof, level):
     """Fails where the template's own switch goes along: Qwen4 answers 400 beside a picked level, and on both models
     the first line of the prompt changes, so the whole conversation is read again."""
     p = _on(prof)
-    turn = {"messages": SYS, "chat_template_kwargs": {"reasoning_effort": level} if level else {}}
+    turn = {"messages": SYS, "tools": TOOL, "chat_template_kwargs": {"reasoning_effort": level} if level else {}}
     off = {**turn, "chat_template_kwargs": {**turn["chat_template_kwargs"], **M.no_think_kwargs()}}
     a, b = M.shape_main(turn), M.shape_main(off)
     assert b.pop("thinking_token_budget") == 0
@@ -211,17 +213,30 @@ def test_the_boot_tries_the_profile_and_tells_the_counter_its_window(template_se
 # --- the head: no date ---------------------------------------------------------------
 
 def test_the_head_of_a_turn_holds_no_date_on_splash():
-    """Fails where Muse's template writes today's date in the first tokens: at midnight every kept prompt is lost."""
+    """Fails where Muse's template writes today's date in the first tokens: at midnight every kept prompt is lost. Or
+    where a helper's call (a research brief) loses the only line that tells it the day."""
     _on(MUSE)
-    assert M.shape_main({"messages": SYS})["chat_template_kwargs"]["current_date"] == ""
-    assert M.shape_main({"messages": SYS[1:], "tools": [
-        {"type": "function", "function": {"name": "t", "parameters": {"type": "object"}}}]})["chat_template_kwargs"]["current_date"] == ""
-    own = {"messages": SYS, "chat_template_kwargs": {"current_date": "2026-01-02"}}
+    turn = {"messages": SYS, "tools": TOOL}
+    assert M.shape_main(turn)["chat_template_kwargs"] == {"current_date": ""}
+    own = {**turn, "chat_template_kwargs": {"current_date": "2026-01-02"}}
     assert M.shape_main(own)["chat_template_kwargs"]["current_date"] == "2026-01-02"
-    # a bare question has nothing else that tells the day
-    assert "chat_template_kwargs" not in M.shape_main({"messages": SYS[1:]})
-    E.set_main("llama")
     assert "chat_template_kwargs" not in M.shape_main({"messages": SYS})
+    E.set_main("llama")
+    assert "chat_template_kwargs" not in M.shape_main(turn)
+
+
+@pytest.mark.parametrize("prof", [MUSE, QWEN4])
+def test_a_turn_its_report_and_the_warm_up_start_with_one_head(prof):
+    """Fails where one of the three is sent with another date line, level or tool list than the others: what is kept
+    of the prompt then fits none of them."""
+    _on(prof)
+    turn = {"model": "m", "messages": SYS, "tools": TOOL, "tool_choice": "auto"}
+    warm = {"model": "m", "messages": [SYS[0], {"role": "user", "content": "ok"}], "tools": TOOL, "tool_choice": "auto", "max_tokens": 1}
+
+    def head(p):
+        w = M.shape_main(p)
+        return w["messages"][0], w["tools"], w.get("chat_template_kwargs")
+    assert head(turn) == head(A.report_turn_payload(turn)) == head(warm)
 
 
 # --- order -----------------------------------------------------------------------------
@@ -439,7 +454,8 @@ def test_a_late_answer_of_splash_does_not_take_the_helpers_away():
 
 # --- the routed check, the warm-up -----------------------------------------------------------
 
-def test_a_routed_check_inside_a_request_does_not_wait_for_that_request():
+@pytest.mark.parametrize("timeout", [None, 45])         # 45: the answer check, `route`'s only caller today
+def test_a_routed_check_inside_a_request_does_not_wait_for_that_request(timeout):
     """Fails where it goes as background work: it parked until the request that waits for it was over, always its
     whole time."""
     from ghost_agent.core.verifier import deferred_verdict_context
@@ -455,7 +471,7 @@ def test_a_routed_check_inside_a_request_does_not_wait_for_that_request():
         c.chat_completion = fake
         tok = deferred_verdict_context.set(deferred)
         try:
-            await c.route("VERIFY", _p(), fallback=lambda: None)
+            await c.route("VERIFY", _p(), fallback=None, timeout=timeout)
         finally:
             deferred_verdict_context.reset(tok)
     asyncio.run(go(1))
@@ -570,14 +586,37 @@ def test_a_request_keeps_the_call_format_it_began_with():
 
 # --- counts ----------------------------------------------------------------------------------------
 
-def test_a_table_of_numbers_is_not_counted_at_a_third_of_its_size():
-    """Fails where the fallback counts characters only: 31 % of the real count on Qwen4, so a large CSV "fits"."""
+DENSE_TEXTS = {        # invented text → its tokens by Splash's own Qwen4 tokenizer (counted once, 12-29)
+    'csv of floats': ("\n".join(",".join(f"{(i * 7919 % 100000) / 100:.4f}" for i in range(j, j + 8)) for j in range(200)), 14223),
+    'single digits, tabs': ("\n".join("\t".join(str((i * j) % 10) for i in range(20)) for j in range(100)), 3999),
+    'iostat': ("\n".join(f"sda {i * 37 % 9900 / 100:8.2f} {i * 53 % 99900 / 100:10.2f} {i * 7 % 100 / 100:6.2f}" for i in range(200)), 4563),
+    'web log': ("\n".join(f'10.0.{i % 255}.7 - - [14/Mar/2026:09:{i % 60:02}:01 +0000] "GET /api/{i * 911:06x} HTTP/1.1" 200 {i}' for i in range(200)), 12305),
+    'base64': (base64.b64encode(bytes((i * i * 31 + i * 7) % 251 for i in range(3000))).decode(), 2932),
+    'chinese': ("服务器回答得很晚，因为另一个请求占用了它的位置。" * 40, 520),
+    'emoji': ("🙂🚀🔥🎉 " * 100, 1001),
+    'signs': ("".join("{}[]()<>;:,.!@#$%^&*-+=/|"[(i * i * 7 + i * 3) % 25] for i in range(2000)), 1200),
+}
+
+
+@pytest.mark.parametrize("name", sorted(DENSE_TEXTS))
+def test_dense_text_is_not_counted_far_below_its_size(name):
+    """Fails where the fallback counts characters only, or gives no weight to what separates numbers: a number table
+    counted 31 % of its real size on Qwen4, base64 43 %, emoji 20 %, so a large file "fits"."""
     TC._CHARS_PER_TOKEN = 3.184
-    csv = "\n".join(",".join(f"{(i * 7919 % 100000) / 100:.4f}" for i in range(j, j + 8)) for j in range(300))
-    real = len(re.findall(r"\d|[^\d]", csv))          # Qwen: each digit and each separator is a token
-    assert 0.8 * real <= TC._chars_estimate(csv) <= 1.1 * real
-    text = "Plain words, no figures in them. " * 40
+    text, real = DENSE_TEXTS[name]
+    assert 0.8 * real <= TC._chars_estimate(text) <= 1.25 * real
+
+
+def test_plain_text_and_code_are_counted_as_before():
+    """Fails where the weights for dense text swell ordinary text, whose estimate is already on the high side."""
+    TC._CHARS_PER_TOKEN = 3.184
+    text = "Plain words, no figures in them; a (short) aside, too. " * 40
     assert TC._chars_estimate(text) == int(len(text) / 3.184)
+    code = "def load(path, limit=100):\n    rows = [r for r in read(path) if r['ok']]\n    return rows[:limit]\n" * 40
+    assert len(code) / 3.184 <= TC._chars_estimate(code) <= 1.1 * len(code) / 3.184
+    for run in ("x" * 5000, "=" * 5000, "-+" * 2500):          # a run of one or two signs is cheap in every tokenizer
+        assert TC._chars_estimate(run) == int(5000 / 3.184)
+    assert TC._chars_estimate("") == 0 and TC._chars_estimate("1中" * 500) >= 1000
 
 
 def test_the_too_large_line_names_the_window_in_force(caplog):

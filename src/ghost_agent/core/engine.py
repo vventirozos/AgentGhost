@@ -164,14 +164,10 @@ def without_priority(payload: Any) -> Any:
 def without_date(payload: Any) -> Any:
     """§5BI: a main call as Splash should render it: no "Current date" line. Muse's template writes the day into the
     first tokens of the prompt, so at midnight nothing kept of any conversation fitted any more (39 of 31,643 tokens
-    shared). A turn has the time in its state block. Only for calls built like a turn (tools, or a system text): a
-    bare question sent straight through has nothing else that tells the day. Qwen4's template takes the variable and
-    writes nothing for it."""
-    if not is_splash() or not isinstance(payload, dict):
-        return payload
-    msgs = payload.get("messages")
-    first = msgs[0] if isinstance(msgs, list) and msgs else None
-    if not payload.get("tools") and not (isinstance(first, dict) and first.get("role") == "system"):
+    shared). Only for calls with ``tools``: a turn, its report and the warm-ups all have them, and a turn has the time
+    in its state block. A helper's call (a research brief, a diary text) has nothing else that tells the day, and keeps
+    nothing worth reusing. Qwen4's template takes the variable and writes nothing for it."""
+    if not is_splash() or not isinstance(payload, dict) or not payload.get("tools"):
         return payload
     kw = payload.get("chat_template_kwargs")
     kw = kw if isinstance(kw, dict) else {}
