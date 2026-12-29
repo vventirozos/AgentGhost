@@ -808,6 +808,8 @@ def test_a_file_from_the_history_never_replaces_what_is_there(tmp_path):
         w.agent.project = "p2"                                              # another project: a copy of its own there
         w.agent.disk["p2", "costs.csv"] = b"not this one"
         await w.ask(OWNER, "total?", ch="D1")
+        await w.ask(OWNER, "sure?", ch="D1")
+        assert len(w.agent.up) == 2                                         # once
         assert w.agent.disk["p2", "costs-2.csv"] == b"F1" and w.agent.disk["p2", "costs.csv"] == b"not this one"
         await w.ask(OWNER, "/clear", ch="D1")
         assert json.loads(Path(index + ".files").read_text()) == []
