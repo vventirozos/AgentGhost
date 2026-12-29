@@ -576,7 +576,7 @@ class TestReliablePidAndCleanup:
         sup = ServiceSupervisor(FakeSandbox(tmp_path, happy_handler()))
         sup.start("dash", "python3 app.py", port=8100)
         script = (tmp_path / ".services" / "dash.cmd.sh").read_text()
-        assert "echo $$ >" in script and "dash.pid" in script
+        assert 'echo "$$ ${20:-}" >' in script and "dash.pid" in script      # §5BB: with its start time
         assert "GHOST_SERVICE_NAME" in script
 
     def test_simple_command_is_execd_so_pid_is_the_real_process(self, tmp_path):

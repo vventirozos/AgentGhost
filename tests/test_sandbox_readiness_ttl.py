@@ -35,14 +35,16 @@ def test_probe_is_single_exec_no_reload():
     assert sb.container.exec_run.call_count == 1
     sb.container.reload.assert_not_called()
     cmd = sb.container.exec_run.call_args.args[0]
-    assert "stat" in cmd and "echo OK" in cmd
+    assert ".mount_sync_" in cmd and "echo OK" in cmd
 
 
-def test_probe_fails_on_nonzero_exit():
+def test_an_exec_that_docker_could_not_run_is_unknown():
+    """§5BB overturned "any non-zero exit = not ready": the container was removed for a probe that never ran."""
+    from ghost_agent.sandbox.docker import SandboxStateUnknown
     sb = _sandbox()
     sb.container.exec_run.return_value = (128, b"OCI runtime exec failed")
-    with patch("pathlib.Path.touch"), patch("pathlib.Path.exists", return_value=False):
-        assert sb._probe_container_ready() is False
+    with pytest.raises(SandboxStateUnknown):
+        sb._probe_container_ready()
 
 
 def test_fresh_ready_skips_probe():

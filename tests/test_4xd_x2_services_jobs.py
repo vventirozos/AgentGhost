@@ -679,11 +679,12 @@ def test_jobs_cancel_of_old_container_row_never_signals(tmp_path):
 # --------------------------------------------------------------- M3 enumeration
 
 #: raw pid primitives — a call to one of these probes or signals a pid number
-_PID_SINKS = {"_pid_state", "_pid_alive", "pid_state", "kill_tree", "_kill_pgroup", "_probe", "_kill_port_holder"}
+_PID_SINKS = {"_pid_state", "_pid_alive", "pid_state", "kill_tree", "_kill_pgroup", "_probe", "_kill_port_holder",
+              "_row_pid_state"}
 #: the stamp checks themselves
 _GATES = {"_entry_verdict", "_stamped_state", "_generation_verdict"}
 #: the primitives' own bodies
-_PRIMITIVES = {"_pid_state", "_pid_alive", "_kill_pgroup", "_probe"}
+_PRIMITIVES = {"_pid_state", "_pid_alive", "_kill_pgroup", "_probe", "_row_pid_state"}
 #: functions whose pid is one THEY just launched (never a registry row's), or an `ss` holder checked for ownership
 _FRESH = {
     ("services.py", "_start_impl"): "the pid its own launch just reported",

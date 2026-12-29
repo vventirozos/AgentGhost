@@ -97,9 +97,9 @@
 
   <h2 id="how">How it works</h2>
   <ol class="flow">
-    <li><h4>A persistent container</h4><p>One Docker container holds the workspace, bind-mounted from <code>$GHOST_HOME/sandbox</code>. The host's home folder is not reachable. Network access goes through Tor.</p></li>
+    <li><h4>A persistent container</h4><p>One Docker container holds the workspace, bind-mounted from <code>$GHOST_HOME/sandbox</code>. The host's home folder is not reachable. Network access goes through Tor. When Docker does not answer or the disk is full, Ghost says so and keeps the container; it replaces the container only when it is certainly broken, and tells you which services ended.</p></li>
     <li><h4>Guarded runs</h4><p>Each command has a 600-second budget for going quiet. A run that is still making progress is detached as a supervised job, marked clearly as "still running", so nobody mistakes it for a success.</p></li>
-    <li><h4>Services</h4><p>A service is launched as its own process group with a log and a registry entry. Start checks that it is alive and that its port binds; if it crashed, you get the log tail with the cause.</p></li>
+    <li><h4>Services</h4><p>A service is launched as its own process group with a log and a registry entry. Start checks that it is alive and that its port binds; if it crashed, you get the log tail with the cause. The log keeps its newest 200&nbsp;MB. Stopping a service also ends the helper processes it had started.</p></li>
     <li><h4>Claims are checked</h4><p>When Ghost says "the tests pass" or "I ran it", the system compares that with what its own tools actually returned. Claims without matching tool output are flagged.</p></li>
     <li><h4>Experiments need proof</h4><p>In a project, an experiment task can be marked done only with a saved probe_model transcript (or an explicit waiver). This stops "simulated" model answers written by hand from passing as results.</p></li>
   </ol>

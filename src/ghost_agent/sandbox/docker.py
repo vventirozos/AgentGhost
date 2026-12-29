@@ -57,6 +57,9 @@ RUN_OUTPUT_VIEW_CHARS = 64 * 1024
 #: later, a long result keeps a few lines, and the pointer in its last line still leads to the rest (§4ZZ).
 RUN_OUTPUT_SAVE_CHARS = 24 * 1024
 
+#: The most of one run's output that is saved; past it the start and the end are kept.
+SPILL_MAX_CHARS = 10 * 1024 * 1024
+
 #: The capabilities the sandbox KEEPS when `cap_drop=ALL` (the §4KF default).
 #: Everything the image's jobs need as ROOT: package files (CHOWN,
 #: DAC_OVERRIDE, FOWNER, FSETID), privilege DROPS to `_apt`/`debian-tor`
@@ -195,6 +198,50 @@ def _provision_deadline_s(cmd) -> float:
     return deadline
 
 
+#: A short exec with no deadline of its own (a marker test, a small config write): long enough for a slow machine,
+#: short enough that a docker that accepts and never answers does not hold the sandbox lock for minutes (§5BB; it
+#: was the 20-minute install ceiling above).
+_QUICK_EXEC_DEADLINE_S = 45.0
+#: How long a finished stream may be ahead of docker's own record of the exit. Measured: never (150 runs); past it
+#: the program still runs, so the stream was cut and the output is not whole.
+_EXIT_LAG_S = 0.5
+
+#: Seconds one HTTP call to docker may take before its answer starts (§5BB). docker-py waits 60 s for everything.
+#: An inspect is a few ms; saving the image copies gigabytes. What is not listed keeps docker-py's 60 s.
+_DOCKER_CALL_DEADLINES = (
+    ("GET", re.compile(r""), 10.0),
+    ("POST", re.compile(r"/exec$"), 15.0),
+    ("POST", re.compile(r"/exec/[^/]+/start$"), 30.0),
+    ("POST", re.compile(r"/commit$"), 900.0),
+)
+
+
+def _docker_call_deadline(method, url):
+    path = str(url).split("?", 1)[0]
+    return next((s for m, rx, s in _DOCKER_CALL_DEADLINES if m == str(method).upper() and rx.search(path)), None)
+
+
+def _fit_docker_deadlines(client) -> None:
+    """Every call this client makes gets the deadline that fits it (`_DOCKER_CALL_DEADLINES`)."""
+    api = getattr(client, "api", None)
+    plain = getattr(api, "request", None)
+    if not callable(plain):
+        return
+
+    def request(method, url, *args, **kw):
+        fits = _docker_call_deadline(method, url)
+        if fits is not None:
+            kw["timeout"] = fits
+        return plain(method, url, *args, **kw)
+    api.request = request
+
+
+def _exec_grace_s(timeout) -> float:
+    """What the client waits past a command's own limit (`timeout -k 5s Ns` ends it inside the container): it only
+    has to catch a docker that stopped answering. A 10 s probe does not need a minute."""
+    return 60.0 if float(timeout or 0) > 60 else 20.0
+
+
 # Ceiling on how much of a CLASSIC (non-jobs) exec's output the agent holds in
 # RAM at once, mirroring sandbox/jobs.py's _LOG_READ_CAP. docker-py's own exec
 # buffer is UNBOUNDED (it b"".join()s the whole stream), so this is strictly
@@ -213,6 +260,10 @@ _CLASSIC_EXEC_RAM_CAP = max(
 _EXEC_STREAM_ENABLED = str(
     os.environ.get("GHOST_SANDBOX_EXEC_STREAM", "1")).strip().lower() \
     not in ("0", "false", "no", "off")
+
+
+#: The line `_drain_stream_bounded` (or the job log reader) leaves where it dropped the middle of a huge output.
+_OUTPUT_ELIDED_RE = re.compile(r"\n\[\.\.\. \d+ bytes (?:elided — output exceeded the|of job output omitted)")
 
 
 def _drain_stream_bounded(stream, cap, demux=False):
@@ -264,6 +315,34 @@ def _drain_stream_bounded(stream, cap, demux=False):
     return bytes(head) + marker + bytes(tail), total
 
 
+def _exec_end(api, exec_id, gave_up) -> tuple:
+    """``(exit code, went on)`` of an exec whose output ended; ``went on``: it still ran `_EXIT_LAG_S` later, so
+    the output was cut, and this waited for its end. One failed look is asked again (§5BB: it used to start the
+    whole command a second time)."""
+    t0 = time.monotonic()
+    late, failed = False, 0
+    while True:
+        pause = 0.05
+        try:
+            info = api.exec_inspect(exec_id)
+            failed = 0
+            if info.get("ExitCode") is not None:
+                return info["ExitCode"], late
+            age = time.monotonic() - t0
+            if info.get("Running"):
+                late = age > _EXIT_LAG_S
+            elif age > 1.0:
+                return None, False             # ended, and docker has no code for it
+            pause = 0.05 if age < 2 else 1.0
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            if failed >= 4 or getattr(e, "status_code", None) == 404:
+                raise
+            pause = 0.5 * failed
+        if gave_up.wait(pause):
+            raise SandboxDaemonTimeout("the end of the command was not reported in time")
+
+
 #: §4UY review: the counter read is on every networked `execute`; a slow daemon must not hold the run
 NET_COUNTERS_DEADLINE_S = 3.0
 
@@ -271,6 +350,31 @@ class SandboxDaemonTimeout(Exception):
     """A container exec exceeded its CLIENT-SIDE deadline — the docker daemon
     is likely wedged. Raised instead of blocking forever so the caller
     releases self._lock and the agent surfaces a clear error."""
+
+
+class SandboxStateUnknown(RuntimeError):
+    """§5BB: whether the container works could not be found out. Nothing is removed for this and nothing runs.
+    ``daemon``: docker itself gave no answer (it says nothing about the container)."""
+
+    def __init__(self, text: str, daemon: bool = False):
+        super().__init__(text)
+        self.daemon = daemon
+
+
+class SandboxExecCut(Exception):
+    """§5BB: docker was told to start the command and its answer was lost on the way. The command is never started
+    a second time. ``out``: what had arrived; ``code``: its exit code, None when that is not known."""
+
+    def __init__(self, why: str, out: bytes = b"", code=None):
+        super().__init__(why)
+        self.out = out
+        self.code = code
+
+
+#: docker's own words for "this program cannot be run in this container" (exit 126/127). With a program every image
+#: has (`sh`), the container is broken for good: something removed its shell or its libraries.
+_NO_SHELL_RE = re.compile(r"executable file not found|no such file or directory|permission denied|exec format error",
+                          re.IGNORECASE)
 
 
 def _docker_ts(value: str) -> float:
@@ -486,6 +590,7 @@ class DockerSandbox:
 
         try:
             self.client = self.docker_lib.from_env()
+            _fit_docker_deadlines(self.client)
             self.client.ping()
         except self.docker_lib.errors.DockerException as handle_err:
             # Carry the half-built client on the exception so a caller
@@ -508,6 +613,7 @@ class DockerSandbox:
                 if sock_to_use:
                     try:
                         self.client = self.docker_lib.DockerClient(base_url=f"unix://{sock_to_use}")
+                        _fit_docker_deadlines(self.client)
                         self.client.ping()
                     except:
                         # The fallback client is OURS alone — the caller
@@ -644,6 +750,8 @@ class DockerSandbox:
         """Stamp a confirmed-good moment (a command exited without an
         infrastructure error). Called by execute() after a successful run."""
         self._last_ready_ok = time.monotonic()
+        self._unknown_n = 0
+        self._was_used = True
 
     def invalidate_ready(self):
         """Force the next ensure_running() to run the full probe — call on any
@@ -659,23 +767,121 @@ class DockerSandbox:
         try: return container.stats(stream=False)
         except: return None
 
-    def _is_container_ready(self):
-        """False = not ready. A transient daemon/API hiccup gets ONE retry
-        before we conclude not-ready: a false negative here is destructive
-        (ensure_running force-removes the container and reprovisions from
-        scratch, killing any in-flight work), so a healthy container must
-        not be nuked over a momentary API error. NotFound is definitive —
-        the container really is gone — and gets no retry."""
-        try:
-            return self._probe_container_ready()
-        except self.NotFound:
-            return False
-        except Exception:
-            time.sleep(0.5)
+    def _docker_status(self) -> str:
+        """Docker's word for the state of the container (``running``, ``exited`` …), ``gone`` when there is none.
+        Raises `SandboxStateUnknown` when docker does not answer: a refused call is asked once more, a call that
+        ran into its deadline is not (the lock is held)."""
+        for last in (False, True):
             try:
-                return self._probe_container_ready()
-            except Exception:
-                return False
+                self.container.reload()
+                return str(getattr(self.container, "status", "") or "")
+            except self.NotFound:
+                return "gone"
+            except Exception as e:  # noqa: BLE001
+                if last or "timed out" in str(e).lower() or "timeout" in type(e).__name__.lower():
+                    raise SandboxStateUnknown(f"docker does not answer ({type(e).__name__}: {str(e)[:200]})",
+                                              daemon=True) from e
+                time.sleep(0.5)
+        return ""
+
+    #: States in which nothing can run: certain without asking the container itself.
+    _NOT_RUNNING = frozenset({"gone", "exited", "created", "paused", "dead", "removing"})
+
+    def _is_container_ready(self):
+        """§5BB, three answers. True: a new process starts and sees the workspace. False: CERTAIN that the container
+        cannot be used as it is — gone, not running, its workspace mount is another folder than the host's, or it
+        has no shell any more — so the caller resumes or replaces it. Anything else raises `SandboxStateUnknown`:
+        docker silent, a full process table, a full disk, a probe that ran into its deadline. Replacing a container
+        ends every service and job in it, so "the probe could not run" is never a reason for that."""
+        why = ""
+        sure = 0
+        for attempt in range(2):
+            if attempt:
+                time.sleep(0.5)
+            try:
+                if self._probe_container_ready():
+                    self._not_ready_why = ""
+                    return True
+                sure += 1
+                continue                       # asked again: a file of the host can appear late in the container
+            except self.NotFound as e:
+                if "exec" not in str(e).lower():
+                    return False
+                why = str(e)                   # docker lost the EXEC (it restarted), not the container
+            except SandboxDaemonTimeout:
+                why = f"no answer within {int(self._PROBE_DEADLINE_S)} s"
+                break
+            except Exception as e:  # noqa: BLE001
+                why = str(e) or type(e).__name__
+        if sure == 2:
+            return False
+        status = self._docker_status()
+        if status in self._NOT_RUNNING:
+            return False
+        full = self._process_limit()
+        if full:
+            why = f"it is at its limit of {full} processes and threads; something in it starts too many"
+        raise SandboxStateUnknown(f"the sandbox container runs, but no command can be started in it ({why[:300]})")
+
+    def _process_limit(self) -> int:
+        """The container's limit on processes when it has reached it, else 0. Never raises."""
+        try:
+            st = self.client.api.stats(self.container.id, stream=False, one_shot=True)["pids_stats"]
+            limit, now = int(st.get("limit") or 0), int(st.get("current") or 0)
+            return limit if limit and now >= limit - 2 else 0
+        except Exception:  # noqa: BLE001 — only words for the message
+            return 0
+
+    # A container that runs and never lets a command start has to heal too, on evidence that lasts.
+    #: No command could be started for this long, tried again and again (a longer pause starts the count anew), while
+    #: docker itself answered: it is restarted (files and installed packages stay; services and jobs end).
+    _UNKNOWN_RESTART_S = 300.0
+    #: Never more often than this, whatever happens.
+    _FORCED_RESTART_EVERY_S = 1800.0
+    _unknown_n = 0
+    _unknown_since = 0.0
+    _unknown_last = 0.0
+    _forced_restart_at = None
+    #: (monotonic time, exception) of the last unknown answer: who waited for the lock meanwhile takes it
+    _last_unknown = None
+    #: What the next command of the model is told about services and jobs that went with a container
+    _lost_note = ""
+
+    def _settle_unknown(self, unk: SandboxStateUnknown) -> None:
+        """Raise ``unk`` with what happens next, or — on the evidence above — stop the container and return: the
+        caller's resume path starts it again, and replaces it when even a fresh start does not work."""
+        kept = "Nothing ran. The container, its services and its jobs are kept."
+        if unk.daemon:
+            raise SandboxStateUnknown(f"{unk}. {kept} Try again once docker works.", daemon=True) from unk
+        now = time.monotonic()
+        if not self._unknown_n or now - self._unknown_last > self._UNKNOWN_RESTART_S:
+            self._unknown_n, self._unknown_since = 0, now
+        self._unknown_n += 1
+        self._unknown_last = now
+        lasted = now - self._unknown_since
+        if lasted < self._UNKNOWN_RESTART_S:
+            left = max(10, int(self._UNKNOWN_RESTART_S - lasted))
+            raise SandboxStateUnknown(
+                f"{unk}. {kept} Try again shortly; if this still goes on in about {left} s, the next command restarts "
+                "the container (its services and jobs end then, files and installed packages stay)") from unk
+        if self._forced_restart_at is not None and now - self._forced_restart_at < self._FORCED_RESTART_EVERY_S:
+            again = int((self._FORCED_RESTART_EVERY_S - (now - self._forced_restart_at)) / 60) + 1
+            raise SandboxStateUnknown(
+                f"{unk}. {kept} It was restarted for this {int((now - self._forced_restart_at) / 60)} min ago and is "
+                f"stuck again; the next restart is possible in {again} min. Tell the owner: a program in the sandbox "
+                "or the machine itself needs a look") from unk
+        self._forced_restart_at = now
+        self._unknown_n = 0
+        pretty_log("Sandbox Restart", f"{unk} — for {int(lasted)} s now. Restarting the container (services and jobs "
+                   "in it end; files and installed packages stay)", level="WARNING", icon=Icons.WARN)
+        try:
+            self.container.stop(timeout=5)
+        except Exception as e:  # noqa: BLE001 — not stopped: nothing changed
+            raise SandboxStateUnknown(f"{unk}. {kept} A restart was tried and failed: {str(e)[:200]}") from e
+        self._stopped_why = f"let no command start for {int(lasted / 60)} min"
+
+    #: Why this agent itself stopped the container ('' = it had stopped by itself)
+    _stopped_why = ""
 
     def _exec_run(self, cmd, deadline_s: float = None, _target=None, **kwargs):
         """``self.container.exec_run`` with a CLIENT-SIDE deadline.
@@ -692,7 +898,7 @@ class DockerSandbox:
         """
         if _target is None or _target is getattr(self, "container", None):
             self._refuse_sandbox_exec_user(kwargs.get("user"))
-        deadline = _EXEC_DAEMON_DEADLINE_S if deadline_s is None else deadline_s
+        deadline = _QUICK_EXEC_DEADLINE_S if deadline_s is None else deadline_s
         result = {}
 
         def _run():
@@ -757,22 +963,27 @@ class DockerSandbox:
             create_kw["user"] = exec_kwargs["user"]
         if exec_kwargs.get("environment"):
             create_kw["environment"] = exec_kwargs["environment"]
-        result = {}
+        result = {"sent": False}
+        gave_up = threading.Event()
+
+        def _until_cut(stream):
+            try:
+                yield from stream
+            except Exception as e:  # noqa: BLE001 — what arrived before it is kept
+                result["cut"] = f"{type(e).__name__}: {e}"
 
         def _run():
             stream = None
             try:
                 exec_id = api.exec_create(cid, cmd, **create_kw)["Id"]
+                result["sent"] = True              # from here on the command may run: it is never sent again
                 stream = api.exec_start(exec_id, stream=True, demux=demux)
-                out, _total = _drain_stream_bounded(stream, ram_cap, demux=demux)
-                code = api.exec_inspect(exec_id).get("ExitCode")
-                # §4PH (R2-3): the stream EOFs on fd close; the daemon records
-                # the exit a moment later — inspected too early it reads None
-                _tries = 0
-                while code is None and _tries < 20:
-                    time.sleep(0.05)
-                    _tries += 1
-                    code = api.exec_inspect(exec_id).get("ExitCode")
+                out, _total = _drain_stream_bounded(_until_cut(stream), ram_cap, demux=demux)
+                result["out"] = out
+                code, went_on = _exec_end(api, exec_id, gave_up)
+                result["code"] = code
+                if went_on and "cut" not in result:
+                    result["cut"] = "the output ended while the command was still running"
                 result["ok"] = (out, code)
             except BaseException as e:  # noqa: BLE001 — re-raised on caller thread
                 result["err"] = e
@@ -787,23 +998,27 @@ class DockerSandbox:
         t = threading.Thread(target=_run, name="sandbox-exec-stream", daemon=True)
         t.start()
         t.join(timeout=deadline)
-        if t.is_alive():
+        gave_up.set()
+        if t.is_alive() and "out" not in result:
             raise SandboxDaemonTimeout(
                 f"container exec exceeded its {deadline:.0f}s client deadline — "
                 f"the docker daemon may be wedged (streamed command abandoned)")
-        if "err" in result:
+        if "err" in result and not result["sent"]:
             raise result["err"]
+        if "cut" in result or "ok" not in result:
+            e = result.get("err")
+            raise SandboxExecCut(result.get("cut") or (f"{type(e).__name__}: {e}" if e else "its end was never reported"),
+                                 result.get("out") or b"", result.get("code"))
         return result["ok"]
 
+    #: The probe is a few built-ins of `sh`: milliseconds, seconds on a machine under load.
+    _PROBE_DEADLINE_S = 12.0
+
     def _probe_container_ready(self):
-        # Verify the volume mount is still valid (not a deleted host inode)
-        # AND the container responds to exec — in ONE exec_run. Previously
-        # this was reload() + stat + echo = 3 daemon round-trips; the reload
-        # was redundant (a dead/stopped container fails the exec anyway) and
-        # the two execs collapse into a single `stat <syncfile> && echo OK`.
-        # We MUST run with workdir=CONTAINER_WORKDIR: if the host directory
-        # inode was deleted + recreated, any command against the bind mount
-        # returns a non-zero OCI error, which is exactly the not-ready signal.
+        """True (a new process runs and sees the workspace), False (certain: the mount is another folder than the
+        host's, or there is no shell), or it raises — see `_is_container_ready`. ONE exec. It starts in `/`: with
+        the workspace as its folder, docker itself fails on a stale mount and the answer has no meaning of its own.
+        Built-ins only, so a full process table cannot look like a missing file."""
         import uuid
         test_file = f".mount_sync_{uuid.uuid4().hex}"
         test_path = Path(self.host_workspace) / test_file
@@ -812,12 +1027,20 @@ class DockerSandbox:
         # never written or unlinked through
         from ..utils import host_paths as _hp
         written = None
+        names = [test_file]
         try:
-            written = _hp.write_into_sandbox(self.host_workspace, test_path, b"")
+            try:
+                written = _hp.write_into_sandbox(self.host_workspace, test_path, b"")
+            except OSError as e:
+                # §5BB: a full disk says nothing about the container — any file that is there already will do
+                logger.debug("readiness probe file not written: %s", e)
+                names = sorted(_hp.listdir_in_sandbox(self.host_workspace))[:8]
+            seen = " || ".join(f"[ -e {shlex.quote('./' + n)} ] || [ -L {shlex.quote('./' + n)} ]" for n in names) or ":"
             code, out = self._exec_run(
-                f"sh -c 'stat {test_file} >/dev/null 2>&1 && echo OK'",
-                workdir=CONTAINER_WORKDIR,
-            )
+                "sh -c " + shlex.quote(
+                    f"i=0; while [ $i -lt 10 ]; do cd {CONTAINER_WORKDIR} 2>/dev/null && {{ {seen}; }} && echo OK && exit 0; "
+                    "i=$((i+1)); sleep 0.2 || exit 9; done; echo MOUNT_IS_STALE; exit 1"),
+                deadline_s=self._PROBE_DEADLINE_S, workdir="/")
         finally:
             if written is not None:
                 try:
@@ -825,12 +1048,33 @@ class DockerSandbox:
                 except OSError as _ux:
                     logger.debug("readiness probe file not removed: %s", _ux)
 
-        if code != 0:
+        text = out.decode("utf-8", "replace") if isinstance(out, (bytes, bytearray)) else ""
+        if code == 0 and ("OK" in text or not isinstance(out, (bytes, bytearray))):
+            return True
+        if code == 1 and "MOUNT_IS_STALE" in text:
+            self._not_ready_why = "its workspace was another folder than the host's"
             return False
-        if out is not None and isinstance(out, (bytes, bytearray)):
-            if b"OK" not in out:
-                return False
-        return True
+        if code in (126, 127) and _NO_SHELL_RE.search(text):
+            self._not_ready_why = "it had no working shell any more"
+            return False
+        raise SandboxStateUnknown(f"exit {code}: {text.strip()[:200] or 'no output'}")
+
+    _not_ready_why = ""
+
+    @staticmethod
+    def _docker_refused(exc) -> bool:
+        """Docker ANSWERED that it cannot do it (an HTTP status) — not a lost connection, a deadline or a full disk,
+        which say nothing about the container."""
+        return isinstance(getattr(exc, "status_code", None), int) and "no space left" not in str(exc).lower()
+
+    def _note_lost(self, text: str) -> None:
+        """Keep ``text`` for the next command of the model — only when this process had used the container before
+        (at a start of the agent, a stopped container is the normal case). The last word counts: a container that
+        was restarted and then replaced after all was replaced."""
+        if self._was_used:
+            self._lost_note = text
+
+    _was_used = False
 
     def _try_resume_stopped(self) -> bool:
         """If ``self.container`` is merely stopped/paused (not gone), start it
@@ -840,11 +1084,7 @@ class DockerSandbox:
         c = self.container
         if c is None:
             return False
-        try:
-            c.reload()
-            status = c.status
-        except Exception:
-            return False
+        status = self._docker_status()             # docker silent: raises, nothing is replaced for that (§5BB)
         if status not in ("exited", "created", "paused"):
             return False
         if self._sidecar_mode():
@@ -862,7 +1102,14 @@ class DockerSandbox:
             if status == "paused":
                 c.unpause()
             else:
-                c.start()
+                try:
+                    c.start()
+                except Exception as e:  # noqa: BLE001
+                    if not self._docker_refused(e):
+                        raise
+                    logger.info("sandbox start refused (%s); once more", e)
+                    time.sleep(1.0)
+                    c.start()
             # ⚠ RELOAD AFTER START (§4BW R2 CRITICAL). docker-py's `start()`
             # does NOT refresh `.attrs`, and the reload above ran BEFORE it —
             # so without this, `attrs["State"]["StartedAt"]` keeps its
@@ -887,14 +1134,23 @@ class DockerSandbox:
                 c.reload()
                 if not self._joined_current_sidecar():
                     return False
-        except Exception as e:  # noqa: BLE001 — fall through to recreate
-            logger.debug("sandbox resume failed (%s); will recreate", e)
+        except Exception as e:  # noqa: BLE001
+            if not self._docker_refused(e):
+                raise SandboxStateUnknown(f"the stopped sandbox container could not be started ({str(e)[:200]})",
+                                          daemon=True) from e
+            logger.warning("the sandbox container cannot be started (%s); replacing it", e)
+            self._not_ready_why = "it could not be started any more"
             return False
+        if status == "exited":
+            why, self._stopped_why = self._stopped_why or "had stopped", ""
+            self._note_lost(f"the sandbox container {why} and was started again: the services and background "
+                            "jobs that ran in it ended (`run` restarts a service). Files and installed packages "
+                            "are kept.")
         if self._is_container_ready():
             pretty_log(
                 "Sandbox Resume",
-                "Resumed stopped container (in-sandbox services + runtime "
-                "state preserved)", icon=Icons.SANDBOX_BOX)
+                "Resumed stopped container (files and installed "
+                "packages are kept)", icon=Icons.SANDBOX_BOX)
             # §4FW: a resumed container is a NEW egress generation, and this
             # path RETURNS before the creation path's enforcement. `docker
             # start` recreates the network namespace (the GHOST_TOR rules
@@ -927,10 +1183,20 @@ class DockerSandbox:
         # exec in execute() runs AFTER this returns (lock released), so
         # commands still run in parallel — only the readiness/provision
         # step is serialized, which is exactly what must not race.
+        came = time.monotonic()
         with self._lock:
-            return self._ensure_running_impl()
+            known = self._last_unknown
+            if known is not None and known[0] > came:
+                # found out while this one waited for the lock: asking again would make every waiter pay the
+                # deadline after the other (§5BB)
+                raise SandboxStateUnknown(str(known[1]), daemon=known[1].daemon)
+            try:
+                return self._ensure_running_impl()
+            except SandboxStateUnknown as unk:
+                self._last_unknown = (time.monotonic(), unk)
+                raise
 
-    def _ensure_running_impl(self):
+    def _ensure_running_impl(self, _meanwhile: bool = True):
         # Fast path: a command succeeded within the TTL, so the container +
         # mount were confirmed good microseconds-to-seconds ago. Skip the
         # 3-round-trip probe entirely. invalidate_ready() (called on any exec
@@ -963,7 +1229,7 @@ class DockerSandbox:
             # (§4MD review of the C1 fix). One inspect per command.
             _g = (self._container_generation()
                   if getattr(self, "_egress_generation", None) is not None else None)
-            if _g is None or _g == self._egress_generation:
+            if getattr(self, "_egress_generation", None) is None or (_g is not None and _g == self._egress_generation):
                 return
             self.invalidate_ready()
 
@@ -989,6 +1255,21 @@ class DockerSandbox:
                 self._retire_other_python()
         except self.NotFound:
             pass
+        except (SidecarProbeUnknown, SandboxStateUnknown):
+            raise
+        except Exception as e:  # noqa: BLE001
+            if self.container is None and not isinstance(e, RuntimeError):
+                self._settle_unknown(SandboxStateUnknown(
+                    f"docker does not answer ({type(e).__name__}: {str(e)[:200]})", daemon=True))
+            raise
+        if self.container is not None:
+            # §5BB: docker silent ends it here, within one deadline — each of the looks below swallows a failure
+            # and would wait for its own
+            try:
+                if self._docker_status() == "gone":
+                    self._not_ready_why = "it had been removed"
+            except SandboxStateUnknown as unk:
+                self._settle_unknown(unk)
 
         # §4GI R3: a container that was cut off its network (this or a
         # previous generation) is recreated so enforcement can be retried —
@@ -1002,14 +1283,27 @@ class DockerSandbox:
                 and not self._joined_current_sidecar()):
             self._rejoin_sidecar()
             did_work = True
-        if not (self.container and self._is_container_ready()):
+        ready = forced = False
+        if self.container:
+            try:
+                ready = self._is_container_ready()
+            except SandboxStateUnknown as unk:
+                self._settle_unknown(unk)          # raises, unless it lasted: then the container is stopped now
+                forced = True
+        if not ready:
             # Before destroying + reprovisioning: if the container merely
             # STOPPED (e.g. an RSS-watchdog restart called close(remove=False),
             # whose docstring promised a "fast resume" that never existed),
             # try to RESUME it. Recreating discards every in-sandbox service
             # and all runtime apt/pip additions for nothing.
-            if self.container is not None and self._try_resume_stopped():
-                return
+            try:
+                if self.container is not None and self._try_resume_stopped():
+                    return
+            except SandboxStateUnknown as unk:
+                if unk.daemon or not forced:
+                    self._settle_unknown(unk)
+                    raise
+                self._not_ready_why = "no command could be started in it, not even after a restart"
             did_work = True
             pretty_log("Sandbox Provision", "Initializing high-performance environment…", icon=Icons.SANDBOX_BOX)
             try:
@@ -1039,9 +1333,20 @@ class DockerSandbox:
                             f"container name {self.container_name} is held by "
                             f"a container mounting a DIFFERENT workspace — "
                             f"refusing to force-remove it")
+                    if (_meanwhile and self.container is None and not self._not_ready_why
+                            and abs(time.time() - _docker_ts(str((old.attrs or {}).get("Created") or ""))) < 60):
+                        # §5BB: there was none a moment ago — another agent has just made it and works in it
+                        return self._ensure_running_impl(_meanwhile=False)
+                    pretty_log("Sandbox Replaced", f"replacing the container: {self._not_ready_why or 'it cannot be used'}"
+                               " — its services, jobs and packages installed at run time go; the workspace stays",
+                               level="WARNING", icon=Icons.WARN)
                     old.remove(force=True)
                     time.sleep(1)
                 except self.NotFound: pass
+                self._note_lost(f"the sandbox container was replaced ({self._not_ready_why or 'it could not be used any more'}): "
+                                "its running services and background jobs ended (`run` restarts a service) and packages "
+                                "installed at run time are gone. Files in the workspace are kept.")
+                self._not_ready_why = ""
 
                 # If the host workspace dir vanished, recreate it OURSELVES.
                 # Otherwise the docker daemon auto-creates the bind-mount
@@ -1309,7 +1614,16 @@ class DockerSandbox:
                         # workspace-derived container name) won the race
                         # between our remove and run — a 409 "name already in
                         # use". Adopt the existing container instead of dying.
-                        self.container = self.client.containers.get(self.container_name)
+                        # §5BB: the name is taken a moment before docker shows the container, and the 404 in
+                        # between failed the command
+                        for _look in range(50):
+                            try:
+                                self.container = self.client.containers.get(self.container_name)
+                                break
+                            except self.NotFound:
+                                if _look == 49:
+                                    raise
+                                time.sleep(0.3)
                         # The adopted container's real publish set is whatever
                         # IT was created with, not our aborted create's — read
                         # it from the container itself.
@@ -1357,8 +1671,14 @@ class DockerSandbox:
                 # not on every path that ends the condition.
                 self._cut_off = False
 
+                _until = time.monotonic() + 40
                 for _ in range(10):
-                    if self._is_container_ready(): break
+                    try:
+                        if self._is_container_ready(): break
+                    except SandboxStateUnknown as _unk:
+                        logger.info("new sandbox container not ready yet: %s", _unk)
+                        if time.monotonic() > _until:
+                            raise
                     time.sleep(1)
                 else:
                     # Previously this fell through silently and provisioning
@@ -1921,6 +2241,18 @@ class DockerSandbox:
                 and (self._holder_cut_off()
                      or (self._sidecar_mode() and self._container_network_mode() == "none"))
                 and self._cut_off_recreate_due()):
+            made = False
+            if self._sidecar_mode():
+                # §5BB: without a sidecar to go into, a new sandbox would be cut off just the same — and every
+                # retry ended the services and jobs of the old one for nothing
+                if self._container_network_mode() == "none":
+                    try:
+                        made = self._ensure_sidecar() is not None
+                    except SidecarProbeUnknown:
+                        made = False
+                if not made and (self._container_network_mode() == "none" or not self._sidecar_image_there()):
+                    self._cut_off_at = time.time()
+                    return False
             pretty_log("Sandbox Egress",
                        "the container has no network attached (cut off) — "
                        "recreating it to retry Tor-only enforcement",
@@ -1937,8 +2269,10 @@ class DockerSandbox:
             self._privilege_checked = False
             # §4XC: the cut-off is the SIDECAR's (it owns the namespace) — remove it too, so
             # the recreate gets a fresh one with its rules loaded by its own entrypoint
-            self._remove_sidecar()
+            if not made:
+                self._remove_sidecar()
             self.container = None
+            self._not_ready_why = "it had no network any more"
             # Belt: `_ready_is_fresh` also requires a container, but making the
             # stamp stale here means the ordering holds even if that changes.
             self.invalidate_ready()
@@ -2130,7 +2464,25 @@ class DockerSandbox:
     #: How long the sidecar's entrypoint gets to load its rules before it is given up.
     _SIDECAR_RULES_WAIT_S = 15.0
 
-    def _ensure_sidecar(self):
+    def _sidecar_image_there(self) -> bool:
+        from . import tor_egress as _te
+        try:
+            self.client.images.get(_te.SIDECAR_IMAGE)
+            return True
+        except Exception:  # noqa: BLE001 — ImageNotFound or the daemon: no image
+            if time.monotonic() - self._image_missing_said > self._CUT_OFF_RECREATE_BACKOFF_S:
+                self._image_missing_said = time.monotonic()
+                pretty_log(
+                    "Sandbox Egress",
+                    f"the network sidecar image {_te.SIDECAR_IMAGE} is missing — the sandbox runs with NO "
+                    "network until it exists. Build it: docker build -f sandbox/Dockerfile.net "
+                    f"-t {_te.SIDECAR_IMAGE} sandbox/",
+                    level="CRITICAL", icon=Icons.FAIL, no_truncate=True)
+            return False
+
+    _image_missing_said = float("-inf")
+
+    def _ensure_sidecar(self, _again: bool = True):
         """A RUNNING sidecar with its rules loaded, or None (the caller then runs the
         sandbox with no network at all — fail-closed). Starts a stopped one; replaces
         one of another image; creates a missing one. Raises `SidecarProbeUnknown` only
@@ -2160,6 +2512,9 @@ class DockerSandbox:
                             break
                         time.sleep(1.0)
                         seen = self._sidecar_rules_probe(sc)
+                    _born = _docker_ts(str(((sc.attrs or {}).get("State") or {}).get("StartedAt") or ""))
+                    if seen is False and abs(time.time() - _born) < 2 * self._SIDECAR_RULES_WAIT_S:
+                        seen = self._wait_sidecar_rules(sc)     # another agent has just started it (§5BB)
                     if seen is True:
                         self._sidecar = sc
                         return sc
@@ -2186,15 +2541,7 @@ class DockerSandbox:
                     pass
             sc = None
             self._sidecar = None
-        try:
-            self.client.images.get(_te.SIDECAR_IMAGE)
-        except Exception:  # noqa: BLE001 — ImageNotFound or the daemon: no image
-            pretty_log(
-                "Sandbox Egress",
-                f"the network sidecar image {_te.SIDECAR_IMAGE} is missing — the sandbox runs with NO "
-                "network until it exists. Build it: docker build -f sandbox/Dockerfile.net "
-                f"-t {_te.SIDECAR_IMAGE} sandbox/",
-                level="CRITICAL", icon=Icons.FAIL, no_truncate=True)
+        if not self._sidecar_image_there():
             return None
         labels = {"ghost.role": "net-sidecar", "ghost.sandbox": self.container_name}
         try:
@@ -2244,6 +2591,10 @@ class DockerSandbox:
                     kwargs.pop("ports", None)
                     published = set()
                     sc = self.client.containers.run(**kwargs)
+                elif _again and (getattr(run_err, "status_code", None) == 409 or "already in use" in str(run_err).lower()):
+                    # §5BB: another agent on this workspace made it between the lookup and here — it is THE sidecar
+                    # (the name says whose), checked like any found one; it was read as "no sidecar", so no network
+                    return self._ensure_sidecar(_again=False)
                 else:
                     raise
         except Exception as exc:  # noqa: BLE001
@@ -2350,6 +2701,14 @@ class DockerSandbox:
                     self._set_egress_state("")
                     self.invalidate_ready()
                     raise
+        if (sc is None and mode.startswith("container:") and self._current_sidecar() is None
+                and not self._sidecar_image_there()):
+            # §5BB: its sidecar is gone and no other can be made: it keeps what runs in it, without a network
+            # (enforcement books that), and is replaced once the image is there
+            if not self._cut_off:
+                self._tor_attempted = False
+                self._set_egress_state("")
+            return
         try:
             if sc is not None and mode == f"container:{sc.id}":
                 # A STOPPED sandbox loses nothing here: the routine case is every start after a
@@ -2962,9 +3321,10 @@ class DockerSandbox:
     _spill_counter_seeded = False
 
     def _spill_run_output(self, text: str):
-        """Write the full run output to a log file under the workspace and
+        """Write the run output to a log file under the workspace and
         return its workspace-relative path (readable via file_system), or None
-        on failure. Bounded at 10 MB so a pathological output can't fill disk."""
+        on failure. At most `SPILL_MAX_CHARS`, so a pathological output can't fill
+        the disk: the start and the END (§5BB: the end was missing), with a line between them that says so."""
         try:
             spill_dir = Path(self.host_workspace) / ".ghost_runs"
             from ..utils import host_paths as _hp
@@ -2988,7 +3348,8 @@ class DockerSandbox:
                 type(self)._spill_counter_seeded = True
             type(self)._spill_counter += 1
             name = f"run_{type(self)._spill_counter}.log"
-            capped = text[: 10 * 1024 * 1024]  # 10 MB hard ceiling
+            from ..utils.text_truncate import truncate_head_tail
+            capped = truncate_head_tail(text, SPILL_MAX_CHARS, label="saved run output")[0]
             # §4GI (2026-09-13): a FIXED name in a FIXED directory under the
             # bind mount, and the counter is announced to the model — the
             # §4DX class docker.py had missed. `mkdir(exist_ok=True)` passes
@@ -3195,10 +3556,10 @@ class DockerSandbox:
                     try:
                         stdout_bytes, exit_code = self._exec_run_streamed(
                             cmd_string, cid=_cid, ram_cap=_CLASSIC_EXEC_RAM_CAP,
-                            deadline_s=timeout + 60, **exec_kwargs)
+                            deadline_s=timeout + _exec_grace_s(timeout), **exec_kwargs)
                         _streamed = True
-                    except SandboxDaemonTimeout:
-                        raise
+                    except (SandboxDaemonTimeout, SandboxExecCut):
+                        raise              # started: never a second time (§5BB)
                     except Exception as _stream_err:  # noqa: BLE001
                         logger.warning(
                             "streamed classic exec failed (%s: %s) — falling "
@@ -3207,7 +3568,7 @@ class DockerSandbox:
                 if not _streamed:
                     exec_result = self._exec_run(
                         cmd_string,
-                        deadline_s=timeout + 60,
+                        deadline_s=timeout + _exec_grace_s(timeout),
                         **exec_kwargs
                     )
                     stdout_bytes = exec_result.output
@@ -3242,9 +3603,13 @@ class DockerSandbox:
                         decoded, budget, label="run output")
                     if was_trunc or len(decoded) > RUN_OUTPUT_SAVE_CHARS:
                         rel = self._spill_run_output(decoded)
+                        # §5BB: "Full output" only when the file holds all of it
+                        cut = len(decoded) > SPILL_MAX_CHARS or _OUTPUT_ELIDED_RE.search(decoded) is not None
+                        what = ("Start and end of the output, the middle is missing" if cut else
+                                "Full output" if was_trunc else "Shown whole above; a copy")
                         pointer = (
-                            f"\n[{'Full output' if was_trunc else 'Shown whole above; a copy'} "
-                            f"({len(decoded) // 1024} KB) saved to "
+                            f"\n[{what} "
+                            f"({min(len(decoded), SPILL_MAX_CHARS) // 1024} KB) saved to "
                             f"'{rel}' — inspect it with file_system "
                             f"operation='search' (find lines) or "
                             f"operation='read' start_line/end_line.]" if rel else ""
@@ -3274,7 +3639,24 @@ class DockerSandbox:
             # deleted/recreated mount inode produces, so those INVALIDATE
             # instead — forcing a full reprobe (and reprovision) next call.
             output = _settle_readiness_after_exec(self, exit_code, output, _exec_t0)
+            note = getattr(self, "_lost_note", "") if promotable or spill_large_output else ""
+            if note:
+                # the model's own command (not a probe or a search, whose output is parsed) says what went
+                self._lost_note = ""
+                output = type(output)(f"[SANDBOX NOTE: {note}]\n{output}")
             return output, exit_code, job_entry
+
+        except SandboxExecCut as cut:
+            self.invalidate_ready()
+            how = (f"The command itself went on and ended with exit {cut.code}." if cut.code is not None else
+                   f"The command may still be running (it is ended after {timeout} s at the latest).")
+            pretty_log("Sandbox Exec Cut", f"{cut} — {how}", icon=Icons.FAIL, level="ERROR")
+            from ..utils.text_truncate import truncate_head_tail
+            got = truncate_head_tail(cut.out.decode("utf-8", "replace"), RUN_OUTPUT_VIEW_CHARS, label="run output")[0]
+            return (SandboxFault(
+                f"[SANDBOX INFRA ERROR — not your code] the connection to docker was lost while the command ran "
+                f"({str(cut)[:200]}). {how} It was NOT started a second time; the output below is not whole. Look at "
+                f"what it did before you run it again.\n{got}"), 1, None)
 
         except Exception as e:
             # The container/daemon may be gone — force a full probe next time.

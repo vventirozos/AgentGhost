@@ -15810,7 +15810,7 @@ class GhostAgent:
                 # box can OOM-kill the shared llama-server, so it must fire even
                 # in a degraded boot. Only acts when quiescent.
                 try:
-                    self._rss_watchdog_check()
+                    await self._rss_watchdog_step()
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
@@ -15840,6 +15840,21 @@ class GhostAgent:
             return None
 
     def _rss_watchdog_check(self):
+        """The whole check in one call; the scheduler runs the same steps with the container work in a thread
+        (`_rss_watchdog_step`)."""
+        if self._rss_restart_due():
+            self._rss_release_sandbox()
+            self._rss_restart()
+
+    async def _rss_watchdog_step(self):
+        """§5BB: stopping the sandbox waits for docker (10 s and more), and it ran on the event loop: every open
+        connection of the agent stood still. And a request that came in while it was being stopped is not cut off."""
+        if self._rss_restart_due():
+            await asyncio.to_thread(self._rss_release_sandbox)
+            if self._rss_restart_due():
+                self._rss_restart()
+
+    def _rss_restart_due(self) -> bool:
         """When the process RSS crosses GHOST_MAX_RSS_MB and no foreground work
         is in flight, log one WARNING and restart in place via os.execv —
         preserving argv + the exported GHOST_HOME, no external supervisor
@@ -15847,17 +15862,16 @@ class GhostAgent:
         this is opt-in and cannot surprise-restart an unconfigured deployment).
         A shutdown drain hook isn't available here, so we only fire when
         quiescent — mid-turn RSS is never interrupted."""
-        import os
         try:
             limit_mb = float(os.environ.get("GHOST_MAX_RSS_MB", "0") or "0")
         except (TypeError, ValueError):
             limit_mb = 0.0
         if limit_mb <= 0:
-            return  # opt-in; off by default
+            return False  # opt-in; off by default
 
         rss = self._current_rss_mb()
         if rss is None or rss < limit_mb:
-            return
+            return False
 
         # Only restart when genuinely idle — never mid-request.
         _lc = getattr(self.context, "llm_client", None)
@@ -15870,16 +15884,12 @@ class GhostAgent:
                 "RSS %.0f MB over limit %.0f MB but foreground work is active; "
                 "deferring controlled restart until idle.", rss, limit_mb,
             )
-            return
+            return False
+        return True
 
-        pretty_log(
-            "RSS Watchdog",
-            f"Process RSS {rss:.0f} MB exceeded GHOST_MAX_RSS_MB={limit_mb:.0f} "
-            f"while idle — restarting in place (os.execv) to reclaim memory.",
-            level="WARNING", icon=Icons.WARN,
-        )
+    def _rss_release_sandbox(self):
+        """Stop the sandbox container for the restart, unless something runs in it."""
         try:
-            import sys
             # Best-effort: stop the sandbox container cleanly so the restart
             # doesn't orphan it. Other resources are reclaimed by the exec.
             # §4XD: the SHUTDOWN rule — a container holding running jobs or
@@ -15900,6 +15910,18 @@ class GhostAgent:
                         sm.close(remove=False)
                     except Exception:
                         pass
+        except Exception as e:
+            logger.debug("sandbox not stopped before the restart: %s", e)
+
+    def _rss_restart(self):
+        pretty_log(
+            "RSS Watchdog",
+            f"Process RSS {self._current_rss_mb() or 0:.0f} MB exceeded GHOST_MAX_RSS_MB="
+            f"{os.environ.get('GHOST_MAX_RSS_MB', '')} "
+            f"while idle — restarting in place (os.execv) to reclaim memory.",
+            level="WARNING", icon=Icons.WARN,
+        )
+        try:
             sys.stdout.flush()
             sys.stderr.flush()
             # ⚠ Derive the module spelling from THIS module's own name

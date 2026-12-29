@@ -3587,7 +3587,7 @@ RUN_TOOL_DEFINITION = {
             "result; a server on a lab runs until stopped or its lab goes. An `app` is made by `lab keep` and is "
             "started/stopped/restarted here by name. status: this conversation's/project's live runs with their "
             "probed state, plus servers that ended in the last 7 days (one run by `name` also shows its stored "
-            "command). logs: the run's recent output. url: where a server/app answers. restart: a server again "
+            "command). logs: the run's recent output (a workspace server's log keeps its newest 200 MB). url: where a server/app answers. restart: a server again "
             "with its stored command — also one that ended (stopped, exited, failed), unless its lab is gone or its "
             "project is archived. A start is NOT proof the "
             "work is done — check its logs/collect/url before saying it works; a workspace server that died without "

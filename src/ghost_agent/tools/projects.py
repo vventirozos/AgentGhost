@@ -4370,6 +4370,16 @@ def _teardown_summary(rep: Dict[str, list]) -> str:
     return " | ".join(parts)
 
 
+def _still_registered(sup, entry) -> bool:
+    """Is the row of ``entry`` still there after its `stop`, and not known to be dead? `stop` removes the row of
+    what it ended, and keeps it when the process survived or the sandbox did not answer."""
+    for row in sup.list_entries():
+        if row.get("key") == entry.get("key") and row.get("token") == entry.get("token") \
+                and row.get("name") == entry.get("name"):
+            return sup._entry_state(row) is not False
+    return False
+
+
 def _stop_project_services(context, project_id: str,
                            purge_state: bool = False) -> int:
     """Stop (and thereby deregister from liveness) every service whose
@@ -4379,7 +4389,10 @@ def _stop_project_services(context, project_id: str,
     rehearsed services up forever. ``purge_state`` (2026-07-30) removes the
     services' writable state dirs too — the HARD-DELETE contract is "no
     files left behind"; archive passes False and keeps state exactly like
-    it keeps the workspace. Best-effort; returns services stopped."""
+    it keeps the workspace. Best-effort; returns services stopped.
+
+    A stop that did not end its service (§5BB: it survived, or the sandbox did not answer) is not counted and its
+    state stays: the process may still write there. The caller names what is left (it lists the rows again)."""
     stopped = 0
     try:
         from ..sandbox.services import get_service_supervisor
@@ -4392,6 +4405,8 @@ def _stop_project_services(context, project_id: str,
                 # scopes; display name kept as fallback for stub entries.
                 _addr = str(e.get("key") or e.get("name") or "")
                 sup.stop(_addr)
+                if _still_registered(sup, e):
+                    continue
                 if purge_state:
                     sup.purge_state(_addr)
                 stopped += 1

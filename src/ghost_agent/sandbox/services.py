@@ -104,6 +104,60 @@ _LIVE_COUNT_BUDGET_S = 20.0
 # key: `acme:api` and `acme--api` both validate and both derive the stem
 # `acme--api`. Demonstrated 2026-08-30: `purge_state('acme--api')` deleted
 # `acme:api`'s saved state and `logs('acme--api')` returned its log.
+#: §5BB (operator): the most a service's log keeps, the newest part of it.
+SERVICE_LOG_MAX_BYTES = 200 * 1000 * 1000
+#: First line of a log that lost its older part (written by `_LOG_KEEPER_PL`).
+_LOG_DROPPED = "[older lines were dropped: a service's log keeps its newest part, at most "
+#: Starts the service with its output in a pipe, and a small process of its own that writes the pipe to the log
+#: (stdout of this launcher, opened by the shell for appending). So the limit holds for a program that writes
+#: gigabytes a second and for one that never reopens its output, and nothing of the agent has to run for it.
+#: * The service keeps the pid of the launcher (`exec`). The writer is nobody's child (two forks: a service that
+#:   waits for all its children would wait for it for ever) and has a session of its own, so a stop does not end it:
+#:   it ends by itself when the last process holding the pipe has ended, with everything written.
+#: * At the limit the newest half moves to the start of the same file and the rest is cut off: the file stays the
+#:   same one for a reader that has it open, and at no moment does it take more than the limit.
+#: * A write that fails (disk full) loses that output, said in the log later; the service never notices.
+#: * perl: part of every Debian image, a few MB of memory, and it can rename itself, so `pkill python` spares it.
+_LOG_KEEPER_PL = r"""
+my $cap=shift; my ($r,$w); my $k;
+if (pipe($r,$w) and defined($k=fork)) {
+  if (!$k) {
+    my $g=fork; exit(defined $g ? 0 : 1) if !defined $g or $g;
+    require POSIX; POSIX::setsid(); $0="ghost-service-log"; chdir "/";
+    $SIG{$_}="IGNORE" for qw(TERM INT HUP QUIT PIPE USR1 USR2);
+    close $w; open STDIN,"<","/dev/null"; open STDERR,">","/dev/null";
+    eval { fcntl($r,1031,1<<20) };
+    my ($n,$lost,$b,$got)=(-s STDOUT||0,0);
+    my $head="__HEAD__".int($cap/1e6)." MB]
+";
+    my $put=sub { my ($d,$o)=($_[0],0);
+      while ($o<length $d) { my $m=syswrite(STDOUT,$d,length($d)-$o,$o); return $o if !$m; $o+=$m; $n+=$m }
+      return $o };
+    my $shrink=sub { $n=-s STDOUT; return if $n+$got<=$cap;
+      my ($ok,$to,$x)=(0,length $head); my $from=$n-int($cap/2);
+      if ($from>$to and open(my $f,"+<","/proc/self/fd/1")) {
+        sysseek($f,$from,0); sysread($f,$x,65536); my $i=index($x,"
+"); $from+=$i+1 if $i>=0;
+        sysseek($f,0,0); $ok=(syswrite($f,$head)||0)==$to;
+        while ($ok and $from<$n) { sysseek($f,$from,0); my $m=sysread($f,$x,4<<20); if (!$m) { $ok=0; last }
+          sysseek($f,$to,0); $ok=(syswrite($f,$x)||0)==$m; $from+=$m; $to+=$m }
+        $ok&&=truncate($f,$to); $n=$to if $ok }
+      if (!$ok) { truncate(STDOUT,0); $n=0; $put->($head) } };
+    my $most=$cap/8<1<<20 ? int($cap/8) : 1<<20;
+    while (1) { $got=sysread($r,$b,$most); if (!defined $got) { next if $!{EINTR}; last } last if !$got;
+      $shrink->() if $n+$got+200>$cap;
+      if ($lost) { my $s="
+[$lost bytes of output were lost here: the log could not be written, disk full?]
+";
+        $lost=0 if $put->($s)==length $s }
+      $lost+=$got-$put->($b) }
+    exit 0 }
+  waitpid($k,0);
+  if (!$?) { open(STDOUT,">&",$w); open(STDERR,">&",$w) }
+  close $w; close $r }
+exec { $ARGV[0] } @ARGV; exit 127;
+""".replace("__HEAD__", _LOG_DROPPED).strip()
+
 from . import registry_guard as _rg  # noqa: E402 — ONE home for pid/port/kill rules (§4GI)
 from ..utils.logging import Icons, pretty_log  # noqa: E402 — the §4GI operator lines
 
@@ -983,6 +1037,16 @@ def _replace_record() -> tuple:
     return rec if isinstance(rec, tuple) else ()
 
 
+class SandboxSilent(RuntimeError):
+    """§5BB: the sandbox did not run a question, so it has no answer: never "missing", "taken" or "free"."""
+
+
+def _refusal_line(out) -> str:
+    """The sandbox's own first line on why it ran nothing, without its label (the caller says who failed)."""
+    line = (str(out or "").strip().splitlines() or ["no answer"])[0]
+    return re.sub(r"^\[SANDBOX [^\]]*\]\s*", "", line)[:400]
+
+
 def _launch_redirect_failed(out: str) -> bool:
     """The background launch's log redirection failed (§4RD): sh says
     "cannot create …" ("Directory nonexistent", "Permission denied")."""
@@ -1192,6 +1256,43 @@ class ServiceSupervisor:
             out, code = self.sandbox.execute(cmd, timeout=timeout)
         return (out or ""), code
 
+    def _silent(self) -> str:
+        """Why the sandbox runs nothing right now, "" when it does. Asked before a "no" that a silent sandbox gives
+        as well is told as a fact (§5BB: "nothing is listening on port 8100" about a live server)."""
+        out, code = self._exec("true", timeout=10)
+        return _refusal_line(out) if code != 0 and _rg.sandbox_refused(out) else ""
+
+    def _is_dir(self, path: str) -> bool:
+        """Is ``path`` a folder in the sandbox? Raises `SandboxSilent` when it could not be asked."""
+        out, code = self._exec(f"test -d {shlex.quote(str(path))}", timeout=10)
+        if code != 0 and _rg.sandbox_refused(out):
+            raise SandboxSilent(_refusal_line(out))
+        return code == 0
+
+    def _quiet_exec(self, cmd: str, timeout: int, say: str):
+        """`_exec` with ``say`` on record instead of the command (it holds a service token, or a long script)."""
+        pretty_log("Sandbox Exec", f"service supervisor: {say}", icon=Icons.TOOL_SHELL, durable_only=True)
+        with self._quiet_probes():
+            return self._exec(cmd, timeout=timeout)
+
+    def _leftovers(self, entry, *, end: bool = False) -> Optional[dict]:
+        """`registry_guard.leftovers` of a row's service: what it started that still runs (``end``: ended). None
+        when that is not known. Only for a row of the container that exists now."""
+        what = "end" if end else "look for"
+        return _rg.leftovers(
+            lambda cmd, timeout: self._quiet_exec(cmd, timeout, f"{what} processes left by '{entry.get('name')}'"),
+            entry.get("pid"), entry.get("token"), end=end)
+
+    def _try_save(self, reg) -> str:
+        """`_save`; what went wrong as text, "" when it was saved (§5BB: a full disk must not keep a service from
+        being stopped, nor hide that it was)."""
+        try:
+            self._save(reg)
+            return ""
+        except (OSError, RuntimeError) as e:
+            logger.warning("service registry not saved: %s", e)
+            return f"{type(e).__name__}: {e}"
+
     def _pid_state(self, pid) -> Optional[bool]:
         """``True`` alive, ``False`` dead or not a valid target, ``None`` when
         the PROBE failed (infra fault / timeout) — §4GI, the jobs twin's
@@ -1199,6 +1300,14 @@ class ServiceSupervisor:
         row, re-issue a port or refuse a start on the answer treats ``None``
         as "unknown", which for those decisions means "assume alive"."""
         return _rg.pid_state(self._exec, pid)
+
+    def _row_pid_state(self, entry) -> Optional[bool]:
+        """`_pid_state` of a row's process; with its recorded start time a process that only got its number reads
+        dead (§5BB). A row of an older agent has none and is judged by the number, as before."""
+        began = _rg.valid_start(entry.get("pid_start"))
+        if began:
+            return _rg.pid_state(self._exec, entry.get("pid"), started=began)
+        return self._pid_state(entry.get("pid"))
 
     def _pid_alive(self, pid) -> bool:
         """Strict liveness — UNKNOWN reads as not-alive. Only where that is
@@ -1234,7 +1343,9 @@ class ServiceSupervisor:
         py = ("import socket,sys; s=socket.socket(); "
               "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
               f"s.bind((\"0.0.0.0\",{int(port)})); s.close(); sys.exit(0)")
-        _, code = self._exec(f"python3 -c {shlex.quote(py)}", timeout=15)
+        out, code = self._exec(f"python3 -c {shlex.quote(py)}", timeout=15)
+        if code != 0 and _rg.sandbox_refused(out):
+            raise SandboxSilent(_refusal_line(out))
         return code == 0
 
     def _listeners(self) -> list:
@@ -1266,6 +1377,12 @@ class ServiceSupervisor:
         except (TypeError, ValueError):
             return ""
         return out.strip() if code == 0 else ""
+
+    def _proc_start(self, pid) -> str:
+        """The kernel's start time of a process (see `registry_guard.valid_start`), '' when unknown."""
+        out, code = self._exec(f"sh -c 'set -- $(sed \"s/^.*) //\" /proc/{int(pid)}/stat 2>/dev/null); echo ${{20:-}}'",
+                               timeout=10)
+        return _rg.valid_start((out or "").strip()) if code == 0 else ""
 
     def _proc_cwd(self, pid) -> str:
         try:
@@ -1378,13 +1495,13 @@ class ServiceSupervisor:
             return None, None
         stamped = entry.get("container_id")
         if not stamped:
-            return True, self._pid_state(entry.get("pid"))      # legacy row
+            return True, self._row_pid_state(entry)             # legacy row
         g1 = self._identity_now()
         if not g1:
             return None, None
         if g1 != stamped:
             return False, False
-        st = self._pid_state(entry.get("pid"))
+        st = self._row_pid_state(entry)
         g2 = self._container_generation()
         if not g2:
             return None, None
@@ -1529,10 +1646,17 @@ class ServiceSupervisor:
             # master key straight into its own context. A plain
             # `read_bytes()` follows the link; the name check above cannot
             # see it, because the NAME is perfectly valid.
-            raw = _read_bytes_nofollow(self.host_dir / f"{name}.log",
-                                       max_bytes=_LOG_TAIL_BYTES)
+            path = self.host_dir / f"{name}.log"
+            raw = _read_bytes_nofollow(path, max_bytes=_LOG_TAIL_BYTES)
+            if not raw:
+                time.sleep(0.2)                    # its older part may be being cut off this moment
+                raw = _read_bytes_nofollow(path, max_bytes=_LOG_TAIL_BYTES)
             text = raw.decode("utf-8", "replace")
-            return "\n".join(text.splitlines()[-max(1, int(lines)):])
+            tail = "\n".join(text.splitlines()[-max(1, int(lines)):])
+            mark = _read_bytes_nofollow(path, max_bytes=len(_LOG_DROPPED) + 20, from_start=True).decode("utf-8", "replace")
+            if mark.startswith(_LOG_DROPPED) and not tail.startswith(_LOG_DROPPED):
+                tail = mark.splitlines()[0] + "\n" + tail
+            return tail
         except Exception:  # noqa: BLE001
             return "(no log output)"
 
@@ -1728,8 +1852,13 @@ class ServiceSupervisor:
             _REPLACE_TLS.done = None
             self._stale_note = ""
             try:
-                out = self._start_impl(name, command, port=port, workdir=workdir,
-                                       project_id=project_id, _asked=_asked)
+                try:
+                    out = self._start_impl(name, command, port=port, workdir=workdir,
+                                           project_id=project_id, _asked=_asked)
+                except SandboxSilent as e:       # raised only before anything is launched (§5BB)
+                    out = ToolOutcome.failed(
+                        f"Error: '{name}' was not started — the sandbox did not answer: {e} (Nothing was "
+                        "launched.)", world_changed=False, reason_code="sandbox_no_answer")
                 if self._stale_note:            # §4UY C13: say which stale server made room
                     from ..tools.outcome import with_text as _with_text
                     out = _with_text(out, self._stale_note + "\n" + str(out))
@@ -1752,10 +1881,10 @@ class ServiceSupervisor:
             cur = reg.get(new_key)
             if cur and cur.get("pid") and cur.get("token") != old_entry.get("token"):
                 # the ONE place the note is written (r3: three in-line copies)
+                text = note + "\n" + str(out)
                 if isinstance(out, ToolOutcome):
-                    return ToolOutcome(f"{note}\n{out}", status=out.status, world_changed=True,
-                                       reason_code=out.reason_code)
-                return f"{note}\n{out}"
+                    return ToolOutcome(text, status=out.status, world_changed=True, reason_code=out.reason_code)
+                return text
             if old_key not in reg:
                 reg[old_key] = old_entry        # old pid → reads DEAD, truthfully
                 self._save(reg)
@@ -1917,9 +2046,7 @@ class ServiceSupervisor:
             # files), else the sandbox root as before.
             if workdir is None and project_id:
                 _proj_wd = f"{CONTAINER_WORKDIR}/projects/{project_id}"
-                _, _p_code = self._exec(
-                    f"test -d {shlex.quote(_proj_wd)}", timeout=10)
-                if _p_code == 0:
+                if self._is_dir(_proj_wd):
                     workdir = _proj_wd
             wd = str(workdir or CONTAINER_WORKDIR)
             if not wd.startswith("/"):
@@ -1942,14 +2069,11 @@ class ServiceSupervisor:
                 and re.search(r"\bhttp\.server\b|\bphp\s+-S\b", str(command))
                 and not re.search(r"--directory\b|(?<![\w-])-d\s", str(command))
                 and not _cd_sub)
-            _, _wd_code = self._exec(f"test -d {shlex.quote(wd)}", timeout=10)
-            if _wd_code != 0:
+            if not self._is_dir(wd):
                 _healed = None
                 if not wd.startswith(CONTAINER_WORKDIR):
                     _cand = f"{CONTAINER_WORKDIR}{wd}"
-                    _, _h = self._exec(f"test -d {shlex.quote(_cand)}",
-                                       timeout=10)
-                    if _h == 0:
+                    if self._is_dir(_cand):
                         _healed = _cand
                 if _healed:
                     logger.info("manage_services: healed workdir %s -> %s",
@@ -1997,6 +2121,15 @@ class ServiceSupervisor:
                 _REPLACE_TLS.done = (_replaced_note, _old_key, _old_entry, key)
                 pretty_log("Service Replaced", f"{name}: {_why} — relaunching with the new command",
                            icon=Icons.RETRY)
+            _left_note = ""
+            if entry and _replace is None and _state is False and self._entry_verdict(entry)[0] is True:
+                # §5BB: its main process had ended and workers of it live on — they may hold the port
+                _was = self._leftovers(entry, end=True)
+                if _was and _was["found"]:
+                    _left_note = (f"{len(_was['found'])} process(es) left over from the last run of '{name}' were ended"
+                                  if not _was["left"] else
+                                  f"processes left over from the last run of '{name}' could not be ended: "
+                                  + ", ".join(map(str, _was["left"])))
             # ── Port lease (2026-07-30, §4G) ──
             # Services exist to expose a project's output over HTTP
             # (operator definition), so EVERY start is granted a lease
@@ -2007,7 +2140,7 @@ class ServiceSupervisor:
             # preferred port is no longer an error OR a doomed launch — the
             # service starts on the granted port, $PORT tells the app, and
             # a hardcoded literal is rewritten below.
-            _alloc_notes: list = []
+            _alloc_notes: list = [_left_note] if _left_note else []
             if _reserved_req is not None:
                 _alloc_notes.append(f"port {_reserved_req} is RESERVED (agent API / "
                                     f"LLM / Tor) — a free port is assigned instead")
@@ -2207,7 +2340,10 @@ class ServiceSupervisor:
                     # process — the registry tracks the REAL pid, not the
                     # transient `$!` launcher that stop() used to miss,
                     # orphaning the service (2026-07-12).
-                    + f"echo $$ > {_pidfile_in}\n"
+                    # …with its start time (§5BB): together they name one process, the number alone is reused.
+                    # Built-ins only: a sandbox full of processes can still start a service that takes their place
+                    + "{ read -r _l < /proc/$$/stat; } 2>/dev/null; set -- ${_l##*) }\n"
+                    + f"echo \"$$ ${{20:-}}\" > {_pidfile_in}; set --; unset _l\n"
                     + _run_line + "\n")
             except ValueError as _ve:
                 # A refusal must come back as a tool RESULT, not an
@@ -2215,6 +2351,9 @@ class ServiceSupervisor:
                 # you forget a required argument?" and it retries the same
                 # call until it burns its strikes.
                 return f"Error: {_ve}"
+            except OSError as _oe:
+                return (f"Error: '{name}' was not started — its start script could not be written "
+                        f"({_oe.strerror or _oe}). Nothing was launched. If the disk is full, free space first.")
             # §4RD: the stale log/pid go INSIDE the launch below, not from the
             # host. A host-side unlink right before the launch made the bind
             # mount show `.services` as missing to the container 1–5 times in
@@ -2245,32 +2384,49 @@ class ServiceSupervisor:
                 "asked": _norm_cmd(_asked_cmd), "asked_port": _asked_port,
                 "container_id": self._container_generation(),
             }
-            self._save(reg)
+            _err = self._try_save(reg)
+            if _err:
+                return (f"Error: '{name}' was not started — the service registry could not be saved ({_err}). "
+                        "Nothing was launched. If the disk is full, free space first.")
+
+            def _drop_row():
+                reg.pop(key, None)
+                self._try_save(reg)
 
             inner = (
                 f"rm -f {CONTAINER_SERVICES_DIR}/{stem}.log {CONTAINER_SERVICES_DIR}/{stem}.pid; "
                 f"cd {shlex.quote(wd)} && "
-                f"setsid nohup sh {CONTAINER_SERVICES_DIR}/{stem}.cmd.sh "
-                f"> {CONTAINER_SERVICES_DIR}/{stem}.log 2>&1 & echo $!"
+                f"setsid nohup perl -e {shlex.quote(_LOG_KEEPER_PL)} {SERVICE_LOG_MAX_BYTES} "
+                f"sh {CONTAINER_SERVICES_DIR}/{stem}.cmd.sh "
+                f">> {CONTAINER_SERVICES_DIR}/{stem}.log 2>&1 & echo $!"
             )
-            out, code = self._exec(f"sh -c {shlex.quote(inner)}", timeout=30)
+            _launch_say = f"launch '{key}': sh {CONTAINER_SERVICES_DIR}/{stem}.cmd.sh in {wd}"
+            out, code = self._quiet_exec(f"sh -c {shlex.quote(inner)}", 30, _launch_say)
             if code == 0 and _launch_redirect_failed(out):
                 # the exit code is `echo $!`'s — a redirection that failed in
                 # the background shows only in the output (§4RD): once more
                 time.sleep(0.5)
-                out, code = self._exec(f"sh -c {shlex.quote(inner)}", timeout=30)
+                out, code = self._quiet_exec(f"sh -c {shlex.quote(inner)}", 30, _launch_say)
                 if code == 0 and _launch_redirect_failed(out):
-                    reg.pop(key, None)
-                    self._save(reg)
+                    _drop_row()
                     # nothing ran: a rejection, so the same start may be re-issued
                     return ToolOutcome.rejected(
                         f"Error: '{name}' was not started — the sandbox could not create its "
                         f"log file ({out.strip()[:200]}). Nothing is running. Tried twice; if the "
                         f"error names the path itself (e.g. 'Is a directory'), fix that path "
                         f"before starting again.", reason_code="service_launch_failed")
+            if code != 0 and _rg.sandbox_refused(out):
+                # §5BB: the sandbox answered for itself — the launch may have reached it all the same
+                if self._leftovers(reg[key], end=True) is None:
+                    reg[key]["launch_unknown"] = True
+                    self._try_save(reg)
+                    return ToolOutcome.failed(
+                        f"Error: it is NOT known whether '{name}' was started — the sandbox did not answer: "
+                        f"{_refusal_line(out)} Its registration is kept: once the sandbox works, action='stop' "
+                        f"name='{name}' ends what may run, then start it again.",
+                        world_changed=True, reason_code="service_state_unknown")
             if code != 0:
-                reg.pop(key, None)
-                self._save(reg)
+                _drop_row()
                 # DECLARED failure: a process WAS spawned. Every other
                 # `Error:` return in this class is a validation refusal that
                 # launched nothing, so the wrapper can treat the rest as
@@ -2283,7 +2439,7 @@ class ServiceSupervisor:
             # Prefer the pid the script recorded (the real session leader,
             # written to <name>.pid as its first action). Poll briefly for the
             # bind-mounted file to appear.
-            pid = None
+            pid, pid_start = None, ""
             pid_path = self.host_dir / f"{stem}.pid"
             for _ in range(20):        # ~2s
                 try:
@@ -2296,8 +2452,10 @@ class ServiceSupervisor:
                     # §4XC M2: and bounded — a 64 GB sparse .pid was read whole, 20×
                     _txt = _read_bytes_nofollow(pid_path, max_bytes=64, from_start=True).decode(
                         "utf-8", "replace").strip()
-                    if _txt.isdigit():
-                        pid = int(_txt)
+                    _parts = _txt.split()
+                    if _parts and _parts[0].isdigit():
+                        pid = int(_parts[0])
+                        pid_start = _rg.valid_start(_parts[1]) if len(_parts) > 1 else ""
                         break
                 except (OSError, ValueError):
                     pass
@@ -2309,8 +2467,7 @@ class ServiceSupervisor:
                         pid = int(tok)
                         break
             if pid is None:
-                reg.pop(key, None)
-                self._save(reg)
+                _drop_row()
                 # DECLARED failure: a process WAS spawned. Every other
                 # `Error:` return in this class is a validation refusal that
                 # launched nothing, so the wrapper can treat the rest as
@@ -2322,7 +2479,7 @@ class ServiceSupervisor:
                     world_changed=True, reason_code="service_pid_unknown")
 
             time.sleep(1.2)
-            _pst = self._pid_state(pid)
+            _pst = _rg.pid_state(self._exec, pid, started=pid_start) if pid_start else self._pid_state(pid)
             if _pst is None:
                 # §4GI: the probe failed, not the service — keep the row (it
                 # is reaped by a later confirmed probe) and say so.
@@ -2333,8 +2490,15 @@ class ServiceSupervisor:
                     "the next status/stop.",
                     level="WARNING", icon=Icons.WARN)
             elif _pst is False:
-                reg.pop(key, None)
-                self._save(reg)
+                # §5BB: a program that puts itself into the background ends here while its server lives on, without
+                # a row: nothing would ever stop it
+                _was = self._leftovers(reg[key], end=True)
+                _more = ""
+                if _was and _was["found"]:
+                    _more = (f"\nIt had left {len(_was['found'])} process(es) running in the background; they were "
+                             + ("ended. " if not _was["left"] else f"told to end, still running: {', '.join(map(str, _was['left']))}. ")
+                             + "A service must stay in the foreground: start it without its daemon/background option.")
+                _drop_row()
                 tail = self._log_tail(stem)
                 # DECLARED failure: a process WAS spawned. Every other
                 # `Error:` return in this class is a validation refusal that
@@ -2343,7 +2507,7 @@ class ServiceSupervisor:
                 # guard against the model's corrected re-issue.
                 return ToolOutcome.failed(
                     f"Error: service '{name}' exited immediately.\n"
-                    f"--- log tail ---\n{tail}",
+                    f"--- log tail ---\n{tail}{_more}",
                     world_changed=True, reason_code="service_exited_immediately")
 
             listening = None
@@ -2355,6 +2519,8 @@ class ServiceSupervisor:
                     time.sleep(1.0)
                 else:
                     listening = False
+                    if self._silent():
+                        listening = None           # not asked, so not known (§5BB)
 
             # The TCP probe is container-wide — it can't tell WHO answered.
             # If the identified holder is positively foreign (not this pid,
@@ -2370,7 +2536,7 @@ class ServiceSupervisor:
                     foreign_holder = _holder
 
             reg[key] = {
-                "name": name, "command": _cmd_str, "pid": pid,
+                "name": name, "command": _cmd_str, "pid": pid, "pid_start": pid_start,
                 "port": int(port) if port is not None else None,
                 # Persisted opt-out (review 2026-07-30): port=None alone is
                 # ambiguous — restart must know this worker CHOSE no port.
@@ -2390,7 +2556,17 @@ class ServiceSupervisor:
                 # §4SK r2: as ASKED, before a taken port was moved
                 "asked": _norm_cmd(_asked_cmd), "asked_port": _asked_port,
             }
-            self._save(reg)
+            _err = self._try_save(reg)
+            if _err:
+                # §5BB: a process nothing records can be neither stopped nor found again
+                self._kill_service(reg[key], others=[e for k2, e in reg.items() if k2 != key])
+                _gone = not (self._last_kill_survived or self._last_kill_unknown)
+                _drop_row()
+                return ToolOutcome.failed(
+                    f"Error: '{name}' was started, but its registration could not be saved ({_err}), so it was "
+                    + ("stopped again" if _gone else f"told to stop — pid {pid} may still run")
+                    + ". If the disk is full, free space first, then start it again.",
+                    world_changed=not _gone, reason_code="service_registry_unsaved")
 
         # Process alive but the requested port never came up. This is the
         # "app crashed after startup / missing dependency / bound a DIFFERENT
@@ -2446,18 +2622,18 @@ class ServiceSupervisor:
                 f"the app at port {port}), then action='restart' name='{name}'.",
                 world_changed=True, reason_code="service_failed_to_bind")
 
-        _unconfirmed = port is None and _pst is None               # §4PF (W9)
+        _unconfirmed = (port is None or listening is None) and _pst is None               # §4PF (W9)
         lines = [(f"Service '{name}' started (pid {pid}) — liveness NOT confirmed: the sandbox probe failed; "
                   f"re-check with action='status' before relying on it" if _unconfirmed
                   else f"Service '{name}' RUNNING (pid {pid})")
                  + (f" — project {project_id}" if project_id else "")
                  + "."]
         for _n in _alloc_notes:
-            lines.append(f"Port lease: {_n}.")
+            lines.append(f"{_n}." if _n == _left_note else f"Port lease: {_n}.")
         if port is not None:
             lines.append(
                 f"In-sandbox URL: http://127.0.0.1:{port} — the browser and "
-                f"execute tools reach it there (listening ✓). The port is "
+                f"execute tools reach it there ({'listening ✓' if listening else 'NOT confirmed: the sandbox stopped answering'}). The port is "
                 f"exported to the app as $PORT.")
             _pub = self._published_ports()
             if self._binds_host_netns():
@@ -2816,6 +2992,8 @@ class ServiceSupervisor:
                 return False
             if self._entry_state(entry) is not False:
                 return False
+            if self._entry_verdict(entry)[0] is True and (self._leftovers(entry, end=True) or {}).get("left"):
+                return False                      # §5BB: workers of it run on and could not be ended
             reg.pop(key, None)
             self._save(reg)
         self._unlink_pidfile(_file_stem(key))
@@ -3221,6 +3399,8 @@ class ServiceSupervisor:
                 age = now - self._died_at(k, e)
                 if age <= max_age_s:
                     continue
+                if ident is True and (self._leftovers(e) or {}).get("found"):
+                    continue                          # §5BB: workers of it still run; the row is what can stop them
                 reg.pop(k, None)
                 dirty = True
                 removed.append({"key": k, "port": e.get("port"), "age_s": age,
@@ -3338,11 +3518,16 @@ class ServiceSupervisor:
         _ident, _st = self._entry_verdict(entry)
         # §4XD r1 m-3: an unreadable identity is UNKNOWN — nothing signalled,
         # and the callers keep the row and say so (never "already dead")
-        self._last_kill_unknown = bool(pid) and _ident is None
+        self._last_kill_unknown = (bool(pid) or bool(entry.get("launch_unknown"))) and _ident is None
         self._last_kill_unknown_why = ("the sandbox container's identity could not be read, so its "
                                        "process could not be checked")
         was_alive = bool(pid) and _ident is True and _st is not False
+        if was_alive and not _rg.valid_start(entry.get("pid_start")):
+            # §5BB: a row of an older agent has no start time to tell a reused number by — the token does
+            if (self._leftovers(entry) or {}).get("lead") == "other":
+                was_alive = False
         survived = False
+        self._last_left = {"ended": [], "alive": []}
         if was_alive:
             # `False` here means the tree is STILL RUNNING (or nothing could
             # be sent) — not "there was nothing to kill" (§4GK round 4).
@@ -3352,6 +3537,16 @@ class ServiceSupervisor:
                 survived = False                       # §4XD r3 m-6: unknown, said as unknown
                 self._last_kill_unknown = True
                 self._last_kill_unknown_why = f"{self._last_kill_infra}"
+        if _ident is True and not self._last_kill_unknown:
+            # §5BB: its workers can outlive it, and the kill above has nothing to start from then
+            _left = self._leftovers(entry, end=True)
+            if _left:
+                self._last_left = {"ended": [p for p in _left["found"] if p not in _left["left"]],
+                                   "alive": _left["left"]}
+                survived = survived or bool(_left["left"])
+            elif entry.get("launch_unknown") and self._silent():
+                self._last_kill_unknown = True
+                self._last_kill_unknown_why = "the sandbox does not answer"
         reclaimed = False
         if port is not None and _ident is True and not self._last_kill_unknown and self._port_listening(port):
             _other_owns = any(
@@ -3391,7 +3586,8 @@ class ServiceSupervisor:
         # dropped the row and unlinked the pidfile. Either survival is a
         # survival.
         self._last_kill_survived = _survived_any
-        return was_alive or reclaimed
+        self._last_main_ended = not was_alive
+        return was_alive or reclaimed or bool(self._last_left["ended"])
 
     # NB: an auto-reaper for dead registry entries (`_reap_dead`) used to sit
     # here, defined but never called. It was DELETED (review 2026-07-22)
@@ -3533,7 +3729,8 @@ class ServiceSupervisor:
                 # holds its port, and dropping its row leaves it orphaned
                 # with nothing to retry from (§4GK round 5).
                 reg[key] = entry
-            self._save(reg)
+            _err = self._try_save(reg)
+            _left = getattr(self, "_last_left", None) or {"ended": [], "alive": []}
         if _unknown:
             return ToolOutcome.failed(
                 f"Service '{_disp}': its state is UNKNOWN — "
@@ -3545,13 +3742,21 @@ class ServiceSupervisor:
             # pre-flight guard's world-changed state)
             return ToolOutcome.failed(
                 f"Service '{_disp}' did NOT stop — its process survived "
-                f"TERM+KILL and still holds its port. The registry entry "
+                f"TERM+KILL and still holds its port"
+                + (f" (still running: pid {', '.join(map(str, _left['alive']))})" if _left["alive"] else "")
+                + f". The registry entry "
                 f"is kept; retry the stop, or check the log at "
                 f"{CONTAINER_SERVICES_DIR}/{_file_stem(key)}.log",
                 world_changed=False, reason_code="service_kill_survived")
         state = "stopped" if was_alive else "was already dead; removed"
+        if _left["ended"] and getattr(self, "_last_main_ended", False):
+            state = (f"stopped: its main process had already ended, {len(_left['ended'])} process(es) it had started "
+                     "still ran and were ended")
+        # the service IS stopped; only the record of it is old (§5BB: a full disk made this an error)
+        _note = (f" ⚠ The registry could not be saved ({_err}): it is still listed, as dead, until a later "
+                 "action='stop' can remove it. If the disk is full, free space." if _err else "")
         return (f"Service '{_disp}' {state}. Log kept at "
-                f"{CONTAINER_SERVICES_DIR}/{_file_stem(key)}.log")
+                f"{CONTAINER_SERVICES_DIR}/{_file_stem(key)}.log{_note}")
 
     def stop_all(self, project_id=None, all_projects: bool = False):
         """Stop the services in scope and reclaim their ports.
@@ -3599,13 +3804,15 @@ class ServiceSupervisor:
             for nm in killed + cleared:
                 if not reg.get(nm, {}).get("project_id"):
                     reg.pop(nm, None)             # project-less clutter only
-            self._save(reg)
+            _err = self._try_save(reg)
         parts = [f"Stopped {len(killed)} running service(s)"
                  + (f" of project {project_id}" if project_id and not all_projects else "") + "."]
         if killed:
             parts.append(f"Killed (running/orphaned): {', '.join(killed)}.")
         if cleared:
             parts.append(f"Already dead: {', '.join(cleared)}.")
+        if _err:
+            parts.append(f"⚠ The registry could not be saved ({_err}): stopped ones may still be listed, as dead.")
         parts.append("Project services keep their entries — action='restart' brings one back.")
         if _mv:
             parts.append(f"Not stopped (being moved to a project — try again shortly): {', '.join(_mv)}.")
@@ -3757,6 +3964,11 @@ class ServiceSupervisor:
             state = ("RUNNING" if alive
                      else "UNKNOWN (sandbox probe failed — not dead)" if _st is None
                      else "DEAD (exited or container recreated)")
+            if _st is False and isinstance(e, dict) and self._entry_verdict(e)[0] is True:
+                _left = (self._leftovers(e) or {}).get("found")
+                if _left:
+                    state = (f"DEAD (its main process ended), but {len(_left)} process(es) it started still run "
+                             f"({', '.join(map(str, _left[:8]))}) — action='stop' ends them")
             _disp = e.get("name") or n
             _proj = e.get("project_id")
             part = (f"- {_disp}"
@@ -3856,7 +4068,16 @@ class ServiceSupervisor:
         except (TypeError, ValueError):
             lines = 60
         tail = self._log_tail(stem, lines=lines)
-        return (f"--- {name} log (last {lines} lines) ---\n{tail}")
+        note = ""
+        try:
+            size = os.lstat(self.host_dir / f"{stem}.log").st_size
+            if size > SERVICE_LOG_MAX_BYTES * 1.05:
+                note = (f"(this log has {size // 10**6} MB and no limit: the service was started by an older version. "
+                        "action='restart' starts a new log that keeps its newest "
+                        f"{SERVICE_LOG_MAX_BYTES // 10**6} MB)\n")
+        except OSError:
+            pass
+        return (f"--- {name} log (last {lines} lines) ---\n{note}{tail}")
 
     def purge_state(self, name_or_key, project_id=None) -> bool:
         """Remove a service's writable state dir (``.services/state/<stem>``).
@@ -4019,6 +4240,10 @@ class ServiceSupervisor:
         listeners = {}
         for p, pid in self._listeners():
             listeners.setdefault(p, pid)
+        if not listeners:
+            _why = self._silent()
+            if _why:
+                return f"Port map: not known — the sandbox did not answer: {_why}"
         lines = ["Port map (published range — host-reachable):"]
         for p in span:
             # Several entries can claim one port (an explicit request over
@@ -4071,6 +4296,12 @@ class ServiceSupervisor:
         with self._lock:
             reg = self._load()
             holder = self._holder_pid(port)
+            _why = self._silent() if holder is None else ""
+            if _why:
+                return ToolOutcome.failed(
+                    f"Error: '{name}' was not adopted — the sandbox did not answer, so it is not known what listens "
+                    f"on port {port}: {_why}",
+                    world_changed=False, reason_code="sandbox_no_answer")
             if holder is None:
                 return (f"Error: nothing is listening on port {port} — "
                         f"adopt attaches an existing unregistered listener "
@@ -4093,7 +4324,7 @@ class ServiceSupervisor:
             reg[key] = {
                 "name": str(name),
                 "command": cl or "(adopted — original command unknown)",
-                "pid": holder, "port": port,
+                "pid": holder, "pid_start": self._proc_start(holder), "port": port,
                 "workdir": cwd or CONTAINER_WORKDIR,
                 "started_at": time.time(),
                 "project_id": owner,
