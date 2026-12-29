@@ -64970,3 +64970,150 @@ stored cause is shown until the next event (a live mood that says "it wore off" 
 - "Be warmer to Elena in this mail", "make this text funny", "make this mail blunter", "so it sounds friendlier": only the text changed, no manner was set, 4 of 4.
 - "Be more blunt with me" → blunt 2, and the next answer sounds like it ("Terrible idea — unless the first one is already profitable …"); "back to normal" clears it; "be funnier when we talk" → funny 2. Warm and dry were not tried.
 - "Forget Rose" with nothing stored: says that nothing was removed.
+
+## §5BI — The connection to the model, reviewed (2026-12-29/30)
+
+Three readers, five fixers, a fresh reader for each part until "ready". Operator's decisions: a running request waits up to 60 s for a model server that restarts and says so; kept notes only if the real model answers as well with them; two conversations at once (follows separately, off until proven). "Forget" and "two at once" are not in this deploy.
+
+### (a) The end of an answer, and a server that is away (`core/server_wait.py`)
+- **A killed Splash looked like a finished answer.** Splash streams with `Connection: close` and no length, so a kill and
+  a normal end are the same to the socket. Half a sentence was shown as the reply and booked ok. Now only an end the server
+  SAYS counts: `finish_reason`, the usage chunk without choices, `[DONE]`, or an error event. A connection lost after one
+  of these is still a complete answer (killed, reset or silent after the finish chunk: tested for both framings).
+- **Keep-alives counted as output**, so a server lost before the first word was not asked again. Now only thinking, text or
+  a call counts as a part of the answer; before that the request is asked again, after that never.
+- **"Too long" as an event** (Splash: 200 and a keep-alive after 2 s, then the refusal) was read as an empty reply. It is
+  handled as the HTTP 400: pruned and answered. "engine is recovering" as an event is a 503.
+- **Owner's rule: a request waits up to 60 s for a server that restarts** and shows "The model server is restarting,
+  waiting for it." from the second failed try on. The 60 s belong to the request until one answer is complete. Background
+  calls share the outage's 60 s, and stand back for the owner when the server returns. No call waits past its own timeout.
+  A full queue (503 with another code) is waited for too and says "busy".
+- **A half answer is kept and continued** by the existing continuation, which now waits for the server.
+- **The streamed final** (long requests): cut at the output limit it was shown as complete and booked ok; now it has the
+  note. A server lost before any of it was shown: asked once more, with the wait; then the honest error and the steps done.
+- **A server fault in the thinking** was blamed on the model ("stopped abruptly") and asked again 8 times in 0.1 s. Now
+  2 s pause, second in a row ends with the server's words.
+- **Stop** is read while the server is silent (before the headers, in the continuation, in the call after pruning): 0.1 s;
+  it waited for the next chunk or the whole answer. A stopped request now has its tokens in its row (was 0).
+- **The 180 s first-byte limit** starts at the send on Splash. Not on llama-server: it sends the headers when it BEGINS to
+  read the prompt, after all answers queued before it (minutes); there the 1200 s of the client stay.
+- **Splash listens before it loads** (found by the reader): a request hung. After 2.5 s of silence `/health` is asked; no
+  answer in 1.5 s = the line, in 5 s = away, 60 s from the send. An answer = busy: the line goes, the clock stands (the
+  seconds waited stay counted), the outage is over for all. Only real seconds count. Silence alone proves nothing.
+- **Another model after the restart**: the agent re-syncs at once and the waiting request takes the new form. If it
+  came during a tool step: the 404 for the old name leads to the re-sync and one more try.
+- A call the server cut was "Invalid JSON arguments" to the model; a cut answer went into the memory. Both fixed.
+- **Tokens** in the log line and in the reply's rate were chunks; now the server's count.
+- **U+2028 / U+2029 / U+0085** inside a text cut the line and lost the chunk (httpx `aiter_lines`); lines end at `\n` only,
+  also where the route reads the stream for the stored reply.
+- Dead code: `_pool_configured`, three unreachable "Max retries exceeded".
+- Lessons: a "sign of life" must not start the waiting anew (a server that sends a keep-alive and dies looped for ever in
+  my first version). Three of my live cases passed without testing anything: the fake went down after it had already served
+  the next request; the fake must go down inside the request it answers.
+- Open: the streamed final has no continuation, a cut there gets the note.
+  Helper pools on another machine do not wait.
+- Tried on the real Splash (throwaway agent): orderly restart (it first finishes the running answer), engine killed in
+  the middle of an answer (continued, complete), killed before the first token (Splash repeats the request itself and
+  stays reachable), a question while it loads. All answered, 10 to 22 s.
+
+### (b) Models, priorities, waiting lines
+**What was wrong, what is so now**
+- cb1 / cc4. Thinking off on Splash sent `enable_thinking: false` with the budget of 0. On Qwen4 with a picked level the template answered 400 (the owner's forced report was lost); on both models the head changed (Muse strength 32 → 8, Qwen4 "set to off"), so the conversation was read again. Now the budget of 0 is the whole switch (`ModelProfile.off_switch`), and the call keeps its turn's level. Right with the live files as they are (`think_off: {enable_thinking: false}`, `think_off_request: null`). A model without a file on Splash gets the same.
+- cc3. Muse's template wrote the date into the first tokens. Calls with tools (turns, their reports, warm-ups) send `current_date: ""` on Splash; a turn has the date in its state block. A helper's call keeps the line (first version took it from every call with a system text: the project research brief went out with no date).
+- cc6. `priority` on Splash only: foreground = steps and report of a person's turn; background = `is_background`; nothing (normal) = helpers a turn waits for, and turns no person sent. A helper is not foreground, so with several turns the reply somebody reads goes before another turn's helpers.
+- cc7. `_main_node_lock` is for llama-server. On Splash main calls run side by side (`_main_call`, counted for the stall verdict); also embeddings and `/api/generate`.
+- cc8. The gate for the main server has 6 places on Splash (3 for background calls); a llama slot count is forgotten when the engine changes; a plan counts on 4.
+- cc8, neighbour. A ReadTimeout from this server on Splash no longer counts for the breaker: Splash may have held the call back.
+- cc9. `route()` is background only when no live request waits for it. Before, it parked behind its own request for its whole time limit.
+- cc10. No head re-warm on Splash.
+- cb2. `watch_model_loop`: its own timer (30 s; the server is asked at most once a minute), also during a request and with `GHOST_MAIN_PREFIX_REWARM_S=0`. A running request keeps the dialect it began with; limits, sampler and thinking switch follow the server at its next step.
+- cb3. Without a tokenizer dense text has its own weight: a digit and the sign after it 1 token each, CJK 0.6, emoji 2, base64-like runs and rows of mixed signs 0.6 a character. Table below. cb4. A Splash profile sends only the 7 samplers Splash reads, warns about the rest, takes `repetition_penalty`, makes `top_k` whole. cb5. `probe_model` has no `node` where the worker is the main server. cb6. The "exceeds the window" line names the budget in force.
+- Missing use cases. A warning for a sampler or cap the engine does not read; when a file profile is chosen, `/apply-template` renders "thinking off" with each level and a refusal is a warning.
+- Dead code gone: `Effort.escalation`, `XHIGH_SENTENCE` (the key in an old file is accepted and does nothing).
+
+**What Splash 1.9.3 does (read from its code, not measured):** 4 requests run together, 32 admitted, the 33rd gets 503. A more urgent call without a place makes a running one of lower priority stand aside; it goes on later, it is not cancelled. After 10 s of waiting a call moves up a step.
+**Checked:** Splash's own request code with both real templates (no engine): 5 levels × 2 kinds of thinking-off call × 2 models = 20, none refused, budget 0 in each, head equal to the turn's.
+**Measured on the real Qwen4 server (coordinator, 12-29):** `thinking_token_budget: 0`, alone and with levels low and high: no thinking comes back; an 8-token classification answers "BUILD" in 3 tokens (old form 2); a report ends normally.
+
+**Estimate / real count, before → first version → now** (Splash's own tokenizers, invented texts)
+
+| text | Muse | Qwen4 |
+|---|---|---|
+| prose; Python; tool schemas | 1.77 → 1.77 → 1.77; 1.10 → 1.12 → 1.14; 1.13 → 1.17 → 1.21 | 1.92 → 1.92 → 1.92; 1.14 → 1.16 → 1.18; 1.20 → 1.24 → 1.27 |
+| float CSV; single digits; iostat | 0.51 → 1.49 → 1.78; 0.29 → 0.64 → 1.00; 0.48 → 0.93 → 1.18 | 0.31 → 0.85 → 1.00; 0.31 → 0.66 → 1.00; 0.40 → 0.74 → 0.93 |
+| base64; Chinese; signs; emoji | 0.43 → 0.59 → 0.99; 0.58 → 0.58 → 1.20; 0.47 → 0.47 → 0.97; 0.24 → 0.24 → 1.10 | 0.43 → 0.57 → 0.91; 0.58 → 0.58 → 1.11; 0.49 → 0.49 → 0.93; 0.20 → 0.20 → 0.83 |
+
+Still low on Qwen4: indented JSON 0.79, minified code 0.77. Too high on Muse: numbers up to 1.97.
+
+**Lessons**
+- Test the branch the live caller takes: `route()` has two, and only the one without a caller was tested (a reader's mutant survived).
+- A field that is harmless beside the switch today is a 400 with the next template: try the combinations when the profile is chosen.
+- With a server that orders its own requests, every queue in front of it hides calls from that order.
+- `GHOST_API_KEY=x` makes about 18 page tests fail ("x" is in every page): use a longer invented key.
+
+**Open**
+- Qwen4's live profile (by hand): `"tokenizer": {"repo": "<org>/<the family's Qwen4 repository>"}` instead of null, and Splash's `tokenizer.json` + `tokenizer_config.json` (its folder `models/.metadata/2ba509…/tokenizer`) copied to `$GHOST_HOME/system/tokenizers-<profile name>/`. The folder is read first, the repository only when it is missing. Tried with a copy: it loads offline and counts the calibration text as Splash's own file does (424).
+- Priority and standing aside are not measured on the real server.
+
+### (c) Notes at the end of the prompt stay where they were sent
+- **Was:** the server resumes only from a kept state (each prompt's end). `_compose_injection` replaced the last message at every step
+  and dropped the state note between questions, so no prompt began with the one before it.
+- **Now** (`core/tail_notes.py`, `GHOST_KEEP_TAIL_NOTES`, on; `0` = the messages of 42ea4cba, digest test + 99 calls compared with that commit):
+  - Inside a request every note stays; a step appends what differs from what was shown LAST, or nothing. Task counters alone are no
+    news; the clock alone after 5 min; the request quoted again after 100k characters and after one of our own alerts.
+  - To the next question only the note of the question's FIRST step is carried. Its steps still leave the prompt (§4XR reasons stand):
+    prompt 1 of question N is then the beginning of question N+1. That was the smallest change; no 1-token request after the answer.
+  - Owner's own conversation only; memory only; an isolate has none. `/clear` and a delete drop them.
+  - Anything that takes something out of a store drops them too: `tail_notes.held` reads the stores before a question recalls
+    (profile, rules, facts, memories, documents, scratchpad, projects; sizes of diary and histories); less or different = not used.
+    Second reader: `reset_all` and an emptied profile field had no call to the forget hook. A list of calls misses the next one.
+- Why this is not §4RC r1–r3 again (kept changes piled up): the difference is taken from the last copy, long sections go as lines
+  (listings past the 200 cap too), and the kept text is limited to 5 % / 15 % of the window.
+- Measured (real prompt builder, Splash 1.9.3 template and tokenizer, invented tool results, 250 words of recalled memory per question; states at
+  the head's end and at each prompt's end; first call of each scenario not counted):
+
+| | Muse read again | Qwen4 read again | longest prompt |
+|---|---|---|---|
+| 1 request, 25 steps | 336,072 → 25,763 | 327,708 → 25,214 | +2.0 / +2.2 % |
+| 12 questions, no tools | 42,180 → 8,486 | 42,836 → 8,690 | +15.1 / +15.6 % |
+| 6 questions × 5 steps | 125,054 → 37,277 | 123,758 → 36,823 | +11.0 / +11.4 % |
+| 14 long questions, 56k window (old messages left out) | 176,129 → 129,252 | 176,855 → 129,803 | +1.0 % |
+| 10 questions, agent restarted before the 9th | 30,582 → 9,774 | 31,076 → 9,968 | +10 % |
+
+- The growth between questions is the recalled memory and WORK ALREADY DONE of earlier questions, which stay.
+- Muse template: a user message is followed by another end mark when the next row is a user row too, so the note must stand right
+  behind the question also later. It does.
+- After a restart the first question reads the conversation again as before (3.8k tokens here); not stored on disk on purpose (recalled memory).
+- Finding 5 (a new profile fact changes the head) left: the profile would have to leave the system text. In the first message it still makes
+  every conversation cold and only saves the tools; as a note it is far from the rules that speak of it; and the head saves, the
+  members' head and the warm-up all build that text. Not cheap.
+- Changed tests: 4RV label (keeps "latest state update that names one"), 4TC mood line (stays, is not the last message of every later call),
+  5AU long conversation (the "oldest messages are not shown" note is said once and named afterwards).
+- Second reader also: a message added before the first call was not named; "[Not listed …]" got lost in the short listing; the clock of a new
+  question had no test.
+- Lesson: measured per step, the largest part of the old trailing message was not news (working-folder warning, quote, counters).
+- Open: how many states
+  Splash keeps under memory pressure is not known: the numbers assume the last prompts' states are still there.
+
+### (d) Muse's own call format when it arrives as text
+- Wrong: when Muse makes a mistake in a call (`<atem:function_calls><atem:invoke name="…">…`), the model server gives the raw text back as the answer. Ghost knew only `<tool_call>` / `<function …>`, so the owner was shown `</commentary>` (twice in one test run, both times the first request of a conversation) and half a call in front of an answer. A complete call written that way was not run either.
+- Found first: the old formats are known in many places (parser, two scrubs, the stream's hold-back, `reply_smoothing`, truncation and continuation gates, retry history, reply tap, episodes, `app.js`, `dash/shared.js`, the Clockwork client, the scorecard). A second format in each of them was not wanted.
+- Now: ONE rule at the model client, `core/call_text.py`, right after the think repair (`chat_completion`, `stream_chat_completion`; also `/api/generate`, which posts past the client). A call in this format is rewritten as a `<tool_call>` block, so parser, retry, note, stream scrub and pages treat it as they always did; `core/agent.py` is not changed.
+- A call without its opening becomes a block no parser can read (retry + note): the parser's old fallbacks guess `execute` from the words `filename` / `content`, so the text is given to it opaque.
+- Values travel as CDATA with the parser's tags split inside (`<]]><![CDATA[/tool_call>`), so a file that holds call markup arrives to the letter.
+- Stray closing tags, channel headers, reasoning under a `to=self` header, a `to=tool` line before a call: removed, no note.
+- A completion that offers no tools (title, summary, diary, memory, checks) gets the text without the call. `write-continuation` is left alone: it is a file's own text.
+- Only for a profile with `history: native` and `think_tags: false` (Muse, Inkling), by the model that ANSWERED (a pool's node, not the main one). Qwen4 has think tags: byte for byte as before, tested on frames.
+- Kept: closed fences, inline code, strings of a JSON answer, `</commentary>` with its opening, a tag named in a sentence.
+- Lessons: a second dialect belongs at the border, translated, not in every reader. A reader fed in pieces, with the whole text as one piece, makes "streamed = not streamed" testable: random texts in random pieces found 4 faults that 13 hand-written texts cut at every position had not.
+- Open: "end — same as others" behind a broken call stays (no safe rule: the answer can start on that line). A reply wrapped whole in `<commentary>…</commentary>` keeps the tags. Replies already stored with a leaked tag are not cleaned. The raw proxy route passes the server's bytes through. Not tried on the live model.
+- Second reader (ready, five minors), fixed: `f <| x` or a line `to=…` in a code block held the stream to the block's end; a tag named in a sentence without backticks was cut, a named `to=self` header even took the rest of the reply; a reply cut at `<atem:function_calls>\n<` showed the tag; `name=execute` without quote marks was shown (now it runs); a block closed with a longer mark did not count as closed.
+- Safety: a call that stands word for word in a tool result or a user message of the same request is a quotation: it does not run and stays as text. A cut call and the model's own call with other values behave as before. Only for this format; `<tool_call>` text would have needed a second place in the parser and would have changed Qwen4.
+- `reply_smoothing` (a paragraph said twice): names are compared without folder, `www.`, backticks and capitals (two names in backticks stay exact), "e.g.", "U.S.", "ready.It" are no names; one short name in the place of another ("Class a" / "Class b", "eu" / "us", `.env` / `.bashrc`) makes two statements; when the later paragraph is the earlier one without its file name, the EARLIER one stays. The reader's 30 repeated pairs: 28 come once (before: 18). 22 pairs of different facts: none loses one.
+- Mutants: 84 wrong versions of the changed lines on a copy (the second reader's 16 among them), control unchanged; 83 caught, ten of those after new test cases. The one left only makes a lone letter in brackets a fact too, which keeps a paragraph more.
+
+### Tried with the real model on eve (throwaway agent, invented files)
+- Kept notes against the old way, 12 tasks in which an old note could mislead (changed folder, finished job, rule taken back, stopped request …), Muse's own profile, 2 rounds each: 23 of 24 right with, 24 of 24 without; about 300 s against 385 s a round; about 1,160 against 1,850 tokens read again per large request. The failed one ("And with two pumps, the first two?", can be read two ways) repeated 20 times each way: 20 and 20 right, 189 s against 260 s. That other reading came up 3 times with the notes in all runs, never without: may be chance; look there first if follow-ups get mixed up. Switch: `GHOST_KEEP_TAIL_NOTES=0`.
+- **Mistake:** the first 6 rounds ran without Muse's profile (a fresh home has no `system/model_profiles`, the agent took "generic"). A throwaway agent needs `GHOST_MODEL_PROFILES`; read the "model profile" line of its log first.
+- Found by these runs, not by any reader: `</commentary>` and half a call in replies (d); "a.txt" / "c.txt" as two paragraphs lost the first; "forget" leaves the value in recall (own branch).
+- Splash finishes the running answer on an orderly restart; only a killed engine cuts one.

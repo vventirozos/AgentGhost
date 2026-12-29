@@ -8,6 +8,16 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-30 — The connection to the model, reviewed
+
+- **Less waiting in long conversations.** Ghost no longer has the model read parts of the conversation again at every step. In twelve test tasks a round took about a fifth less time, with equally good answers.
+- **A model that restarts.** A running request waits up to 60 seconds for it, says so, and then goes on. If the model does not come back, Ghost says that honestly.
+- **Broken-off answers.** Half an answer is never shown as a finished one. Ghost continues where it stopped, or says that the answer is incomplete. Stop works at once, also while the model is silent.
+- **Your question goes first.** Background work steps back when you ask something.
+- **Reports with Qwen.** With a chosen thinking level, the final report of a long request could get lost. That is fixed.
+- **No raw technical text.** When Muse makes a mistake in a tool call, its text no longer ends up in the answer.
+- **Short paragraphs stay.** "Option A is cheaper." and "Option B is cheaper." used to lose the first one. (§5BI)
+
 ## 2026-12-29 — Mood, character and self-knowledge, reviewed
 
 - **The reason for a mood is the right one.** Ghost named the last thing that happened; now it names what weighed most, and when that was.
