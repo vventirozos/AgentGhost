@@ -2135,7 +2135,8 @@ def reply_surface_header(channel) -> str:
 
 
 def new_request_id() -> str:
-    return "slack-" + str(uuid.uuid4())[:8]
+    request_id = "slack-" + str(uuid.uuid4())[:8]
+    return request_id
 
 
 async def _process_message(messages: list, say, thread_ts: str | None = None,
