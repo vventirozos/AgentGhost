@@ -141,13 +141,36 @@ async def test_an_upload_can_be_a_place_or_a_style(tmp_path, nova):
     assert "everything in it that the change does not name" in p
 
 
-async def test_a_generated_picture_listed_second_is_not_the_scene(tmp_path, nova):
-    """Fails where a generated logo listed after the photo of a shirt becomes the scene, and the shirt the
-    thing to add to it."""
+async def test_a_generated_logo_listed_after_an_uploaded_photo_changes_the_photo(tmp_path, nova):
+    """Fails where the logo becomes the scene, or where a new scene is asked for and the photo of the shirt is
+    drawn afresh. The photo keeps its shape."""
     (tmp_path / "shirt.jpg").write_bytes(_flat(600, 400, RED))
     (tmp_path / "gen_0a1b2c3d.png").write_bytes(_flat(300, 300, GREEN, "PNG"))
     _, sent = await _go(tmp_path, prompt="print the logo on the shirt", reference_images=["shirt.jpg", "gen_0a1b2c3d.png"])
-    assert [r.size for r in _refs(sent)] == [(600, 400), (300, 300)] and "the scene to keep" not in sent["prompt"]
+    assert [r.size for r in _refs(sent)] == [(600, 400), (300, 300)]
+    p = sent["prompt"]
+    assert p.startswith("Edit image 1. The change to image 1: print the logo on the shirt. Image 1 is the scene to keep")
+    assert "Image 2 is another generated picture." in p and "new poses" not in p
+    assert (sent["width"], sent["height"]) == (600, 400)
+
+
+async def test_a_photo_taken_on_its_side_stays_upright_when_a_logo_is_added(tmp_path, nova):
+    """Fails where the camera's rotation is not looked at: a portrait photo comes back as a landscape."""
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    (tmp_path / "shirt.jpg").write_bytes(_flat(600, 400, RED, "JPEG", exif=exif))
+    (tmp_path / "gen_0a1b2c3d.png").write_bytes(_flat(300, 300, GREEN, "PNG"))
+    _, sent = await _go(tmp_path, prompt="print the logo on the shirt", reference_images=["shirt.jpg", "gen_0a1b2c3d.png"])
+    assert (sent["width"], sent["height"]) == (400, 600)
+
+
+async def test_two_uploaded_photos_are_still_a_new_scene(tmp_path, nova):
+    """Fails where any two pictures count as a change of the first: "the two of them at the beach" would keep the
+    background of the first photo."""
+    for n, c in (("anna.jpg", RED), ("ben.jpg", BLUE)):
+        (tmp_path / n).write_bytes(_flat(300, 400, c))
+    _, sent = await _go(tmp_path, prompt="the two of them at the beach", reference_images=["anna.jpg", "ben.jpg"])
+    assert len(sent["reference_images"]) == 2 and "scene to keep" not in sent["prompt"]
 
 
 def test_the_tool_text_says_that_the_existing_picture_is_listed_first():

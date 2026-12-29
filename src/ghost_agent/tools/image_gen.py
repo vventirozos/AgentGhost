@@ -1226,7 +1226,10 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             # ("turn one: X and Y hug; turn two: add Z") when it is listed FIRST (§5BG: a
             # generated logo after the photo of a shirt is what to add, not the scene); a
             # user's photo is one more person and goes last.
-            _scene_pic = _uploads[0] if _uploads and _uploads[0].name.startswith("gen_") else None
+            # An uploaded photo with ONE generated picture after it (that logo on this shirt) is a change of the
+            # photo too: a new scene would redraw the shirt.
+            _scene_pic = _uploads[0] if _uploads and (_uploads[0].name.startswith("gen_") or (
+                not subj and len(_uploads) == 2 and _uploads[1].name.startswith("gen_"))) else None
             _scene = _scene_pic is not None
             _rest = [u for u in _uploads if u is not _scene_pic]
             photos.extend(_rest)
@@ -1253,7 +1256,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
         if not size_asked and _scene:
             # §4PB: "the scene to keep" keeps its own shape (a portrait came
             # back landscape at the strip's landscape default)
-            _scene_wh = _png_size(_upload_bytes) if _upload_bytes else None
+            _scene_wh = _picture_shape(_upload_bytes) if _upload_bytes else None
             if _scene_wh:
                 raw_w, raw_h = _scene_wh
                 size_asked, _size_by_tool = True, True
