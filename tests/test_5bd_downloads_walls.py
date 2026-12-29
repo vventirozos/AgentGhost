@@ -263,3 +263,32 @@ def test_an_erase_removes_the_logins_and_keeps_no_copy(tmp_path, monkeypatch, fi
         EC.request_restore(h, EC.copies(h)[0]["id"])
         assert EA.run_if_requested(h)["ok"]
         assert (h / "sandbox/notes.txt").exists() and not (h / "sandbox/.browser_profile").exists()
+
+
+def test_the_logins_are_in_no_workspace_save_and_no_download(tmp_path):
+    """Fails where the owner's saved workspace (a file that is passed on) or a link in a reply holds the cookies."""
+    import io
+    import zipfile
+    from unittest.mock import patch
+    from fastapi import HTTPException
+    from ghost_agent.api import routes as R
+    from tests.test_data_routes_workspace import _agent, _save
+    (tmp_path / ".browser_profile" / "Default").mkdir(parents=True)
+    (tmp_path / ".browser_profile" / ".session_logins").write_text("sid-elena")
+    (tmp_path / ".browser_profile" / "Default" / "Cookies").write_text("sid-elena")
+    (tmp_path / "notes.txt").write_text("notes")
+    (tmp_path / "way").symlink_to(tmp_path / ".browser_profile")
+    got = asyncio.run(_save(tmp_path))
+    data = next(x for x in (got if isinstance(got, tuple) else (got,)) if isinstance(x, (bytes, zipfile.ZipFile)))
+    z = data if isinstance(data, zipfile.ZipFile) else zipfile.ZipFile(io.BytesIO(data))
+    assert "sandbox/notes.txt" in z.namelist() and not [n for n in z.namelist() if ".browser_profile/" in n]
+    assert not [n for n in z.namelist() if b"sid-elena" in z.read(n)]
+
+    class Req:
+        headers, query_params = {}, {}
+    with patch.object(R, "get_agent", return_value=_agent(tmp_path)):
+        for name in (".browser_profile/.session_logins", "way/.session_logins", ".Browser_Profile/.session_logins"):
+            with pytest.raises(HTTPException) as e:
+                asyncio.run(R.download_file(Req(), name))
+            assert e.value.status_code == 404
+        assert asyncio.run(R.download_file(Req(), "notes.txt")) is not None

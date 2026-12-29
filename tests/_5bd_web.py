@@ -96,6 +96,13 @@ class Net:
         return self
 
     def __exit__(self, *_a):
+        async def down():
+            left = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            for t in left:
+                t.cancel()
+            await asyncio.gather(*left, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            asyncio.run_coroutine_threadsafe(down(), self.loop).result(5)
         self.loop.call_soon_threadsafe(self.loop.stop)
 
 

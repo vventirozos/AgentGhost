@@ -2606,6 +2606,11 @@ async def save_workspace(request: Request):
                         continue
                     if _rel_dir.parts[:1] == ("acquired_skills",):
                         continue
+                    if _rel_dir.parts[:1] == (".browser_profile",):      # §5BD: logins are secrets, in no copy
+                        if len(_rel_dir.parts) == 1:
+                            omitted.append({"path": ".browser_profile/", "partial": False,
+                                            "reason": "the browser's logins are not saved: log in again after a load"})
+                        continue
                     _note_unarchivable(_rel_dir, file_names, _dir_fd)
                     # The DIRECTORY itself is a member (§4GJ round 4). The
                     # file-only loop dropped every directory that held no
@@ -5169,11 +5174,21 @@ async def download_file(request: Request, filename: str):
             pretty_log("Link Repaired", f"download route: {filename} → {os.path.relpath(_uniq, sandbox_dir)}",
                        level="WARNING", icon=Icons.WARN)
             file_path = _uniq
-    if not _is_within(sandbox_dir, file_path) or not _path_exists(file_path):
+    if not _is_within(sandbox_dir, file_path) or not _path_exists(file_path) \
+            or _in_browser_profile(sandbox_dir, file_path):
         raise HTTPException(status_code=404, detail="File not found")
     # §5AT r2 F10: built in a thread — the snapshot read (up to 16 MB, re-read with a short sleep while the
     # file moves) ran on the event loop and stalled every other request
     return await asyncio.to_thread(_pinned_file_response, sandbox_dir, file_path)
+
+
+def _in_browser_profile(sandbox_dir, file_path: Path) -> bool:
+    """§5BD: the browser's own folder (its logins), on a RESOLVED path, in any case of the letters."""
+    try:
+        top = file_path.relative_to(Path(sandbox_dir).resolve()).parts[:1]
+    except ValueError:
+        return False
+    return bool(top) and top[0].lower() == ".browser_profile"
 
 
 def _path_exists(path: Path) -> bool:

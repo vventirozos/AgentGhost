@@ -33,6 +33,7 @@ class _Page:
         if "slow" in str(js):
             await asyncio.sleep(60)
         return 7
+    def is_closed(self): return False
     async def title(self): return "NebulaOS"
     async def goto(self, url, **kw): return None
 
