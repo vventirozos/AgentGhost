@@ -499,7 +499,7 @@ READERS = {
         "looked": lambda o: E._only_looked("python3 -m pytest /workspace/a.py", o), "pipe": lambda o: E._normalise_exit("python3 a.py | head", 1, o, F1),
         "db": E._no_db_server_note, "tool": lambda o: E._tool_as_module_note(o, None), "first": lambda o: E._first_attempt(o, "x"),
     }),
-    "command": (30_000, {
+    "command": (60_000, {
         "bash_c": E._bash_c, "server": E._foreground_server_block, "daemon": E._daemonized_server_block,
         "youtube": lambda c: E._youtube_download_block(c + " yt-dlp"), "port": lambda c: E._command_probes_agent_port(c + " localhost:8000"),
         "supervisor": lambda c: E._supervisor_files_block(c + " .services", "/workspace"), "segments": _shell_segments,
@@ -541,7 +541,7 @@ def test_no_text_makes_a_reader_slow(kind, name):
                     pytest.fail(f"{name}: over 4 s on {size} characters of {unit!r}")
                 finally:
                     signal.setitimer(signal.ITIMER_REAL, 0)
-                assert time.process_time() - t < 2.5, (name, unit)
+                assert time.process_time() - t < 1.6, (name, unit)
     finally:
         signal.signal(signal.SIGALRM, old)
 

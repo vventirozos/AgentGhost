@@ -278,6 +278,8 @@ def _resolve_substitutions(seg: str, extra: list, depth: int) -> str:
     that only prints its arguments (`echo X`, `printf X`, `ls -d X`) is
     replaced by them, any other by an unknown marker."""
     def _one(inner: str) -> str:
+        if not inner.strip():
+            return ""                                    # an empty substitution is nothing
         extra.extend(_shell_segments(inner, depth + 1))
         m = re.match(r"\s*(?:echo|printf|ls(?:\s+-\w+)*)\s+(.+?)\s*$", inner, re.S)
         return m.group(1) if m else _UNKNOWN
