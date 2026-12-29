@@ -633,6 +633,58 @@ def test_an_older_entry_whose_message_is_unknown_names_every_text(w):
     assert _with(w, "Paris") == {}
 
 
+def test_an_older_short_clause_does_not_match_inside_a_sentence(w):
+    """Fails where the clause "yes" of an old entry took "yes, send the letter" out of the same conversation, or where a
+    conversation of another month is searched."""
+    request(w, "req-1", "yes", (("assets", "has_garage"), "yes"))
+    for n, text in enumerate(("yes, send the letter", "yes")):
+        w.ss._write(Session(id=f"c{n}", title="x", messages=[{"role": "user", "content": text}]))
+    meta = w.ss.list(limit=9)[0]
+    said = {"session_store": w.ss, "self_model": w.sm}
+    turn_rows(w, "req-2", "In the garden.", "Noted.")
+    assert set(FE._said_that_day(meta["updated_at"], said)) == {"yes, send the letter", "yes", "In the garden."}
+    assert FE._said_that_day(meta["updated_at"] + 40 * 86400, said) == [] == FE._said_that_day(meta["created_at"] - 40 * 86400, said)
+    with sqlite3.connect(w.led.path) as c:
+        c.execute("UPDATE ledger SET said = 'yes'")
+    _older(w)
+    found = FE._from_history(w.pm.canonicalize("assets", "has_garage"), ["yes"], FE.stores_of(w.ctx)[0], said, set())
+    assert {m["msg"] for m in found} == {O.message_fp("yes")}
+
+
+def test_the_same_message_filed_in_two_requests(w):
+    """Fails where the note of the first request with that very message stayed, because its key was another one."""
+    request(w, "req-1", SAID, (NAME, "Vesper"))
+    note = "The sister sails the Vesper."
+    w.vm.add(note, {"type": "auto", "timestamp": "2026-12-01T10:00:00Z", "req_id": "req-1"})
+    request(w, "req-2", SAID, (("family", "sister_boat"), "Vesper, berth 41"))
+    request(w, "req-3", FORGET, (("family", "sister_boat"), "", True))
+    assert note in stores(w)["notes"]                           # the name is still an entry of its own, said in that sentence
+    request(w, "req-4", "The boat was sold.", (NAME, ""))
+    request(w, "req-5", SAID, (("family", "sister_boat"), "Vesper, berth 41"))
+    request(w, "req-6", FORGET, (("family", "sister_boat"), "", True))
+    assert note not in stores(w)["notes"]
+
+
+def test_what_the_new_value_repeats_stays(w):
+    """Fails where "Vesper, berth 41" → "Vesper, berth 12" also took the new note, because the name is part of the old value."""
+    boat = ("family", "sister_boat")
+    request(w, "req-1", "Vesper, berth 41.", (boat, "Vesper, berth 41"))
+    w.vm.add("The boat Vesper is blue.", {"type": "auto", "timestamp": "2026-12-01T10:00:00Z", "field": ".".join(boat)})
+    request(w, "req-3", "Forget the berth, it is 12 now.", (boat, "Vesper, berth 12", True))
+    assert "The boat Vesper is blue." in stores(w)["notes"] and _with(w, "41") == {}
+
+
+def test_the_row_of_the_new_value_does_not_keep_the_one_before(w):
+    """Fails where the history of berth 12 still said "was 41"."""
+    request(w, "req-1", "Berth 41.", (BERTH, "41"))
+    request(w, "req-2", "Berth 12 now.", (BERTH, "12", None, True))
+    assert [r["prev_value"] for r in w.led.history(*BERTH) if r["value"] == "12"] == ["41"]
+    w.pm.drop_previous(*BERTH)
+    d = _in("req-3", lambda: FE.forget_now([(*BERTH, ["41"], False, False)], *FE.stores_of(w.ctx), "req-3"), "Forget 41.")
+    rows = w.led.history(*BERTH)
+    assert [(r["value"], r["prev_value"]) for r in rows] == [("12", "")], d
+
+
 def test_an_old_entry_without_an_origin(w):
     """Fails where an entry from before this was recorded either kept its certain copies or lost more than those."""
     w.pm.update("relationships", "sister_boat_name", "Vesper")

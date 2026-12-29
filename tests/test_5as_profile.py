@@ -196,8 +196,8 @@ async def test_the_wording_of_the_owners_message_never_replaces_a_stored_value(t
 
 
 async def test_the_bus_path_replaces_a_one_value_key_and_keeps_every_other(tmp_path, owner_turn):
-    """World where it fails: the bus leg takes a "replace" flag from the event and a list field is replaced
-    through it; or the one-value rule holds on the direct path only."""
+    """World where it fails: the one-value rule holds on the direct path only. §5BI: "replace" (the tool's flag, for "my
+    dentist is Dr. Markos now") does replace; without it a list field keeps both."""
     from ghost_agent.core.bus import MemoryBus
     pm = ProfileMemory(tmp_path)
     bus = MemoryBus(profile_memory=pm)
@@ -205,11 +205,15 @@ async def test_the_bus_path_replaces_a_one_value_key_and_keeps_every_other(tmp_p
     await bus.publish_fact("update_profile", {"profile_update": {"category": "interests", "key": "hobbies",
                                                                  "value": "chess"}})
     await bus.publish_fact("update_profile", {"profile_update": {"category": "interests", "key": "hobbies",
-                                                                 "value": "tennis", "replace": True}})
+                                                                 "value": "tennis"}})
+    await bus.publish_fact("update_profile", {"profile_update": {"category": "medical", "key": "dentist", "value": "Dr. Kosmas"}})
+    await bus.publish_fact("update_profile", {"profile_update": {"category": "medical", "key": "dentist",
+                                                                 "value": "Dr. Markos", "replace": True}})
     await bus.publish_fact("update_profile", {"profile_update": {"category": "root", "key": "city", "value": "Kos"}})
     await bus.publish_fact("update_profile", {"profile_update": {"category": "root", "key": "city", "value": "Volos"}})
     data = pm.load()
     assert data["interests"]["hobbies"] == ["chess", "tennis"] and data["root"]["city"] == "Volos"
+    assert data["medical"]["dentist"] == "Dr. Markos"
 
 
 def test_the_models_description_says_what_a_second_write_does():

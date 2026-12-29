@@ -292,7 +292,7 @@ def begin(profile_memory, category, key, values, whole: bool, rid: str = "", mes
         for m in [m for m in msgs.values() if m["sents"]]:
             for r, o in rows:
                 if o["msg"] == m["msg"] and r["rid"] != m["rid"]:
-                    msgs.setdefault((r["rid"], m["msg"], m["value"]), {**m, "rid": r["rid"]})
+                    msgs.setdefault((r["rid"], m["msg"], r["value"]), {**m, "rid": r["rid"], "value": r["value"]})
         msgs = list(msgs.values())
         if rid and str(message or "").strip():
             msgs.append({"rid": rid, "value": "", "asks": True, "session": str(session or ""), **message_marks(message, values)})

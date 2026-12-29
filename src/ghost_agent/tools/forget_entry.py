@@ -64,10 +64,13 @@ class _Trace:
         old = {m["rid"] for m in d["msgs"] if m.get("old") and m["rid"]} if hasattr(led, "rows_of_request") else ()
         backed = {(rid, O.value_fp(r["value"])[0]) for rid in old for r in led.rows_of_request(rid)       # …before origins were noted
                   if (r["category"], r["key"]) not in self.entries and O.value_fp(r["value"])[0] in live.get((r["category"], r["key"]), ())}
-        self.msgs = [m for m in d["msgs"] if m.get("asks") or not (m.get("old") and (m["rid"], m["value"]) in backed) and not any(
-            # the same sentence still backs another entry
-            (e["category"], e["key"]) not in self.entries and m["value"] in live.get((e["category"], e["key"]), ())
-            and set(e["sents"]) & set(m["sents"]) for e in O.entries_from(profile_memory, m["rid"], m["value"]))]
+
+        def backs_another(m) -> bool:        # the same sentence is still what another entry was made from
+            fps = {m["value"], *(fp for fp, _n in d["parts"])}
+            return bool(m.get("old") and {(m["rid"], fp) for fp in fps} & backed) or any(
+                (e["category"], e["key"]) not in self.entries and fp in live.get((e["category"], e["key"]), ())
+                and set(e["sents"]) & set(m["sents"]) for fp in fps for e in O.entries_from(profile_memory, m["rid"], fp))
+        self.msgs = [m for m in d["msgs"] if m.get("asks") or not backs_another(m)]
         self.rids = {m["rid"] for m in self.msgs if m["rid"] and not m.get("asks")}
         self.known = any(m["sents"] for m in self.msgs if not m.get("asks"))
         self.sents: dict = {}
