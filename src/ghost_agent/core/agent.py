@@ -10682,17 +10682,6 @@ def _strike_cap_note(wall: str, strikes, failures: int = 0, failed: int = 0) -> 
     return f"[ATTEMPT_ABORTED_STRIKE_CAP] I stopped after {max(failed, failures)} failed steps{_NOTE_ABOVE}."
 
 
-def empty_write_message(path: str, finish_hint: str, miss: int) -> str:
-    """What the model is told about a write without content (§4ZB). From the second one in a row it is given another
-    way to write the call: the same sentence five times changed nothing (req 96653946)."""
-    way = ("Send the call again with the file's text in 'content'" if miss < 2 else
-           f"This is number {miss} in a row: write the call differently. Put 'content' DIRECTLY after 'path', and "
-           "'append' / 'more_parts' after it, and send a shorter part (under ~5KB)")
-    return (f"SYSTEM BLOCK: file_system operation='write' on path={path!r} was not run: empty or missing 'content' "
-            f"argument, so nothing was written. {way}{finish_hint}. (Only these files may be empty: __init__.py, "
-            "py.typed, .gitkeep, .nojekyll, .gitignore, conftest.py.)")
-
-
 def _wall_cap_note(wall_text) -> str:
     """§4UR-w r2 M1: the strike-cap reply when the turn ended on a wall."""
     if work_hidden():
@@ -26566,65 +26555,29 @@ class GhostAgent:
                         _app_flag is True or str(_app_flag).strip().lower() in ("true", "1", "yes"))
                     # §4UU-5: a template write has no content by design (the tool refuses one that has some)
                     if op == "write" and not _finishing and not t_args.get("template"):   # §4SH r1: append=true, content='' finishes a parts file (the tool judges it)
-                        content_val = t_args.get("content")
-                        if not content_val or not str(content_val).strip():
-                            # Allow empty writes for filenames that
-                            # legitimately have zero-byte bodies by
-                            # convention; block every other empty
-                            # write because it usually signals a
-                            # truncated/hallucinated tool call.
-                            # Allowlist (match on the filename, not
-                            # just the full path, so any subdir
-                            # variant is covered):
-                            #   __init__.py   — Python package marker
-                            #   py.typed      — PEP 561 inline-typing marker
-                            #   .gitkeep      — preserve empty directories in git
-                            #   .nojekyll     — GitHub Pages marker
-                            #   .gitignore    — sometimes written empty as placeholder
-                            #   conftest.py   — rare but legit empty pytest root marker
-                            _p_raw = str(t_args.get("path", ""))
-                            _basename = _p_raw.rsplit("/", 1)[-1]
-                            _ALLOW_EMPTY = {
-                                "__init__.py", "py.typed", ".gitkeep",
-                                ".nojekyll", ".gitignore", "conftest.py",
-                            }
-                            _is_allowed_empty = _basename in _ALLOW_EMPTY
-                            if not _is_allowed_empty:
-                                # Surface the path in the log so the
-                                # operator can tell a true hallucination
-                                # (`temp.py`, `output.txt`) from a
-                                # legitimate empty-file convention we
-                                # haven't whitelisted yet.
-                                pretty_log(
-                                    "Local Guard",
-                                    f"Blocked file_system write with empty content "
-                                    f"(path={_p_raw!r}, basename={_basename!r})",
-                                    icon=Icons.STOP,
-                                )
-                                _fin_hint = (" — to FINISH a file written in parts send content='' (an empty "
-                                             "string) with append=true; do not re-send the file"
-                                             if _app_flag is True or str(_app_flag).strip().lower() in ("true", "1", "yes")
-                                             else "")      # §4SH r3
-                                _miss = strikes.note_empty_write()
-                                err_msg = {"role": "tool", "tool_call_id": tool["id"], "name": fname, "content": _TO.rejected(empty_write_message(_p_raw, _fin_hint, _miss), reason_code="empty_write_blocked")}
-                                messages.append(err_msg)
-                                tools_run_this_turn.append({**err_msg, "_synthetic": True})
-                                execution_failure_count += 1
-                                _strike_synthetic(fname, "empty_write_blocked")
-                                last_was_failure = True
-                                continue
-                            else:
-                                # Normalise to an empty string so the
-                                # downstream write path doesn't
-                                # NoneType-crash; this is the actual
-                                # intended file body.
-                                pretty_log(
-                                    "Local Guard",
-                                    f"Allowed empty {_basename} write "
-                                    f"(path={_p_raw!r}) — conventional zero-byte file.",
-                                    icon=Icons.OK,
-                                )
-                                t_args["content"] = ""
+                        # §5BB: `file_system.write_text_lost` is the one rule — the tool asks it too. An
+                        # empty string reaches the tool: a new file may be empty on purpose, and one that
+                        # holds something is not emptied (the tool names the way that does it).
+                        from ..tools.file_system import empty_write_message, write_text_lost
+                        if write_text_lost(t_args):
+                            _p_raw = str(t_args.get("path") or t_args.get("filename") or t_args.get("file") or "")
+                            pretty_log(
+                                "Local Guard",
+                                f"Blocked file_system write without its text (path={_p_raw!r})",
+                                icon=Icons.STOP,
+                            )
+                            _fin_hint = (" — to FINISH a file written in parts send content='' (an empty "
+                                         "string) with append=true; do not re-send the file"
+                                         if _app_flag is True or str(_app_flag).strip().lower() in ("true", "1", "yes")
+                                         else "")      # §4SH r3
+                            _miss = strikes.note_empty_write()
+                            err_msg = {"role": "tool", "tool_call_id": tool["id"], "name": fname, "content": _TO.rejected(empty_write_message(_p_raw, _fin_hint, _miss), reason_code="empty_write_blocked")}
+                            messages.append(err_msg)
+                            tools_run_this_turn.append({**err_msg, "_synthetic": True})
+                            execution_failure_count += 1
+                            _strike_synthetic(fname, "empty_write_blocked")
+                            last_was_failure = True
+                            continue
 
                     # PARTICIPANT-MODE ENGINE GUARD (deterministic).
                     # Steers ask the model to reconsider; this guard
