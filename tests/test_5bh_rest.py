@@ -81,6 +81,20 @@ def test_what_a_host_has_no_setting_for_is_said(tmp_path, monkeypatch):
     assert "lab machines" in one and "pictures" not in one.split(". The text")[0]
 
 
+def test_the_older_name_of_the_speech_setting_counts(tmp_path, monkeypatch):
+    """Fails where a host that sets only GHOST_AUDIO_NODE_URL is told that it has no speech to text."""
+    ctx = _settings(monkeypatch, tmp_path, 1, 1, 1, 0, 1)
+    assert "speech to text" in SK.not_configured_here(ctx)
+    monkeypatch.setenv("GHOST_AUDIO_NODE_URL", "http://127.0.0.1:5")
+    assert SK.not_configured_here(ctx) == ""
+
+
+def test_one_missing_service_denies_nothing_else(tmp_path, monkeypatch):
+    """Fails where a host without the portfolio was told that none of the computers in its manual exist."""
+    line = SK.not_configured_here(_settings(monkeypatch, tmp_path, 1, 0, 1, 1, 1))
+    assert "portfolio" in line and "lab machines" not in line and "Everything else in it stands" in line
+
+
 def test_a_host_with_everything_hears_nothing(tmp_path, monkeypatch):
     """Fails where the installation the pages were written on was told that its own computers are not there."""
     assert SK.not_configured_here(_settings(monkeypatch, tmp_path, 1, 1, 1, 1, 1)) == ""

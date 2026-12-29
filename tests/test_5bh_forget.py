@@ -83,6 +83,79 @@ def test_a_name_in_many_entries_or_a_common_word_is_shown_first(w):
     assert _summaries(w) == [] and w.log.count(lambda t: "garden" in t) == 0
 
 
+@pytest.mark.parametrize("name,ordinary,meant", [
+    ("Rose", "prices rose by 3 % this month", "Rose's garden plan is ready"),
+    ("Mark", "mark the invoice as paid", "the invoice for Mark is paid"),
+    ("Max", "max 5 retries, then stop", "dinner with Max on Friday"),
+    ("Rose Marsh", "the marsh where the water rose", "Rose Marsh called")])
+def test_a_name_that_is_also_a_word_leaves_the_word_alone(w, name, ordinary, meant):
+    """Fails where forgetting Rose deleted for good that prices rose, and the answer only gave a count."""
+    w.ws.note(ordinary)
+    w.ws.note(meant)
+    w.log.record("job", ordinary)
+    w.log.record("job", meant)
+    out = _forget(w, name)
+    assert _summaries(w) == [ordinary]
+    assert [r.summary for r in w.log.read_since(0)[0]] == [ordinary, ""]
+    assert out.count(f'"{meant}"') == 2 and out.count("only in small letters") == 2, out
+    _forget(w, name, items="said")
+    assert _summaries(w) == [] and w.log.count(lambda t: ordinary in t) == 0
+
+
+def test_a_name_typed_in_small_letters_still_finds_the_person(w):
+    """Fails where "forget kosmas" leaves every line that writes him with a capital."""
+    w.ws.note("Kosmas wants the garden plan")
+    _forget(w, "kosmas")
+    assert _summaries(w) == []
+
+
+def test_the_removed_lines_are_quoted_short_and_at_most_five(w):
+    """Fails where the answer repeats a whole log, or hides how much more went."""
+    for i in range(7):
+        w.ws.note(f"Kosmas, visit {i}: " + "he brought the plan of the garden " * 6)
+    out = _forget(w, "Kosmas", items="said")
+    line = next(ln for ln in out.split("\n") if "Workspace log" in ln)
+    assert line.count("Kosmas, visit") == 5 and "and 2 more" in line and len(line) < 800
+
+
+def test_only_the_outcome_of_the_same_turn_goes_with_a_fact(w):
+    """Fails where a note that happened to be written in the second of the fact's turn is deleted with it."""
+    from ghost_agent.workspace.schema import WorkspaceEvent
+    at = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat() + "Z"
+    w.vm.add("The user's cousin Kosmas plays the violin.", {"type": "auto", "timestamp": at})
+    w.ws.activity.append(WorkspaceEvent(kind="note", summary="the boiler was serviced", timestamp=at))
+    w.ws.activity.append(WorkspaceEvent(kind="task_outcome", summary="told the time of the concert", timestamp=at))
+    _forget(w, "Kosmas")
+    assert _summaries(w) == ["the boiler was serviced"]
+
+
+@pytest.mark.parametrize("which", ["workspace", "diary"])
+def test_a_summary_written_during_the_forget_does_not_bring_it_back(w, which):
+    """Fails where the model was writing the summary from the old log while the owner said forget, and the finished
+    text with the name was saved after "removed"."""
+    w.ws.note("Kosmas wants the garden plan by Friday")
+    w.sm.capture_turn(trajectory_id="t", user_request="Kosmas wants the garden plan by Friday", tool_names=["web_search"],
+                      outcome="passed", final_response="noted")
+    n = w.ws.narrative if which == "workspace" else w.sm.narrative
+    n.enabled = True
+    asked = []
+
+    async def slow(prompt):
+        asked.append(prompt)
+        await asyncio.to_thread(n.forget, lambda t: "Kosmas" in t)
+        return "I drew the garden plan for Kosmas."
+    n.critique_fn = slow
+    kw = {"activity": w.ws.activity, "state": w.ws.state} if which == "workspace" else {"autobio": w.sm.autobio}
+    asyncio.run(n.regenerate(**kw))
+    assert "Kosmas" in asked[0] and n.latest() == ""
+
+    async def quick(_prompt):
+        return "I tidied the archive."
+    n.critique_fn = quick
+    asyncio.run(n.regenerate(**kw))
+    assert n.latest() == "I tidied the archive."
+
+
 def test_a_short_name_takes_no_longer_word_with_it(w):
     """Fails where forgetting "Kos" also removed the lines on Kosmas and on costs."""
     w.ws.note("Kosmas wants the garden plan")

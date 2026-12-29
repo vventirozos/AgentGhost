@@ -487,16 +487,16 @@ class ActivityLog:
         """How many records say it (their text or their meta)."""
         return sum(1 for _at, ln in self._lines() if self._says(ln, says))
 
-    def forget(self, says) -> int:
-        """§5BH: take the words out of the records ``says`` is true for; how many. IN PLACE and with the same length:
+    def forget(self, says) -> List[str]:
+        """§5BH: take the words out of the records ``says`` is true for; the summaries they had. IN PLACE and with the same length:
         the digest and every client remember a byte position in this file, and a shorter file would make them skip
         or repeat records. What stays is that something ran, and when; a record without text is shown nowhere.
         Raises OSError when it could not be written: the caller says so."""
-        n = 0
+        gone: List[str] = []
         with self._lock:
             hits = [(at, ln) for at, ln in self._lines() if self._says(ln, says)]
             if not hits:
-                return 0
+                return gone
             with open(self.path, "r+b") as f:
                 for at, ln in hits:
                     old = json.loads(ln.decode("utf-8", "replace"))
@@ -504,10 +504,10 @@ class ActivityLog:
                                       "severity": SEVERITY_INFO, "meta": {}}).encode("utf-8")
                     f.seek(at)
                     f.write((new if len(new) <= len(ln) else b"").ljust(len(ln)))
-                    n += 1
+                    gone.append(str(old.get("summary") or ""))
                 f.flush()
                 os.fsync(f.fileno())
-        return n
+        return gone
 
     def current_offset(self) -> int:
         """Current end-of-file byte offset (the baseline watermark)."""

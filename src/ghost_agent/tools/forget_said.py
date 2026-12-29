@@ -13,7 +13,8 @@ target's words (review of §4YV: "forget the Postgres handbook" also took what t
 
 §5BH: the workspace log with its summary, and the record of background work, are cleaned by the same rules. A learned
 skill, a scheduled task or a watched file that names it is NAMED: it is something the owner uses, and only they know
-whether it goes."""
+whether it goes. In the workspace log and the record of background work a name written with a capital matches only words
+with a capital ("Rose" is not "prices rose by 3 %"), and what was removed is quoted: it is gone for good."""
 from __future__ import annotations
 
 import asyncio
@@ -27,6 +28,8 @@ _SAME_TURN_S = 2.0          # a fact and the diary row of its turn carry the sam
 _LONG_TEXT = 300            # over this the words must stand in ONE sentence: a long text holds any two words
 _SHOW_KEPT = 3
 _DIARY_HEAD = 80            # the diary keeps this much of a message (`SelfModel.capture_turn`); shorter is all of it
+_SHOW_GONE = 5              # removed lines quoted in the answer, each cut at _QUOTE characters
+_QUOTE = 90
 _AT_ONCE = 5                # more messages than this on a word are shown first: "python" is no secret
 ALL_SAID = "said"           # knowledge_base(action='forget', target=…, items='said'): the shown messages too
 
@@ -48,6 +51,7 @@ class Matcher:
         self.facts = [w for w in (M._distinct_words(x) for x, _ts in removed) if len(w) >= 3]
         self.name, self.words, self.why_ask = "", set(), ""
         t = str(target or "").strip()
+        self._capital = {M._entity_of(w.lower()) for w in re.findall(r"\w[\w.\-]*", t) if w[0].isupper()} - {""}
         if not t or getattr(profile_memory, "_degraded", False) is True:
             return                                     # an unreadable profile protects nobody
         name = M._entity_of(t.lower())
@@ -87,6 +91,16 @@ class Matcher:
         from . import memory as M
         return any((self.name and M._value_mentions_target(p, self.name))
                    or (len(self.words) >= 2 and self._hits(p) == len(self.words)) for p in self._parts(text))
+
+    def names_as_written(self, text) -> bool:
+        """`names`, where a word the owner wrote with a capital counts only with a capital."""
+        from . import memory as M
+
+        def other(word) -> str:
+            w = word.group()
+            low = w[0].islower() and any(self._word(c, h) for c in self._capital for h in M._distinct_words(w) | {w})
+            return " " if low else w
+        return self.names(re.sub(r"\w+", other, str(text or "")) if self._capital else text)
 
     def retells(self, text) -> bool:
         """``text`` says nearly all a removed fact says."""
@@ -196,6 +210,21 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
     def _gone(text) -> bool:
         return m.retells(text) or (not ask and m.names(text))
 
+    named_here = m.names if sure else m.names_as_written
+
+    def _quoted(texts) -> str:
+        """The removed lines, shortened: they cannot be brought back, so the owner sees what went."""
+        from ..core.agent import _holds_hidden_value
+        lines = [" ".join(t.split()) for t in dict.fromkeys(texts) if t.strip() and not _holds_hidden_value(profile_memory, t)]
+        cut = "; ".join(f'"{ln if len(ln) <= _QUOTE else ln[:_QUOTE - 1] + "…"}"' for ln in lines[:_SHOW_GONE])
+        more = len(lines) - _SHOW_GONE
+        return (f" Tell the owner what went: {cut}{f' and {more} more' if more > 0 else ''}." if lines else "")
+
+    def _small(n: int, where: str) -> None:
+        if n:
+            out.append(f"ℹ️ {where}: {n} entr{'y has' if n == 1 else 'ies have'} {target!r} only in small letters — kept, it "
+                       f"may be the ordinary word.{_how()}")
+
     def _own_ask(named: int) -> str:
         """§5AS r2 (F2-m4): the "too many" rule of the diary, for a store with its own count. The diary may hold
         two messages on a word and the graded turns forty ("forget python" took 40 of 41, for good)."""
@@ -271,25 +300,36 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
         log = workspace_model.activity
 
         def named(ev) -> bool:
-            return any(map(m.names, event_texts(ev)))
+            return any(map(named_here, event_texts(ev)))
         why = _own_ask(sum(1 for ev in log.iter_events() if named(ev)))
 
         def says(text) -> bool:
-            return m.retells(text) or (not why and m.names(text))
-        n = log.forget(lambda ev: (ev.kind == "task_outcome" and m.same_turn(ev.timestamp))
-                       or any(map(says, event_texts(ev))))
+            return m.retells(text) or (not why and named_here(text))
+        gone: List[str] = []
+
+        def goes(ev) -> bool:
+            if not ((ev.kind == "task_outcome" and m.same_turn(ev.timestamp)) or any(map(says, event_texts(ev)))):
+                return False
+            gone.append(str(ev.summary or ev.kind))
+            return True
+        n = log.forget(goes)
         summary = workspace_model.narrative.forget(says)
         for path in workspace_model.root.glob("CHANGELOG*.md"):
             lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
             left = [ln for ln in lines if not says(ln)]
             if len(left) != len(lines):
+                if not n:                       # else they are the same entries
+                    gone.extend(ln for ln in lines if says(ln))
                 tmp = path.with_suffix(".md.tmp")
                 tmp.write_text("\n".join(left), encoding="utf-8")
                 tmp.replace(path)
-        if n or summary:
+        if n or summary or gone:
             out.append("✅ Workspace log: removed " + " and ".join(
-                [f"{n} entr{'y' if n == 1 else 'ies'}"] * bool(n) + ["its summary (a new one is written later)"] * summary)
-                + " that named it.")
+                [f"{n} entr{'y' if n == 1 else 'ies'}"] * bool(n)
+                + [f"{len(gone)} line(s) of its changelog"] * bool(gone and not n) + ["its summary (a new one is written later)"] * summary)
+                + f" that named it.{_quoted(gone)}")
+        if not why:
+            _small(sum(1 for ev in log.iter_events() if any(map(m.names, event_texts(ev)))), "Workspace log")
         kept = sum(1 for ev in log.iter_events() if named(ev)) if why else 0
         if kept:
             out.append(f"ℹ️ Workspace log: {kept} entr{'y names' if kept == 1 else 'ies name'} {target!r} — kept: {why}.{_how()}")
@@ -300,11 +340,14 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
                        f"stops it).")
 
     def _background():
-        why = _own_ask(activity_log.count(m.names))
-        n = activity_log.forget(lambda text: m.retells(text) or (not why and m.names(text)))
+        why = _own_ask(activity_log.count(named_here))
+        gone = activity_log.forget(lambda text: m.retells(text) or (not why and named_here(text)))
+        n = len(gone)
         if n:
-            out.append(f"✅ Record of background work: removed the words of {n} entr{'y' if n == 1 else 'ies'} that named it.")
-        kept = activity_log.count(m.names) if why else 0
+            out.append(f"✅ Record of background work: removed the words of {n} entr{'y' if n == 1 else 'ies'} that named it.{_quoted(gone)}")
+        if not why:
+            _small(activity_log.count(m.names), "Record of background work")
+        kept = activity_log.count(named_here) if why else 0
         if kept:
             out.append(f"ℹ️ Record of background work: {kept} entr{'y names' if kept == 1 else 'ies name'} {target!r} — "
                        f"kept: {why}.{_how()}")

@@ -19,7 +19,7 @@ THE RULE (review r1 MAJOR 1/2, corrected by the coordinator 11-20), all of it in
 * DOUBT refuses every label: no intent mood event is bookable, and no register clause that can offend when it
   is wrong is offered, for a message ``sentiment.doubtful`` doubts on its tone label (possible sarcasm, upbeat
   words right after the agent's own trouble, a task's wording). The clauses that cannot offend when wrong —
-  "answer first, then anything else", "be patient and explain your reasoning", "keep the prose brief"
+  "answer first, then anything else", "be patient and explain your reasoning", "keep your own remarks brief"
   (``DOUBT_FREE_CLAUSES``) — skip the doubt: putting the answer first, patience with a sarcastic owner, or brevity
   cost nothing; "a light joke is welcome" to a sarcastic one does.
 * LACK OF BACKING (``mood.sentiment_backing`` is False: an upbeat or unhappy tone with no emotion on its side, at
@@ -56,8 +56,8 @@ The register's clauses and their second witnesses (functional run 11-21 against 
   bad news). Register only — no mood event. Refused under doubt.
 * joke — top label banter with a laugh in the words or an amused emotion, and the owner's humour dial above −1.
   Refused under doubt.
-* brief — top label instruction, not a question, no distress, and neither a text (a report, a story, a letter) nor
-  length ("detailed", "all the details") asked for (``_asks_for_words``, §5BH); never beside another clause. Doubt-free.
+* brief — top label instruction, not a question, no distress; never beside another clause. Doubt-free. It is about
+  the agent's own remarks: a text or a detail that was asked for keeps its length (§5BH).
 
 COMBINING (``register``, the one place clauses are put together, ``_admits``): "brief" is never said beside
 another clause; and "acknowledge it before anything else" is never said beside "answer first, then anything
@@ -181,10 +181,12 @@ INTENT_TONE: Dict[str, Optional[str]] = {
 REG_URGENT, REG_PATIENT, REG_ACKNOWLEDGE, REG_JOKE, REG_BRIEF = "urgent", "patient", "acknowledge", "joke", "brief"
 CLAUSES = {
     REG_URGENT: "answer first, then anything else",
-    REG_PATIENT: "be patient and explain your reasoning",
+    REG_PATIENT: "be patient and explain your reasoning, unless a short answer was asked for",
     REG_ACKNOWLEDGE: "acknowledge it before anything else",
     REG_JOKE: "a light joke is welcome",
-    REG_BRIEF: "keep the prose brief",
+    # §5BH: "keep the prose brief" was said to "write a detailed report" too. Lists of such requests always miss some:
+    # the clause itself leaves what was asked for its length
+    REG_BRIEF: "keep your own remarks brief; a text or a detail that was asked for gets its full length",
 }
 #: what each label may add to the register (None: nothing); every label has an entry (a test enumerates it)
 REGISTER_OUTCOMES: Dict[str, Optional[str]] = {
@@ -554,46 +556,11 @@ def mood_event(reading, text: str = "", *, after_trouble: bool = False) -> Tuple
 #: contradicted each of them ("explain why … in 300 words", "Which replica lagged? Use the logs below.")
 _WORDS_WANTED = re.compile(
     r"\?(?=[\s\"'”’)\]]|$)|\b(?:explain|describe|compare|elaborate|walk me through|in (?:detail|depth))\b"
-    r"|\b\d+(?:\s*[-–]\s*\d+)?[\s-](?:words?|sentences?|paragraphs?|lines?|pages?)\b"
-    r"|\b(?:tell|show|teach) (?:me|us) (?:how|why|what|about|everything|more|all)\b|\bstep[- ]by[- ]step\b", re.I)
-
-#: §5BH: "write a long essay on …", "a complete guide", "I want all the details" got "keep the prose brief" as well.
-#: Two rules, both about what is asked FOR: a text that is to be written, or length. A text or a length that is only
-#: named ("delete the old report", "run the complete test suite") is a task like any other and keeps the clause.
-_TEXTS = (r"(?:report|essay|stor(?:y|ies)|guide|tutorial|chapter|article|letter|e-?mail|speech|toast|eulogy|poem|lyrics|"
-          r"song|blog post|newsletter|review|analysis|write-?up|documentation|manual|proposal|paper|book|novel|screenplay|"
-          r"biography|description|section|paragraph|introduction|conclusion|scene|dialogue|monologue|fairy tale|tale|obituary)s?")
-#: … which it is not when the word only says what kind of thing is made ("a report generator", "a letter template")
-_NOT_THE_TEXT = (r"(?![-\w])(?! (?:generator|template|parser|script|page|file|folder|table|button|class|function|app|tool|"
-                 r"reader|viewer|filter|address|account|rule|rail|line|list|title|id|number|status)s?\b)")
-#: words between the article and the text: no preposition or article ("create a folder for the report")
-_GAP = r"(?:(?!(?:for|with|of|from|to|in|on|into|about|that|which|and|or|called|named|the|my|a|an)\b)[\w'’-]{1,24} ){0,4}"
-_FOR_WHOM = r"(?:(?:me|us|him|her|them) )?"
-_TEXT_WANTED = re.compile(
-    # "write (me) (a|the|my) … letter": writing is always asked for the text
-    rf"\b(?:write|draft|compose|rewrite|continue|finish|extend|expand|translate|revise)(?: up)? {_FOR_WHOM}"
-    rf"(?:(?:a|an|the|my|this|that|another|some|one|two|three) )?{_GAP}{_TEXTS}{_NOT_THE_TEXT}"
-    # "make / give me / I need a … guide": only a new one ("make the report smaller" is a task)
-    rf"|\b(?:make|create|prepare|produce|generate|compile|put together|do|add|give|tell|need|want|like|have) {_FOR_WHOM}"
-    rf"(?:(?:a|an|another|some|one|two|three) {_GAP}{_TEXTS}{_NOT_THE_TEXT}|documentation\b)"
-    r"|\bwrite (?:(?:me|us) )?(?:(?:something|a bit|a few words|more) )?(?:about|on)\b|\bwrite (?:it |this |that )?up\b", re.I)
-_LONG = r"(?:detailed|long|longer|lengthy|thorough|comprehensive|exhaustive|extensive|in-depth|full|full-length|complete)"
-_ABOUT_IT = (rf"(?:{_TEXTS}|answer|reply|explanation|description|summary|breakdown|account|version|picture|walkthrough|"
-             r"overview|comparison|list|notes|instructions|text|research|look at|history|plan)")
-_LENGTH_WANTED = re.compile(
-    # "a detailed breakdown"; "give me the full history" — not "delete the full report"
-    rf"(?:\b(?:an?|some|more|write|give|need|want)|\b(?:give|tell|send|show|write) (?:me |us )?(?:the|your|every)) "
-    rf"(?:(?:very|really|much|more|nice|good) )?{_LONG},? (?:[\w-]{{1,24}} ){{0,2}}{_ABOUT_IT}\b"
-    r"|\bbe (?:as |very |more |really )?(?:detailed|thorough|comprehensive|exhaustive|specific)\b"
-    rf"|\bmake (?:it|this|that|them|the {_TEXTS}) (?:a (?:bit|little|lot) |much )?(?:longer|more detailed|more thorough)\b"
-    r"|\b(?:all|every|more|with|plenty of|lots of) (?:of )?(?:the )?details?\b|\bat length\b|\bexpand on\b"
-    r"|\bleave (?:nothing|no detail) out\b|\b(?:don['’]?t|do not) leave anything out\b|\bdeep dive\b", re.I)
+    r"|\b\d+(?:\s*[-–]\s*\d+)?[\s-](?:words?|sentences?|paragraphs?|lines?|pages?)\b", re.I)
 
 
 def _asks_for_words(text: str) -> bool:
-    text = text or ""
-    return bool(M._is_question(text) or _WORDS_WANTED.search(text) or _TEXT_WANTED.search(text)
-                or _LENGTH_WANTED.search(text))
+    return bool(M._is_question(text) or _WORDS_WANTED.search(text or ""))
 
 
 def _past_doubt(key: str, reading, lab: str, text: str, after_trouble: bool) -> bool:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 from pathlib import Path
 from typing import Awaitable, Callable, Iterable, List, Optional
 
@@ -140,6 +141,8 @@ class WorkspaceNarrative:
         # LLM round-trip and the redundant persist. Persisted next to the
         # narrative (§4LF: in memory, every boot regenerated once — 285 boots).
         self._last_input_key = self._load_input_key()
+        self._write_lock = threading.Lock()     # a forget runs in a thread
+        self._forgets = 0
 
     # §4LF: the "input unchanged" key survives a restart — kept in memory
     # only, every one of 285 boots in 4 weeks re-generated the narrative
@@ -193,13 +196,15 @@ class WorkspaceNarrative:
     def forget(self, says: Callable[[str], bool]) -> bool:
         """§5BH: drop the summary when it says what the owner had me forget. The whole text goes (a model wrote it from
         the log); the next idle pass writes a new one from the log that is left. Raises OSError when it stays."""
-        if not says(self.latest()):
-            return False
-        self.path.unlink()
-        self._last_input_key = ""
-        for p in (self._key_path(), self._scope_path()):
-            p.unlink(missing_ok=True)
-        return True
+        with self._write_lock:
+            self._forgets += 1                  # a summary being written now is made from the log as it was
+            if not says(self.latest()):
+                return False
+            self.path.unlink()
+            self._last_input_key = ""
+            for p in (self._key_path(), self._scope_path()):
+                p.unlink(missing_ok=True)
+            return True
 
     def _persist(self, text: str) -> bool:
         try:
@@ -221,6 +226,7 @@ class WorkspaceNarrative:
     ) -> str:
         if not self.enabled:
             return ""
+        forgets = self._forgets                 # before the log is read
         events = activity.recent(limit=self.max_recent_events)
         tracked_count = len(state.tracked_files()) if state else 0
         changes = list(file_changes or [])
@@ -284,8 +290,11 @@ class WorkspaceNarrative:
         # (the unchanged-input guard keeps serving the stale file). And only
         # when the MODEL wrote it (§4LI review): the key now survives restarts,
         # so a boot-time timeout froze the raw template until the inputs moved.
-        if self._persist(text):
-            self._remember_scope(_scope)
-            if _llm_wrote:
-                self._remember_input_key(input_key)
+        with self._write_lock:
+            if forgets != self._forgets:        # §5BH: it may tell what was forgotten meanwhile; the next pass writes one
+                return ""
+            if self._persist(text):
+                self._remember_scope(_scope)
+                if _llm_wrote:
+                    self._remember_input_key(input_key)
         return text

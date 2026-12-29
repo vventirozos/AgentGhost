@@ -63,6 +63,10 @@ _SHOW_CODE_CHARS = 20000
 _JSON_TYPES = frozenset(("string", "integer", "number", "boolean", "array", "object", "null"))
 
 
+#: the words of a parameter schema itself: any other key beside them was meant as an argument
+_SCHEMA_WORDS = frozenset(("type", "required", "additionalProperties", "description", "title", "$schema"))
+
+
 def schema_problem(schema) -> str:
     """Why ``schema`` cannot be a tool's parameters, or "". It is sent with every request of the owner, so one the
     model server refuses would break all of them (§5BH): a JSON object of type "object" whose properties are objects."""
@@ -73,8 +77,7 @@ def schema_problem(schema) -> str:
     props = schema.get("properties", {})
     if not isinstance(props, dict):
         return '"properties" must be a JSON object'
-    if "properties" not in schema and set(schema) - {"type", "required", "additionalProperties", "description", "title",
-                                                     "$schema"}:
+    if "properties" not in schema and set(schema) - _SCHEMA_WORDS:
         return 'the arguments must stand under "properties"'
     bad = [k for k, v in props.items() if not isinstance(v, dict)]
     if bad:
@@ -98,6 +101,8 @@ def usable_schema(schema) -> dict:
     if schema and not schema_problem(schema):
         return schema if schema.get("type") == "object" else {"type": "object", **schema}
     raw = schema.get("properties")
+    if "properties" not in schema and schema.get("type", "object") == "object":
+        raw = {k: v for k, v in schema.items() if k not in _SCHEMA_WORDS}       # {"town": "string"}: the arguments, flat
     props = {str(k): (v if isinstance(v, dict) else {"type": v if isinstance(v, str) and v in _JSON_TYPES else "string"})
              for k, v in (raw.items() if isinstance(raw, dict) else ())}
     required = schema.get("required")
@@ -409,7 +414,8 @@ class AcquiredSkillManager:
         with self._lock:
             registry = self._load_registry()
             entry = registry.get(name)
-            if entry is not None and entry.get("status", "active") != "active":
+            has_code = bool(self._code_of(name))
+            if has_code and entry is not None and entry.get("status", "active") != "active":
                 entry.update(status="active", failure_count=0)
                 entry.pop("last_error", None)
                 entry.pop("switched_off_at", None)
@@ -423,6 +429,9 @@ class AcquiredSkillManager:
                 if entry is None and name in self.unlisted():
                     return False, (f"Of skill '{name}' only the code is left; its description and parameters are lost. "
                                    f"Read it with action='show' and create it again with create_skill.")
+                if entry is not None and not has_code:
+                    return False, (f"The code file of skill '{name}' is missing and no earlier version is kept: it cannot "
+                                   f"be switched on. Create it again with create_skill, or delete it.")
                 return False, (f"Skill '{name}' is not switched off and has no earlier version." if entry is not None
                                else f"Skill '{name}' not found.")
             path, old = kept[0]
@@ -431,8 +440,9 @@ class AcquiredSkillManager:
                 return False, f"Skill '{name}' could not be restored: the earlier version was not written."
             path.unlink(missing_ok=True)
             return True, (f"Skill '{name}' is back at the version replaced on {old.get('replaced_at') or 'an unknown day'}"
-                          f" ({old.get('description') or 'no description'}). The version it had until now is kept: "
-                          f"restore again brings it back.")
+                          f" ({old.get('description') or 'no description'}). "
+                          + ("The version it had until now is kept: restore again brings it back." if has_code else
+                             "The code file of the version it had until now was missing."))
 
     def save_skill(self, name: str, description: str, parameters_schema: dict, python_code: str) -> bool:
         try:
@@ -1076,6 +1086,11 @@ async def tool_create_skill(sandbox_dir: Path = None, memory_dir: Path = None, m
         
         if "(Process executed successfully, but no output was printed to stdout" in execution_result:
             return ToolOutcome.failed(f"Skill creation failed: The script executed successfully but printed absolutely NOTHING to stdout. You MUST print the final result so the system can read it, and ensure you actually parse sys.argv[1] and call your function inside an 'if __name__ == \"__main__\":' block.", world_changed=False, reason_code="skill_creation_failed")
+        from .registry import _sandbox_offline
+        if _exit_code == EXIT_OUTAGE or await _sandbox_offline(sandbox_manager, False):
+            return ToolOutcome.failed(f"Skill not created: {execution_result}. This is an outage and says nothing against "
+                                      f"the code: the site or service did not answer, or the sandbox had no network. Try "
+                                      f"the same code again later.", world_changed=False, reason_code="skill_creation_failed")
         return ToolOutcome.failed(f"Skill creation failed: {execution_result}. Fix the code and try again.", world_changed=False, reason_code="skill_creation_failed")
         
     _rm_test_file(sandbox_dir, test_file)

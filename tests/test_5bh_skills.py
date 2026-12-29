@@ -60,7 +60,7 @@ def world(tmp_path, monkeypatch, mock_context):
         return await A.tool_create_skill(
             sandbox_dir=ctx.sandbox_dir, memory_dir=ctx.memory_dir, memory_system=ctx.memory_system, name=name, description=about,
             parameters_schema=json.dumps(schema) if not isinstance(schema, str) else schema,
-            python_code=code(body), test_payload=payload)
+            python_code=code(body), test_payload=payload, sandbox_manager=ctx.sandbox_manager)
 
     async def manage(action, name=None):
         return await A.tool_manage_skills(sandbox_dir=ctx.sandbox_dir, memory_dir=ctx.memory_dir, memory_system=ctx.memory_system, action=action,
@@ -119,7 +119,8 @@ async def test_a_replaced_skill_is_named_kept_and_comes_back(world):
     assert back.startswith("Success") and "Bus times for a town" in back
     assert "buses Kos" in await world.call("bus_times")
     assert "Bus times" in world.offered()["bus_times"]["description"]
-    # and the ferries were kept in their turn
+    # and the ferries were kept in their turn, in the place of the version that came back
+    assert [v["description"] for _p, v in world.mgr().versions("bus_times")] == ["Ferry prices"]
     assert (await world.manage("restore", "bus_times")).startswith("Success")
     assert "ferries Kos" in await world.call("bus_times")
 
@@ -303,3 +304,42 @@ def test_what_the_sandbox_knows_of_its_network(state, tor, curl, ask, down):
     d, asked = _docker(state, tor, curl)
     assert d.network_is_down(ask) is down
     assert bool(asked) is (ask and state == "ok" and tor in (None, (True, True)))
+
+
+@pytest.mark.parametrize("stored", [{"type": "object", "properties": {"town": {"type": "string"}}, "required": "town"},
+                                    {"town": "string"}, {"town": {"type": "string"}}])
+async def test_a_skill_with_an_old_schema_can_be_called(world, stored):
+    """Fails where the call was checked against the stored schema ("missing required argument(s): t, o, w, n"), or the
+    repaired one no longer named the argument."""
+    await world.create("bus_times", "print('buses', a['town'])")
+    reg = world.mgr()._load_registry()
+    reg["bus_times"]["parameters_schema"] = stored
+    world.mgr()._save_registry(reg)
+    assert world.offered()["bus_times"]["parameters"]["properties"] == {"town": {"type": "string"}}
+    assert "buses Kos" in await world.call("bus_times")
+
+
+@pytest.mark.parametrize("why", ["exit status", "no network", "own fault"])
+async def test_an_outage_during_the_test_is_not_called_a_fault_of_the_code(world, why):
+    """Fails where the site was down during the creation test and the model was told to fix code that was right."""
+    world.net["now"] = why == "no network"
+    out = await world.create("bus_times", f"print('no answer'); sys.exit({75 if why == 'exit status' else 1})")
+    assert ("Fix the code" in out) is (why == "own fault") and ("again later" in out) is (why != "own fault")
+    assert world.mgr().get_all_skills() == {}
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+async def test_a_skill_without_its_code_file_is_not_switched_on(world, earlier):
+    """Fails where "switched on again, with the same code" was said of a skill whose code file is gone."""
+    if earlier:
+        await world.create("bus_times", "print('trams', a['town'])", about="Tram times")
+    await world.create("bus_times", "print('buses', a['town'])")
+    (world.mgr().skills_dir / "bus_times.py").unlink()
+    for _ in range(3):
+        await world.call("bus_times")
+    out = await world.manage("restore", "bus_times")
+    assert out.startswith("Success") is earlier and "same code" not in out and "is kept: restore" not in out
+    if earlier:
+        assert "trams Kos" in await world.call("bus_times")
+    else:
+        assert "code file" in out and "bus_times" not in world.offered()

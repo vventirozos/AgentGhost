@@ -1678,7 +1678,7 @@ def get_available_tools(context):
                             # working skill; reading the skill's output for
                             # argument phrases was tried and reverted).
                             _arg_err = _skill_args_error(
-                                (_mgr.get_all_skills().get(name) or {}).get("parameters_schema"), kwargs)
+                                usable_schema((_mgr.get_all_skills().get(name) or {}).get("parameters_schema")), kwargs)
                             if _arg_err:
                                 from .outcome import ToolOutcome as _TOa
                                 return _TOa.rejected(

@@ -1079,8 +1079,9 @@ def not_configured_here(context) -> str:
         return ""
     if not missing:
         return ""
-    return (f"NOT CONFIGURED on this installation: {', '.join(missing)}. The text below describes them all the same, and "
-            f"names the computers of the installation it was written on: do not say that you have these here.")
+    return (f"NOT CONFIGURED on this installation: {', '.join(missing)}. The text below describes "
+            f"{'it' if len(missing) == 1 else 'them'} all the same, with the computer it runs on where the text was written: "
+            f"do not say that you have {'this' if len(missing) == 1 else 'these'} here. Everything else in it stands.")
 
 
 def manual_overview(system_dir, max_chars: Optional[int] = None) -> str:

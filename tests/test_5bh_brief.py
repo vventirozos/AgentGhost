@@ -1,4 +1,4 @@
-"""§5BH — "keep the prose brief" is not said to a request for a text or for length, and still is to a plain task."""
+"""§5BH — the "brief" line of a reply's pitch leaves a text or a detail that was asked for its full length."""
 from unittest import mock
 
 import pytest
@@ -41,6 +41,37 @@ WORDS = [
     "Generate a product description for the olive soap",
     "Give me an in-depth look at the Greek ferry market",
     "Send me the full story of what broke",
+    # a reader's
+    "Write a summary of the meeting notes",
+    "Summarise this PDF for me",
+    "Give me a summary of today's news",
+    "Write my CV based on these facts",
+    "Write a cover letter for the job at the harbour office",
+    "Write a script for a two minute video about Kos",
+    "Write the wedding toast",
+    "Write three paragraphs on wind power",
+    "I want a really long answer this time",
+    "Tell me the story of the Trojan horse",
+    "Go into detail on the second option",
+    "Give me as much information as you can about solar panels",
+    "Write a eulogy for my grandfather",
+    "Draft the minutes of yesterday's meeting",
+    "Write an itinerary for five days in Naxos",
+    "Put the findings in a report",
+    "Make the report longer",
+    "Turn these notes into an article",
+    "Create the full report from the data",
+    "Prepare the monthly report",
+    "Write a reply to Markos and say no politely",
+    "Discuss the pros and cons of electric cars",
+    "Outline a book about lighthouses",
+    "Write a README for this project",
+    "Write a bio for my website",
+    "Write a message to Elena that I am late",
+    "Do a deep research on heat pumps and write it all down",
+    "Rewrite the introduction so it is warmer",
+    "Analyse the sales numbers and tell me what you see",
+    "List every step you took, in full",
 ]
 TASKS = [
     "Delete the old report",
@@ -80,21 +111,30 @@ TASKS = [
 ]
 
 
-def _brief(text):
+def _said(text):
     reading = {"intent": {"instruction": 0.9, "question": 0.2}, "label": "neutral", "emotions": {"neutral": 0.9}}
-    return I.register(reading, audience="owner", text=text)[0] == I.REG_BRIEF
+    return I.register(reading, audience="owner", text=text)
 
 
 @pytest.mark.parametrize("text", WORDS)
-def test_a_request_for_words_is_not_told_to_be_brief(text):
+def test_what_was_asked_for_is_not_cut_short(text):
     """Fails where the owner asks for a long essay and the prompt says "keep the prose brief"."""
-    assert not _brief(text)
+    key, line = _said(text)
+    assert not key or (key == I.REG_BRIEF and "your own remarks brief" in line
+                       and "asked for gets its full length" in line and "prose" not in line)
 
 
 @pytest.mark.parametrize("text", TASKS)
-def test_a_task_that_only_names_a_text_stays_brief(text):
+def test_a_plain_task_stays_brief(text):
     """Fails where the word "report" or "complete" in a plain task brings the long answers back."""
-    assert _brief(text)
+    assert _said(text)[0] == I.REG_BRIEF
+
+
+def test_a_short_answer_that_was_asked_for_stays_short():
+    """Fails where "I'm not sure, just yes or no" is told to explain the reasoning, with no way out."""
+    reading = {"intent": {"advice": 0.95}, "label": "neutral", "emotions": {"confusion": 0.9}}
+    key, line = I.register(reading, audience="owner", text="I'm not sure about the red one, just yes or no?")
+    assert key == I.REG_PATIENT and "unless a short answer was asked for" in line
 
 
 @pytest.mark.parametrize("text,key", [
@@ -107,12 +147,3 @@ def test_two_ordinary_ways_of_saying_it_are_heard(text, key):
                "emotions": {"approval": 0.9} if top == "banter" else {"neutral": 0.9}}
     with mock.patch.object(I, "refusal", lambda *a, **k: ""):
         assert I.register(reading, audience="owner", humour=0, text=text)[0] == key
-
-
-def test_a_long_pasted_message_is_read_quickly():
-    """Fails where a pasted page makes the check take seconds."""
-    import time
-    t = time.monotonic()
-    I._asks_for_words("write a very long a an some detailed more " * 5000)
-    I._asks_for_words("give me the " + "word " * 40000)
-    assert time.monotonic() - t < 2

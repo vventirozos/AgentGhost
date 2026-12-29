@@ -142,6 +142,7 @@ class NarrativeSummariser:
         self.max_recent_experiences = max(1, int(max_recent_experiences))
         self.enabled = bool(enabled)
         self._lock = threading.Lock()
+        self._forgets = 0
         # Fingerprint of the last successfully-persisted regeneration's
         # INPUT (the rendered prompt). Lets the idle phase skip when
         # nothing new happened — observed live: ~15 identical hourly
@@ -234,6 +235,7 @@ class NarrativeSummariser:
         Raises OSError when a file could not be rewritten: the caller says so."""
         import os
         with self._lock:
+            self._forgets += 1                  # an entry being written now is made from the diary as it was
             lines = self._history_lines()
             keep = [ln for ln in lines if not says(self._entry_text(ln))]
             last = self.latest()
@@ -387,6 +389,7 @@ class NarrativeSummariser:
         # request, or a boot marker) so trivial chat turns can't dominate
         # the narrative. When the ENTIRE window is trivial, fall back to
         # the unfiltered slice — a thin diary beats an empty one.
+        forgets = self._forgets                 # before the diary is read
         pool = autobio.recent(limit=self.max_recent_experiences * 4)
         if not pool:
             return ""
@@ -469,6 +472,8 @@ class NarrativeSummariser:
         # turning a transient failure into persistent staleness).
         # …and only when the model wrote it (§4LI review: the key survives
         # restarts — a template fallback must not freeze until inputs move)
+        if forgets != self._forgets:            # §5BH: it may tell what was forgotten meanwhile
+            return ""
         if self._persist(text, used_llm=used_llm, source_count=len(recent)) and used_llm:
             self._remember_input_key(input_key)
         return text
