@@ -142,6 +142,42 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/isolation.py', '_chmod_writable', 'os.chmod (follows links)'):
         'the fork copy in the host temp dir (copied without links by copytree_nofollow)',
+    ('core/autonomous_activity.py', 'ActivityLog._lines', '.read_bytes'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/autonomous_activity.py', 'ActivityLog.forget', 'open'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/autonomous_activity.py', 'trim_ledger', '.read_bytes'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/autonomous_activity.py', 'trim_ledger', '.read_text'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/autonomous_activity.py', 'trim_ledger', '.stat (stat)'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/autonomous_activity.py', 'trim_ledger', 'open'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/autonomous_activity.py', 'trim_ledger', 'os.replace'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('tools/forget_said.py', 'forget_said._workspace', '.glob (listing)'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('tools/forget_said.py', 'forget_said._workspace', '.read_text'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('tools/forget_said.py', 'forget_said._workspace', '.replace'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('tools/forget_said.py', 'forget_said._workspace', '.write_text'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('utils/json_store.py', 'sweep_corrupt_copies', '.rglob (listing)'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('utils/json_store.py', 'sweep_corrupt_copies', '.stat (stat)'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('utils/json_store.py', 'sweep_corrupt_copies', '.unlink'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('workspace/activity.py', 'WorkspaceActivity.forget', '.open'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('workspace/activity.py', 'WorkspaceActivity.forget', '.read_text'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('workspace/activity.py', 'WorkspaceActivity.forget', '.replace'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('workspace/narrative.py', 'WorkspaceNarrative.forget', '.unlink'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/learning_health.py', '_load_json', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/learning_health.py', '_load_jsonl', '.open'):

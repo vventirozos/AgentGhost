@@ -327,6 +327,9 @@ TREE_OP_ALLOWLIST = {
     ("src/ghost_agent/tools/acquired_skills.py", "walk-read"):
         "§5BH versions/unlisted: globs *.py / <name>.*.json in GHOST_HOME's acquired_skills and its retired/ "
         "(written by create_skill only; no path of the sandbox or the file tools reaches it)",
+    ("src/ghost_agent/tools/forget_said.py", "walk-read"):
+        "§5BH _workspace: globs CHANGELOG*.md in the workspace model's own folder under GHOST_HOME/system "
+        "(agent-only, not model-writable)",
     ("src/ghost_agent/core/dream.py", "walk-read"):
         "§4MN archive retention: globs vector_reset_*.jsonl in the memory dir (agent-only, not model-writable)",
 
