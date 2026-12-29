@@ -142,6 +142,14 @@ def template_server():
         def log_message(self, *a):
             pass
 
+        def do_GET(self):                       # Splash, serving a model of a million tokens
+            out = {"/v1/models": {"data": [{"id": "some-qwen4", "owned_by": "splash", "context_length": 1048576}]}}.get(self.path)
+            data = json.dumps(out or {}).encode()
+            self.send_response(200 if out else 404)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             srv.seen.append(body)
@@ -179,6 +187,25 @@ def test_a_profile_whose_template_refuses_thinking_off_is_named_at_the_check(tem
         MB._check_template(url, prof, 3.0)
         MB._check_template("http://127.0.0.1:9", prof, 0.2)
     assert not caplog.text
+
+
+def test_the_boot_tries_the_profile_and_tells_the_counter_its_window(template_server, tmp_path, monkeypatch, caplog):
+    """Fails where the check exists and nothing calls it, or where the "exceeds the window" line keeps its old number."""
+    srv, url = template_server
+    (tmp_path / "p").mkdir()
+    # a hand-made "no budget": the template's switch goes along, and this template refuses it
+    (tmp_path / "p" / "q.json").write_text(json.dumps({**QWEN4, "think_off_request": {}, "tokenizer": None}))
+    monkeypatch.setenv("GHOST_MODEL_PROFILES", str(tmp_path / "p"))
+    monkeypatch.setattr(TC, "load_tokenizer", lambda *a, **k: None)
+    monkeypatch.setattr(MB, "_state", dict(MB._FRESH))
+    srv.answer = lambda kw: (400, {"error": "Conflicting"}) if len(kw) > 1 else (200, {"prompt": "x"})
+    args = NS(upstream_url=url, model="m", max_context=900000)
+    with caplog.at_level(logging.WARNING):
+        got = MB.sync(args, tmp_path, boot=True, now=0.0)
+    assert got["profile"] == "qwen4-s" and TC._HUGE_ESTIMATE_TOKENS == args.max_context == 900000
+    assert caplog.text.count("refuses a call with thinking off at level low") == 1
+    MB.sync(args, now=100.0)
+    assert caplog.text.count("refuses a call") == 1          # said when chosen, not every minute
 
 
 # --- the head: no date ---------------------------------------------------------------
@@ -484,6 +511,37 @@ def test_the_watch_starts_with_the_rewarm_off(monkeypatch):
         await t
         assert MAIN_MOD._spawn_model_watch(NS(context=NS(llm_client=None))) is None
     asyncio.run(go())
+
+
+def test_the_agent_starts_the_watch_at_boot(monkeypatch):
+    """Fails where the loop exists and the boot does not start it."""
+    import os
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from ghost_agent.main import lifespan
+    from tests.helpers import scratch_dir
+    app = MagicMock()
+    app.state.args.no_memory, app.state.args.upstream_url, app.state.args.api_key = True, MAIN, "k"
+    app.state.context.tor_proxy = None
+    app.state.context.memory_dir = os.path.join(scratch_dir("home"), "memory")
+    ag = MagicMock()
+    ag.biological_watchdog = AsyncMock(side_effect=asyncio.sleep)
+    ag.context.llm_client.upstream_url = MAIN
+    ran = []
+
+    async def loop():
+        ran.append(1)
+    ag.watch_model_loop = loop
+
+    async def go():
+        async with lifespan(app):
+            await asyncio.sleep(0.05)
+    with patch("ghost_agent.main.LLMClient") as client, \
+            patch("ghost_agent.main.importlib.util.find_spec", return_value=False), \
+            patch("ghost_agent.main.ProfileMemory"), patch("ghost_agent.main.GraphMemory"), \
+            patch("ghost_agent.main.GhostAgent", return_value=ag):
+        client.return_value.close = AsyncMock()
+        asyncio.run(go())
+    assert ran == [1]
 
 
 def test_a_request_keeps_the_call_format_it_began_with():
