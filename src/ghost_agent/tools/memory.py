@@ -3739,7 +3739,8 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
         if m_type == "identity" and _idx is not None and _idx.row_is_stale(_raw):
             continue
         # §4WM (C4): a hidden value in a row of ANY type follows the hidden field's rule
-        _gate = _hidden_gate(_raw, loose=(m_type != "identity"))
+        # (§5BI: a past request is the owner's own words, like a past conversation)
+        _gate = _hidden_gate(_raw, loose="said" if m_type == "episode" else (m_type != "identity"))
         if _gate is False:
             continue
         if res.get("_owner_named") and len(owner_fact_chunks) < _RECALL_OWNER_FACT_MAX:

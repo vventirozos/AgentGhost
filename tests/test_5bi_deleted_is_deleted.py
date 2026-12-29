@@ -59,6 +59,12 @@ def _write(w, key, value, agent=None):
                                  owner_agent=agent)
 
 
+async def _over(w, agent, turn):
+    """The request ends, and what it deleted is taken out of the stores."""
+    agent.turn_registry.unregister("req-3", turn)
+    await _until(lambda: "req-3" not in FS._SETTLING and all(r["settled"] for r in FG.standing(w.pm).rules))
+
+
 async def _until(done, tries=200):
     for _ in range(tries):
         if done():
@@ -77,8 +83,8 @@ def _tell(w):
     w.sm.capture_turn(trajectory_id="a", user_request=SAID, tool_names=[], outcome="unknown",
                       final_response="Noted: Vesper, berth 41.")
     w.sm.capture_turn(trajectory_id="b", user_request=ASKED, tool_names=[], outcome="unknown", final_response="Berth 41.")
-    w.ep.record_episode(trigger=SAID, context="", outcome="Noted Vesper, berth 41", outcome_success=True, vector_memory=w.vm)
-    w.ep.record_episode(trigger=ASKED, context="", outcome="Berth 41.", outcome_success=True, vector_memory=w.vm)
+    w.ep.record_episode(trigger=SAID, context="", outcome="Noted Vesper, berth 41", success=True, vector_memory=w.vm)
+    w.ep.record_episode(trigger=ASKED, context="", outcome="Berth 41.", success=True, vector_memory=w.vm)
     w.journal.append("smart_memory", {"text": f"USER: {SAID}\nAI: Noted", "model": "m", "user": SAID, "req_id": "req-1"})
     w.ss._write(Session(id="conv1", title=SAID[:80], messages=[
         {"role": "user", "content": SAID}, {"role": "assistant", "content": "Noted: Vesper, berth 41."},
@@ -88,10 +94,23 @@ def _tell(w):
         {"role": "assistant", "content": "The name Vesper was stored, but it is now only a past value."}]))
 
 
-def _delete(w, agent=None):
+def _delete(w):
+    """The owner's request that empties both entries, to its end. The results' text."""
     async def go():
-        return "\n".join([str(await _write(w, k, "", agent)) for k in FIELDS])
+        agent = _agent(w)
+        turn = agent.turn_registry.register("req-3")
+        out = "\n".join([str(await _write(w, k, "", agent)) for k in FIELDS])
+        await _over(w, agent, turn)
+        return out
     return _in("req-3", go)
+
+
+def _forget_the_boat(w):
+    """`forget 'boat'`, then the listed profile entries (they are not the boat by name, so the model picks them)."""
+    import re
+    out = _forget(w, "boat")
+    items = ",".join(re.findall(r"(?m)^(\d+)\. profile", out))
+    return _forget(w, None, confirm=re.search(r"confirm='(\w+)'", out).group(1), items=items)
 
 
 def _forget(w, target, **kw):
@@ -115,7 +134,7 @@ def _stored(w):
     got = w.vm.collection.get(include=["documents"])["documents"]
     with sqlite3.connect(w.gm.db_path) as c:
         got += [" ".join(map(str, r)) for r in c.execute("SELECT subject, predicate, object FROM triplets")]
-    with sqlite3.connect(w.led.db_path) as c:
+    with sqlite3.connect(w.led.path) as c:
         got += [" ".join(map(str, r)) for r in c.execute("SELECT key, value, prev_value, said FROM ledger")]
     with sqlite3.connect(w.ep.db_path) as c:
         got += [" ".join(map(str, r)) for r in c.execute("SELECT trigger, context, outcome, lesson, topic FROM episodes")]
@@ -134,7 +153,7 @@ def test_a_deleted_entry_is_in_no_store_that_is_read_later(w, way):
     still held it."""
     _tell(w)
     assert _holds(_stored(w)) == ["Vesper", "41"]
-    _delete(w) if way == "update_profile" else _forget(w, "boat")
+    _delete(w) if way == "update_profile" else _forget_the_boat(w)
     assert _holds(_stored(w)) == [], _stored(w)
 
 
@@ -143,7 +162,7 @@ def test_a_new_conversation_does_not_find_it(w, way):
     """Fails where recall quoted it from the earlier conversation as "a past value" (4 of 4 with the live model)."""
     _tell(w)
     assert _holds(_recall(w)) == ["Vesper", "41"]
-    _delete(w) if way == "update_profile" else _forget(w, "boat")
+    _delete(w) if way == "update_profile" else _forget_the_boat(w)
     for query in ("what do I know about my sister's boat", "which berth is the boat in", "Vesper"):
         assert "Vesper" not in _recall(w, query).replace(query, "") and not _holds(_recall(w, query).replace(query, "")), query
     for out in (_diary(w, query="sister boat"), _diary(w, action="recent"),
@@ -181,8 +200,7 @@ def test_deleted_and_written_anew_in_one_request_is_a_change(w):
         turn = agent.turn_registry.register("req-3")
         await _write(w, "sister_boat_berth", "", agent)
         await _write(w, "sister_boat_berth", "7", agent)
-        agent.turn_registry.unregister("req-3", turn)
-        await _until(lambda: "req-3" not in FS._SETTLING)
+        await _over(w, agent, turn)
         await asyncio.sleep(0.3)
     _in("req-3", go)
     assert not FG.standing(w.pm)
@@ -201,8 +219,8 @@ def test_in_a_running_request_it_is_hidden_at_once_and_removed_when_it_ends(w):
         during = str(await M.tool_recall("my sister's boat", memory_system=w.vm, graph_memory=w.gm, session_store=w.ss,
                                          fact_ledger=w.led, profile_memory=w.pm, episodic_memory=w.ep))
         kept = _holds(w.sm.autobio.path.read_text())
-        agent.turn_registry.unregister("req-3", turn)
-        await _until(lambda: not _holds(_stored(w)))
+        await _over(w, agent, turn)
+        assert not _holds(_stored(w))
         return out, during, kept
     out, during, kept = _in("req-3", go)
     assert _holds(during) == [] and kept == ["Vesper", "41"]
@@ -216,7 +234,7 @@ def test_other_things_with_the_same_words_stay(w):
               "Bus 41 stops at the museum.", "The film Vesper runs for two hours."]
     for t in others:
         w.vm.add(t, {"type": "auto", "timestamp": "2026-12-29T10:00:00Z"})
-        w.ep.record_episode(trigger=t, context="", outcome="ok", outcome_success=True)
+        w.ep.record_episode(trigger=t, context="", outcome="ok", success=True)
     w.pm.update("work", "bus_line", "41")
     _in("req-1", lambda: M.sync_owner_mirrors("work", "bus_line", w.pm, w.gm, w.vm))
     out = _delete(w)
@@ -302,8 +320,9 @@ def test_a_store_that_fails_is_said(w, monkeypatch):
     """Fails where the result said "gone" although the fact history could not be cleaned."""
     _tell(w)
     monkeypatch.setattr(w.led, "forget_entries", lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
-    out = _delete(w)
+    out = str(_in("req-3", lambda: _write(w, "sister_boat_name", "")))
     assert "Fact history: could not be cleaned" in out
+    _delete(w)
     assert _holds(_recall(w)) == []
 
 
@@ -334,7 +353,7 @@ def test_a_reset_leaves_no_history_and_no_waiting_message(w):
     w.gm.add_triplets([("Vesper", "MOORED_AT", "berth 41")])
     out = str(_in("req-3", lambda: M.tool_knowledge_base(action="reset_all", memory_system=w.vm, profile_memory=w.pm,
                                                          graph_memory=w.gm, journal=w.journal, sandbox_dir=w.root / "box")))
-    with sqlite3.connect(w.led.db_path) as c:
+    with sqlite3.connect(w.led.path) as c:
         stores = {r[0] for r in c.execute("SELECT DISTINCT store FROM ledger")}
     assert w.journal.load() == [] and "graph" not in stores
     assert "KEPT: the profile, the diary and the conversations" in out
