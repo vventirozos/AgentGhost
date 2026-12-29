@@ -579,13 +579,13 @@ def _read_call_text(llm, result, payload, task_label: str = "") -> None:
     written into its text (a title, a summary). The rest of a cut file is the file's own text: left alone."""
     if (task_label != "write-continuation"
             and _writes_call_text(llm, served_leg(result).get("served_by") or "main")):
-        _call_text.clean_message(result, drop=not payload.get("tools"))
+        _call_text.clean_message(result, drop=not payload.get("tools"), messages=payload.get("messages"))
 
 
 def _reply_stream(llm, payload, use_coding: bool):
     stream = _repair_think_split_stream(llm._do_stream_chat_completion(payload, use_coding))
     on = _writes_call_text(llm, "main") or (use_coding and _writes_call_text(llm, "coding"))
-    return _call_text.clean_stream(stream) if on else stream
+    return _call_text.clean_stream(stream, payload.get("messages")) if on else stream
 
 
 class NodeCircuitBreaker:

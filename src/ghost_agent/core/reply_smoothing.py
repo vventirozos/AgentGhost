@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import os
 import re
+from difflib import SequenceMatcher
 from typing import List
 
 # Progress connectives that open working narration. Anchored at the start
@@ -140,12 +141,58 @@ def _split_blocks(text: str) -> List[str]:
 #: result cannot be read at all.
 # §5BI: a file name and a lone capital letter ("Option A …" / "Option B …") too: `_words` drops short words, so
 # the answer "a.txt", "c.txt" was one statement said twice and lost its first line
-_FACT_RE = re.compile(r"https?://\S+|`[^`\n]+`|[\w\-/]*\w\.[A-Za-z][A-Za-z0-9]{0,5}\b|(?<=\w )[A-HJ-Z]\b|\d+(?:[.,:]\d+)*")
+_FACT_RE = re.compile(
+    r"https?://\S+|`[^`\n]+`|(?<![\w.])(?:[\w\-~/]*/)?\.[A-Za-z][\w.-]*\w"      # an address, code, `.env`
+    r"|(?<![\w.])(?!(?:[Ee]\.g|[Ii]\.e|[A-Z]\.[A-Z])\b)[\w\-~/.]*\w\.(?![A-Z][a-z]+\b)[A-Za-z][A-Za-z0-9]{0,5}\b"
+    r"|(?<=\w )[A-HJ-Z]\b(?!\.[A-Z])|\d+(?:[.,:]\d+)*")
+_NAME_RE = re.compile(r"[\w\-~/.]*\.[A-Za-z][\w-]*")
+#: words that may stand for one another in the same statement
+_GLUE = frozenset("a an as at be by in is it of on or so to we i the from".split())
 
 
 def _facts(text: str) -> set:
-    # case kept: `Run.py` and `run.py` are two files — a fact that differs only in case is not restated
     return {m.group(0).rstrip(".,;:)") for m in _FACT_RE.finditer(text or "")}
+
+
+def _is_name(fact: str) -> bool:
+    return bool(_NAME_RE.fullmatch(fact.strip("`")))
+
+
+def _same_fact(f: str, g: str) -> bool:
+    """One spelling or another of a file or a site: with or without its folder, ``www.``, backticks, capitals
+    (two names in backticks are exact: `Run.py` and `run.py` are two files)."""
+    if f == g:
+        return True
+    exact = f[0] == g[0] == "`"
+    f, g = (re.sub(r"^(?:https?://)?(?:www\.)?", "", x.strip("`") if exact or not _is_name(x) else x.strip("`").lower())
+            .rstrip("/") for x in (f, g))
+    return f == g or "." in f and "." in g and (f.endswith("/" + g) or g.endswith("/" + f))
+
+
+def _carries(later: str, earlier: str) -> bool:
+    """Every fact of ``earlier`` stands in ``later``."""
+    have = _facts(later)
+    return all(any(_same_fact(f, g) for g in have)
+               or (f[0] == "`" and len(f) > 4 and not _is_name(f)
+                   and re.search(r"(?<!\w)" + re.escape(f[1:-1]) + r"(?!\w)", later)) for f in _facts(earlier))
+
+
+def _changes(earlier: str, later: str) -> list:
+    """The words taken out and put in between two paragraphs, short ones too."""
+    x, y = (re.findall(r"[\w#+]+", t.lower()) for t in (earlier, later))
+    return [(x[i:j], y[k:n]) for op, i, j, k, n in SequenceMatcher(None, x, y, autojunk=False).get_opcodes() if op != "equal"]
+
+
+def _other_subject(changes: list) -> bool:
+    """One short name stands where another stood ("Class a" / "Class b", "eu" / "us")."""
+    return any(len(out) == len(new) and all(len(w) < 3 for w in out + new) and not set(out + new) <= _GLUE
+               for out, new in changes)
+
+
+def _shorter(earlier: str, changes: list) -> bool:
+    """The later paragraph is the earlier one without a file or a site it named: the EARLIER one says more."""
+    names = {w for f in _facts(earlier) if _is_name(f) for w in re.findall(r"\w+", f)}
+    return bool(changes) and all(not new and set(out) <= names | _GLUE for out, new in changes)
 
 
 def _has_fence(block: str) -> bool:
@@ -255,7 +302,7 @@ def _interjection_is_beat(text: str, later_prose: List[str]) -> bool:
         return True
     # ONE later paragraph must say it again, figures included: over a long reply the words of any
     # sentence turn up somewhere (the pg-lag opener scored 0.5 against the union and was lost again)
-    return any(_restated_later(core, [p]) and _facts(core) <= _facts(p) for p in later_prose)
+    return any(_restated_later(core, [p]) and _carries(p, core) for p in later_prose)
 
 
 def _is_narration(block: str, later_blocks: List[str] = ()) -> bool:
@@ -1196,6 +1243,7 @@ def smooth_reply(text: str) -> str:
     groups = _group_blocks(blocks)
     texts = ["\n".join(blocks[k] for k in g) for g in groups]
     group_words = [_words(t) for t in texts]
+    shorter = set()
     for a in range(len(groups)):
         if any(_has_fence(blocks[k]) for k in groups[a]):
             continue
@@ -1206,7 +1254,7 @@ def smooth_reply(text: str) -> str:
             continue
         for b in range(a + 1, len(groups)):
             wb = group_words[b]
-            if not wb or len(wb) < _SUPERSEDE_MIN_SIZE_RATIO * len(wa):
+            if b in shorter or not wb or len(wb) < _SUPERSEDE_MIN_SIZE_RATIO * len(wa):
                 continue
             # two PARALLEL per-item paragraphs ("ghost: …" / "eva: …", "Staging:" /
             # "Production:") are two facts, not a restatement (review §4IY)
@@ -1214,11 +1262,18 @@ def smooth_reply(text: str) -> str:
             if la and lb and la != lb:
                 continue
             union = len(wa | wb)
-            if union and len(wa & wb) / union >= _SUPERSEDE_JACCARD \
-                    and _facts(texts[a]) <= _facts(texts[b]):
-                for k in groups[a]:
-                    drop[k] = True
-                break
+            if union and len(wa & wb) / union >= _SUPERSEDE_JACCARD:
+                changes = _changes(texts[a], texts[b])
+                if _carries(texts[b], texts[a]):
+                    if _other_subject(changes):
+                        continue
+                    for k in groups[a]:
+                        drop[k] = True
+                    break
+                if _shorter(texts[a], changes) and not any(drop[k] for k in groups[a]):
+                    shorter.add(b)
+                    for k in groups[b]:      # §5BI: said again without the file it named
+                        drop[k] = True
 
     kept = [b for b, d in zip(blocks, drop) if not d]
     if not kept:

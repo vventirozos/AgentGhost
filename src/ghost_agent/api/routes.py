@@ -1205,7 +1205,7 @@ async def api_generate(request: Request):
         resp.raise_for_status()
         llm_resp = resp.json()
         if _call_text.applies(_model_profile.main()):       # §5BI: posted past the client, which does this
-            _call_text.clean_message(llm_resp, drop=True)
+            _call_text.clean_message(llm_resp, drop=True, messages=chat_payload["messages"])
         content = llm_resp["choices"][0]["message"]["content"]
     except (asyncio.TimeoutError, httpx.TimeoutException):
         # The lock is already released (the `async with` unwound) — say so
