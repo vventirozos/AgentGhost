@@ -4234,9 +4234,20 @@ async def sessions_delete(request: Request, session_id: str):
     agent = get_agent(request)
     from ..core.sessions import _ID_RE
     from ..core.turns import get_turn_registry
-    if not _ID_RE.match(session_id):             # a Slack conversation key, or no session id at all
-        raise HTTPException(status_code=404, detail="session not found")
     turns = get_turn_registry(agent)
+    if is_conversation_key_only(session_id):
+        # §5BE K4: `/clear` in the owner's Slack DM. The messages are Slack's; the notes under the key are here
+        if _caller_kind(request.headers) == _PROBE:
+            raise HTTPException(status_code=403, detail="this conversation is the owner's: not open to a probe request")
+        if turns.in_session(session_id):
+            raise HTTPException(status_code=409, detail="a request is still running in this session; stop it first")
+        try:
+            await _store_call(_forget_conversation, agent.context, session_id)
+        except StoreCallTimeout as e:
+            return _store_timeout_response(e)
+        return JSONResponse({"deleted": True, "id": session_id})
+    if not _ID_RE.match(session_id):
+        raise HTTPException(status_code=404, detail="session not found")
     if _caller_kind(request.headers) != _PROBE:
         await _end_left_turns(turns, session_id)
     if turns.in_session(session_id):             # its end would store the request and its notes again
