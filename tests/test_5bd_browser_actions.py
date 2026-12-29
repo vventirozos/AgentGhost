@@ -270,8 +270,11 @@ def test_messages_do_not_hide_a_file_or_a_question(web):  # noqa: F811
 
 
 def test_a_file_that_never_ends_is_said_to_be_slow(web):  # noqa: F811
-    r = web("click", "/files", selector="#drip", timeout_ms=5000)
-    assert "FILE NOT SAVED: 'drip.zip'" in str(r) and "had not arrived" in str(r) and r.status.value == "partial"
+    """Fails where the page took half of the call's time: the file was cut off with the call and read as a broken
+    connection, "one more try may work"."""
+    page("/slow-page", "<title>Slow</title><a id=drip href=/drip>d</a>", delay=2.0)
+    r = web("click", "/slow-page", selector="#drip", timeout_ms=5000)
+    assert re.search(r"FILE NOT SAVED: 'drip.zip' .*had not arrived after \d+ s", str(r)) and r.status.value == "partial"
 
 
 @pytest.mark.parametrize("how", ["navigate", "interact"])

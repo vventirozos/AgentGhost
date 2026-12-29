@@ -999,7 +999,8 @@ class _Watch:
         """The file, counted while it arrives (a link to an endless one wrote 3 GB in 4 s): it alone against the limit
         of one file, and all files of the call together against theirs, where the newest gives way."""
         arriving = os.path.join(self.dir, _ARRIVING_DIR)
-        end = time.monotonic() + max(1.0, min(self.timeout_s, self._left() - 1.0))     # in time to say so
+        t0 = time.monotonic()
+        end = t0 + max(1.0, min(self.timeout_s, self._left() - 1.0))        # in time to say so
         own = ""
         with contextlib.suppress(Exception):            # Playwright knows its name from the start, but does not say it
             own = str(dl._impl_obj._artifact._initializer["absolutePath"])
@@ -1034,7 +1035,7 @@ class _Watch:
         except Exception as e:  # noqa: BLE001 — cancelled, or the connection broke
             why = why or "broken"
             ev["why"] = _flat(e, 120)
-        ev.update(state=why, limit=_FILES_TOTAL if why == "too_much" else self.max, waited_s=round(self.timeout_s))
+        ev.update(state=why, limit=_FILES_TOTAL if why == "too_much" else self.max, waited_s=max(1, round(time.monotonic() - t0)))
 
     # -- waiting --
 

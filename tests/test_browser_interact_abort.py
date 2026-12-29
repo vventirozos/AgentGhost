@@ -52,7 +52,9 @@ class _FakePage:
         self._title = "fake-default"
         return None
 
-    async def click(self, selector):
+    async def click(self, selector, **kw):
+        if kw.get("trial"):          # §5BD: waits for the element, does not click
+            return
         self.click_calls += 1
 
     async def fill(self, selector, text):
@@ -241,7 +243,7 @@ async def test_click_failure_does_not_abort_by_default():
     it asked for."""
     page = _FakePage()
 
-    async def broken_click(sel):
+    async def broken_click(sel, **kw):
         raise ValueError(f"selector {sel!r} not found")
     page.click = broken_click
 
@@ -270,7 +272,7 @@ async def test_stop_on_error_true_breaks_on_non_goto_failure():
     behaviour as before the goto-abort fix)."""
     page = _FakePage()
 
-    async def broken_click(sel):
+    async def broken_click(sel, **kw):
         raise ValueError("never matches")
     page.click = broken_click
 

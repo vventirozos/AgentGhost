@@ -241,7 +241,8 @@ async def test_the_launch_race_retry_gets_a_total_sized_to_its_own_window(tmp_pa
     from unittest.mock import MagicMock
     ok = ('[BROWSER_OK] {"final_url": "file:///workspace/x.html", "final_title": "X", '
           '"actions": [{"index": 0, "action": "evaluate", "ok": true, "value": "1"}]}\n')
-    outs = iter([("[BROWSER_ERR] TargetClosedError: Target page, context or browser has been closed\n", 1),
+    outs = iter([("[BROWSER_ERR] TargetClosedError: BrowserType.launch_persistent_context: Target page, context "
+                  "or browser has been closed\n", 1),
                  (ok, 0)])
     sb = MagicMock()
     sb.cmds = []

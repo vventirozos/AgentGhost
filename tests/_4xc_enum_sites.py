@@ -836,6 +836,10 @@ SITES = {
         "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
     ('tools/browser_runner.py', '_dir_bytes', 'os.scandir (listing)'):
         "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_drop_half_logins', 'os.listdir (listing)'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
+    ('tools/browser_runner.py', '_drop_half_logins', 'os.unlink'):
+        "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
     ('tools/browser_runner.py', '_empty_dir', 'os.makedirs'):
         "§5BD: runs in the container, on the browser's own profile folder (which file:// and the file tools refuse)",
     ('tools/browser_runner.py', '_empty_dir', 'os.unlink'):

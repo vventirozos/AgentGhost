@@ -252,7 +252,7 @@ async def test_retries_share_the_call_deadline_instead_of_restarting_it(tmp_path
         stub.cmds.append(cmd)
         calls["n"] += 1
         if calls["n"] == 1:
-            return ("[BROWSER_ERR] TargetClosedError: browser has been closed\n", 1)
+            return ("[BROWSER_ERR] TargetClosedError: BrowserType.launch_persistent_context: closed\n", 1)
         return (f"[BROWSER_OK] {json.dumps({'status': 200, 'url': 'u', 'title': 'T', 'text': 'ok'})}\n", 0)
     stub.execute = _execute
 
@@ -289,7 +289,7 @@ async def test_no_exec_at_all_is_issued_when_the_budget_is_already_spent(tmp_pat
     def _execute(cmd, timeout=300, **kwargs):
         stub.timeouts.append(timeout)
         stub.cmds.append(cmd)
-        return ("[BROWSER_ERR] TargetClosedError: browser has been closed\n", 1)
+        return ("[BROWSER_ERR] TargetClosedError: BrowserType.launch_persistent_context: closed\n", 1)
     stub.execute = _execute
     monkeypatch.setattr(B, "_call_deadline", lambda now=None: 0.0)  # already spent
 

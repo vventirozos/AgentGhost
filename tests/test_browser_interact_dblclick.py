@@ -57,10 +57,14 @@ class _FakePage:
         self._title = "fake"
         return None
 
-    async def click(self, selector):
+    async def click(self, selector, **kw):
+        if kw.get("trial"):          # §5BD: waits for the element, does not click
+            return
         self.click_calls += 1
 
-    async def dblclick(self, selector):
+    async def dblclick(self, selector, **kw):
+        if kw.get("trial"):          # §5BD: waits for the element, does not click
+            return
         self.dblclick_calls += 1
         self.dblclick_selectors.append(selector)
 
@@ -224,7 +228,7 @@ async def test_dblclick_and_click_are_independent_in_source():
     runner, and the `dblclick` action branch must live near it.
     """
     src = browser_mod._runner_script()
-    assert "root.dblclick(" in src, (          # §5BD: `root` is the page, or the iframe the step names
+    assert "do, force = getattr(root, name)" in src, (          # §5BD: the step's own name is the call
         "runner must call dblclick directly; delegating to "
         "page.click would not fire ondblclick listeners"
     )
@@ -241,10 +245,14 @@ class _WebOSPage(_FakePage):
         super().__init__()
         self.covered, self.dbl_only = covered, dbl_only
 
-    async def click(self, selector, force=False):
+    async def click(self, selector, force=False, **kw):
+        if kw.get("trial"):          # §5BD: waits for the element, does not click
+            return
         self.click_calls += 1
 
-    async def dblclick(self, selector, force=False):
+    async def dblclick(self, selector, force=False, **kw):
+        if kw.get("trial"):          # §5BD: waits for the element, does not click
+            return
         self.dblclick_calls += 1
 
     async def eval_on_selector(self, sel, js):
