@@ -215,7 +215,7 @@ def _load(path: Path) -> dict:
         if isinstance(data, dict) and isinstance(data.get("rules", []), list):
             return {"salt": str(data.get("salt") or uuid.uuid4().hex),
                     "rules": [r for r in data.get("rules") or [] if isinstance(r, dict) and r.get("id")
-                              and (r.get("fact") or (r.get("values") and isinstance(r.get("key"), list)))]}
+                              and (r.get("fact") or (isinstance(r.get("values"), list) and isinstance(r.get("key"), list)))]}
         raise ValueError("not a rules file")
     except (OSError, ValueError) as exc:
         logger.warning("forgotten things: %s could not be read (%s); it is set aside", path.name, exc)
@@ -265,13 +265,14 @@ def add(profile_memory, fields=(), facts=(), rid: str = "", settled: bool = True
     with _LOCK:
         data = _load(path)
         f = Forgotten(data["salt"])
+        short = [any(not _value_words(v) for v in vs) for _c, _k, vs in fields]       # "A", "+": in no text to be told apart
         fields = [(c, k, [v for v in dict.fromkeys(vs) if _value_words(v)]) for c, k, vs in fields]
         around = list(_entries(profile_memory) or ())
         around += _lately_deleted(profile_memory) + fields       # the name of the boat went a moment before its berth
         ids = []
-        for cat, key, values in fields:
+        for (cat, key, values), too_short in zip(fields, short):
             own = entry_words(cat, key)
-            if not values:
+            if not values and not too_short:
                 ids.append(None)
                 continue
             near = []
@@ -286,7 +287,7 @@ def add(profile_memory, fields=(), facts=(), rid: str = "", settled: bool = True
             things = own - _RELATION_WORDS
             cue = "" if own & _RELATION_WORDS else cue_for_field(cat, key)
             rule = {"id": uuid.uuid4().hex[:12], "at": time.time(), "rid": str(rid or ""), "settled": bool(settled),
-                    "entry": _entry(f, cat, key), "key": sorted(f.fp(w) for w in own), "things": sorted(f.fp(w) for w in things),
+                    "entry": _entry(f, cat, key), "short": too_short, "key": sorted(f.fp(w) for w in own), "things": sorted(f.fp(w) for w in things),
                     "values": [{"w": [f.fp(w) for w in _value_words(v)], "n": _is_number(_value_words(v))} for v in values],
                     "near": [n for i, n in enumerate(near) if n not in near[:i]],
                     "cue": cue if cue != PREDICATE_CUES.get("HAS_NAME") else ""}      # "called" is said of anything
@@ -346,7 +347,7 @@ def standing(profile_memory) -> Forgotten:
                     continue
                 again = [v for k, vs in held if len(k & key) >= max(1, min(2, len(k), len(key))) or k == key for v in vs]
                 values = [v for v in r["values"] if v["w"] not in again]
-                if values:
+                if values or not r["values"]:
                     left.append(r if len(values) == len(r["values"]) else {**r, "values": values})
             if left != f.rules:
                 _save(path, {**data, "rules": list(left)})

@@ -249,6 +249,8 @@ def not_clear(deleted, *, memory_system=None, self_model=None, profile_memory=No
     """What holds a deleted value and may be about something else: kept, and shown to the owner."""
     from ..core.agent import _holds_hidden_value
     found = []
+    short = ["⚠️ A deleted value is too short to be looked for in texts: the diary, notes, past requests and conversations may "
+             "still say it. Tell the owner."] if any(r.get("short") for r in deleted.rules) else []
     try:
         if getattr(memory_system, "collection", None) is not None:
             from .memory import _profile_mirror_texts
@@ -262,9 +264,9 @@ def not_clear(deleted, *, memory_system=None, self_model=None, profile_memory=No
         logger.warning("forget: what is unclear was not listed (%s: %s)", type(exc).__name__, exc)
     found = [" ".join(t.split()) for t in dict.fromkeys(found) if not _holds_hidden_value(profile_memory, t)]
     if not found:
-        return []
+        return short
     shown = "; ".join(f'"{t if len(t) <= _QUOTE else t[:_QUOTE - 1] + "…"}"' for t in found[:_SHOW_KEPT])
-    return [f"ℹ️ Kept, because it is not clear that this is the same thing: {len(found)} text(s): {shown}. Tell the owner."]
+    return short + [f"ℹ️ Kept, because it is not clear that this is the same thing: {len(found)} text(s): {shown}. Tell the owner."]
 
 
 #: request id → what it deleted; removed for good when that request is over (`_settle_after`)

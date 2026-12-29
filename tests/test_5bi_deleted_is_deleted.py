@@ -195,6 +195,39 @@ def test_the_graphs_copy_of_a_replaced_value_goes_too(w):
         assert [r[0].lower() for r in c.execute("SELECT subject FROM triplets")] == ["oslo"]
 
 
+def test_a_value_of_one_letter_goes_by_its_entry_and_the_rest_is_said(w):
+    """Fails where the blood type "A" could not be looked for in texts, so its history stayed too and nobody was told."""
+    for v in ("B", "A"):
+        w.pm.update("health", "blood_type", v)
+    out = str(_in("req-3", lambda: M.tool_update_profile("health", "blood_type", "", profile_memory=w.pm, memory_system=w.vm,
+                                                         graph_memory=w.gm)))
+    assert not w.led.history("health", "blood_type", limit=50)
+    assert "too short to be looked for" in out
+
+
+def test_a_diary_row_written_after_the_deletion_does_not_say_it_again(w):
+    """Fails where the answer of step 4 ("the name Vesper was stored, but …") is told by the diary the next day."""
+    _tell(w)
+    _delete(w)
+    w.sm.capture_turn(trajectory_id="c", user_request=ASKED_AGAIN, tool_names=[], outcome="unknown",
+                      final_response="The name Vesper was stored, but it is now only a past value.")
+    w.sm.capture_turn(trajectory_id="d", user_request="So my sister's boat was called Vesper before?", tool_names=[],
+                      outcome="unknown", final_response="Yes.")
+    out = _diary(w, action="recent")
+    assert "what is my sister's boat called" in out and "Vesper" not in out
+
+
+def test_a_stored_reply_is_read_with_the_question_before_it(w):
+    """Fails where the search quotes "In berth 41, as you said." because the line itself does not name the boat."""
+    _tell(w)
+    w.ss._write(Session(id="conv2", title="Berths", messages=[
+        {"role": "user", "content": ASKED}, {"role": "assistant", "content": "It lies in berth 41 there."},
+        {"role": "user", "content": "Where is the bakery in Ostend?"}, {"role": "assistant", "content": "It lies in berth 41 there."}]))
+    _delete(w)
+    got = [h["text"] for h in w.ss.search_messages("lies berth", 20, skip=FG.standing(w.pm).says) if h["session_id"] == "conv2"]
+    assert got == ["It lies in berth 41 there."], "the bakery's stays"
+
+
 def test_a_replaced_value_stays_a_past_value(w):
     """Fails where a change is treated as a deletion: "what was it before" had no answer any more."""
     _tell(w)
