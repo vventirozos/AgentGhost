@@ -1379,6 +1379,9 @@ class _Asks:
     def __bool__(self):
         return True
 
+    def names_as_written(self, text):          # §5BH: two stores ask this one
+        return self.names(text)
+
     def names(self, text):
         return "python" in str(text or "").lower()
 
