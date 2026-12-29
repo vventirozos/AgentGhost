@@ -939,7 +939,7 @@ def test_a_scanned_pdf_names_the_call_that_reads_it_and_that_call_works(box, vm,
     out = _ingest(box, "scan.pdf", vm)
     call = re.search(r"vision_analysis\(action='(\w+)', target='([^']+)'\)", out)
     assert "Extracted text is empty" in out and call, out
-    assert ("first 10 of the 12 pages" in out) == (pages == 12)
+    assert ("5 of the 12 pages" in out and "page=6" in out) == (pages == 12)       # §5BG
     seen = []
 
     class LLM:
@@ -948,7 +948,7 @@ def test_a_scanned_pdf_names_the_call_that_reads_it_and_that_call_works(box, vm,
             return {"choices": [{"message": {"content": "Dear Elena"}}]}
     from ghost_agent.tools.vision import tool_vision_analysis
     got = asyncio.run(tool_vision_analysis(action=call[1], target=call[2], llm_client=LLM(), sandbox_dir=box))
-    assert "Dear Elena" in got and seen == [min(pages, 10)]
+    assert "Dear Elena" in got and seen == [min(pages, 5)]
 
 
 # ── 4: the profile in the prompt ─────────────────────────────────────────────

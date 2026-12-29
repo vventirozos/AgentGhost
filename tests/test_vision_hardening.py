@@ -214,4 +214,5 @@ async def test_pdf_page_cap_is_announced(tmp_path):
         action="extract_text_pdf", target="big.pdf",
         llm_client=llm, sandbox_dir=tmp_path)
     assert "pages analysed" in out
-    assert "12 pages" in out and "first 10" in out  # explicit, not silent
+    # §5BG: five pages a look, and the exact call for the next ones (ten in one answer were cut)
+    assert "12 pages" in out and "pages 1-5" in out and "page=6" in out  # explicit, not silent

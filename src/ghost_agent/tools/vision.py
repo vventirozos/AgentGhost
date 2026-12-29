@@ -184,9 +184,7 @@ def _alpha_may_matter(mime_type, file_bytes) -> bool:
     if mime_type not in ("image/png", "image/gif"):
         return False
     try:
-        import io
-        from PIL import Image
-        with Image.open(io.BytesIO(file_bytes)) as img:
+        with _open_picture(file_bytes) as img:
             return _has_alpha(img)
     except Exception:  # noqa: BLE001
         return False
@@ -651,14 +649,18 @@ def _pdf_note(action, target, first, last, total, *, cut, answer, region, text_l
     return note
 
 
-def _picture_note(target, got, region) -> str:
+def _picture_note(target, got, region, box) -> str:
     """What the model did not see of a picture as it is: strips, or a scale at which small text is lost."""
     if not got.get("size"):
         return ""
     (w, h), n, scale = got["size"], len(got["pieces"]), got["scale"]
     what = f"{_said(target)}" + (f", part {_said(region)}," if region else "") + f" is {w}x{h} pixels"
-    small = (f"the model saw it at about {round(scale * 100)}% of its size, so small text may be missed or misread. To "
-             f"read one part of it at full size, call again with region=, e.g. region='top left'")
+    l, t, r, b = box or (0, 0, 100, 100)
+    side = _seen_scale(w, h)                         # a part of this share of both sides is seen at full size
+    part = f"{int(l)},{int(t)},{max(int(l) + 1, int(l + (r - l) * side))},{max(int(t) + 1, int(t + (b - t) * side))}"
+    small = (f"the model saw it at about {round(scale * 100)}% of its size, so small text may be missed or misread. A "
+             f"smaller part is seen at full size: call again with region='{part}' (left,top,right,bottom in percent) or "
+             "another part of that size")
     if n > 1:
         return f"\nNOTE: {what}, too tall for one look: it was read in {n} strips from top to bottom" + (
             f"; {small}." if scale < _SMALL_SCALE else ".")
@@ -954,7 +956,7 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
                 label = (f"[Strip {i} of {n}]" if n > 1 else
                          f"[Picture {len(sent) + 1}: {' '.join(name.split())[:200]}]" if several else "")
                 sent.append((label, *piece))
-            picture_note += _picture_note(name, pic, region)
+            picture_note += _picture_note(name, pic, region, box)
 
         if not sent:
             return "Error: No valid image data extracted."

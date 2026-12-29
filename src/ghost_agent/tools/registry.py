@@ -1017,7 +1017,7 @@ def get_active_tool_definitions(context, query: str = None, *,
             "type": "function",
             "function": {
                 "name": "vision_analysis",
-                "description": "Send an image or PDF to a Vision AI for analysis. `target` may be a sandbox path OR a REMOTE HTTP/HTTPS URL of the image or PDF FILE itself — a remote image is fetched over Tor for you, so you do NOT need to download it first. A link to a web page or a social-media post is NOT an image: it is refused. RESEARCH / OSINT USE, and it is the one most often missed: when a source is a SCREENSHOT rather than text — a posted notice, a leaked email, a forum capture, a chart — `extract_text_picture` on the image URL READS THE TEXT OUT OF IT. browser extract_text returns the page's markup and gives you NOTHING from inside an image, so a fact that exists only in a screenshot is invisible to every text tool you have. If an investigation turns on a detail someone published as a picture (a sender address, a header, a domain, a figure), OCR the picture; do not conclude the detail is unavailable because the page text did not contain it. CRITICAL: Use this to analyze generated images in your sandbox if the user complains they are wrong, so you can see what needs fixing. WHEN VERIFYING UI/APPS YOU BUILT (screenshots of your own pages/games): do NOT ask for a generic description — use action='verify_ui' with `prompt` set to the ONE specific question you need answered (e.g. 'Is the ball inside the main play area, or still in the launcher channel? Give its approximate position'). It returns a JSON verdict instead of a caption. Note: for numeric state in a page YOU control (positions, scores, element geometry), browser interact's `evaluate` action reads the app's own variables — exact and faster than any vision call; use vision for how things LOOK, evaluate for what the state IS.",
+                "description": "Send an image or PDF to a Vision AI for analysis. `target` may be a sandbox path (several pictures: names separated by commas, for one look that compares them) OR a REMOTE HTTP/HTTPS URL of the image or PDF FILE itself — a remote image is fetched over Tor for you, so you do NOT need to download it first. A link to a web page or a social-media post is NOT an image: it is refused. RESEARCH / OSINT USE, and it is the one most often missed: when a source is a SCREENSHOT rather than text — a posted notice, a leaked email, a forum capture, a chart — `extract_text_picture` on the image URL READS THE TEXT OUT OF IT. browser extract_text returns the page's markup and gives you NOTHING from inside an image, so a fact that exists only in a screenshot is invisible to every text tool you have. If an investigation turns on a detail someone published as a picture (a sender address, a header, a domain, a figure), OCR the picture; do not conclude the detail is unavailable because the page text did not contain it. CRITICAL: Use this to analyze generated images in your sandbox if the user complains they are wrong, so you can see what needs fixing. WHEN VERIFYING UI/APPS YOU BUILT (screenshots of your own pages/games): do NOT ask for a generic description — use action='verify_ui' with `prompt` set to the ONE specific question you need answered (e.g. 'Is the ball inside the main play area, or still in the launcher channel? Give its approximate position'). It returns a JSON verdict instead of a caption. Note: for numeric state in a page YOU control (positions, scores, element geometry), browser interact's `evaluate` action reads the app's own variables — exact and faster than any vision call; use vision for how things LOOK, evaluate for what the state IS.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1029,6 +1029,18 @@ def get_active_tool_definitions(context, query: str = None, *,
                         "target": {
                             "type": "string",
                             "description": "Absolute path to the image/pdf (e.g. '/gen_123.png' - DO NOT USE '/sandbox/gen...') OR an HTTP/HTTPS URL of the image/PDF file itself (never a page or post link). NO DIRECT IMAGE URL? (X/Twitter and Telegram serve images from scripted, expiring blob URLs that `browser` extract_text never exposes.) Then `browser(operation=\"screenshot\", url=<the post>, out_path=\"shot.png\")` first and pass that PNG path here — a page screenshot OCRs just as well as the image file."
+                        },
+                        "page": {
+                            "type": "integer",
+                            "description": "PDF only: the first page to read (default 1). A look reads a few pages; its answer names the next call."
+                        },
+                        "pages": {
+                            "type": "integer",
+                            "description": "PDF only: how many pages in this look (default 5 for text, else 10; at most 10)."
+                        },
+                        "region": {
+                            "type": "string",
+                            "description": "Look at ONE PART, cut from the full-size picture or PDF page, for small print or a detail: 'top half', 'bottom half', 'left half', 'right half', 'top left', 'top right', 'bottom left', 'bottom right', 'center', 'top third', 'middle third', 'bottom third', or 'left,top,right,bottom' in percent, e.g. '50,0,100,25'."
                         },
                         "prompt": {
                             "type": "string",

@@ -68,7 +68,8 @@ async def test_prune_context_scrubbing(test_agent):
     print(f"Condense Prompt Data:\n{condense_prompt}")
     
     # We want to make sure the replacement was correctly injected into the string, not left as raw json
-    assert "[Image attached and passed to vision node]" in condense_prompt
+    # §5BG: the line no longer claims a look that nobody made
+    assert "[Image attached" in condense_prompt and "passed to vision node" not in condense_prompt
 
 @pytest.mark.asyncio
 async def test_perfect_it_scrubbing(test_agent):
@@ -139,12 +140,12 @@ async def test_perfect_it_scrubbing(test_agent):
                         if item.get("type") == "text":
                             text_parts.append(item.get("text", ""))
                         elif item.get("type") == "image_url":
-                            text_parts.append("[Image attached and passed to vision node]")
+                            text_parts.append(GhostAgent._attachment_text(None, item, content_val, short=True))
                 content_val = "\n".join(text_parts)
             p_req_messages.append({"role": m.get("role", "user"), "content": content_val})
             
     assert "bad_base64_string" not in p_req_messages[0]["content"]
-    assert "[Image attached and passed to vision node]" in p_req_messages[0]["content"]
+    assert "[Image attached" in p_req_messages[0]["content"]
 
 @pytest.mark.asyncio
 async def test_emergency_recovery_scrubbing(test_agent, request):
@@ -239,5 +240,6 @@ async def test_emergency_recovery_scrubbing(test_agent, request):
         
     assert summarize_call is not None, "Summarize call not found in trace above"
     condense_prompt = summarize_call["messages"][0]["content"]
-    assert "[Image attached and passed to vision node]" in condense_prompt
+    # §5BG: the line no longer claims a look that nobody made
+    assert "[Image attached" in condense_prompt and "passed to vision node" not in condense_prompt
     assert "huge_unscrubbed_string" not in condense_prompt

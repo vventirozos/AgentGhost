@@ -1022,13 +1022,11 @@ SITES = {
         'the turn-scratch ledger and its trash under GHOST_HOME',
     ('tools/turn_scratch.py', 'purge_old_trash', 'shutil.rmtree'):
         'the turn-scratch ledger and its trash under GHOST_HOME',
-    ('tools/vision.py', '_alpha_may_matter', '.open'):
+    ('tools/vision.py', '_encoded', '.save'):
         'PIL/pymupdf on in-memory bytes',
-    ('tools/vision.py', '_normalize_for_node', '.open'):
+    ('tools/vision.py', '_open_picture', '.open'):
         'PIL/pymupdf on in-memory bytes',
-    ('tools/vision.py', '_normalize_for_node', '.save'):
-        'PIL/pymupdf on in-memory bytes',
-    ('tools/vision.py', 'tool_vision_analysis._process_pdf', 'pymupdf.open'):
+    ('tools/vision.py', '_pdf_pages', 'pymupdf.open'):
         'PIL/pymupdf on in-memory bytes',
     ('utils/content_check.py', 'pdf_text', 'pymupdf.open'):
         'pymupdf.open(stream=bytes) — in memory',
