@@ -15,6 +15,10 @@ const NO_MORE = /^(?:(?:no|nah|oh|ah|ok|okay|well|actually|sorry) )*(?:(?:nothin
 function wantsNothing(text) { return NO_MORE.test(words(text).join(' ').replace(/^ghost | ghost$/g, '')); }
 
 function createVoice(host) {
+  // of something said earlier: the reply is not started again under somebody who talks now
+  const goOn = () => { if (!C.capturing()) host.pause(false); };
+  let keeps = false;      // the note says that something is kept
+  const dropped = () => { if (keeps && !C.waiting()) { keeps = false; host.note('What you said was dropped.'); } };
   const READ_MS = 10000, TEXT_MS = 20000, MISSES = 3;
   let chat = false, cutIn = false, cutOff = false, over = false, misses = 0, wakes = false, frame = null, lost = null, told = false;
   // Ghost's last words were a question: "ok, thanks" is the answer to it
@@ -53,6 +57,7 @@ function createVoice(host) {
     words(t, i) {
       if (i.over && i.after < TALK.echoMs && !isStopWord(t) && !endsReading(t, i.tag.aloud) && isEcho(t, i.tag.aloud)) { host.note('That sounded like Ghost’s own voice, so it was not sent.'); on.nothing(i); return false; }
       host.pause(false);
+      if (!C.waiting()) keeps = false;
       const box = !!(i.tag && i.tag.box);
       if (box && !host.dictating()) { host.note('For the question box, heard late: “' + t + '”'); host.changed(); return; }
       if (box || host.dictating() && !i.late) { host.send(t); chat = false; host.changed(); return; }       // "stop" too is only a word there
@@ -62,13 +67,14 @@ function createVoice(host) {
       host.changed();
     },
     error(e, start, sofar) {
+      if (!start) { goOn(); keeps = false; }
       // without the permission there is nothing to try again: the switch goes off, and says why
       if (start && wakes && e && e.name === 'NotAllowedError') { wakes = false; host.refused(); }
       if (start && wakes && e && e.name !== 'NotAllowedError') { if (!told) host.note(String(e.message || e) + ' Ghost keeps trying.'); told = true; host.changed(); return; }
       host.note(start ? String(e && e.message || e) : 'That could not be written down: ' + String(e && e.message || e)); host.changed();
     },
     // its sound is not lost: converse.js asks again, and `words` comes when it worked
-    kept(e, first) { host.pause(false); if (first) host.note('That could not be written down yet: ' + String(e && e.message || e).replace(/\.$/, '') + '. Ghost keeps it and sends it when it can.'); host.changed(); },
+    kept(e, first) { goOn(); keeps = true; if (first) host.note('That could not be written down yet: ' + String(e && e.message || e).replace(/\.$/, '') + '. Ghost keeps it and sends it when it can.'); host.changed(); },
     unheard(e) { host.note('“Hey Ghost” does not work now: ' + String(e && e.message || e).replace(/\.$/, '') + '. Ghost goes on trying.'); host.fell(); },
     standby: () => wakes, ignore: () => false,
     sounding: () => !!host.sounding(), mine: (t) => t.trim().split(/\s+/).length > 2 && isEcho(t, String(host.aloud() || '')), duck: (v) => host.duck(!!v),
@@ -108,14 +114,14 @@ function createVoice(host) {
     /** The app tries again after a failure, or with another microphone. */
     again(fresh) { if (fresh && (C.asleep() || !C.on())) C.shut(); if (wakes && !C.on() && !C.asleep()) C.open(true); },
     /** The Talk button: start listening now, or end the conversation (what is being said still counts, what waited does not). */
-    talk() { misses = 0; told = false; if (C.on()) { C.forget(); C.close(true); return; } C.open(); host.changed(); },
+    talk() { misses = 0; told = false; if (C.on()) { C.forget(); dropped(); C.close(true); return; } C.open(); host.changed(); },
     /** Esc while Ghost reads through loudspeakers, where words cannot: the reading ends and Ghost listens for what is
      *  wanted instead, as after "stop" said over it. Whatever the agent works on goes on. */
     interrupt() { if (!host.speaking()) return; if (C.asleep()) cutIn = true; chat = false; host.silence(); host.hush(); host.changed(); },
     /** Stop listening without sending. all: also what waits to be written down. */
-    drop(all) { if (all) C.drop(); if (C.on()) C.close(false); },
+    drop(all) { if (all) { C.drop(); dropped(); } if (C.on()) C.close(false); },
     /** Esc, the bar's button, a new conversation: nothing said until now is sent. The listening goes on. */
-    forget() { C.drop(); },
+    forget() { C.drop(); dropped(); },
     /** 'off', 'waiting' (for the phrase), 'listening', 'hearing' */
     state: () => C.capturing() ? 'hearing' : C.live() ? 'listening' : C.asleep() ? 'waiting' : 'off',
     left: () => C.left(), level: () => C.level(), mic: () => C.name(),
