@@ -63,7 +63,7 @@ def _proxy_args(proxy, ports):
     if not proxy:
         return []
     rules = ["<-loopback>"] + [f"{host}:{int(p)}" for p in sorted(ports or ())
-                               for host in ("127.0.0.1", "localhost", "[::1]")]
+                               for host in ("127.0.0.1", "localhost")]
     return ["--proxy-server=" + str(proxy), "--proxy-bypass-list=" + ";".join(rules)]
 
 
@@ -1466,10 +1466,9 @@ async def op_navigate(op):
         result["links"] = await _page_links(page)
         if nav_text_chars > 0:
             text, truncated, full_len = await _body_excerpt(page, nav_text_chars)
+            result["length"], result["truncated"] = full_len, truncated     # 0 too: "no text" is said, not left out
             if text:
                 result["text"] = text
-                result["length"] = full_len
-                result["truncated"] = truncated
             frames = await _frames_unread(page)
             if frames:
                 result["unread_frames"] = frames
@@ -2200,7 +2199,7 @@ async def op_click(op):
     wait_until = op.get("wait_until", "load")
 
     async def run(page):
-        status = await _goto(page, url, wait_until, op["timeout_ms"])        # §4PC: a 403 read as OK
+        status = start_status = await _goto(page, url, wait_until, op["timeout_ms"])        # §4PC: a 403 read as OK
         # FAIL-FAST SELECTOR PROBE (2026-07-14). Every atomic op runs in a
         # fresh context and re-navigates, so DOM created by a PREVIOUS click
         # (an opened window/menu/dialog) does not exist on this freshly
@@ -2262,7 +2261,7 @@ async def op_click(op):
         final_url = page.url
         _write_last_url(op["profile_dir"], final_url)
         result = {"url": final_url, "title": await page.title(), "used_last_url": used_fallback,
-                  "status": status}
+                  "status": status, "start_status": start_status}
         if _WATCH is not None and _WATCH.events(0):
             result["events"] = _WATCH.events(0)
         # Post-click page text, same rationale as navigate — the state after a
@@ -2270,10 +2269,9 @@ async def op_click(op):
         nav_text_chars = int(op.get("nav_text_chars", 8 * 1024))
         if nav_text_chars > 0:
             text, truncated, full_len = await _body_excerpt(page, nav_text_chars)
+            result["length"], result["truncated"] = full_len, truncated     # 0 too: "no text" is said, not left out
             if text:
                 result["text"] = text
-                result["length"] = full_len
-                result["truncated"] = truncated
             frames = await _frames_unread(page)
             if frames:
                 result["unread_frames"] = frames

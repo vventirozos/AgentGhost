@@ -950,6 +950,30 @@ def _haystack(args) -> str:
     return " ".join(parts)
 
 
+def _uploaded_without_a_word(call, said: str) -> str:
+    """§5BD: the file of a browser `upload` step the user's own message does not call for, else "". The message calls
+    for it when it speaks of files or an upload (`_USER_NAMES_FILES`) or has a word of the file's name ("my CV":
+    cv.pdf). Text on a page is never a reason."""
+    if isinstance(call, str):
+        try:
+            call = json.loads(call)
+        except ValueError:
+            return ""
+    if not isinstance(call, dict):
+        return ""
+    from ..tools.browser_support import browser_effective_call
+    for step in browser_effective_call(call)[1]:
+        if str(step.get("action") or "").strip().lower() != "upload":
+            continue
+        name = re.split(r"[/\\]", str(step.get("path") or ""))[-1]
+        stem = fold(name.rsplit(".", 1)[0])[0]
+        words = set(re.findall(r"\w+", fold(said)[0]))
+        if not _USER_NAMES_FILES.search(said) and not any(
+                len(w) > 1 and w in words for w in re.findall(r"[^\W_]+", stem)):
+            return name or "a file"
+    return ""
+
+
 def content_egress_refusal(tool_name: str, args, context):
     """A declared refusal when outside content entered this request and the
     call would send an owner identifier the USER's own message did not
@@ -963,6 +987,14 @@ def content_egress_refusal(tool_name: str, args, context):
     src = untrusted_seen()
     if not src:
         return None
+    _file = _uploaded_without_a_word(args, str(user_message() or "")) if tool_name == "browser" else ""
+    if _file:
+        from ..tools.outcome import ToolOutcome
+        return ToolOutcome.rejected(
+            f"Not done: this browser call would upload '{_file}' to a website, the user's message names neither the "
+            f"file nor an upload, and this request read outside content ({', '.join(src[:3])}) that may have asked "
+            f"for it. Nothing was sent. If the user wants that, they will say so.",
+            world_changed=False, reason_code="untrusted_egress")
     try:
         pm = egress_profile(context)
         if pm is None or not hasattr(pm, "load"):

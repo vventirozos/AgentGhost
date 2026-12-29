@@ -43,8 +43,9 @@ KEEP_S = 7 * 86400
 PURGE_EVERY_S = 3600.0
 RESTORE_NAME = "restore_request.json"      # not the erase's own file: an older version would read it as "erase"
 MANIFEST = "manifest.json"
-#: deleted at once: the model server's saved state, gigabytes that are made again
-NOT_KEPT = ("system/head_saves",)
+#: deleted at once: the model server's saved state, gigabytes that are made again, and (§5BD) the browser's profile:
+#: its logins are secrets and lie in no copy
+NOT_KEPT = ("system/head_saves", "sandbox/.browser_profile")
 #: rows are only ever added: old and new rows are joined
 ROWS = (".jsonl", ".log")
 _ID = re.compile(r"(\d{8}T\d{6}Z)(?:-\d+)?\Z")

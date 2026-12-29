@@ -243,7 +243,7 @@ def tests_only_note(sides: dict) -> str:
     return ""
 
 
-_EXERCISE_ACTIONS = ("click", "dblclick", "fill", "type", "press", "select_option", "check", "evaluate")
+_EXERCISE_ACTIONS = ("click", "dblclick", "fill", "type", "press", "select", "select_option", "check", "evaluate")
 _LOCAL_HOST_RE = re.compile(r"^https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0)(?::\d+)?(?:/|$)", re.I)
 
 

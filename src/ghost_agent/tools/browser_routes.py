@@ -46,9 +46,15 @@ def _deterministic_error_route(error_text: str) -> str:
 # its own title-only rule and booked the 51-char "Please wait while your
 # request is being verified..." page OK while the search readers called it a
 # bot check). The page's text, when the runner shipped it, is read too.
+import re  # noqa: E402
+
 from ..utils.content_check import (  # noqa: E402 — one classifier (§4UY N5)
     CHALLENGE_TITLE_RE as _CHALLENGE_TITLE_RE, REFUSAL_STATUSES as _BLOCKED_STATUSES, WALL_REFUSAL,
     classify_page)
+
+
+#: §5BD: a title that only repeats the status ("403 Forbidden", a web server's own page) names no bot check
+_STATUS_TITLE_RE = re.compile(r"^\s*4\d\d\b")
 
 
 def blocked_page_reason(parsed: dict) -> str:
@@ -80,6 +86,9 @@ def blocked_page_reason(parsed: dict) -> str:
     kind, detail = classify_page(status, title, text, str(parsed.get("url") or ""), length)
     if status in _BLOCKED_STATUSES:
         # a refusal status decides; a wall title/url under it names it a challenge even when the size is unknown
+        if _STATUS_TITLE_RE.match(title):              # judged by what else the page says
+            kind, detail = classify_page(status, "", text, str(parsed.get("url") or ""), length)
+            title = ""
         _wall = (kind and kind != WALL_REFUSAL) or bool(_CHALLENGE_TITLE_RE.match(title))
         return f"HTTP {status} — {'bot challenge' if _wall else 'access refused'}"
     if status is not None and status >= 400:
