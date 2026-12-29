@@ -100,6 +100,7 @@ POLICY = {
     ("GET", "/api/game/games"): _GAME,
     ("POST", "/api/game/move"): _GAME,
 
+    ("GET", "/api/upload"): _OWNER_AND_PROBE,                  # names files of the owner's project: no member
     ("POST", "/api/workspace/load"): _OWNER_ONLY,
     ("POST", "/api/notifications/ack"): _OWNER_ONLY,
     ("POST", "/api/memory/correct"): _OWNER_ONLY,

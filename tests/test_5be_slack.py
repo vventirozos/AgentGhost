@@ -128,8 +128,7 @@ class Agent:
             if how != "rename" or (self.project, name) not in self.disk:
                 break
             name = f"{stem}-{n}.{ext}"
-        if how != "keep" or (self.project, name) not in self.disk:
-            self.disk[self.project, name] = blob
+        self.disk[self.project, name] = blob
         return web.json_response(dict(filename=name))
 
     async def place(self, r):
@@ -806,9 +805,6 @@ def test_a_file_from_the_history_never_replaces_what_is_there(tmp_path):
         await w.ask(OWNER, "thanks", ch="D1")
         assert "'costs.csv'." in w.rows()[0][1] and w.agent.disk == {("", "costs.csv"): b"edited"}
         assert len(w.agent.up) == 1 and Path(index + ".files").stat().st_mode & 0o777 == 0o600
-        w.agent.disk.clear()                                                # gone: back under its name
-        await w.ask(OWNER, "again", ch="D1")
-        assert w.agent.disk == {("", "costs.csv"): b"F1"} and w.agent.up[-1][4] == {"on_conflict": "keep"}
         w.agent.project = "p2"                                              # another project: a copy of its own there
         w.agent.disk["p2", "costs.csv"] = b"not this one"
         await w.ask(OWNER, "total?", ch="D1")
@@ -817,10 +813,44 @@ def test_a_file_from_the_history_never_replaces_what_is_there(tmp_path):
         assert json.loads(Path(index + ".files").read_text()) == []
         w.bot._UPLOADED_FILE_IDS_MAX = 2
         for n in range(4):
-            w.bot._note_upload((f"X{n}", "owner", ""), ("a", 1.0, "slack:other"))
+            w.bot._note_upload((f"X{n}", "owner", ""), (f"a{n}", 1.0, "slack:other"))
         w.bot._forget_uploads("slack:dm:" + OWNER)
         assert [k[0] for k in w.bot._UPLOADED_FILE_IDS] == ["X2", "X3"]     # bounded; another conversation's stay
     run(tmp_path, s, index=index)
+
+
+def test_a_file_that_is_gone_does_not_come_back(tmp_path):
+    """Fails where a file the owner had deleted (or renamed) is uploaded again with the next message, or where the
+    model reads that it lies there."""
+    from ghost_agent.selfhood.sentiment import message_text
+
+    async def s(w):
+        m = await w.ask(OWNER, "delete that file", ch="D1", files=[a_file(w, "private.csv")])
+        w.agent.disk.clear()
+        await w.ask(OWNER, "is it gone?", ch="D1")
+        assert w.agent.disk == {} and "'private.csv'. It is no longer there: deleted, moved or renamed." in w.rows()[0][1]
+        assert message_text(w.rows()[0][1]) == "delete that file"
+        # a new post takes the name: the old message must not name it as its own file
+        await w.ask(OWNER, "this one", ch="D1", files=[a_file(w, "private.csv", "F2")])
+        assert w.agent.disk == {("", "private.csv"): b"F2"} and "'private.csv'. It has been" in w.rows()[-1][1]
+        await w.ask(OWNER, "the first?", ch="D1", thread=m["ts"])
+        assert "'private.csv'. It has been" not in w.rows()[0][1] and w.agent.disk["", "private.csv"] == b"F2"
+    run(tmp_path, s)
+
+
+@pytest.mark.parametrize("record", ["", "{", "[1]", '{"a": 1}', '[[["F1", "owner", ""], []]]', '[[["F1", "owner", ""], ["", 1, "s"]]]',
+                                    '[[[["x"]], ["a", 1]]]', '[[["F1", "owner", ""], ["a.csv", 1]]]'])
+def test_a_damaged_record_is_no_record(tmp_path, record):
+    """Fails where a broken or empty row of the record keeps a file from being sent, or hides the good rows."""
+    index = tmp_path / "index.json"
+    good = '[["F7", "owner", ""], ["seven.csv", 1, "s"]]'
+    Path(f"{index}.files").write_text(record[:-1] + ", " + good + "]" if record.startswith("[") else record)
+
+    async def s(w):
+        await w.ask(OWNER, "x", files=[a_file(w, "kos.csv")])
+        assert w.agent.disk == {("", "kos.csv"): b"F1"}
+        assert (("F7", "owner", "") in w.bot._UPLOADED_FILE_IDS) == record.startswith("[")
+    run(tmp_path, s, index=str(index))
 
 
 def test_two_pictures_of_one_name_stay_two(tmp_path):

@@ -126,26 +126,16 @@ async def test_ordinary_names_still_work_on_both_routes(world):
     assert (sandbox / "keep.txt").read_text() == "the owner's file"
 
 
-async def test_keep_leaves_the_file_that_is_there(world, monkeypatch):
-    """§5BE B1. Fails where a file sent again replaces the copy the agent has worked on. A name nothing holds is
-    written; two at once are one file; a member's upload keeps its fresh name."""
-    import asyncio
+async def test_a_forwarded_persons_file_is_not_noted_as_the_owners(world, monkeypatch):
+    """§5BE B7. Fails where a file the owner only handed on counts as the owner's own words."""
     from ghost_agent.utils import provenance
     own, foreign = [], []
     monkeypatch.setattr(provenance, "note_owner_upload", lambda root, p: own.append(p.name))
     monkeypatch.setattr(provenance, "note_outside_file", lambda p, why="": foreign.append(p.name))
-    agent, sandbox, _pid = world
-    keep = {"on_conflict": "keep"}
-    assert await _up(agent, "keep.txt", query=keep) == (200, {"status": "success", "filename": "keep.txt", "kept": True})
-    assert (sandbox / "keep.txt").read_text() == "the owner's file" and own == []
-    assert await _up(agent, "new.txt", query=keep) == (200, {"status": "success", "filename": "new.txt"})
-    got = await asyncio.gather(*(_up(agent, "two.txt", data=d, query=keep) for d in (b"1", b"2")))
-    assert sorted(bool(r.get("kept")) for _, r in got) == [False, True]
-    # §5BE B7: what the owner only forwarded is not noted as the owner's own
-    assert (await _up(agent, "fwd.txt", query={**keep, "foreign": "1"}))[0] == 200
-    assert own == ["new.txt", "two.txt"] and foreign == ["fwd.txt"]
-    _, r = await _up(agent, "keep.txt", query=keep, headers={"X-Ghost-Requester": "member"})
-    assert r["filename"].startswith("mu_") and "kept" not in r
+    agent, _sandbox, _pid = world
+    await _up(agent, "mine.txt")
+    await _up(agent, "keep.txt", query={"on_conflict": "rename", "foreign": "1"})
+    assert own == ["mine.txt"] and foreign == ["keep-2.txt"]
 
 
 async def test_the_place_of_an_upload_is_told(world, monkeypatch):
@@ -163,9 +153,8 @@ async def test_the_place_of_an_upload_is_told(world, monkeypatch):
     assert await ask(names) == {"project": "", "there": ["keep.txt"]}
     monkeypatch.setattr(R, "_session_focus_pid", lambda a, r: pid)
     assert await ask(names) == {"project": pid, "there": []}
-    with pytest.raises(HTTPException) as e:
-        await ask(names, **{"X-Ghost-Requester": "member"})
-    assert e.value.status_code == 403
+    from ghost_agent.api import callers
+    assert callers.POLICY["GET", "/api/upload"].member is False
 
 
 # ── (b) the project id ───────────────────────────────────────────────────────

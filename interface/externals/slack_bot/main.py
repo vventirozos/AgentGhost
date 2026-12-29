@@ -1686,8 +1686,12 @@ def _with_current(rows: list, event: dict | None, current_text, there: bool = Fa
 def _file_note(filename: str, member: bool = False, foreign: bool = False, sent_as=None) -> str:
     # the name is the uploader's text (fresh review: template tokens in a file
     # name reached the model raw)
+    gone = isinstance(filename, _Gone)
     filename = _defuse_labels(_defuse_markup(str(filename or "")))
     sent_as = _defuse_labels(_defuse_markup(os.path.basename(str(sent_as or ""))))
+    if gone:
+        return (f"[SYSTEM NOTE: The user attached a file named '{filename}'. It is no longer there: deleted, moved or "
+                f"renamed.]")
     if foreign:
         # attached by ANOTHER channel member: in whoever's turn this is, its
         # contents are someone else's words (agent §4KJ R8)
@@ -1714,7 +1718,7 @@ def _file_note(filename: str, member: bool = False, foreign: bool = False, sent_
 #   (file id, "member", member id)       → (stored name, when)
 # A member is never told the owner's name for a file (K10): theirs is stored
 # under a fresh name at every upload, and sent again after a few hours. The
-# owner's is looked for on the agent each time. Kept beside the reply index.
+# owner's is looked for on the agent each time and never sent again. Kept beside the reply index.
 _UPLOADED_FILE_IDS: dict = {}
 _UPLOADED_FILE_IDS_MAX = 512
 _UPLOAD_CACHE_TTL_S = 6 * 3600.0
@@ -1732,7 +1736,16 @@ def _uploads() -> dict:
         if path:
             try:
                 with open(path, encoding="utf-8") as fh:
-                    _UPLOADED_FILE_IDS.update({tuple(k): tuple(v) for k, v in json.load(fh)})
+                    rows = json.load(fh)
+                for row in rows if isinstance(rows, list) else ():
+                    try:
+                        (fid, side, place), (name, when, *more) = row
+                    except (TypeError, ValueError):
+                        continue
+                    # a row without a name says nothing
+                    if all(isinstance(x, str) for x in (fid, side, place, name, *more)) and name \
+                            and isinstance(when, (int, float)) and len(more) == (side == "owner"):
+                        _UPLOADED_FILE_IDS[fid, side, place] = (name, when, *more)
             except FileNotFoundError:
                 pass
             except Exception as e:  # noqa: BLE001
@@ -1754,8 +1767,11 @@ def _save_uploads() -> None:
 
 
 def _note_upload(key: tuple, value: tuple) -> None:
+    """One name in one place is one file: a record that gave it to another
+    file, which is gone, goes too."""
     rows = _uploads()
-    rows.pop(key, None)
+    for k in [k for k, v in rows.items() if k == key or (k[1:] == key[1:] and v[0] == value[0])]:
+        del rows[k]
     while len(rows) >= _UPLOADED_FILE_IDS_MAX:
         rows.pop(next(iter(rows)))
     rows[key] = value
@@ -1768,6 +1784,10 @@ def _forget_uploads(session_id: str | None = None) -> None:
     for k in [k for k, v in rows.items() if session_id is None or v[2:] == (session_id,)]:
         del rows[k]
     _save_uploads()
+
+
+class _Gone(str):
+    """The name of a file that no longer lies where it was put."""
 
 
 async def _owners_copy(client, file_id: str, headers: dict) -> tuple:
@@ -1869,9 +1889,9 @@ async def upload_file_to_agent(file_info: dict, uploader: str | None = None,
     (attacker-controlled metadata) as defense-in-depth.
 
     §5BE: no Slack file ever replaces another file. One that is on record for
-    this place and still lies there is not sent again (the agent may have
-    worked on it); one that is gone goes back under its name; any other gets a
-    name nothing holds."""
+    this place is not sent again: if it still lies there the agent may have
+    worked on it, and if not it was deleted, moved or renamed (`_Gone`: only a
+    new post brings it back). Any other gets a name nothing holds."""
     url = file_info.get("url_private_download")
     filename = os.path.basename(file_info.get("name") or "")
     if not url or not filename or filename in (".", ".."):
@@ -1902,16 +1922,15 @@ async def upload_file_to_agent(file_info: dict, uploader: str | None = None,
             folder = ""
             if owners:
                 folder, name, there = await _owners_copy(client, file_id, agent_headers)
-                if name and there:
-                    return name
-                query = {"on_conflict": "keep" if name else "rename"}
+                if name:
+                    return name if there else _Gone(name)
+                query = {"on_conflict": "rename"}
                 if file_info.get("_forwarded"):
                     # §5BE B7: another person's file that the OWNER forwarded:
                     # among the owner's files, so that the owner's turn can
                     # read it, but not taken for the owner's words
                     filename = f"fwd_{re.sub(r'[^A-Za-z0-9]', '', file_id) or uuid.uuid4().hex[:8]}_{filename[-100:]}"
                     query["foreign"] = "1"
-                filename = name or filename
             resp = await client.get(url, headers={
                 "Authorization": f"Bearer {os.environ.get('SLACK_BOT_TOKEN')}"})
             resp.raise_for_status()
