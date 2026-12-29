@@ -6085,7 +6085,7 @@ async def tool_write_file(filename: str, content: Any, sandbox_dir: Path, more_p
         # a call that lost its text writes nothing; an EMPTY text is a text
         # (§5BB: `write_text_lost` is the one rule, the turn loop asks it too)
         if write_text_lost({"path": filename, "content": content, "more_parts": more_parts}):
-            return ToolOutcome.rejected(empty_write_message(str(filename)), reason_code="missing_content")
+            return empty_write_message(str(filename))
         if content is None:
             content = ""
 
@@ -9558,14 +9558,16 @@ def _other_ways(shell_path: str) -> str:
             f"command=\"cat > {shell_path} <<'EOF'\\n<the text>\\nEOF\" (`cat >>` adds to its end)")
 
 
-def empty_write_message(path: str, finish_hint: str = "", miss: int = 1) -> str:
-    """What the model is told about a write without its text (§4ZB). From the second one in a row it is given two
+def empty_write_message(path: str, finish_hint: str = "", miss: int = 1,
+                        reason_code: str = "missing_content") -> ToolOutcome:
+    """The refusal: what the model is told about a write without its text (§4ZB). From the second one in a row it is given two
     other ways: the same sentence five times changed nothing (req 96653946)."""
     way = ("Send the call again with the file's text in 'content'" if miss < 2 else
            f"This is number {miss} in a row: write the call differently. {_other_ways(shlex.quote(str(path)))}")
-    return (f"SYSTEM BLOCK: file_system operation='write' on path={path!r} was not run: empty or missing 'content' "
-            f"argument, so nothing was written. {way}{finish_hint}. (An EMPTY new file on purpose: content='' and no "
-            "more_parts.)")
+    return ToolOutcome.rejected(
+        f"SYSTEM BLOCK: file_system operation='write' on path={path!r} was not run: empty or missing 'content' "
+        f"argument, so nothing was written. {way}{finish_hint}. (An EMPTY new file on purpose: content='' and no "
+        "more_parts.)", reason_code=reason_code)
 
 
 #: the operations the tool schema advertises (tools/registry.py enum) — the
@@ -10080,7 +10082,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
              "more_parts": kwargs.get("more_parts")}):
         _fin_hint = (" To FINISH a file written in parts, send content='' (an empty string) with append=true — "
                      "do not re-send the file." if _flag(kwargs.get("append")) else "")      # §4SH r3
-        return ToolOutcome.rejected(empty_write_message(str(target_path), _fin_hint), reason_code="missing_content")
+        return empty_write_message(str(target_path), _fin_hint)
 
     sandbox_manager = kwargs.get("sandbox_manager")
 

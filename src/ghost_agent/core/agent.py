@@ -26591,7 +26591,7 @@ class GhostAgent:
                                          if _app_flag is True or str(_app_flag).strip().lower() in ("true", "1", "yes")
                                          else "")      # §4SH r3
                             _miss = strikes.note_empty_write()
-                            err_msg = {"role": "tool", "tool_call_id": tool["id"], "name": fname, "content": _TO.rejected(empty_write_message(_p_raw, _fin_hint, _miss), reason_code="empty_write_blocked")}
+                            err_msg = {"role": "tool", "tool_call_id": tool["id"], "name": fname, "content": empty_write_message(_p_raw, _fin_hint, _miss, "empty_write_blocked")}
                             messages.append(err_msg)
                             tools_run_this_turn.append({**err_msg, "_synthetic": True})
                             execution_failure_count += 1
