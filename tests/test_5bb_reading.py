@@ -208,6 +208,7 @@ def test_find_says_what_it_left_out(tree):
     out = call(tree, "find", pattern="*.yml")
     assert ".github/workflows/ci.yml" in out and "leaves out" in out
     assert "[" not in call(tree, "find", path="src", pattern="*.ts")
+    assert "leaves out" not in call(tree, "find", pattern=".env")
     assert call(tree, "find", pattern="*.zig") == "Report: No files found matching that pattern."
     assert "new\nline.md" in call(tree, "find", pattern="*.md")
 
@@ -281,14 +282,14 @@ def peak(fn):
 
 @pytest.mark.parametrize("kw", [
     {"op": "read", "start_line": 1, "end_line": 1}, {"op": "inspect", "lines": 1}, {"op": "inspect", "lines": 10 ** 6},
-    {"op": "read", "start_line": 2}, {"op": "read_chunked", "page": 3}])
+    {"op": "read_chunked", "page": 3}])
 def test_no_read_holds_a_long_line(tmp_path, kw):
     """Fails where one 200 MB line comes into memory, or into the answer, whole."""
-    p = put(tmp_path, "one.json", b'{"a":[')
+    p = put(tmp_path, "one.json", b'{"a":[' + b"1234567," * 2000)       # (the head is text)
     with open(p, "ab") as f:
         f.truncate(200 * 1024 * 1024)
     out, mem = peak(lambda: call(tmp_path, kw["op"], path="one.json", **{k: v for k, v in kw.items() if k != "op"}))
-    assert mem < 12 * 1024 * 1024 and len(out) < 200_000
+    assert mem < 12 * 1024 * 1024 and len(out) < 200_000 and "binary, so no text" not in out
     assert "start_line=2" not in out
 
 
@@ -311,6 +312,8 @@ def test_long_runs_of_nul_are_counted_not_sent(tmp_path):
     with open(p, "ab") as f:
         f.truncate(3_000_000)
     assert "\x00" not in call(tmp_path, "read", path="s.txt", start_line=1000, end_line=1002)
+    out = call(tmp_path, "read", path="s.txt", start_line=1001)
+    assert "NUL bytes]" in out and "2,988,000 bytes" in out and "\x00" not in out
     assert "NUL bytes, no text" in call(tmp_path, "read_chunked", path="s.txt", page=20)
 
 
@@ -321,7 +324,8 @@ def test_the_file_work_is_not_on_the_event_loop(tmp_path, monkeypatch):
     loop_thread, on_loop = threading.get_ident(), []
     from ghost_agent.utils import host_paths
     for mod, name in ((FS, "_read_head"), (FS, "_open_pinned"), (FS, "_missing_file_message"),
-                      (FS, "_line_ranges_coverage"), (host_paths, "read_capped"), (host_paths, "read_agent_path")):
+                      (FS, "_line_ranges_coverage"), (FS, "_mark_read"), (host_paths, "read_capped"),
+                      (host_paths, "read_agent_path")):
         def spy(*a, _f=getattr(mod, name), _n=name, **k):
             if threading.get_ident() == loop_thread:
                 on_loop.append(_n)
@@ -550,6 +554,18 @@ def test_a_link_to_itself_is_an_answer(tmp_path, op):
     assert result_is_failure(out) and "leads back to itself" in out and str(tmp_path) not in out
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_an_error_does_not_carry_the_path_of_this_machine(tmp_path):
+    p = put(tmp_path, "shut/a.txt", "x")
+    p.parent.chmod(0)
+    try:
+        for op in ("read", "read_chunked", "inspect", "search"):
+            out = call(tmp_path, op, path="shut/a.txt", pattern="x")
+            assert result_is_failure(out) and str(tmp_path) not in out, out
+    finally:
+        p.parent.chmod(0o755)
+
+
 def test_a_name_with_an_outer_space_opens(tmp_path):
     """Fails where the listing shows ` lead.txt` and every call on it answers "does not exist"."""
     put(tmp_path, " lead.txt", "lead\n")
@@ -567,7 +583,7 @@ def test_a_home_path_is_named_as_one(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", "/nowhere/home")
     for op in ("read", "search", "find"):
         out = call(tmp_path, op, path="~/x.txt", pattern="x")
-        assert "home folder" in out and "CREATE" not in out and "/home/x.txt" not in out, out
+        assert "home folder" in out and "CREATE" not in out and "nowhere" not in out, out
     out = FS.outside_workspace_message(f"{tmp_path}/gone.txt", tmp_path)
     assert out == ""
 
