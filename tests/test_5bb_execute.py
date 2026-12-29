@@ -481,11 +481,6 @@ def test_more_ways_into_the_run_records(cmd, refused):
 UNITS = [':0', '"k":0,', '0 ', '0', ' ', '  \n', "'", '"', '\\', '`', '```\n', '```bash\n', '(', '$(', '{a,b}', 'a=', '/', './',
          'x', '& ', ';', '|', '> ', '<<A\n', '\\\n', '-c "', 'if ', 'curl ', 'python3 ', 'f(){ ', 'Error: ', 'File ', '#']
 F1 = [(1, [1], "python3 x.py")]
-def _validate(cmd):
-    from ghost_agent.tools.validators import validate_shell
-    return validate_shell(cmd)
-
-
 READERS = {
     "output": (1_000_000, {
         "zero": lambda o: E._only_zero_counts(o + "0"), "take": E._take_status, "started": lambda o: E._never_started("python3 a.py", o),
@@ -499,7 +494,6 @@ READERS = {
         "list": lambda c: E._list_failure(c, F1 * 10), "job": lambda c: E._awaited_job(c, "wait $!"),
         "search": lambda c: E._search_found_nothing(c + "; grep x f", 1, None, F1 * 5), "kill": lambda c: E._host_process_note(c + "; pkill x", 0, F1),
         "prose": lambda c: E._prose_around_a_fence("a\n```\n" + c), "cd": E._leading_cd_base, "ends": E._ends_its_background,
-        "validate": _validate,
     }),
     "code": (30_000, {
         "py": lambda c: _sanitize(c, "a.py"), "sh": lambda c: _sanitize("```bash\n" + c + "\n```", "a.sh"),

@@ -394,6 +394,7 @@ async def test_execute_command_retries_at_root_on_not_found(tmp_path):
     root before the project switch took effect) retries from the root."""
     from ghost_agent.tools.execute import tool_execute
     mgr = _RecordingMgr(scoped_fails=True)
+    (tmp_path / "chart.py").write_text("x\n")      # a second run needs the file there (§5BB)
     out = await tool_execute(command="python3 chart.py", sandbox_manager=mgr,
                              sandbox_dir=tmp_path / "projects" / PID,
                              container_workdir=f"/workspace/projects/{PID}")
