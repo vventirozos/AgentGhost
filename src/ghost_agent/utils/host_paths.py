@@ -84,6 +84,53 @@ def resolve_path(path) -> Path:
     return real
 
 
+#: where the container mounts the outer sandbox root (`sandbox.docker.CONTAINER_WORKDIR`; no import from here)
+_CONTAINER_ROOT = "workspace"
+_MAX_LINKS = 40                              # Linux gives up there too (ELOOP)
+
+
+def resolve_in_sandbox(path, sandbox_dir) -> Path:
+    """`resolve_path` for a path under the outer sandbox root, reading the links on it as the container does: a link
+    to ``/workspace/x`` made there names the sandbox root's ``x`` (§5BB: every read of such a link was refused as
+    "outside sandbox"). Every other link resolves as on this machine. The result has no link left in it, so a
+    containment check on it holds; it may lie OUTSIDE, which is the caller's to refuse. RuntimeError on a loop."""
+    p, root = Path(str(path)), sandbox_boundary(sandbox_dir)
+    for base in (outer_root(sandbox_dir), root):
+        try:
+            todo = list(p.relative_to(base).parts)
+            break
+        except ValueError:
+            continue
+    else:
+        return resolve_path(p)
+    todo.reverse()                           # the next component is the last
+    done: list = []                          # real components below the root
+    links = 0
+    while todo:
+        part = todo.pop()
+        if part == "..":
+            if not done:                     # above the root: this machine's reading decides
+                return resolve_path(Path(root, "..", *reversed(todo)))
+            done.pop()
+            continue
+        here = os.path.join(str(root), *done, part)
+        try:
+            target = os.readlink(here)
+        except OSError:                      # not a link, or nothing there
+            done.append(part)
+            continue
+        links += 1
+        if links > _MAX_LINKS:
+            raise RuntimeError(f"Symlink loop from {str(p)!r}")
+        parts = [c for c in target.split("/") if c not in ("", ".")]
+        if target.startswith("/"):
+            if parts[:1] != [_CONTAINER_ROOT]:
+                return resolve_path(Path("/", *parts, *reversed(todo)))
+            done, parts = [], parts[1:]
+        todo.extend(reversed(parts))
+    return Path(root, *done)
+
+
 def within_sandbox(path, sandbox_dir) -> bool:
     """True when ``path`` resolves inside the outer sandbox root (or is it).
     Never raises; an unresolvable path is outside."""
@@ -1453,14 +1500,14 @@ GLOB_MAX_ENTRIES = 20_000
 GLOB_MAX_SECONDS = 1.0
 
 
-def _link_stays_in(link: Path, base: Path) -> bool:
+def _link_stays_in(link: Path, base: Path, sandbox_dir) -> bool:
     """§4XC G: a link found by the pinned walk whose target exists INSIDE ``base`` (`bin/tool → ../src/tool.py`)
     — resolved (realpath of both) only to answer yes/no; nothing of the target is read or returned."""
     try:
-        tgt = Path(os.path.realpath(str(link)))
+        tgt = resolve_in_sandbox(link, sandbox_dir)
         rb = Path(os.path.realpath(str(base)))
         return rb in tgt.parents and os.path.exists(str(tgt))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return False
 
 
@@ -1533,7 +1580,7 @@ def glob_in_sandbox(sandbox_dir, root, pattern: str, *, limit: int = 10_000, rec
                 if skip_links and n in files:
                     try:
                         if _stat.S_ISLNK(os.stat(n, dir_fd=dfd, follow_symlinks=False).st_mode) and \
-                                not _link_stays_in(Path(dp) / n, base):
+                                not _link_stays_in(Path(dp) / n, base, sandbox_dir):
                             continue
                     except OSError:
                         continue
@@ -1548,6 +1595,6 @@ __all__ = [
     "pinned_parent", "rel_parts_under", "open_scope_dir", "canonical_fd_path", "read_capped_verified", "fold_name", "is_project_scope", "lstat_under", "open_regular_under",
     "write_bytes_atomic_under", "append_bytes_under", "unlink_under", "rename_under",
     "copy_file_under", "MAX_TREE_DEPTH", "MAX_TREE_ENTRIES", "tail_verified",
-    "outer_root", "sandbox_boundary", "within_sandbox", "scoped_dir_refusal",
+    "outer_root", "sandbox_boundary", "resolve_in_sandbox", "within_sandbox", "scoped_dir_refusal",
     "repair_scoped_dir", "read_capped", "rmtree_under", "read_text_capped", "write_text_atomic_under", "cap_image_pixels", "MAX_DECODE_PIXELS",
 ]

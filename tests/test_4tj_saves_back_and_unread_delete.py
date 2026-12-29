@@ -566,9 +566,10 @@ async def test_most_lines_and_most_of_the_size_pass(req, tmp_path):
 
 async def test_a_cr_only_file_is_counted_as_the_reader_splits_it(req, tmp_path):
     p = _old(tmp_path / "progress.log", "".join(f"step {i}\r" for i in range(1000)))
-    await _fs(tmp_path, "read", "progress.log", start_line=1, end_line=1)
-    assert FS.read_coverage(p) < 0.01
-    assert _refused(await _fs(tmp_path, "write", "progress.log", content="NEW\n"))
+    # §5BB: a bare \r ends no line (ripgrep's rule), so line 1 is the whole file and all of it was shown
+    out = await _fs(tmp_path, "read", "progress.log", start_line=1, end_line=1)
+    assert "step 999" in out and FS.read_coverage(p) == 1.0
+    assert _clean(await _fs(tmp_path, "write", "progress.log", content="NEW\n"))
 
 
 @pytest.mark.parametrize("ranges,want", [

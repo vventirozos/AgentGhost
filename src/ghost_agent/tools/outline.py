@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from ..utils.pysyntax import parse_python
+from ..utils.text_lines import split_lines
 
 #: Files larger than this are outlined by the heuristic reader even when they
 #: are Python: `ast.parse` on a multi-megabyte generated file is seconds of
@@ -71,6 +72,17 @@ class Symbol:
     parent: str = ""   # enclosing class, for methods
 
 
+def _line_map(source: str):
+    """§5BB: Python's parser also counts a bare ``\\r`` as a line end; the line numbers a tool prints do not."""
+    if "\r" not in source.replace("\r\n", "\n"):
+        return lambda n: n
+    starts, line = [1], 1
+    for m in re.finditer(r"\r\n|\r|\n", source):
+        line += m.group() != "\r"
+        starts.append(line)
+    return lambda n: starts[n - 1] if 0 < n <= len(starts) else n
+
+
 # ── Python: exact ────────────────────────────────────────────────────────
 
 def outline_python(source: str) -> Optional[List[Symbol]]:
@@ -85,6 +97,7 @@ def outline_python(source: str) -> Optional[List[Symbol]]:
     except (SyntaxError, ValueError, RecursionError):
         return None
 
+    at = _line_map(source)
     out: List[Symbol] = []
 
     def sig_of(node) -> str:
@@ -113,12 +126,12 @@ def outline_python(source: str) -> Optional[List[Symbol]]:
     def walk(node, parent: str = "") -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.ClassDef):
-                out.append(Symbol(child.name, "class", child.lineno,
+                out.append(Symbol(child.name, "class", at(child.lineno),
                                   sig_of(child), parent))
                 walk(child, child.name)
             elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 kind = "method" if parent else "function"
-                out.append(Symbol(child.name, kind, child.lineno,
+                out.append(Symbol(child.name, kind, at(child.lineno),
                                   sig_of(child), parent))
                 # Nested defs are reachable but rarely what a navigator wants;
                 # they are indexed under their enclosing function's name so a
@@ -127,7 +140,7 @@ def outline_python(source: str) -> Optional[List[Symbol]]:
             elif isinstance(child, ast.Assign) and not parent:
                 for t in child.targets:
                     if isinstance(t, ast.Name) and t.id.isupper():
-                        out.append(Symbol(t.id, "const", child.lineno,
+                        out.append(Symbol(t.id, "const", at(child.lineno),
                                           f"{t.id} = ...", ""))
 
     walk(tree)
@@ -172,7 +185,7 @@ _HEURISTIC_PATTERNS: Tuple[Tuple[str, "re.Pattern"], ...] = (
 
 def outline_heuristic(source: str) -> List[Symbol]:
     out: List[Symbol] = []
-    for i, line in enumerate(source.splitlines(), start=1):
+    for i, line in enumerate(split_lines(source), start=1):
         if not line.strip():
             continue
         if len(line) > 400:                 # minified / generated
@@ -234,6 +247,9 @@ def render_outline(symbols: List[Symbol], filename: str, method: str,
 #: absence is not proof, and "No definition found" printed over a SILENTLY
 #: truncated index is the same lie in a more confident voice.
 TRUNCATED_KEY = "\x00__index_truncated__"
+#: §5BB: …and the folders (`SKIP_DIRS`) and over-long files that exist here and were not, or not wholly, looked
+#: into: a miss names them.
+SKIPPED_KEY = "\x00__index_skipped__"
 
 
 def _wanted_source(name: str) -> bool:
@@ -274,13 +290,24 @@ def build_symbol_index(root: Path, *, cap: int = 4000, sandbox_dir=None
     except OSError:
         return index
     _partial = False
+    left_out: Dict[str, None] = {}
+
+    def _keep_dir(d):
+        if d.startswith(".") or d == "__pycache__":
+            return False
+        if d in SKIP_DIRS:
+            left_out[d + "/"] = None
+            return False
+        return True
     try:
-        for rel, data in iter_regular_files(
-                top, keep_dir=lambda d: d not in SKIP_DIRS and not d.startswith("."),
-                keep_file=_wanted_source, max_files=cap + 1, max_bytes=INDEX_FILE_CAP):
+        for rel, data in iter_regular_files(top, keep_dir=_keep_dir, keep_file=_wanted_source, max_files=cap + 1,
+                                            max_bytes=INDEX_FILE_CAP + 1):
             seen_files += 1
             if seen_files > cap:
                 break               # one file PAST the cap: the tree is larger
+            if len(data) > INDEX_FILE_CAP:
+                data = data[:INDEX_FILE_CAP]
+                left_out[f"{rel} after its first {INDEX_FILE_CAP >> 20} MB"] = None
             src = data.decode("utf-8", errors="replace")
             syms, _method = outline_source(src, rel.rsplit("/", 1)[-1])
             for s in syms:
@@ -291,6 +318,8 @@ def build_symbol_index(root: Path, *, cap: int = 4000, sandbox_dir=None
         _os.close(top)
     if seen_files > cap or _partial:
         index[TRUNCATED_KEY] = [("", min(seen_files, cap), "truncated")]
+    if left_out:
+        index[SKIPPED_KEY] = [(d, 0, "skipped") for d in left_out]
     return index
 
 
@@ -302,14 +331,17 @@ def render_definitions(index: Dict[str, List[Tuple[str, int, str]]],
                 f"so this project was only PARTLY scanned — absence here is "
                 f"NOT proof the symbol is missing. Narrow with "
                 f"operation='search'.")
-    hits = [] if name == TRUNCATED_KEY else (index.get(name) or [])
+    hits = [] if name in (TRUNCATED_KEY, SKIPPED_KEY) else (index.get(name) or [])
     if not hits:
+        if SKIPPED_KEY in index:
+            out = [d for d, _n, _k in index[SKIPPED_KEY]]
+            cap_note += f"\nNot looked into: {', '.join(out[:8])}{' …' if len(out) > 8 else ''}."
         # SUBSTRING **plus** near-miss. Substring alone only ever suggested
         # names CONTAINING the query, so the commonest real typo — a trailing
         # 's', a transposition — produced a bare "not found" and the branch
         # this page documents never fired at all.
         import difflib
-        keys = [k for k in index if k != TRUNCATED_KEY]
+        keys = [k for k in index if k not in (TRUNCATED_KEY, SKIPPED_KEY)]
         sub = [k for k in keys if name.lower() in k.lower()]
         close = difflib.get_close_matches(name, keys, n=10, cutoff=0.75)
         near = list(dict.fromkeys(sub + close))[:10]
