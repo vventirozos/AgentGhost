@@ -11799,7 +11799,10 @@ def _unshown_image_note(text, tools_run_this_turn, sandbox_root=None) -> str:
         body = str(text or "")
 
         def _exists(note: str) -> bool:
-            return sandbox_root is None or not _drop_missing_download_links(note, sandbox_root)[1]
+            if sandbox_root is None:
+                return True
+            _, dropped = _drop_missing_download_links(note, sandbox_root)
+            return not dropped
         gen = _turn_generated_images(tools_run_this_turn)
         if not gen:
             return ""
