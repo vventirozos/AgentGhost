@@ -10742,7 +10742,8 @@ def _program_failed_on_its_own(tool_name, exit_code, result_text, is_rejection) 
         return False
     text = str(result_text or "")
     return (code not in (0, 124, 137) and "STDOUT/STDERR:" in text
-            and "timed out / killed" not in text)
+            and "timed out / killed" not in text
+            and not text.split("STDOUT/STDERR:", 1)[1].lstrip().startswith("[SANDBOX INFRA ERROR"))
 
 
 #: §4XO-1: a page that runs ES modules — a `<script type="module">` or an import map (quoted or not)

@@ -195,7 +195,7 @@ def split_redirects(seg: str):
         if not m or (seg[i] == "&" and m.group(0)[1] != ">"):
             out.append(seg[i])
             i += 1
-            if seg[i - 1].isspace():
+            if seg[i - 1] in " \t\n":                    # to bash a form feed or a no-break space is part of a word
                 word = i
             continue
         op = m.group(0).lstrip("0123456789&") if m.group(0)[0] != "{" else m.group(0).split("}", 1)[1]
@@ -203,7 +203,7 @@ def split_redirects(seg: str):
         while i < n and seg[i] in " \t":
             i += 1
         start = i
-        while i < n and not seg[i].isspace() and (seg[i] not in "<>;|&()" or seg.startswith(_UNKNOWN, i)):
+        while i < n and seg[i] not in " \t\n" and (seg[i] not in "<>;|&()" or seg.startswith(_UNKNOWN, i)):
             i = i + len(_UNKNOWN) if seg.startswith(_UNKNOWN, i) else max(i + 1, _span_end(seg, i))
         raw = seg[start:i]
         word = i
@@ -217,7 +217,8 @@ def split_redirects(seg: str):
             name = "".join(shlex.split(raw))
         except ValueError:
             name = raw.strip("'\"")
-        if (op == ">&" and re.fullmatch(r"\d+-?|-", name)) or not name or name.startswith("/dev/"):
+        if (op == ">&" and re.fullmatch(r"\d+-?|-", name)) or not name or re.fullmatch(
+                r"/dev/(?:null|stdout|stderr|tty|fd/\d+)", name):
             continue
         targets.append(name)
     return "".join(out), targets

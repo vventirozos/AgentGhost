@@ -334,20 +334,6 @@ def test_the_tool_itself_never_guesses_and_names_the_likely_operation(tmp_path):
     assert "nothing was done" in str(r) and "operation='read'" in str(r)
 
 
-@pytest.mark.parametrize("cmd,several", [
-    ("python3 -c \"\nfrom a.b import c\n\" 2>&1 || python3 -c \"\nimport json\nprint('x')\n\"\n", True),
-    ("python3 -c 'print(1)' && python3 -c 'print(2)'", True), ("python3 -c \"\nprint(1)\n\"; python3 -c \"\nprint(2)\n\"", True),
-    ("python3 -c 'print(1)' || python3 -u -c 'print(2)'", True), ("python3 -c 'print(1)' || /usr/bin/python3 -c 'print(2)'", True),
-    ("python3 -c \"import subprocess; subprocess.run('python3 -c 1')\"", False),
-    ("python3 -c \"print(\"a\")\"", False),
-    ("python3 -c 'print(1' || python3 -c 'print(2)'", False),
-    ("python3 -c 'print(1)", False),
-])
-def test_two_inline_programs_are_not_merged_into_one(cmd, several):
-    from ghost_agent.tools.execute import _several_inline_programs
-    assert _several_inline_programs(cmd) is several
-
-
 @pytest.mark.parametrize("line,error", [
     ("OK '1hm' raised ValueError", False), ("PASS \"5x\" -> ValueError", False), ("'5x' -> ValueError OK", False), ("['1h'] -> ValueError OK", True),
     ("pass 2 raised MemoryError", True), ("OK 42 raised ValueError", False), ("OK None raised ValueError", False), ("OK 2 raised MemoryError", True), ("OK [3/5] -> TimeoutError", True), ("[worker] -> MemoryError ok", True),

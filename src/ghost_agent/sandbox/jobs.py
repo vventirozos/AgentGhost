@@ -1682,7 +1682,12 @@ class SandboxJobSupervisor:
             "_T=\"\"\n"
             "command -v timeout >/dev/null 2>&1 && "
             f"_T=\"timeout -k 5s {ceiling}s\"\n"
-            f"$_T {cmd}\n"
+            # §5BB: a shell without job control starts `… &` with SIGINT and SIGQUIT ignored, and a program
+            # inherits that: a test of its own Ctrl-C handling never saw the signal. Only `env` can undo it (a
+            # shell cannot `trap -` a signal that was ignored when it started). Probed like `timeout`.
+            "_E=\"\"\n"
+            "env --default-signal=INT,QUIT true >/dev/null 2>&1 && _E=\"env --default-signal=INT,QUIT\"\n"
+            f"$_T $_E {cmd}\n"
             "_rc=$?\n"
             # tmp+rename: a reader on the host must never see a half-written
             # sentinel and conclude "exit 0".

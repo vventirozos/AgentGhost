@@ -110,15 +110,17 @@ def test_forget_respects_the_released_lock(tmp_path):
 
 
 # ── execute: no destructive re-run, no bulk removal over released work ──────
-@pytest.mark.parametrize("cmd,unsafe", [
-    ("rm notes.md", True), ("rm a.txt b.txt", True), ("mv a b", True), ("cp a b", True),
-    ("find . -name x -delete", True), ("cat x.txt", False), ("python3 run.py", False), ("ls -la", False),
+# §5BB: `_never_started` replaced `_rerun_unsafe` — only a script its interpreter could not find is run again
+@pytest.mark.parametrize("cmd,again", [
+    ("rm notes.md", False), ("rm a.txt b.txt", False), ("mv a b", False), ("cp a b", False),
+    ("find . -name x -delete", False), ("cat x.txt", False), ("python3 run.py", True), ("ls -la", False),
 ])
-def test_a_destructive_final_segment_is_never_rerun_elsewhere(cmd, unsafe):
+def test_a_destructive_final_segment_is_never_rerun_elsewhere(cmd, again):
     """Fails in the world where a failed `rm notes.md` (missing in the
     project) was re-run from the root and deleted the root's file."""
-    from ghost_agent.tools.execute import _rerun_unsafe
-    assert _rerun_unsafe(cmd) is unsafe
+    from ghost_agent.tools.execute import _never_started
+    miss = "python3: can't open file '/workspace/projects/a/run.py': [Errno 2] No such file or directory"
+    assert bool(_never_started(cmd, miss)) is again
 
 
 @pytest.mark.parametrize("cmd", ["rm -rf projects", "rm -rf *", "rm -rf ./*", "rm -r projects/",
@@ -328,14 +330,16 @@ def test_forgetting_a_memory_is_not_refused_in_a_released_project(tmp_path):
     assert "RELEASED" not in out
 
 
-@pytest.mark.parametrize("cmd,unsafe", [
-    ("python -m pytest -q tests/test_app.py 2>&1", False), ("ls x 2>/dev/null", False),
-    ("python3 run.py >/dev/null 2>&1", False), ("find . -name x", False),
-    ("find . -name '*.pyc' -delete", True), ("echo hi > out.txt", True), ("cat a >> b", True),
+@pytest.mark.parametrize("cmd,again", [
+    ("python -m pytest -q tests/test_app.py 2>&1", False), ("ls x; python3 run.py 2>/dev/null", True),
+    ("python3 run.py >/dev/null 2>&1", True), ("find . -name '*.pyc' -delete; python3 run.py", False),
+    ("echo hi > out.txt; python3 run.py", False), ("cat a >> b; python3 run.py", False),
+    ("python3 run.py > out.txt", False),
 ])
-def test_rerun_safety_second_review(cmd, unsafe):
-    from ghost_agent.tools.execute import _rerun_unsafe
-    assert _rerun_unsafe(cmd) is unsafe
+def test_rerun_safety_second_review(cmd, again):
+    from ghost_agent.tools.execute import _never_started
+    miss = "python3: can't open file '/workspace/projects/a/run.py': [Errno 2] No such file or directory"
+    assert bool(_never_started(cmd, miss)) is again
 
 
 @pytest.mark.parametrize("cmd,wd,blocked", [
@@ -476,13 +480,16 @@ def test_bulk_removal_bypasses_are_refused(cmd, wd):
     assert "RELEASED" in str(_released_shell_block(_Store(), cmd, workdir=wd))
 
 
-@pytest.mark.parametrize("cmd,unsafe", [
-    ("FOO=1 rm a b", True), ("nohup rm x", True), ("bash -c 'rm a b'", True), ("xargs rm < list", True),
-    ("echo hi &> out.txt", True), ('echo "a>b"', False), ("python3 -c 'print(1>0)'", False),
+@pytest.mark.parametrize("cmd,again", [
+    ("FOO=1 rm a b; python3 run.py", False), ("nohup rm x; python3 run.py", False),
+    ("bash -c 'rm a b'; python3 run.py", False), ("xargs rm < list; python3 run.py", False),
+    ("echo hi &> out.txt; python3 run.py", False), ('echo "a>b"; python3 run.py', True),
+    ("python3 -c 'print(1>0)'; python3 run.py", False),
 ])
-def test_rerun_safety_third_review(cmd, unsafe):
-    from ghost_agent.tools.execute import _rerun_unsafe
-    assert _rerun_unsafe(cmd) is unsafe
+def test_rerun_safety_third_review(cmd, again):
+    from ghost_agent.tools.execute import _never_started
+    miss = "python3: can't open file '/workspace/projects/a/run.py': [Errno 2] No such file or directory"
+    assert bool(_never_started(cmd, miss)) is again
 
 
 def test_only_named_relations_and_birthdates_are_durable():

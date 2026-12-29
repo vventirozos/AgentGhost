@@ -781,7 +781,5 @@ def test_browser_tool_definition_advertises_all_ops():
 def test_browser_tool_in_forbidden_import_list():
     """Native tools must not be importable as Python modules — make
     sure `browser` is on the execute-guard blocklist."""
-    exec_path = Path(__file__).parent.parent / "src/ghost_agent/tools/execute.py"
-    content = exec_path.read_text()
-    # The forbidden_modules list is in the file — check `browser` is on it
-    assert '"browser"' in content and "forbidden_modules" in content
+    from ghost_agent.tools.execute import _imports_native_tool
+    assert _imports_native_tool("import browser\nbrowser.open()") == "browser"

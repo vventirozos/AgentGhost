@@ -227,13 +227,12 @@ def _function_tree(module, name: str) -> ast.AST:
 
 def test_every_model_shell_adoption_is_normalised():
     """R1: the class is 'a sandbox exit code adopted in the command path'.
-    Four sites today (primary, scope-flap heal, /workspace remap, root
-    retry). The script path (`cmd` — a `python3 <file>` the TOOL built, no
+    Two sites (the run, and §5BB the one retry from another folder). The script path (`cmd` — a `python3 <file>` the TOOL built, no
     `$?` idiom possible, bash's own 137 already truthful) is the one
     deliberate exemption; anything else un-normalised fails here."""
     tree = _function_tree(ex, "tool_execute")
     adoptions = _sandbox_adoptions(tree)
-    assert len(adoptions) >= 6, adoptions
+    assert len(adoptions) >= 5, adoptions
     # A tool-BUILT command is a literal / f-string at the call (`test -f
     # {conn_file}` kernel probes); a MODEL command travels in a name
     # (`cmd_str`, `_remapped`). `cmd` is the script path's `python3 <file>`.
@@ -242,7 +241,7 @@ def test_every_model_shell_adoption_is_normalised():
                    if c and c.isidentifier() and c not in exempt_cmd_names]
     un = _unnormalised(model_shell, _normalisations(tree))
     assert not un, f"sandbox exits adopted without _normalise_exit: {un}"
-    assert len(model_shell) == 4, model_shell
+    assert len(model_shell) == 2, model_shell
     assert {c for _, c, _ in model_shell} == {"cmd_str", "_re_cmd"}
 
 
