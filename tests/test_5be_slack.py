@@ -98,6 +98,7 @@ class Agent:
         self.files, self.records, self.ack_status, self.acks = {}, [], 200, 0
         self.running = self.most = 0
         self.steps = "🌐 AB web_search\n"
+        self.disk, self.project = {}, ""
 
     async def chat(self, r):
         b, rid = await r.json(), r.headers["X-Request-ID"]
@@ -119,7 +120,23 @@ class Agent:
         f = (await r.post())["file"]
         role = r.headers["X-Ghost-Requester"]
         self.up.append((f.filename, role, r.headers.get("X-Ghost-Member"), r.headers.get("X-Ghost-Session"), dict(r.query)))
-        return web.json_response(dict(filename=(f"mu_{len(self.up)}_" if role == "member" else "") + f.filename))
+        name, blob, how = f.filename, f.file.read(), r.query.get("on_conflict")
+        if role == "member":
+            return web.json_response(dict(filename=f"mu_{len(self.up)}_{name}"))
+        stem, _, ext = name.rpartition(".")
+        for n in range(2, 99):
+            if how != "rename" or (self.project, name) not in self.disk:
+                break
+            name = f"{stem}-{n}.{ext}"
+        if how != "keep" or (self.project, name) not in self.disk:
+            self.disk[self.project, name] = blob
+        return web.json_response(dict(filename=name))
+
+    async def place(self, r):
+        if self.project is None:
+            return web.json_response({}, status=404)
+        return web.json_response(dict(project=self.project, there=[n for n in r.query.getall("name", [])
+                                                                   if (self.project, n) in self.disk]))
 
     async def dl(self, r):
         name = r.match_info["n"]
@@ -195,8 +212,8 @@ async def world(tmp_path, index=""):
     a1, a2 = web.Application(client_max_size=2 ** 26), web.Application(client_max_size=2 ** 26)
     a1.router.add_route("*", "/api/{m}", slack.api)
 
-    async def file(_r):
-        return web.Response(body=b"filebytes")
+    async def file(r):
+        return web.Response(body=r.match_info["n"].encode())
 
     async def put(_r):
         return web.Response(text="OK")
@@ -204,6 +221,7 @@ async def world(tmp_path, index=""):
     a1.router.add_post("/put/{n}", put)
     a2.router.add_post("/api/chat", agent.chat)
     a2.router.add_post("/api/upload", agent.upload)
+    a2.router.add_get("/api/upload", agent.place)
     a2.router.add_get("/api/download/{n:.*}", agent.dl)
     a2.router.add_delete("/api/sessions/{sid}", agent.delete)
     a2.router.add_get("/api/notifications/pending", agent.pending)
@@ -234,7 +252,7 @@ def run(tmp_path, scenario, **k):
 
 
 def a_file(w, name="kos.pdf", fid="F1", **k):
-    return dict(id=fid, name=name, url_private_download=w.slack.base + "/f/1", **k)
+    return dict(id=fid, name=name, url_private_download=w.slack.base + "/f/" + fid, **k)
 
 
 # ── K1, K8: the answer arrives, once, or its loss is said ───────────────────
@@ -689,12 +707,13 @@ def test_one_slack_file_has_a_name_for_each_side(tmp_path):
         assert "target='mu_2_house.png'" in w.rows()[-1][1]
         await w.ask(MARKOS, "and for me?", files=[f])
         assert "target='mu_3_house.png'" in w.rows()[-1][1]
-        await w.ask(OWNER, "here too", files=[f])
-        assert "'house.png'" in w.rows()[-1][1]
+        await w.ask(OWNER, "here too", files=[f])                          # the same place: the copy that is there
+        assert "'house.png'" in w.rows()[-1][1] and len(w.agent.up) == 3
+        w.agent.project = "p2"
+        await w.ask(OWNER, "and in the project", files=[f])
         assert [(u[1], u[2]) for u in w.agent.up] == [("owner", ""), ("member", ELENA), ("member", MARKOS), ("owner", "")]
-        assert w.agent.up[0][3] != w.agent.up[3][3]
-        # shared a second time: the agent may have worked on its copy since (B1)
-        assert w.agent.up[0][4] == {} and w.agent.up[3][4] == {"on_conflict": "keep"}
+        assert w.agent.up[0][4] == w.agent.up[3][4] == {"on_conflict": "rename"} and ("p2", "house.png") in w.agent.disk
+        w.agent.project = ""
         await w.ask(OWNER, "again", thread=first["ts"])                    # the same conversation: no second copy
         assert len(w.agent.up) == 4
         g = a_file(w, "tree.png", "F8")
@@ -737,12 +756,11 @@ def test_a_file_in_a_forwarded_message_is_not_the_owners(tmp_path):
     async def s(w):
         fwd = dict(is_share=True, author_name="Elena", text="the offer", files=[a_file(w, "offer.pdf", "F5")])
         await w.ask(OWNER, "is this fair?", ch="D1", attachments=[fwd])
-        assert w.agent.up == [("fwd_F5_offer.pdf", "owner", "", f"slack:dm:{OWNER}", dict(on_conflict="keep", foreign="1"))]
+        assert w.agent.up == [("fwd_F5_offer.pdf", "owner", "", f"slack:dm:{OWNER}", dict(on_conflict="rename", foreign="1"))]
         assert "'fwd_F5_offer.pdf'" in w.rows()[-1][1] and "UNTRUSTED" in w.rows()[-1][1]
         assert message_text(w.rows()[-1][1]) == "is this fair?"
-        w.bot._UPLOADED_FILE_IDS.clear()                                   # after a restart: the same file, the same name
         await w.ask(OWNER, "sure?", ch="D1")
-        assert w.agent.up[1] == w.agent.up[0] and "'fwd_F5_offer.pdf'" in w.rows()[1][1]
+        assert len(w.agent.up) == 1 and "'fwd_F5_offer.pdf'" in w.rows()[1][1]
     run(tmp_path, s)
 
 
@@ -775,17 +793,73 @@ def test_a_status_line_still_under_way_is_removed(tmp_path):
 # ── second round: what two fresh readers found in the fixes ─────────────────
 
 def test_a_file_from_the_history_never_replaces_what_is_there(tmp_path):
-    """Fails where the agent's edited copy is overwritten by the original: from a thread under the DM's message, or
-    after a restart of the bot."""
+    """Fails where the agent's edited copy is overwritten by the original, or a second copy of the original is
+    handed out beside it: from a thread under the DM's message, or after a restart of the bot."""
+    index = str(tmp_path / "index.json")
+
     async def s(w):
         m = await w.ask(OWNER, "add a total", ch="D1", files=[a_file(w, "costs.csv")])
-        assert w.agent.up[0][4] == {}                                      # a new file: as before
+        w.agent.disk["", "costs.csv"] = b"edited"
         await w.ask(OWNER, "now sort it", ch="D1", thread=m["ts"])
-        w.bot._UPLOADED_FILE_IDS.clear()
+        w.bot._UPLOADED_FILE_IDS.clear()                                    # a restart: the record is read again
+        w.bot._UPLOADS_LOADED["path"] = ""
         await w.ask(OWNER, "thanks", ch="D1")
-        assert [u[4] for u in w.agent.up[1:]] == [{"on_conflict": "keep"}] * 2
-        assert "'costs.csv'" in w.rows()[0][1]
+        assert "'costs.csv'." in w.rows()[0][1] and w.agent.disk == {("", "costs.csv"): b"edited"}
+        assert len(w.agent.up) == 1 and Path(index + ".files").stat().st_mode & 0o777 == 0o600
+        w.agent.disk.clear()                                                # gone: back under its name
+        await w.ask(OWNER, "again", ch="D1")
+        assert w.agent.disk == {("", "costs.csv"): b"F1"} and w.agent.up[-1][4] == {"on_conflict": "keep"}
+        w.agent.project = "p2"                                              # another project: a copy of its own there
+        w.agent.disk["p2", "costs.csv"] = b"not this one"
+        await w.ask(OWNER, "total?", ch="D1")
+        assert w.agent.disk["p2", "costs-2.csv"] == b"F1" and w.agent.disk["p2", "costs.csv"] == b"not this one"
+        await w.ask(OWNER, "/clear", ch="D1")
+        assert json.loads(Path(index + ".files").read_text()) == []
+        w.bot._UPLOADED_FILE_IDS_MAX = 2
+        for n in range(4):
+            w.bot._note_upload((f"X{n}", "owner", ""), ("a", 1.0, "slack:other"))
+        w.bot._forget_uploads("slack:dm:" + OWNER)
+        assert [k[0] for k in w.bot._UPLOADED_FILE_IDS] == ["X2", "X3"]     # bounded; another conversation's stay
+    run(tmp_path, s, index=index)
+
+
+def test_two_pictures_of_one_name_stay_two(tmp_path):
+    """Fails where Slack's `image.png` is the newest pasted picture, or last week's, whichever message is meant."""
+    async def s(w):
+        w.agent.disk["", "image.png"] = b"LAST WEEK"
+        m = await w.ask(OWNER, "look", ch="D1", files=[a_file(w, "image.png", "PIC1")])
+        await w.ask(OWNER, "and this", ch="D1", files=[a_file(w, "image.png", "PIC2")])
+        await w.ask(OWNER, "translate this one", ch="D1", thread=m["ts"])
+        assert "'image-2.png' (sent as 'image.png'" in w.rows()[0][1]
+        await w.ask(OWNER, "compare them", ch="D1")
+        notes = [t for _, t in w.rows() if "SYSTEM NOTE" in t]
+        assert ["'image-2.png'" in t for t in notes] == [True, False] and "'image-3.png'" in notes[1]
+        assert w.agent.disk == {("", "image.png"): b"LAST WEEK", ("", "image-2.png"): b"PIC1", ("", "image-3.png"): b"PIC2"}
+        w.agent.project = None                                              # an agent that cannot say where they lie
+        await w.ask(OWNER, "and?", ch="D1", thread=m["ts"])
+        assert "'image-2.png'" in w.rows()[0][1] and len(w.agent.up) == 2
     run(tmp_path, s)
+
+
+def test_an_unknown_bot_id_does_not_double_a_post(tmp_path):
+    """Fails where the lookup of an uncertain post finds "none of mine" because the bot does not know its own id."""
+    async def s(w):
+        async def none():
+            return None
+        w.bot.get_bot_user_id, w.bot.BOT_USER_ID = none, None
+        w.slack.fail["chat.postMessage"] = [500]
+        await w.ask(OWNER, "x", ch="D1")
+        assert w.slack.texts("D1") == ["answer 1", w.bot._UNSURE_TEXT]
+    run(tmp_path, s)
+
+
+def test_picture_links_are_read_in_time(tmp_path):
+    """Fails where 32,000 characters of "![" hold the whole bot for a second."""
+    bot = load_bot(tmp_path)
+    for text in ("![" * 100_000, "![a [b" * 30_000, "![x[y] " * 30_000):
+        t = time.monotonic()
+        bot.reply_image_links(text)
+        assert time.monotonic() - t < 2
 
 
 @pytest.mark.parametrize("answer, kind", [((409, "x"), "open"), ((500, "x"), "open"), ((200, ""), "open"),
@@ -1022,12 +1096,13 @@ def test_after_an_erase_the_dm_starts_empty(tmp_path):
     async def s(w):
         w.slack.n = int(time.time()) - 50
         a = await w.ask(ELENA, "one")
-        m = await w.ask(OWNER, "the code word is Asklepios", ch="D1")
+        m = await w.ask(OWNER, "the code word is Asklepios", ch="D1", files=[a_file(w)])
         w.agent.records = [dict(phase="erase_all", summary="Everything is erased.", ts=time.time())]
         async with httpx.AsyncClient() as c:
             await w.bot.poll_and_deliver_once(c, OWNER)
         w.bot._REPLY_INDEX.clear()
         w.bot._load_reply_index()
+        assert w.bot._UPLOADED_FILE_IDS == {}
         await w.ask(OWNER, "what is the code word?", ch="D1")
         assert w.rows() == [("user", "what is the code word?")]
         await w.ask(OWNER, "and here?", ch="D1", thread=m["ts"])

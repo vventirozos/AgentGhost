@@ -148,6 +148,26 @@ async def test_keep_leaves_the_file_that_is_there(world, monkeypatch):
     assert r["filename"].startswith("mu_") and "kept" not in r
 
 
+async def test_the_place_of_an_upload_is_told(world, monkeypatch):
+    """§5BE. Fails where the bot cannot learn that a file is gone, or that the conversation moved to another project
+    whose file of the same name is a different one."""
+    from starlette.datastructures import Headers, QueryParams
+    agent, sandbox, pid = world
+
+    async def ask(names, **h):
+        req = _Req(Headers(h), QueryParams([("name", n) for n in names]))
+        with patch.object(R, "get_agent", return_value=agent):
+            return await R.upload_place(req)
+    names = ["keep.txt", "gone.txt", "../secret.txt", "projects"]
+    (sandbox.parent / "secret.txt").write_text("x")
+    assert await ask(names) == {"project": "", "there": ["keep.txt"]}
+    monkeypatch.setattr(R, "_session_focus_pid", lambda a, r: pid)
+    assert await ask(names) == {"project": pid, "there": []}
+    with pytest.raises(HTTPException) as e:
+        await ask(names, **{"X-Ghost-Requester": "member"})
+    assert e.value.status_code == 403
+
+
 # ── (b) the project id ───────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("pid", ["../../x", "/abs", "..", "a/b", "x\x00y", "../../../esc"])

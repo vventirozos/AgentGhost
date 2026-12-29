@@ -917,7 +917,7 @@ def test_the_file_note_follows_the_requesters_role(bot, monkeypatch, member, exp
         {"ts": "2.0", "user": STRANGER if member else OWNER, "text": "@Ghost describe it"},
     ]}), raising=False)
     msgs = _run(bot.build_thread_context("C1", "1.0", "2.0", requester=STRANGER if member else OWNER))
-    assert msgs[0]["content"].endswith(bot._file_note("mu_1_a.png", member=member))
+    assert msgs[0]["content"].endswith(bot._file_note("mu_1_a.png", member=member, sent_as="a.png"))
 
 
 

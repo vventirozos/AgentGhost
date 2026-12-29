@@ -5024,6 +5024,25 @@ def _record_upload_change(agent, file_path: Path, replaced: bool, kept) -> None:
         logger.warning("upload: project change not recorded", exc_info=True)
 
 
+@router.get("/api/upload", dependencies=[Security(verify_api_key)])
+async def upload_place(request: Request):
+    """§5BE: where an upload of the owner's in this conversation goes (``project``, "" for the root), and which of
+    the ``?name=…`` files lie there now. The Slack bot asks before it sends a file again."""
+    agent = get_agent(request)
+    if parse_requester_role(request.headers.get("X-Ghost-Requester")) == "member":
+        raise HTTPException(status_code=403, detail="Only for the owner's uploads.")
+    from ..tools.file_system import project_scoped_sandbox
+    pid = _session_focus_pid(agent, request)
+    pid = pid if pid and _project_exists(agent, pid) else None
+    folder = project_scoped_sandbox(agent.context, explicit_project_id=pid)[0]
+
+    def _there(name) -> bool:
+        path = (folder / name).resolve()
+        return _is_within(folder, path) and path.is_file()
+    names = [n for n in request.query_params.getlist("name")[:100] if _transfer_name_ok(n)]
+    return {"project": pid or "", "there": await asyncio.to_thread(lambda: [n for n in names if _there(n)])}
+
+
 @router.post("/api/upload", dependencies=[Security(verify_api_key)])
 async def upload_file(request: Request, file: UploadFile = File(...)):
     agent = get_agent(request)
@@ -5061,7 +5080,7 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         stored_name = file.filename
         # §4XY: `?on_conflict=rename` (the dashboard) keeps a file that is already there and
         # stores this one beside it as `name-2.ext`; without it an upload replaces, as before
-        # §5BE: `?on_conflict=keep` (the Slack bot, for a file of an earlier message) leaves the file
+        # §5BE: `?on_conflict=keep` (the Slack bot, for a file that was there and is gone) leaves the file
         # that is there and answers with its name; `?foreign=1`: another person's file, handed on by the owner
     _on_conflict = "" if _member_upload else str((_qp.get("on_conflict") if _qp else None) or "").strip().lower()
     _rename, _keep = _on_conflict == "rename", _on_conflict == "keep"

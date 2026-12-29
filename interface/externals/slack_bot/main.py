@@ -283,8 +283,9 @@ _DOWNLOAD_NAME_MAX = 512
 _DOWNLOAD_FORBIDDEN = frozenset("?#\\)\"'>")
 #: a link's label may itself hold a pair of brackets ("Kos [draft]")
 _LABEL = r"\[((?:[^\[\]\n]|\[[^\[\]\n]*\]){0,1000})\]"
-# (a picture's label may be its whole prompt, line breaks included)
-_REPLY_IMAGE_RE = re.compile(r"!\[(?:[^\[\]]*\[[^\[\]]*\][^\[\]]*|[^\]]*)\]\((/api/download/[^)]*)\)")
+# (a picture's label may be its whole prompt, line breaks included; it ends
+# where the next picture begins, or a text full of "![" takes seconds)
+_REPLY_IMAGE_RE = re.compile(r"!\[(?:[^\[\]]*\[[^\[\]]*\][^\[\]]*|(?:[^\]!]|!(?!\[))*)\]\((/api/download/[^)]*)\)")
 # what the bot uploads as a picture; SVG is markup, not pixels
 _IMAGE_CONTENT_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"})
 _httpx_url = httpx.URL
@@ -1638,10 +1639,11 @@ async def _bring_files(row: dict, requester: str | None, session_id: str | None)
         if requester != OWNER_ID and sender != requester:
             notes.append("[An earlier attachment by someone else is not available in this conversation.]")
             continue
-        filename = await upload_file_to_agent(f, uploader=sender, session_id=session_id, earlier=True)
+        filename = await upload_file_to_agent(f, uploader=sender, session_id=session_id)
         if filename:
             notes.append(_file_note(filename, member=requester != OWNER_ID,
-                                    foreign=bool(f.get("_forwarded")) or sender not in (OWNER_ID, requester)))
+                                    foreign=bool(f.get("_forwarded")) or sender not in (OWNER_ID, requester),
+                                    sent_as=f.get("name")))
         else:
             # Mirror _process_message's honesty note (R3): an oversized
             # attachment announced on turn N must not silently vanish from
@@ -1681,10 +1683,11 @@ def _with_current(rows: list, event: dict | None, current_text, there: bool = Fa
 # File ingestion: Slack → agent sandbox via /api/upload
 # ---------------------------------------------------------------------------
 
-def _file_note(filename: str, member: bool = False, foreign: bool = False) -> str:
+def _file_note(filename: str, member: bool = False, foreign: bool = False, sent_as=None) -> str:
     # the name is the uploader's text (fresh review: template tokens in a file
     # name reached the model raw)
     filename = _defuse_labels(_defuse_markup(str(filename or "")))
+    sent_as = _defuse_labels(_defuse_markup(os.path.basename(str(sent_as or ""))))
     if foreign:
         # attached by ANOTHER channel member: in whoever's turn this is, its
         # contents are someone else's words (agent §4KJ R8)
@@ -1697,31 +1700,91 @@ def _file_note(filename: str, member: bool = False, foreign: bool = False) -> st
         return (f"[SYSTEM NOTE: The user attached a file named '{filename}'. "
                 f"If it is an image or a PDF, inspect it with vision_analysis "
                 f"(target='{filename}').]")
-    return (f"[SYSTEM NOTE: The user attached a file named '{filename}'. It "
+    also = f" (sent as '{sent_as}'; another file had that name)" if sent_as and sent_as != filename else ""
+    return (f"[SYSTEM NOTE: The user attached a file named '{filename}'{also}. It "
             f"has been uploaded to your sandbox. Use your file_system or "
             f"knowledge_base tools to interact with it.]")
 
 
-# (Slack file id, whose copy, conversation) → (sandbox filename, upload ts).
-# §5BE K10: keyed by the file id alone, a member who shared on a file of the
-# owner's was told the owner's file name, which a member's turn may not open.
-# The owner's copy lands in the conversation's project: one per conversation;
-# a member's is stored under a fresh name of their own: one per member.
-# build_thread_context rebuilds the WHOLE thread history on every message,
-# so without this each subsequent turn re-uploaded every earlier attachment
-# — re-POSTing the original over the agent's copy and silently CLOBBERING
-# any edits the agent had made to it in the meantime ("fix this file" flows
-# lost their fix on the owner's next message). A cache hit keeps the
-# [SYSTEM NOTE] in the rebuilt context but skips the network round-trips.
-# TTL-bounded (not process-lifetime): the upload lands in the ACTIVE
-# project's scope and sandbox sweeps can delete it, so an old hit could
-# assert a file that no longer exists where the note claims — a few hours
-# kills the every-message clobber while re-asserting reality daily-ish.
-# In-memory only: after a bot restart a file is sent once more, and the agent
-# keeps what it has (`on_conflict=keep`).
+# Which Slack file lies where on the agent. build_thread_context rebuilds the
+# whole history on every message; without this each earlier attachment was
+# sent again and overwrote the copy the agent had edited. By the file's ID:
+# Slack calls every pasted picture `image.png` (§5BE).
+#   (file id, "owner", project id or "") → (stored name, when, conversation)
+#   (file id, "member", member id)       → (stored name, when)
+# A member is never told the owner's name for a file (K10): theirs is stored
+# under a fresh name at every upload, and sent again after a few hours. The
+# owner's is looked for on the agent each time. Kept beside the reply index.
 _UPLOADED_FILE_IDS: dict = {}
 _UPLOADED_FILE_IDS_MAX = 512
 _UPLOAD_CACHE_TTL_S = 6 * 3600.0
+_UPLOADS_LOADED: dict = {"path": ""}
+
+
+def _uploads_path() -> str:
+    return REPLY_INDEX_PATH + ".files" if REPLY_INDEX_PATH else ""
+
+
+def _uploads() -> dict:
+    path = _uploads_path()
+    if _UPLOADS_LOADED["path"] != path:
+        _UPLOADS_LOADED["path"] = path
+        if path:
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    _UPLOADED_FILE_IDS.update({tuple(k): tuple(v) for k, v in json.load(fh)})
+            except FileNotFoundError:
+                pass
+            except Exception as e:  # noqa: BLE001
+                logger.warning("record of uploaded files unreadable (%s) — starting empty", type(e).__name__)
+    return _UPLOADED_FILE_IDS
+
+
+def _save_uploads() -> None:
+    path = _uploads_path()
+    if not path:
+        return
+    try:
+        fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump([[k, v] for k, v in _UPLOADED_FILE_IDS.items()], fh)
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        logger.warning("record of uploaded files not saved (%s)", e)
+
+
+def _note_upload(key: tuple, value: tuple) -> None:
+    rows = _uploads()
+    rows.pop(key, None)
+    while len(rows) >= _UPLOADED_FILE_IDS_MAX:
+        rows.pop(next(iter(rows)))
+    rows[key] = value
+    _save_uploads()
+
+
+def _forget_uploads(session_id: str | None = None) -> None:
+    """After `/clear` what that conversation sent, after "erase everything" (None) all of it."""
+    rows = _uploads()
+    for k in [k for k, v in rows.items() if session_id is None or v[2:] == (session_id,)]:
+        del rows[k]
+    _save_uploads()
+
+
+async def _owners_copy(client, file_id: str, headers: dict) -> tuple:
+    """(the project the conversation is in, the name this file has there, does
+    it still lie there?). An agent that cannot say: the last name known."""
+    known = {k[2]: v[0] for k, v in _uploads().items() if file_id and k[:2] == (file_id, "owner")}
+    try:
+        r = await client.get(f"{GHOST_API_BASE}/api/upload?" + "&".join(
+            "name=" + _url_quote(n, safe="") for n in dict.fromkeys(known.values())), headers=headers)
+        body = r.json() if r.status_code == 200 else {}
+        folder, there = body["project"], body["there"]
+    except Exception as e:  # noqa: BLE001
+        logger.warning("the agent did not say where its files are: %s: %s", type(e).__name__, e)
+        folder = next(reversed(known), "")
+        return folder, known.get(folder), True
+    return folder, known.get(folder), known.get(folder) in there
+
 
 # One Slack message = one agent turn (2026-10-20). A member's "@Ghost dress
 # this lady … as a witch" with a photo reached handle_mention TWICE in the
@@ -1797,19 +1860,18 @@ def _slack_session_id(thread_ts: str | None, requester: str | None) -> str:
 
 
 async def upload_file_to_agent(file_info: dict, uploader: str | None = None,
-                               session_id: str | None = None, earlier: bool = False) -> str | None:
-    """Fetch a Slack attachment and hand it to the agent via /api/upload.
+                               session_id: str | None = None) -> str | None:
+    """Fetch a Slack attachment and hand it to the agent via /api/upload;
+    returns the name it has there.
 
-    The old path wrote directly into a locally-mounted sandbox dir, which
-    only worked when the bot shared a filesystem (and the exact path) with
-    the agent. The API does its own traversal/containment checks and lands
-    the file in the active project's scope; we still basename() the Slack
-    name (attacker-controlled metadata) as defense-in-depth.
+    The API does its own traversal/containment checks and lands the file in
+    the active project's scope; we still basename() the Slack name
+    (attacker-controlled metadata) as defense-in-depth.
 
-    ``earlier``: the file of a message that was answered before. The agent may
-    have worked on its copy since, so what stands there under the name is kept
-    (§5BE B1: after a restart of the bot the original replaced it); the same
-    for a file the owner shares a second time."""
+    §5BE: no Slack file ever replaces another file. One that is on record for
+    this place and still lies there is not sent again (the agent may have
+    worked on it); one that is gone goes back under its name; any other gets a
+    name nothing holds."""
     url = file_info.get("url_private_download")
     filename = os.path.basename(file_info.get("name") or "")
     if not url or not filename or filename in (".", ".."):
@@ -1821,51 +1883,49 @@ async def upload_file_to_agent(file_info: dict, uploader: str | None = None,
             "(GHOST_SLACK_MAX_UPLOAD_MB)", filename, size, _MAX_UPLOAD_BYTES)
         return None
     file_id = str(file_info.get("id") or "")
-    query = {}
-    if requester_role_header(uploader, OWNER_ID) == "owner":
-        cache_key = (file_id, "owner", session_id or "")
-        if file_info.get("_forwarded"):
-            # §5BE B7: another person's file that the OWNER forwarded: among
-            # the owner's files, so that the owner's turn can read it, under a
-            # name of its own, and not taken for the owner's words
-            filename = f"fwd_{re.sub(r'[^A-Za-z0-9]', '', file_id) or uuid.uuid4().hex[:8]}_{filename[-100:]}"
-            query = {"on_conflict": "keep", "foreign": "1"}
-        elif earlier or any(k[:2] == cache_key[:2] for k in _UPLOADED_FILE_IDS if file_id):
-            query = {"on_conflict": "keep"}
-    else:
-        cache_key = (file_id, "member", member_id_header(uploader, OWNER_ID))
-    if file_id and cache_key in _UPLOADED_FILE_IDS:
-        cached_name, cached_ts = _UPLOADED_FILE_IDS[cache_key]
+    owners = requester_role_header(uploader, OWNER_ID) == "owner"
+    member_key = (file_id, "member", member_id_header(uploader, OWNER_ID))
+    if file_id and not owners and member_key in _uploads():
+        cached_name, cached_ts = _uploads()[member_key]
         if time.time() - cached_ts < _UPLOAD_CACHE_TTL_S:
             return cached_name
-        _UPLOADED_FILE_IDS.pop(cache_key, None)  # expired → re-upload
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
-            slack_headers = {
-                "Authorization": f"Bearer {os.environ.get('SLACK_BOT_TOKEN')}"}
-            resp = await client.get(url, headers=slack_headers)
+            # who uploaded: a member's attachment is stored under a fresh name
+            # and never overwrites the owner's files (agent §4KJ R6)
+            agent_headers = {**AUTH_HEADERS,
+                             "X-Ghost-Requester": requester_role_header(uploader, OWNER_ID),
+                             "X-Ghost-Member": member_id_header(uploader, OWNER_ID),   # §4QG: whose
+                             # §4SX B0: lands in this thread's focused project
+                             **({"X-Ghost-Session": session_id} if session_id else {})}
+            query: dict = {}
+            folder = ""
+            if owners:
+                folder, name, there = await _owners_copy(client, file_id, agent_headers)
+                if name and there:
+                    return name
+                query = {"on_conflict": "keep" if name else "rename"}
+                if file_info.get("_forwarded"):
+                    # §5BE B7: another person's file that the OWNER forwarded:
+                    # among the owner's files, so that the owner's turn can
+                    # read it, but not taken for the owner's words
+                    filename = f"fwd_{re.sub(r'[^A-Za-z0-9]', '', file_id) or uuid.uuid4().hex[:8]}_{filename[-100:]}"
+                    query["foreign"] = "1"
+                filename = name or filename
+            resp = await client.get(url, headers={
+                "Authorization": f"Bearer {os.environ.get('SLACK_BOT_TOKEN')}"})
             resp.raise_for_status()
-            up = await client.post(
-                f"{GHOST_API_BASE}/api/upload", params=query,
-                # who uploaded: a member's attachment is stored under a fresh
-                # name and never overwrites the owner's files (agent §4KJ R6)
-                headers={**AUTH_HEADERS,
-                         "X-Ghost-Requester": requester_role_header(uploader, OWNER_ID),
-                         "X-Ghost-Member": member_id_header(uploader, OWNER_ID),   # §4QG: whose
-                         # §4SX B0: lands in this thread's focused project
-                         **({"X-Ghost-Session": session_id} if session_id else {})},
-                files={"file": (filename, resp.content)},
-            )
+            up = await client.post(f"{GHOST_API_BASE}/api/upload", params=query, headers=agent_headers,
+                                   files={"file": (filename, resp.content)})
             if up.status_code == 200:
                 try:
                     filename = (up.json() or {}).get("filename") or filename
                 except Exception:  # noqa: BLE001
                     pass
-                if file_id:
-                    while len(_UPLOADED_FILE_IDS) >= _UPLOADED_FILE_IDS_MAX:
-                        _UPLOADED_FILE_IDS.pop(
-                            next(iter(_UPLOADED_FILE_IDS)))
-                    _UPLOADED_FILE_IDS[cache_key] = (filename, time.time())
+                if file_id and owners:
+                    _note_upload((file_id, "owner", folder), (filename, time.time(), session_id or ""))
+                elif file_id:
+                    _note_upload(member_key, (filename, time.time()))
                 return filename
             logger.error(f"/api/upload returned {up.status_code} for {filename}")
     except Exception as e:  # noqa: BLE001
@@ -2082,6 +2142,8 @@ async def _find_own_post(channel, thread_ts, after_ts, text, known=()):
     was taken for it.) ``known``: the ts of the parts of this answer that are
     posted already. False when there is none, None when Slack cannot be asked."""
     try:
+        if not BOT_USER_ID:
+            return None              # whose posts these are cannot be told
         after, want = float(after_ts), _text_key(text)
         if thread_ts:
             resp = await app.client.conversations_replies(channel=channel, ts=thread_ts, oldest=str(after_ts),
@@ -2089,7 +2151,7 @@ async def _find_own_post(channel, thread_ts, after_ts, text, known=()):
         else:
             resp = await app.client.conversations_history(channel=channel, oldest=str(after_ts), limit=200)
         found = [m for m in resp.get("messages") or []
-                 if BOT_USER_ID and m.get("user") == BOT_USER_ID and float(m.get("ts") or 0) > after
+                 if m.get("user") == BOT_USER_ID and float(m.get("ts") or 0) > after
                  and str(m.get("text") or "").strip() and m["ts"] not in known and not lookup_reply(channel, m["ts"])
                  and _text_key(m["text"]) == want]
     except Exception as e:  # noqa: BLE001
@@ -2265,7 +2327,7 @@ async def _process_message(messages: list, say, thread_ts: str | None = None,
                                                   session_id=_slack_session_id(thread_ts, requester))
             if filename:
                 note = _file_note(filename, member=bool(requester and requester != OWNER_ID),
-                                  foreign=bool(file_info.get("_forwarded")))
+                                  foreign=bool(file_info.get("_forwarded")), sent_as=file_info.get("name"))
             else:
                 # A skipped/failed ingest must not be SILENT to the model
                 # (R2 review): "analyze this" + a capped 60MB file used to
@@ -2714,6 +2776,7 @@ async def handle_direct_message(event, say, body=None):
             return
         if is_clear_command(user_text) and not files:
             # the message itself is the mark: `build_thread_context` reads nothing before it
+            _forget_uploads(session_id)
             done = await forget_conversation(session_id)
             await post_notice(say, _CLEARED_TEXT if done else _CLEARED_PARTLY_TEXT, thread_ts)
             return
@@ -3022,6 +3085,7 @@ async def poll_and_deliver_once(client, channel: str, poster=None) -> int:
         _set_posted_keys(_posted_keys() + done)
         if erased:                # the DM's context starts after this post
             _keep_notice(resp, None, "erased")
+            _forget_uploads()
     if fresh:
         logger.info(f"delivered {len(fresh)} notification(s) → {channel}")
     # Ack every response whose watermark MOVED (or that delivered records),
