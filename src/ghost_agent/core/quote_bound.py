@@ -611,12 +611,16 @@ _LIST_SEP_FORMS = tuple(c + w for c in (",", ", ", " ", " , ", " ,")
                         for w in ("", "and ", "or ", "y ", "et ", "und ", "ou ", "oder ", "και ", "& "))
 
 
+#: …and the words `_goes_on` has to see whole
+_HELD_FORMS = _LIST_SEP_FORMS + tuple(f" {w} " for w in ("but", "so", "which", "that", "who"))
+
+
 def _sep_begun(t: str) -> bool:
-    """Can ``t`` still grow into what stands between two markers?"""
+    """Can ``t`` still grow into what stands between two markers, or into a word that decides about them?"""
     if len(t) > 24:                                         # read again for every character: never a long run of spaces
         return False
     t = re.sub(r"[ \t]+", " ", t).lower()
-    return any(f.startswith(t) for f in _LIST_SEP_FORMS)
+    return any(f.startswith(t) for f in _HELD_FORMS)
 
 
 #: at most this many names are looked up per reply
@@ -655,7 +659,7 @@ def _goes_on(before: str, after: str) -> bool:
     """The sentence goes on right after a list of sources ("A rose [src: …] and [src: …] B fell"): its last comma or "and"
     belongs to the sentence."""
     return bool(re.search(r"[^\s(,.;:!?]\s*$", before[-20:]) and not re.search(r"\n\s*$", before[-20:])
-                and re.match(r"[ \t]*[^\s.,;:!?)]", after))
+                and re.match(r"[ \t]*(?!(?:and|or|but|so|which|that|who)\b|[-\u2014\u2013&(])[^\s.,;:!?)]", after, re.I))
 
 
 def _shown_quote(q: str) -> str:
@@ -715,7 +719,7 @@ def _read_lists(masked: str, marks: list, stands) -> Tuple[str, set]:
             return m.group(0)
         phs = [f"\x02{i}\x03" for i in ids]
         if _goes_on(before, masked[at + len(m.group(0)):at + len(m.group(0)) + 40]):
-            phs.insert(-1, re.split(r"\x02\d+\x03", m.group(0))[-2].rstrip(" \t"))
+            phs.append(re.split(r"\x02\d+\x03", m.group(0))[-2].rstrip(" \t"))
         return "".join(phs)
     out, at = [], 0
     for i, part in enumerate(_FENCE_RE.split(masked)):

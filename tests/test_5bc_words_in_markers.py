@@ -54,6 +54,11 @@ CASES = [
     # …but an "and" of the sentence stays
     (f"The price was $79.99 {P1} and {P2} is now $59.99.", "The price was $79.99 and is now $59.99."),
     (f"The room is ready {NO} and {m('other.bin')}.", "The room is ready."),
+    (f"The bridge is closed {T1} and {T2} but the tunnel is open.", "The bridge is closed but the tunnel is open."),
+    (f"The bridge is closed {T1} and {T2} (until June).", "The bridge is closed (until June)."),
+    (f"The bridge is closed {T1} and {T2} \u2014 sadly.", "The bridge is closed \u2014 sadly."),
+    (f"Run it {T1} and {T2} `twice` a day.", "Run it and `twice` a day."),
+    (f"Run it {X1} and {X2} `twice` a day.", "Run it and `twice` a day."),
     (f"It is open. {T1}, {T2} Come in.", "It is open. Come in."),
     (f"Apple rose 3% {T1}, {T2} then fell.", "Apple rose 3%, then fell."),
     (f"The folder contains {A}, {B}.", 'The folder contains "shop/README.md", "shop/app.ini".'),
