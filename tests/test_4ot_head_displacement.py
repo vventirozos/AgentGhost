@@ -254,7 +254,7 @@ async def test_a_stream_counts_while_open_and_marks_at_its_end():
     L.note_head_reference(c, _head())
     seen = []
 
-    async def do(payload, use_coding=False):
+    async def do(payload, use_coding=False, **k):
         seen.append(c._main_streams_open)
         yield b"data: {}"
         yield b"data: [DONE]"
@@ -271,7 +271,7 @@ async def test_a_stream_counts_while_open_and_marks_at_its_end():
 async def test_a_stream_closed_early_releases_both_counters():
     c = _bare_client()
 
-    async def do(payload, use_coding=False):
+    async def do(payload, use_coding=False, **k):
         yield b"data: {}"
         yield b"data: {}"
     c._do_stream_chat_completion = do
@@ -287,7 +287,7 @@ async def test_a_coding_pool_stream_is_not_the_main_slot():
     c.coding_clients = [{"url": "http://coder:8088"}]
     L.note_head_reference(c, _head())
 
-    async def do(payload, use_coding=False):
+    async def do(payload, use_coding=False, **k):
         yield b"data: {}"
     c._do_stream_chat_completion = do
     async for _ in c.stream_chat_completion(_head(tools=None), use_coding=True):
@@ -607,7 +607,7 @@ async def test_a_parked_stream_is_not_open_and_a_refused_one_marks_nothing(monke
     assert seen == [0] and int(getattr(c, "_main_streams_open", 0) or 0) == 0
     assert getattr(c, "_head_displaced", None) is None
 
-    async def broken(payload, use_coding=False):
+    async def broken(payload, use_coding=False, **k):
         raise RuntimeError("connect error")
         yield b""
     c._do_stream_chat_completion = broken
@@ -689,7 +689,7 @@ async def test_a_stream_passes_its_priority_to_the_mark():
     c = _bare_client()
     L.note_head_reference(c, _head())
 
-    async def do(payload, use_coding=False):
+    async def do(payload, use_coding=False, **k):
         yield b"data: {}"
     c._do_stream_chat_completion = do
     async for _ in c.stream_chat_completion(_head(tools=None)):

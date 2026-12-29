@@ -88,8 +88,7 @@ class ConsolidationGateError(Exception):
 #   * llm.py `raise RuntimeError("Upstream returned an empty/non-JSON
 #     response … the request did not complete.")` (post context-overflow
 #     / upstream restart)
-#   * llm.py `raise Exception("Max retries exceeded")` at the end of each
-#     retry loop.
+#   * "max retries exceeded": what other clients' retry loops say.
 _TRANSIENT_MESSAGE_MARKERS = (
     "max retries exceeded",
     "the request did not complete",

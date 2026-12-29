@@ -621,7 +621,7 @@ async def test_a_background_stream_saves_first(conv):
     async def hook(payload, label):
         order.append(f"hook:{label}")
 
-    async def stream(payload, use_coding):
+    async def stream(payload, use_coding, **k):
         order.append("stream")
         yield b"x"
     c.before_background_dispatch = hook

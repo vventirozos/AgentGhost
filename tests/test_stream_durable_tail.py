@@ -87,14 +87,13 @@ def test_exactly_one_call_site_is_guarded_and_it_is_the_right_one():
     from ghost_agent.core import agent as agent_mod
 
     tree = ast.parse(inspect.getsource(agent_mod))
-    guarded, bare = [], []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.AsyncFor):
-            continue
-        src = ast.unparse(node.iter)
-        if "stream_chat_completion" not in src:
-            continue
-        (guarded if "_stream_or_abort_frames" in src else bare).append(node)
+    # the calls themselves: since §5BI the turn's drain reads through `_until_stopped`, so it is no `async for` over it
+    def _calls(root):
+        return [n for n in ast.walk(root) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "stream_chat_completion"]
+    guarded = [c for n in ast.walk(tree) if isinstance(n, ast.Call)
+               and getattr(n.func, "id", "") == "_stream_or_abort_frames" for c in _calls(n)]
+    bare = [c for c in _calls(tree) if c not in guarded]
 
     assert len(guarded) == 1, (
         f"{len(guarded)} guarded stream drains — the final-generation site "

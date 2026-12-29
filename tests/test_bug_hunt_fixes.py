@@ -392,9 +392,8 @@ def test_llm_worker_and_swarm_have_exhaustion_break():
         "worker/swarm node-exhaustion break guard missing"
 
 
-def test_llm_stream_does_not_retry_after_yield():
-    src = (SRC / "core" / "llm.py").read_text()
-    assert "yielded_any" in src, "mid-stream retry duplicate-output guard missing"
+# (test_llm_stream_does_not_retry_after_yield read the source for a variable's name; since §5BI the behaviour is pinned
+# by tests/test_5bi_server_restart.py, test_a_stream_without_its_end_is_a_break.)
 
 
 def test_api_generate_never_forwards_stream_true():

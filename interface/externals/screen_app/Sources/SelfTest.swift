@@ -125,6 +125,8 @@ enum SelfTest {
         check("text", Wire.parse(#"data: {"choices":[{"delta":{"content":"hi"}}]}"#) == .text("hi"))
         check("retract", Wire.parse(#"data: {"choices":[{"delta":{}}],"ghost":{"retract":true}}"#) == .retract)
         check("step", Wire.parse(#"data: {"ghost":{"progress":{"label":"Searching"}}}"#) == .step("Searching"))
+        check("a step taken back", Wire.parse(#"data: {"ghost":{"progress":{"seq":3,"gone":true}}}"#) == .step("")
+              && VoiceWire.parse(#"data: {"ghost":{"progress":{"seq":3,"gone":true}}}"#) == [.step("")])
         check("error", Wire.parse(#"data: {"error":{"message":"busy"}}"#) == .failed("busy"))
         check("no error", Wire.parse(#"data: {"error":null,"choices":[{"delta":{"content":"hi"}}]}"#) == .text("hi"))
         let r1 = try! Wire.request(url: URL(string: "http://h/api/chat")!, key: "k", session: "s", chat: [ex("one", 1, "", done: false)])

@@ -15,6 +15,7 @@ import httpx
 from ..utils.logging import Icons, pretty_log, request_id_context
 from ..utils.helpers import get_utc_timestamp, env_positive
 from ..utils.aio import parked, wait_for as _wait_for_cancel_safe
+from .server_wait import ServerWait, event_as_error, let_go, read_frame, sse_lines
 
 logger = logging.getLogger("GhostAgent")
 
@@ -600,8 +601,8 @@ def _read_call_text(llm, result, payload, task_label: str = "") -> None:
         _call_text.clean_message(result, drop=not payload.get("tools"), messages=payload.get("messages"))
 
 
-def _reply_stream(llm, payload, use_coding: bool):
-    stream = _repair_think_split_stream(llm._do_stream_chat_completion(payload, use_coding))
+def _reply_stream(llm, payload, use_coding: bool, **kw):
+    stream = _repair_think_split_stream(llm._do_stream_chat_completion(payload, use_coding, **kw))
     on = _writes_call_text(llm, "main") or (use_coding and _writes_call_text(llm, "coding"))
     return _call_text.clean_stream(stream, payload.get("messages")) if on else stream
 
@@ -3195,7 +3196,7 @@ class LLMClient:
         except Exception:  # noqa: BLE001
             return None
 
-    async def _do_chat_completion(self, payload: Dict[str, Any], use_worker: bool = False, use_vision: bool = False, use_coding: bool = False, use_critic: bool = False, timeout: Optional[float] = None, off_main_only: bool = False, task_label: str = "", require_healthy: bool = False, slot_wait: Optional[float] = None, total_budget: Optional[float] = None, queue_wait: bool = False) -> Dict[str, Any]:
+    async def _do_chat_completion(self, payload: Dict[str, Any], use_worker: bool = False, use_vision: bool = False, use_coding: bool = False, use_critic: bool = False, timeout: Optional[float] = None, off_main_only: bool = False, task_label: str = "", require_healthy: bool = False, slot_wait: Optional[float] = None, total_budget: Optional[float] = None, queue_wait: bool = False, is_background: bool = False) -> Dict[str, Any]:
         """
         ``queue_wait`` (§5BA, vision pool): wait in the node's line as long as the line needs (`queue_wait_s`).
         Sends a chat completion request to the upstream LLM with robust retry logic.
@@ -3404,16 +3405,6 @@ class LLMClient:
                            "worker" if use_worker else
                            "critic" if use_critic else
                            "coding" if use_coding else "")
-        # Read by nothing since R4 removed the unconfigured-pool raise; kept
-        # only because the log line below reads better with a name than with
-        # the expression. If you find yourself branching on it, re-read the
-        # arm at the bottom of this function first — that is where an
-        # unconfigured pool is handled now.
-        _pool_configured = bool(
-            getattr(self, "vision_clients", None) if use_vision else
-            getattr(self, "worker_clients", None) if use_worker else
-            getattr(self, "critic_clients", None) if use_critic else
-            getattr(self, "coding_clients", None) if use_coding else True)
         # Heartbeat traffic logs transitions, not ticks (see keepalive_workers)
         # — its per-ping routing/failure lines stay at debug.
         # Heartbeat-class callers: their whole point is to run constantly, so
@@ -3490,7 +3481,7 @@ class LLMClient:
                                         f"POSTing a request that cannot finish")
                                 if _t is not None:
                                     kwargs["timeout"] = _t
-                                resp = await node["client"].post("/v1/chat/completions", content=body_bytes, headers={"Content-Type": "application/json", "Connection": "close"}, **kwargs)
+                                resp = await self._post_node(node, body_bytes, kwargs, is_background, again=True)
                                 # ⚠ READ IT INSIDE THE PERMIT. `_on_node_success`
                                 # runs after this block, by which point the gate's
                                 # `finally` has already discarded the bookkeeping —
@@ -3611,7 +3602,7 @@ class LLMClient:
                                 f"POSTing a request that cannot finish")
                             if _t is not None:
                                 kwargs["timeout"] = _t
-                            resp = await node["client"].post("/v1/chat/completions", content=body_bytes, headers={"Content-Type": "application/json", "Connection": "close"}, **kwargs)
+                            resp = await self._post_node(node, body_bytes, kwargs, is_background)
                             # ⚠ READ IT INSIDE THE PERMIT. `_on_node_success`
                             # runs after this block, by which point the gate's
                             # `finally` has already discarded the bookkeeping —
@@ -3741,7 +3732,7 @@ class LLMClient:
                                 f"POSTing a request that cannot finish")
                             if _t is not None:
                                 kwargs["timeout"] = _t
-                            resp = await node["client"].post("/v1/chat/completions", content=body_bytes, headers={"Content-Type": "application/json", "Connection": "close"}, **kwargs)
+                            resp = await self._post_node(node, body_bytes, kwargs, is_background)
                             # ⚠ READ IT INSIDE THE PERMIT. `_on_node_success`
                             # runs after this block, by which point the gate's
                             # `finally` has already discarded the bookkeeping —
@@ -3838,7 +3829,7 @@ class LLMClient:
                                 f"POSTing a request that cannot finish")
                             if _t is not None:
                                 kwargs["timeout"] = _t
-                            resp = await node["client"].post("/v1/chat/completions", content=body_bytes, headers={"Content-Type": "application/json", "Connection": "close"}, **kwargs)
+                            resp = await self._post_node(node, body_bytes, kwargs, is_background)
                             # ⚠ READ IT INSIDE THE PERMIT. `_on_node_success`
                             # runs after this block, by which point the gate's
                             # `finally` has already discarded the bookkeeping —
@@ -3959,13 +3950,68 @@ class LLMClient:
             # false, in the direction that costs a foreground slot (R2 lens A).
             timeout = _main_fallback_budget(timeout)
 
-        for attempt in range(2):
+        # §5BI: a server that is away is waited for (`server_wait`), never past this call's own deadline
+        _limits = [d for d in (_total_deadline, None if timeout is None else time.monotonic() + float(timeout))
+                   if d is not None]
+        _away = ServerWait(self, request_id_context.get() or "", background=is_background,
+                           deadline=min(_limits) if _limits else None)
+
+        async def _wait_for_server(exc) -> bool:
+            nonlocal timeout
+            pause = _away.pause(exc)
+            if pause is None:
+                return False
+            await _away.sleep(pause, task_label)
+            if timeout is not None and _away.deadline is not None:
+                timeout = max(_MIN_HTTP_FLOOR, min(float(timeout), _away.deadline - time.monotonic()))
+            return True
+
+        try:
+            return await self._ask_main(payload, lambda: timeout, _wait_for_server, _away, task_label,
+                                        fell_back_from=(_pool_leg if fell_back_from_node else ""),
+                                        requested=_requested_pool or "main")
+        finally:
+            _away.close()
+
+    async def _post_node(self, node, body: bytes, kwargs: Dict[str, Any], is_background: bool, again: bool = False):
+        """One request to a helper node. Where the node is the main server (§5BI), its silence while it restarts is
+        waited for and counted as the request's own calls do; ``again``: so is a refusal. A picture look asks for that:
+        it is a step of the request, not a helper with a fallback."""
+        def post():
+            return node["client"].post("/v1/chat/completions", content=body, headers={"Content-Type": "application/json", "Connection": "close"}, **kwargs)
+        if _node_key(node.get("url")) != _node_key(getattr(self, "upstream_url", "")):
+            return await post()
+        timeout = kwargs.get("timeout")
+        away = ServerWait(self, request_id_context.get() or "", background=is_background,
+                          deadline=None if timeout is None else time.monotonic() + float(timeout))
+        try:
+            while True:
+                try:
+                    resp = await away.answer(post())
+                    if resp.status_code == 503 and again:
+                        resp.raise_for_status()
+                    if away.tries and resp.status_code < 400:
+                        away.answered()
+                    return resp
+                except (httpx.TransportError, httpx.HTTPStatusError) as e:
+                    pause = away.pause(e) if again else None
+                    if pause is None:
+                        raise
+                    await away.sleep(pause, "look")
+        finally:
+            away.close()
+
+    async def _ask_main(self, payload, timeout, wait_for_server, away, task_label, *, fell_back_from, requested):
+        """The main server's leg of `_do_chat_completion`: one answer, a second try after a glitch, and as many as
+        ``wait_for_server`` allows while the server is away (§5BI)."""
+        attempt = 0
+        while True:
             try:
                 kwargs = {}
-                if timeout is not None:
-                    kwargs["timeout"] = timeout
+                if timeout() is not None:
+                    kwargs["timeout"] = timeout()
                 async with self._main_call():
-                    resp = await self.http_client.post("/v1/chat/completions", json=_mp.shape_main(with_probe_effort(payload)), **kwargs)
+                    resp = await away.answer(self.http_client.post("/v1/chat/completions", json=_mp.shape_main(with_probe_effort(payload)), **kwargs))
                 resp.raise_for_status()
                 # A 200 with an empty / non-JSON body crashed here as
                 # `json.JSONDecodeError: Expecting value: line 1 column 1 (char
@@ -3975,14 +4021,10 @@ class LLMClient:
                 # Treat it as a transient upstream glitch: retry once, then raise
                 # a clean, explanatory error instead of a bare decoder traceback.
                 try:
-                    return _stamp_leg(
-                        resp.json(), "main",
-                        fell_back_from=(_pool_leg if fell_back_from_node else ""),
-                        requested=_requested_pool or "main")
+                    _answer = _stamp_leg(resp.json(), "main", fell_back_from=fell_back_from, requested=requested)
+                    away.answered()
+                    return _answer
                 except ValueError as je:   # JSONDecodeError subclasses ValueError
-                    # NB: do not reference `json` here — conditional `import json`
-                    # in the node branches above makes the name function-local
-                    # and thus unbound on this (main-only) path.
                     body_len = len(resp.text or "")
                     if attempt < 1:
                         # A LARGE non-JSON 200 body that starts with "data:"
@@ -4002,6 +4044,7 @@ class LLMClient:
                                    f"HTTP {resp.status_code} with non-JSON body ({body_len} B) — retrying{_note}",
                                    level="WARNING", icon=Icons.RETRY)
                         await asyncio.sleep(2)
+                        attempt += 1
                         continue
                     raise RuntimeError(
                         f"Upstream returned an empty/non-JSON response "
@@ -4017,22 +4060,28 @@ class LLMClient:
                 # llama-server restart. ReadTimeout is deliberately NOT here —
                 # the request may already be executing upstream, so a retry
                 # could double-run a non-idempotent generation.
-                if attempt < 1:
+                if await wait_for_server(e):
+                    continue
+                if isinstance(e, httpx.PoolTimeout) and attempt < 1:      # our own connections are all in use
                     wait_time = 2
                     pretty_log("Upstream Retry", f"[{attempt+1}/2] {type(e).__name__}. Retrying in {wait_time}s...", icon=Icons.RETRY)
                     await asyncio.sleep(wait_time)
+                    attempt += 1
                 else:
-                    pretty_log("Upstream Failed", f"Failed after 2 attempts: {_err_text(e)}", level="ERROR", icon=Icons.FAIL)
+                    pretty_log("Upstream Failed", f"no answer from the main server: {_err_text(e)}", level="ERROR", icon=Icons.FAIL)
                     raise
             except httpx.HTTPStatusError as e:
+                if await wait_for_server(e):
+                    continue
                 if e.response.status_code >= 500 or "parse input" in e.response.text.lower():
-                    if attempt < 1:
+                    if attempt < 1 and e.response.status_code != 503:      # a 503 has had its waiting
                         wait_time = 2
                         pretty_log("Upstream Retry", f"[{attempt+1}/2] HTTP {e.response.status_code} Server Glitch. Retrying in {wait_time}s...", icon=Icons.RETRY)
                         await asyncio.sleep(wait_time)
+                        attempt += 1
                         continue
                     else:
-                        pretty_log("Upstream Failed", f"Failed after 2 attempts: {_err_text(e)}", level="ERROR", icon=Icons.FAIL)
+                        pretty_log("Upstream Failed", f"no answer from the main server: {_err_text(e)}", level="ERROR", icon=Icons.FAIL)
                         raise
                 pretty_log("Upstream Error", f"HTTP {e.response.status_code}: {e.response.text}", level="ERROR", icon=Icons.FAIL)
                 raise
@@ -4045,8 +4094,6 @@ class LLMClient:
                            + (f" (task: {task_label})" if task_label else ""),
                            level="ERROR", icon=Icons.FAIL)
                 raise
-
-        raise Exception("Max retries exceeded")
 
     @contextlib.contextmanager
     def main_slot_idle(self):
@@ -4405,7 +4452,7 @@ class LLMClient:
                         if (str(task_label or "").startswith("main-prefix")
                                 and int(getattr(self, "foreground_requests", 0) or 0) > 0):
                             raise BackgroundDeferred(f"background call deferred: {task_label}")
-                _result = await self._do_chat_completion(payload, use_worker, use_vision, use_coding, use_critic, timeout, off_main_only, task_label, require_healthy, slot_wait, total_budget)
+                _result = await self._do_chat_completion(payload, use_worker, use_vision, use_coding, use_critic, timeout, off_main_only, task_label, require_healthy, slot_wait, total_budget, is_background=True)
                 _repair_think_split(_result)     # §4KP: a mentioned </think> is not the close
                 _read_call_text(self, _result, payload, task_label)
                 self._note_usage(_result)
@@ -4772,8 +4819,6 @@ class LLMClient:
                 pretty_log("Embedding Fatal", _err_text(e), level="ERROR", icon=Icons.FAIL)
                 raise
 
-        raise Exception("Max retries exceeded")
-
     # ⚠ OPEN, DELIBERATELY NOT FIXED (LLM review R2, decision recorded
     # 2026-08-18). This path holds NEITHER `_main_node_lock` (which
     # `_do_chat_completion` and `get_embeddings` take) NOR a `_node_slot`, and
@@ -4797,7 +4842,72 @@ class LLMClient:
     # three entry points share one budget, which would also subsume the
     # vision-pool-is-the-main-URL overlap. That is a structural change with
     # its own review.
-    async def _do_stream_chat_completion(self, payload: Dict[str, Any], use_coding: bool = False):
+    def _stall_frame(self, base: str, conc_at_send: int, phase: str, timeout: float) -> bytes:
+        """The error frame of a stream that stayed silent too long, and its log line."""
+        # ⚠ ATTRIBUTE THE WAIT BEFORE BLAMING THE
+        # UPSTREAM. Measured: 3 streams + 1 POST at a
+        # 1-slot node put 2 of the 3 streams over the
+        # first-byte budget waiting in the SERVER's
+        # queue behind OUR OWN traffic, and both
+        # printed "Upstream Stream Stall" — our
+        # over-subscription misattributed to the
+        # upstream, which is the diagnosis corruption
+        # the node gate exists to remove.
+        #
+        # A SELF-QUEUED VERDICT IS ISSUED ONLY ON
+        # PROOF: a `/props` probe must have SUCCEEDED
+        # (so the capacity is a real advertised
+        # number, never a default or a guess) and our
+        # own in-flight count must provably exceed it.
+        # Otherwise the line states the concurrency as
+        # a FACT and leaves the diagnosis open — an
+        # unknown capacity is not evidence of
+        # innocence either. `conc_at_send` is kept
+        # because a stall that ended alone but had
+        # company for most of the wait is still ours.
+        # `:g` not `:.0f`: sub-second budgets rendered
+        # as "0s", which reads like a disabled guard.
+        _conc = max(conc_at_send,
+                    self._own_inflight(base))
+        _cap = self._known_slots(base)
+        if isinstance(_cap, int) and _cap > 0 and _conc > _cap:
+            pretty_log("Stream Stall (Queued)",
+                       f"No bytes for {timeout:g}s ({phase}) — "
+                       f"{_conc} of OUR OWN requests were in flight "
+                       f"against a {_cap}-slot node; self-inflicted "
+                       f"queueing, not an upstream fault — aborting",
+                       level="WARNING", icon=Icons.WARN)
+            error_data = {"error": f"Stream aborted after {timeout:g}s without data "
+                                   f"({phase}); {_conc} concurrent requests from this "
+                                   f"process against a {_cap}-slot node."}
+        elif _conc > 1:
+            # ⚠ "capacity unknown" ONLY WHEN IT IS.
+            # A first draft printed it whenever the
+            # verdict did not fire, so 3 requests
+            # against a PROBED 4-slot node — the case
+            # that exonerates us — was reported as if
+            # we had never asked. The two reasons the
+            # verdict did not fire are opposites and
+            # must not share a sentence.
+            _capnote = (f"a {_cap}-slot node, within capacity"
+                        if isinstance(_cap, int) and _cap > 0
+                        else "capacity unknown")
+            pretty_log("Upstream Stream Stall",
+                       f"No bytes for {timeout:g}s ({phase}) — aborting "
+                       f"({_conc} concurrent requests from this process "
+                       f"against {base or 'upstream'}; {_capnote})",
+                       level="WARNING", icon=Icons.WARN)
+            error_data = {"error": f"Upstream stalled ({phase}, {timeout:g}s without data, "
+                                   f"{_conc} concurrent requests in flight)."}
+        else:
+            pretty_log("Upstream Stream Stall",
+                       f"No bytes for {timeout:g}s ({phase}) — aborting "
+                       f"(sole in-flight request)",
+                       level="WARNING", icon=Icons.WARN)
+            error_data = {"error": f"Upstream stalled ({phase}, {timeout:g}s without data)."}
+        return f"data: {json.dumps(error_data)}\n\n".encode('utf-8')
+
+    async def _do_stream_chat_completion(self, payload: Dict[str, Any], use_coding: bool = False, is_background: bool = False):
         """
         Streams a chat completion request from the upstream LLM directly to the client.
         """
@@ -4916,9 +5026,10 @@ class LLMClient:
                 return None
             return n
 
-        # We wrap in a generic retry similar to the non-streaming one if it fails at the start.
-        # But once bytes are yielded, if it fails mid-stream, it breaks.
-        yielded_any = False
+        # A failure before any part of the answer is asked again; after one, the
+        # break is said (a second generation would follow the first half).
+        # Keep-alives and the opening role chunk are no part of an answer (§5BI).
+        generated = False
         # §4KV: the request this stream belongs to, read while the caller's
         # context is certainly current (the accounting in `finally` may run
         # at generator finalisation).
@@ -4955,10 +5066,12 @@ class LLMClient:
         # One attempt per coding node, then the main model's usual two. The
         # last two attempts are therefore ALWAYS main (a node attempt appends
         # to `_tried`, and `_pick_coding_node` returns None once the pool is
-        # exhausted), which is what keeps the `Max retries exceeded`
-        # fall-through below unreachable.
+        # exhausted). Waiting for a server that is away costs no attempt (§5BI).
         _max_attempts = (len(_coding_pool) + 2) if _coding_pool else 2
-        for attempt in range(_max_attempts):
+        _away = ServerWait(self, _usage_req_id, background=is_background)
+        attempt = -1
+        while True:
+            attempt += 1
             node = None
             if _coding_pool and not _pool_done:
                 node = _pick_coding_node()
@@ -4997,6 +5110,8 @@ class LLMClient:
             # delta chunks went by (see `_note_unmetered_stream`).
             _usage_seen = False
             _delta_chunks = 0
+            _again = False                 # §5BI: the server was away and is asked again
+            _ended = _error_said = False   # §5BI: the server said that the answer is over / that it failed
             try:
                 # ⚠ THE PERMIT IS HELD ACROSS `yield`s, AND THAT IS THE POINT.
                 # A node slot is occupied for the whole GENERATION, not the
@@ -5040,7 +5155,25 @@ class LLMClient:
                     self._inflight_inc(_base)
                     _stack.callback(self._inflight_dec, _base)
                     _conc_at_send = self._own_inflight(_base)
-                    resp = await client_to_use.send(req, stream=True)
+                    # §5BI: the wait for the headers is part of the wait for the first byte — on Splash, which
+                    # sends them (and a keep-alive) 2 s after it took the request. llama-server sends them when it
+                    # BEGINS to read the prompt, and that is after every answer queued before it, minutes: there the
+                    # client's own timeout stays the limit. A server that answers nothing at all is away: `answers`.
+                    _first_by = time.monotonic() + _STREAM_FIRST_BYTE_TIMEOUT if node is None and _engine.is_splash() else None
+                    resp, _sent = None, asyncio.ensure_future(client_to_use.send(req, stream=True))
+                    try:
+                        if node is None:
+                            async with _contextlib.aclosing(_away.answers(_sent, _first_by)) as _lines:
+                                async for _line in _lines:
+                                    yield _line
+                        resp = await _sent
+                    except asyncio.TimeoutError:
+                        yield self._stall_frame(_base, _conc_at_send, "no response headers", _STREAM_FIRST_BYTE_TIMEOUT)
+                        yield b"data: [DONE]\n\n"
+                        return
+                    finally:
+                        if resp is None:
+                            let_go(_sent)
                     # The aclose() MUST cover raise_for_status() too — otherwise a
                     # 4xx/5xx leaks the streamed connection (the `except` handlers
                     # never closed it), and repeated upstream errors exhaust the
@@ -5078,10 +5211,12 @@ class LLMClient:
                         # FIRST byte gets a generous budget to cover prompt prefill
                         # on large contexts / slow nodes; subsequent bytes get a
                         # tighter gap so a real mid-stream hang is still caught.
-                        chunk_iter = resp.aiter_lines().__aiter__()
+                        chunk_iter = sse_lines(resp).__aiter__()
                         awaiting_first_byte = True
                         while True:
                             _timeout = _STREAM_FIRST_BYTE_TIMEOUT if awaiting_first_byte else _STREAM_IDLE_TIMEOUT
+                            if awaiting_first_byte and _first_by is not None:
+                                _timeout = max(0.05, _first_by - time.monotonic())
                             try:
                                 # §4JS: NOT `asyncio.wait_for` — on 3.10 it
                                 # drops the caller's cancellation when the
@@ -5093,77 +5228,33 @@ class LLMClient:
                                 chunk = await _wait_for_cancel_safe(chunk_iter.__anext__(), timeout=_timeout)
                             except StopAsyncIteration:
                                 break
+                            except httpx.TransportError:
+                                if _ended:
+                                    break          # lost after its regular end: nothing of the answer is missing
+                                raise
                             except asyncio.TimeoutError:
+                                if _ended:
+                                    break
                                 _phase = "prefill/first token" if awaiting_first_byte else "mid-stream"
-                                # ⚠ ATTRIBUTE THE WAIT BEFORE BLAMING THE
-                                # UPSTREAM. Measured: 3 streams + 1 POST at a
-                                # 1-slot node put 2 of the 3 streams over the
-                                # first-byte budget waiting in the SERVER's
-                                # queue behind OUR OWN traffic, and both
-                                # printed "Upstream Stream Stall" — our
-                                # over-subscription misattributed to the
-                                # upstream, which is the diagnosis corruption
-                                # the node gate exists to remove.
-                                #
-                                # A SELF-QUEUED VERDICT IS ISSUED ONLY ON
-                                # PROOF: a `/props` probe must have SUCCEEDED
-                                # (so the capacity is a real advertised
-                                # number, never a default or a guess) and our
-                                # own in-flight count must provably exceed it.
-                                # Otherwise the line states the concurrency as
-                                # a FACT and leaves the diagnosis open — an
-                                # unknown capacity is not evidence of
-                                # innocence either. `_conc_at_send` is kept
-                                # because a stall that ended alone but had
-                                # company for most of the wait is still ours.
-                                # `:g` not `:.0f`: sub-second budgets rendered
-                                # as "0s", which reads like a disabled guard.
-                                _conc = max(_conc_at_send,
-                                            self._own_inflight(_base))
-                                _cap = self._known_slots(_base)
-                                if isinstance(_cap, int) and _cap > 0 and _conc > _cap:
-                                    pretty_log("Stream Stall (Queued)",
-                                               f"No bytes for {_timeout:g}s ({_phase}) — "
-                                               f"{_conc} of OUR OWN requests were in flight "
-                                               f"against a {_cap}-slot node; self-inflicted "
-                                               f"queueing, not an upstream fault — aborting",
-                                               level="WARNING", icon=Icons.WARN)
-                                    error_data = {"error": f"Stream aborted after {_timeout:g}s without data "
-                                                           f"({_phase}); {_conc} concurrent requests from this "
-                                                           f"process against a {_cap}-slot node."}
-                                elif _conc > 1:
-                                    # ⚠ "capacity unknown" ONLY WHEN IT IS.
-                                    # A first draft printed it whenever the
-                                    # verdict did not fire, so 3 requests
-                                    # against a PROBED 4-slot node — the case
-                                    # that exonerates us — was reported as if
-                                    # we had never asked. The two reasons the
-                                    # verdict did not fire are opposites and
-                                    # must not share a sentence.
-                                    _capnote = (f"a {_cap}-slot node, within capacity"
-                                                if isinstance(_cap, int) and _cap > 0
-                                                else "capacity unknown")
-                                    pretty_log("Upstream Stream Stall",
-                                               f"No bytes for {_timeout:g}s ({_phase}) — aborting "
-                                               f"({_conc} concurrent requests from this process "
-                                               f"against {_base or 'upstream'}; {_capnote})",
-                                               level="WARNING", icon=Icons.WARN)
-                                    error_data = {"error": f"Upstream stalled ({_phase}, {_timeout:g}s without data, "
-                                                           f"{_conc} concurrent requests in flight)."}
-                                else:
-                                    pretty_log("Upstream Stream Stall",
-                                               f"No bytes for {_timeout:g}s ({_phase}) — aborting "
-                                               f"(sole in-flight request)",
-                                               level="WARNING", icon=Icons.WARN)
-                                    error_data = {"error": f"Upstream stalled ({_phase}, {_timeout:g}s without data)."}
-                                yield f"data: {json.dumps(error_data)}\n\n".encode('utf-8')
+                                yield self._stall_frame(_base, _conc_at_send, _phase,
+                                                        _STREAM_FIRST_BYTE_TIMEOUT if awaiting_first_byte else _timeout)
                                 yield b"data: [DONE]\n\n"
                                 return
                             # Any line received — including SSE keepalive/blank
                             # lines — counts as activity and ends the prefill wait.
                             awaiting_first_byte = False
                             if chunk:
-                                yielded_any = True
+                                _part, _end, _err = read_frame(chunk)
+                                if _err is not None and not generated:
+                                    # §5BI: a refusal said as an event is handled as the HTTP error it is
+                                    _refused = event_as_error(_err, req)
+                                    if _refused is not None:
+                                        raise _refused
+                                generated = generated or _part
+                                _ended, _error_said = _ended or _end, _error_said or _err is not None
+                                _line = _away.hide()
+                                if _line:
+                                    yield _line
                                 if _rec_on:
                                     self._stream_rec_accumulate(chunk, _rec_acc)
                                 # Cheap pre-filter: only the final chunk carries
@@ -5192,7 +5283,12 @@ class LLMClient:
                                     yield bytes(chunk) + b"\n\n"
                                 else:
                                     yield f"{chunk}\n\n".encode('utf-8')
-                        if _rec_on:
+                        if not _ended:
+                            # §5BI: a server that is killed closes a stream without length or chunks (Splash) like
+                            # one that has finished; only the end it SAYS (`read_frame`) is the end of an answer
+                            raise httpx.RemoteProtocolError("the model server closed the connection before the end "
+                                                            "of its answer")
+                        if _rec_on and not _error_said:
                             _rec_clean = True
                             _rec_resp = self._stream_rec_response(_rec_acc)
                             if _rec_resp is not None:
@@ -5218,6 +5314,8 @@ class LLMClient:
                         await resp.aclose()
                 if node is not None:
                     self.circuit_breaker.record_success(node["url"])
+                elif not _error_said:
+                    _away.answered()
                 return
             except NodeSaturated as e:
                 # ⚠ NEVER THE NODE'S FAULT — the request never left this
@@ -5240,18 +5338,30 @@ class LLMClient:
                     httpx.PoolTimeout) as e:
                 if node is not None and _is_node_fault(e):
                     self.circuit_breaker.record_failure(node["url"])
-                if yielded_any:
+                if generated:
                     # Bytes already reached the client — retrying would
                     # replay the ENTIRE completion after the partial one
                     # (duplicated/garbled text in the UI). Surface the
                     # break instead, honoring the contract in the comment
                     # above the loop.
                     pretty_log("Upstream Stream Broke", f"Mid-stream {type(e).__name__} after output started — not retrying", level="WARNING", icon=Icons.WARN)
-                    error_data = {"error": f"Stream broke mid-response: {_err_text(e)}"}
+                    error_data = {"error": f"Stream broke mid-response: {_err_text(e)}", "server_gone": True}
                     yield f"data: {json.dumps(error_data)}\n\n".encode('utf-8')
                     yield b"data: [DONE]\n\n"
                     return
-                if attempt < _max_attempts - 1:
+                _pause = _away.pause(e) if node is None else None
+                if _pause is not None:
+                    attempt -= 1
+                    _line = _away.take_line()
+                    if _line:
+                        yield _line
+                    await _away.sleep(_pause, "stream")
+                    _again = True
+                    continue
+                _line = _away.hide()
+                if _line:
+                    yield _line
+                if attempt < _max_attempts - 1 and (node is not None or isinstance(e, httpx.PoolTimeout)):
                     if node is not None:
                         # Moving to a DIFFERENT box — a backoff buys nothing
                         # and burns the caller's latency (the non-streaming
@@ -5262,9 +5372,9 @@ class LLMClient:
                         pretty_log("Upstream Stream Retry", f"[{attempt+1}/{_max_attempts}] {type(e).__name__}. Retrying in {wait_time}s...", icon=Icons.RETRY)
                         await asyncio.sleep(wait_time)
                 else:
-                    pretty_log("Upstream Stream Failed", f"Failed after {_max_attempts} attempts: {_err_text(e)}", level="ERROR", icon=Icons.FAIL)
+                    pretty_log("Upstream Stream Failed", f"no answer from the main server: {_err_text(e)}", level="ERROR", icon=Icons.FAIL)
                     # Yield an error event to the client if the stream failed to connect
-                    error_data = {"error": f"Stream failed after {_max_attempts} attempts: {_err_text(e)}"}
+                    error_data = {"error": f"Stream failed, the model server gave no answer: {_err_text(e)}"}
                     yield f"data: {json.dumps(error_data)}\n\n".encode('utf-8')
                     yield b"data: [DONE]\n\n"
                     raise
@@ -5287,6 +5397,18 @@ class LLMClient:
                         pass
                 if node is not None and _is_node_fault(e):
                     self.circuit_breaker.record_failure(node["url"])
+                _pause = _away.pause(e) if node is None else None
+                if _pause is not None:
+                    attempt -= 1
+                    _line = _away.take_line()
+                    if _line:
+                        yield _line
+                    await _away.sleep(_pause, "stream")
+                    _again = True
+                    continue
+                _line = _away.hide()
+                if _line:
+                    yield _line
                 _transient = e.response.status_code >= 500 or "parse input" in err_text
                 # A 4xx is a CALLER fault on the MAIN model and repeats
                 # identically, so it still raises there — `handle_chat`'s
@@ -5298,7 +5420,7 @@ class LLMClient:
                 # another — which is exactly why the non-streaming branch
                 # advances on ANY node exception.
                 if node is not None or _transient:
-                    if attempt < _max_attempts - 1:
+                    if attempt < _max_attempts - 1 and (node is not None or e.response.status_code != 503):
                         if node is not None:
                             pretty_log("Coding Node Failed", f"{node['model']}: {_node_error_detail(e)} — trying next", level="WARNING", icon=Icons.WARN)
                         else:
@@ -5306,7 +5428,7 @@ class LLMClient:
                             pretty_log("Upstream Stream Retry", f"[{attempt+1}/{_max_attempts}] HTTP {e.response.status_code} Server Glitch. Retrying in {wait_time}s...", icon=Icons.RETRY)
                             await asyncio.sleep(wait_time)
                         continue
-                    pretty_log("Upstream Stream Failed", f"Failed after {_max_attempts} attempts: {_err_text(e)}", level="ERROR", icon=Icons.FAIL)
+                    pretty_log("Upstream Stream Failed", f"no answer from the main server: {_err_text(e)}", level="ERROR", icon=Icons.FAIL)
                     raise
                 pretty_log("Upstream Stream Error", f"HTTP {e.response.status_code}: {err_text}", level="ERROR", icon=Icons.FAIL)
                 raise
@@ -5315,8 +5437,9 @@ class LLMClient:
                     self.circuit_breaker.record_failure(node["url"])
                 pretty_log("Upstream Stream Fatal", _err_text(e), level="ERROR", icon=Icons.FAIL)
                 raise
-
-        raise Exception("Max retries exceeded")
+            finally:
+                if not _again:
+                    _away.close()
 
     async def stream_chat_completion(self, payload: Dict[str, Any], use_coding: bool = False, is_background: bool = False,
                                      side_main: bool = False, task_label: str = ""):
@@ -5344,7 +5467,7 @@ class LLMClient:
                         await self._outside_head_before_background(payload, "stream")
                     _opened()
                     # §4KP: a mentioned </think> is not the close
-                    async for chunk in _reply_stream(self, payload, use_coding):
+                    async for chunk in _reply_stream(self, payload, use_coding, is_background=True):
                         _state["answered"] = True
                         yield chunk
             else:

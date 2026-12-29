@@ -592,7 +592,7 @@ def _sse_delta_text(chunk) -> str:
         if not isinstance(chunk, str):
             return ""
         out = []
-        for line in chunk.splitlines():
+        for line in chunk.split("\n"):          # §5BI: not at U+2028 / U+0085, which may stand inside the JSON
             line = line.strip()
             if not line.startswith("data:"):
                 continue
@@ -616,7 +616,7 @@ def _sse_is_stream_prefix(chunk) -> bool:
     try:
         if isinstance(chunk, (bytes, bytearray)):
             chunk = chunk.decode("utf-8", "replace")
-        for line in str(chunk).splitlines():
+        for line in str(chunk).split("\n"):
             payload = line.strip()[len("data:"):].strip() if line.strip().startswith("data:") else ""
             if payload.startswith("{") and (json.loads(payload).get("ghost") or {}).get("stream_prefix") is True:
                 return True

@@ -266,7 +266,7 @@ async def test_the_client_repairs_both_call_shapes(background):
     res = await c.chat_completion({"messages": []}, is_background=background)
     assert res["choices"][0]["message"]["content"] == "A closing `</think>` tag."
 
-    async def stream(payload, use_coding=False):
+    async def stream(payload, use_coding=False, **k):
         for fr in LIVE:
             yield fr
     c._do_stream_chat_completion = stream

@@ -224,9 +224,11 @@ async def _prefill_forever():
     yield b"data: [DONE]\n\n"
 
 
-async def test_a_stop_that_no_check_reached_is_booked_as_a_stop():
-    """r1 M2: the Stop landed during a prefill; the proxy's hang-up after its
-    grace is that Stop, not an interruption."""
+async def test_a_stop_that_no_check_reached_is_booked_as_a_stop(monkeypatch):
+    """r1 M2: no check read the Stop; the proxy's hang-up after its
+    grace is that Stop, not an interruption. (A prefill is checked since §5BI,
+    so the check is taken out here: a tool that does not end is still such a place.)"""
+    monkeypatch.setattr("ghost_agent.core.agent._until_stopped", lambda it, stopped: it)
     a, _ = _scripted_agent([_prefill_forever])
     seen = await _stop_then_hang_up(a, "live0008", flag=True)
     assert len(seen) == 1 and seen[0]["marker"] == "[ATTEMPT_ABORTED_TURN]"
@@ -296,12 +298,13 @@ async def test_the_taps_lead_stays_at_the_head_of_a_stopped_reply():
     assert reply.count("BANNER") == 1
 
 
-async def test_a_stop_before_anything_showed_keeps_the_question_in_the_session():
+async def test_a_stop_before_anything_showed_keeps_the_question_in_the_session(monkeypatch):
     """r2 m3: a Stop the turn never reached a check for (a prefill), then the
     proxy's hang-up: the session still gets the turn — the request row alone
     (§4SB: a reply that is ONLY the "_(Turn cancelled…)" stub is no reply;
     one was consolidated into smart memory on 10-29). Until §4SB this pinned
-    the stub itself as the stored reply."""
+    the stub itself as the stored reply. (§5BI: a prefill is checked now; see the test above.)"""
+    monkeypatch.setattr("ghost_agent.core.agent._until_stopped", lambda it, stopped: it)
     from ghost_agent.api.routes import chat_proxy
     from ghost_agent.core.turns import get_turn_registry
     a, _ = _scripted_agent([_prefill_forever])

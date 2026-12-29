@@ -49,7 +49,7 @@ def test_the_loop_records_the_rate_and_the_batch_wall_and_rechecks_before_dispat
     # the rate is GENERATION only: tokens from the first delta, not prefill/TTFT (reader 3 M3)
     assert "time.monotonic() - _first_delta_at if _first_delta_at else thinking_duration" in assigned_values(t, "_gen_s")
     rt = calls(t, "_note_reply_t")
-    assert rt and U(rt[0].args[1]) == "int(reasoning_token_count or 0) + int(content_token_count or 0) + int(tool_arg_token_count or 0)" and U(rt[0].args[2]) == "_gen_s"
+    assert rt and U(rt[0].args[2]) == "_gen_s"     # the count itself (the server's, §5BI) is pinned by tests/test_5bi_server_restart.py
     # a native tool-call delta is a generated token and starts the generation clock (the live probe's 44 KB write batch
     # read as 5 tok/s with the arguments uncounted)
     assert assigned_values(t, "_first_delta_at").count("time.monotonic()") == 3

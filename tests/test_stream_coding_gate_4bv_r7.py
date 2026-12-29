@@ -444,12 +444,18 @@ async def test_every_coding_node_dead_falls_back_to_main():
 
 # ── 9. an EMPTY pool must be indistinguishable from the pre-R7 code ────────
 @pytest.mark.asyncio
-async def test_an_empty_coding_pool_is_still_exactly_two_main_attempts():
+async def test_an_empty_coding_pool_is_still_the_plain_main_path(monkeypatch):
     """MUTATION KILLED: `_max_attempts = len(_coding_pool) + 2` written
     unconditionally (so an empty pool becomes 2 anyway — equivalent) OR any
     change that alters the main-path attempt count. This is the live
     topology: `--coding-nodes` is EMPTY, so this test is what says the whole
-    change is a no-op in production."""
+    change is a no-op in production. §5BI: the main path waits 60 s for a
+    refused connection (it was two attempts); the pool must not change that."""
+    waits = []
+
+    async def _wait(self, seconds, label=""):
+        waits.append(seconds)
+    monkeypatch.setattr("ghost_agent.core.llm.ServerWait.sleep", _wait)
     c = LLMClient(upstream_url=MAIN)
     c.http_client = MagicMock()
     c.http_client.base_url = MAIN
@@ -461,10 +467,9 @@ async def test_an_empty_coding_pool_is_still_exactly_two_main_attempts():
         async for ch in c._do_stream_chat_completion({"model": "m", "messages": []},
                                                      use_coding=True):
             chunks.append(ch)
-    assert c.http_client.send.await_count == 2, c.http_client.send.await_count
+    assert sum(waits) == 60 and c.http_client.send.await_count == len(waits) + 1
     assert any(b"[DONE]" in ch for ch in chunks)
-    assert any(b"2 attempts" in ch for ch in chunks), (
-        "the operator-facing count no longer matches the attempts actually made")
+    assert any(b"gave no answer: boom" in ch for ch in chunks)
 
 
 # ── 10. stall attribution ──────────────────────────────────────────────────

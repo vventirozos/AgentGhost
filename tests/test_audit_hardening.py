@@ -26,13 +26,14 @@ async def test_llm_stream_chat_completion_max_retries():
     # Mock send to consistently fail with ConnectError
     client.http_client.send = AsyncMock(side_effect=httpx.ConnectError("Test Stream Connect Error"))
     
-    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+    # §5BI (owner's rule): a refused connection is waited for, 60 s in all; it was two tries. No real seconds here.
+    with patch("ghost_agent.core.llm.ServerWait.sleep", new_callable=AsyncMock) as mock_sleep:
         with pytest.raises(httpx.ConnectError, match="Test Stream Connect Error"):
             async for chunk in client.stream_chat_completion({"model": "test_model"}, use_coding=False):
                 pass
                 
-    # Assert it retried 2 times
-    assert client.http_client.send.call_count == 2
+    slept = [c.args[0] for c in mock_sleep.await_args_list]
+    assert sum(slept) == 60 and max(slept) <= 3 and client.http_client.send.call_count == len(slept) + 1
 
 def test_agent_extract_json_fallback_logging():
     # Malformed text inside codeblocks that fails JSON parsing AND literal_eval AST fallback

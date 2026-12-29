@@ -6992,7 +6992,7 @@ def _cut_saved_note(raw_len: int, path: Path, shown_path: str = "", *, sandbox_d
         shown = _tail.decode("utf-8", "replace").rstrip("\n")[-400:]
     except Exception:  # noqa: BLE001
         shown = ""
-    return (f"\n⚠ Your write was CUT OFF by the output limit after {raw_len:,} characters — the text up to its "
+    return (f"\n⚠ Your write was CUT OFF after {raw_len:,} characters — the text up to its "
             f"last complete line was SAVED as this part, and the file is IN PROGRESS. It now ends with:\n"
             f"<<<\n{shown}\n>>>\nContinue from exactly there with append=true — your next call is "
             f"{{\"operation\": \"write\", \"path\": \"{shown_path or path.name}\", \"append\": true, \"more_parts\": true, "
@@ -10636,7 +10636,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
                         final_content[1:] if final_content.startswith("\n") else final_content)
             if not _tail_ok:
                 return ToolOutcome.failed(
-                    f"SYSTEM ERROR: your edit to '{target_path}' was CUT OFF by the output limit and its "
+                    f"SYSTEM ERROR: your edit to '{target_path}' was CUT OFF and its "
                     f"old_string is not the end of the file, so NOTHING was changed. Add text at the END "
                     f"with operation='write', append=true (~15 KB per part); change the middle with "
                     f"smaller edits.", world_changed=False, reason_code="tool_call_cut_off")
@@ -10726,7 +10726,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
             # repeats the file's opening word for word (then nothing is written).
             if _head and str(final_content or "")[:200] == _head[:200]:
                 return ToolOutcome.failed(
-                    f"SYSTEM ERROR: your write to '{target_path}' was CUT OFF by the output limit and "
+                    f"SYSTEM ERROR: your write to '{target_path}' was CUT OFF and "
                     f"repeats the file's opening, so NOTHING was written — the parts already saved are "
                     f"kept. Add the NEXT part with append=true (~15 KB).", world_changed=False,
                     reason_code="tool_call_cut_off")
@@ -10765,7 +10765,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
             # restart of a file THIS request is building is the exception:
             # its old parts are the version being replaced)
             return ToolOutcome.failed(
-                f"SYSTEM ERROR: your write to '{target_path}' was CUT OFF by the output limit, so "
+                f"SYSTEM ERROR: your write to '{target_path}' was CUT OFF, so "
                 f"NOTHING was written ('{target_path}' already exists and was left unchanged). If you "
                 f"were ADDING to it, send each part with append=true (~15 KB per part). Only to REPLACE "
                 f"it: the first part with a plain write and more_parts=true, then append=true for the "
