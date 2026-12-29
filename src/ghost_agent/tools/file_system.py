@@ -7891,7 +7891,7 @@ def _download_receipt(url, filename, target_path: Path, total: int, ctype, head:
     # r5: only when the body is a page (HTML or text) — a real PDF behind a download gateway is the file
     if sniff_kind(head) in ("html/xml", "text") and _redirected_to_a_page(url, final_url, suffix):
         _why = "the link redirected to a page, not the file"
-    _why = _why or body_mismatch(filename, ctype, head, total)
+    _why = _why or body_mismatch(filename, ctype, head, total) or _packed_mismatch(filename, head)
     if _why:
         _code = ("download_html_body" if "HTML page" in _why else
                  "download_redirected_to_page" if "redirected" in _why else "download_wrong_type")
@@ -7907,6 +7907,24 @@ def _download_receipt(url, filename, target_path: Path, total: int, ctype, head:
     _note = kind_note(filename, head)
     return (f"SUCCESS: Downloaded '{_url_q}' to '{filename}' ({total:,} bytes, {ct}).{_via}"
             + (f" Note: {_note}." if _note else ""))
+
+
+def _packed_mismatch(name, head: bytes) -> str:
+    """§5BD: a .gz is stored as it was sent, so a login page the server packed on the way has the first bytes of a
+    real .gz: what is inside is looked at. "" for a page under a page's own name (index.html.gz)."""
+    if not _as_sent(name) or bytes(head or b"")[:2] != b"\x1f\x8b":
+        return ""
+    import zlib
+    from ..utils.content_check import sniff_kind
+    inner = Path(str(name)).stem.lower()
+    try:
+        first = zlib.decompressobj(47).decompress(bytes(head), 65536)
+    except zlib.error:
+        return ""
+    if sniff_kind(first) != "html/xml" or not re.match(rb"(?:\xef\xbb\xbf)?\s*(?:<!--.*?-->\s*)*<(?:!doctype\s+html|html|head|body)\b",
+                                                       first, re.I | re.S):
+        return ""
+    return "" if inner.endswith((".html", ".htm", ".xhtml")) else "the body is an HTML page, packed, not the file itself"
 
 
 def _too_large(url, size=None) -> str:

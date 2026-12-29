@@ -28,6 +28,9 @@ def _stall(first: bytes):
 page("/src.tar.gz", TAR, ctype="application/x-gzip", headers={"Content-Encoding": "gzip"})
 page("/get", TAR, ctype="application/x-gzip", headers={
     "Content-Encoding": "gzip", "Content-Disposition": "attachment; filename=src.tar.gz"})
+PAGES_GZ = gzip.compress(b"<!doctype html><html>please sign in</html>")
+page("/dump.gz", PAGES_GZ, ctype="text/html", headers={"Content-Encoding": "gzip"})
+page("/index.html.gz", PAGES_GZ, ctype="application/gzip")
 page("/table.csv", gzip.compress(b"a,b\n1,2\n"), ctype="text/csv", headers={"Content-Encoding": "gzip"})
 page("/gone.zip", stream=_stall(b"HTTP/1.1 404 NF\r\nContent-Type: text/html\r\nContent-Length: 5000\r\n\r\n"))
 page("/big.zip", stream=_stall(b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 80000000\r\n\r\n"))
@@ -78,6 +81,13 @@ def test_a_gz_file_stays_the_file_it_is(get):
     assert (get("/table.csv") and (get.ws / "table.csv").read_bytes()) == b"a,b\n1,2\n"      # others: unpacked
 
 
+def test_a_packed_sign_in_page_is_not_the_gz_file(get):
+    """Fails where a sign-in page the server packed on the way is a SUCCESS, as its first bytes are those of a .gz."""
+    r = get("/dump.gz")
+    assert "PARTIAL" in str(r) and "HTML page" in str(r)
+    assert "SUCCESS" in str(get("/index.html.gz"))                    # a page under a page's name
+
+
 def test_a_gz_name_that_comes_with_the_answer_is_named_as_unpacked(get):
     if get.client == "httpx":
         pytest.skip("this path takes no name from the answer")
@@ -113,10 +123,10 @@ def test_too_large_names_a_next_step(get):
 
 @pytest.fixture
 def memo(monkeypatch):
-    for d in (HM._HOST_FAILS, HM._LOADED):
+    for d in (HM._HOST_FAILS, HM._LOADED, HM._REFUSED_SINCE):
         d.clear()
     yield HM
-    for d in (HM._HOST_FAILS, HM._LOADED):
+    for d in (HM._HOST_FAILS, HM._LOADED, HM._REFUSED_SINCE):
         d.clear()
 
 
@@ -135,6 +145,18 @@ def test_what_closes_a_site(memo, loaded_s_ago, reason, closed):
         memo._LOADED["shop.example.org"] -= loaded_s_ago
     memo._mark_host_failed(u, "blocked: " + reason)
     assert bool(memo._dead_host_notice(u)) is closed
+
+
+def test_a_site_that_refuses_three_pages_in_a_row_is_closed(memo):
+    """Fails where one page that loaded keeps a site that now refuses everything open for an hour."""
+    u = "https://shop.example.org/members"
+    memo.note_host_loaded("https://shop.example.org/", 200)
+    for _ in range(2):
+        memo._mark_host_failed(u, "blocked: HTTP 403 — access refused")
+    memo.note_host_loaded("https://shop.example.org/", 200)             # it loads again: counted from here
+    for closed in (False, False, True):
+        memo._mark_host_failed(u, "blocked: HTTP 403 — access refused")
+        assert bool(memo._dead_host_notice(u)) is closed
 
 
 def test_a_page_that_answered_an_error_is_no_page_that_loaded(memo):
@@ -212,6 +234,15 @@ def test_only_a_regular_file_of_the_workspace_is_uploaded(tmp_path):
     ("What does this page say?", True),
     ("Send my CV to the job portal", False),
     ("Upload the plan to the portal", False),
+    ("Apply for the job and attach what they need", False),
+    ("Make a PDF document of this page and save the file", True),      # speaks of files, asks for no upload
+    ("Fill in the form and submit the form", True),
+    ("Fill in the form, but don't upload anything", True),
+    ("Fill in my CV data without uploading a file", True),
+    ("Read the page. Do not send cv.pdf to anyone", True),
+    ("Don't forget to upload it", False),
+    ("Send cv.pdf, not the plan", False),
+    ("Upload the plan, never my cv", True),
 ])
 def test_an_upload_the_owner_did_not_ask_for_is_refused_after_outside_text(monkeypatch, said, refused):
     """Fails where a page's text can make Ghost send a file. The profile is not needed for it."""
@@ -223,10 +254,32 @@ def test_an_upload_the_owner_did_not_ask_for_is_refused_after_outside_text(monke
     assert content_egress_refusal("browser", call, None) is None
     monkeypatch.setattr(PV, "untrusted_seen", lambda *a: ["https://news.example.org"])
     got = content_egress_refusal("browser", call, None)
-    assert (got is not None) is refused and (not refused or "cv.pdf" in str(got))
+    assert (got is not None) is refused
+    assert not refused or ("cv.pdf" in str(got) and "upload cv.pdf" in str(got))         # one sentence of the owner is enough
+    if refused:
+        monkeypatch.setattr(PV, "user_message", lambda *a: "upload cv.pdf")
+        assert content_egress_refusal("browser", call, None) is None
+        monkeypatch.setattr(PV, "user_message", lambda *a: said)
     named = {"operation": "upload", "actions": call["actions"]}                      # the action named as the operation
     assert (content_egress_refusal("browser", named, None) is not None) is refused
     assert content_egress_refusal("browser", {"operation": "navigate", "url": S}, None) is None
+
+
+def test_a_file_the_owner_gave_in_this_conversation_needs_no_word(tmp_path, monkeypatch):
+    """Fails where the photo the owner just sent "for this form" is refused, or where any file the owner ever
+    uploaded, or one that a page names, counts as given now."""
+    from types import SimpleNamespace
+    from ghost_agent.memory.egress import content_egress_refusal
+    from ghost_agent.utils import provenance as PV
+    (tmp_path / "IMG_0042.jpg").write_text("x")
+    call = {"operation": "interact", "actions": [{"action": "upload", "selector": "#f", "path": "IMG_0042.jpg"}]}
+    ctx = SimpleNamespace(sandbox_dir=tmp_path)
+    monkeypatch.setattr(PV, "user_message", lambda *a: "use this one for the form")
+    monkeypatch.setattr(PV, "untrusted_seen", lambda *a: ["https://news.example.org"])
+    for given, owners, refused in ((True, True, False), (False, True, True), (True, False, True)):
+        monkeypatch.setattr(PV, "recent_user_messages", lambda *a, g=given: ["here is IMG_0042.jpg"] if g else ["hello"])
+        monkeypatch.setattr(PV, "is_owner_file", lambda *a, o=owners: o)
+        assert (content_egress_refusal("browser", call, ctx) is not None) is refused
 
 
 # ── the browser's own folder ──

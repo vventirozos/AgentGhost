@@ -56,11 +56,12 @@ async def _land(ev: dict, sandbox_dir, page_url: str) -> None:
     from .quarantine import is_darkweb_url
     from ..utils.content_check import landing_name
     from ..utils.host_paths import pinned_parent, read_capped
+    from .outcome import append_note
     root = FS._pin_root(sandbox_dir)
     staged = root / _BROWSER_PROFILE_DIR / ".downloads" / _STAGED_RE.search(str(ev.get("staged") or ""))[1]
     url = str(ev.get("url") or "")
     try:
-        if is_darkweb_url(url.removeprefix("blob:")) or is_darkweb_url(page_url):
+        if any(is_darkweb_url(str(u).removeprefix("blob:")) for u in [url, page_url, *(ev.get("pages") or [])]):
             ev["state"] = "darkweb"
             return
         name = landing_name(FS.download_target_name(None, "https://x/" + urllib.parse.quote(str(ev.get("name") or ""))))
@@ -76,6 +77,9 @@ async def _land(ev: dict, sandbox_dir, page_url: str) -> None:
             ev["state"] = "too_big"
             return
         receipt = FS._download_receipt(url, name, target, total, None, head)
+        if FS._as_sent(name) and total and head[:2] != b"\x1f\x8b":     # Chromium unpacks what a server packed twice over
+            receipt = append_note(receipt, f" [The browser unpacked it on arrival: '{name}' holds the content itself, "
+                                           "it is NOT packed. Use it as it is, without unpacking.]")
         ev.update(state="saved", saved_as=name, receipt=str(receipt),
                   suspect=getattr(receipt, "status", None) is not None and "PARTIAL" in str(receipt)[:12])
     except Exception as exc:  # noqa: BLE001 — the click's own result must not be lost with the file
@@ -97,6 +101,7 @@ async def land_files(parsed: dict, sandbox_dir) -> bool:
     short = False
     page = str(parsed.get("final_url") or parsed.get("url") or "")
     for ev in _all_events(parsed):
+        short = short or ev.get("kind") == "files_left"
         if ev.get("kind") != "file":
             continue
         if ev.get("state") == "here" and _STAGED_RE.search(str(ev.get("staged") or "")):
@@ -149,11 +154,15 @@ def _file_line(e: dict, own: bool) -> str:
     if state == "saved":
         return f"FILE SAVED: {_one_line(e.get('receipt'), 900)}"
     if not own:
-        return (f"THE PAGE STARTED A DOWNLOAD BY ITSELF: '{name}' from {url}, not saved. If you need it: "
-                "file_system(operation='download') with that address")
+        how = ("it did not come within half a second of a step, and its address works only inside that page"
+               if url.startswith(("blob:", "data:")) else
+               "if you need it: file_system(operation='download') with that address")
+        return f"THE PAGE STARTED A DOWNLOAD BY ITSELF: '{name}' from {url[:200]}, not saved ({how})"
     why = {
         "too_big": f"it is larger than {int(e.get('limit') or 50_000_000) / 1e6:.0f} MB, the limit for one file. Look "
                    "for a smaller version or a part of it, or tell the user",
+        "too_much": f"the files of this call are together larger than {int(e.get('limit') or 0) / 1e6:.0f} MB. Get "
+                    "this one in a call of its own",
         "too_slow": f"it had not arrived after {e.get('waited_s')} s. Do it again with a larger timeout_ms",
         "arriving": "it had not arrived when the call ended. Do it again with a larger timeout_ms",
         "darkweb": "a dark-web file never goes to the workspace. file_system(operation='download') with its address "
@@ -169,11 +178,26 @@ def event_line(e: dict, own: bool = True) -> str:
         line = _question_line(e, own)
     elif kind == "file":
         line = _file_line(e, own)
+    elif kind == "files_left":
+        names = ", ".join(_one_line(n, 80) for n in e.get("names") or [])
+        line = (f"FILES NOT SAVED: {e.get('count')} more ({names}): one call takes {e.get('limit')} files. Get the "
+                "others one by one")
+    elif kind == "tab" and own and not e.get("followed"):
+        line = f"NEW TAB: this also opened {url}, the browser is not on it (goto it if you need it)"
+    elif kind == "tab_back":
+        line = (f"BACK TO THE TAB BEFORE: '{_one_line(e.get('selector'), 120)}' is not on "
+                f"{_one_line(e.get('left'))}, so the next step worked on {url}")
     elif kind == "tab":
         line = (f"NEW TAB: this opened {url}, and the browser is on it now" if own else
                 f"THE PAGE OPENED A TAB BY ITSELF: {url}, not followed (goto it if you need it)")
     elif kind == "tab_closed":
         line = f"THE TAB CLOSED: the browser is back on {url}"
+    elif kind == "failed_page" and e.get("sent"):
+        line = (f"THE NEXT PAGE HAS NOT ANSWERED: {url} ({_one_line(e.get('why'), 120)}). The step WAS done and its "
+                "request was sent: doing it again may order, pay or delete twice. Look first (open the list or the "
+                "account page) whether it took effect")
+    elif kind == "late_page":
+        line = f"THE NEXT PAGE CAME LATE: {url} ({_one_line(e.get('why'), 120)}, then it came)"
     elif kind == "failed_page":
         line = f"THE NEXT PAGE DID NOT LOAD: {url} ({_one_line(e.get('why'), 120)})"
     else:
@@ -191,7 +215,9 @@ def frame_lines(p: dict, indent: str = "") -> str:
     rows = [f for f in p.get("unread_frames") or [] if isinstance(f, dict)]
     if not rows:
         return ""
-    named = "; ".join(f"{_one_line(f.get('frame'), 200)} ({f.get('chars')} characters)" for f in rows)
+    named = "; ".join(f"{_one_line(f.get('frame'), 200)} "
+                      + (f"({f['chars']} characters)" if f.get("chars") else "(not loaded yet, could not be read)")
+                      for f in rows)
     return (f"\n{indent}NOT IN THIS TEXT: the page shows text in embedded frames: {named}. Read one with interact: "
             "{\"action\":\"extract_text\",\"frame\":\"<its name or address>\"}")
 
@@ -227,8 +253,17 @@ def landed_view(parsed: dict, action_results: list, goto) -> dict:
 
 
 def ended_on_nothing(parsed: dict) -> bool:
-    """The last step led to an address that did not load: the browser stands on its own error page."""
-    return str(parsed.get("final_url") or parsed.get("url") or "").startswith("chrome-error:")
+    """A step led to an address that did not load, or has not answered."""
+    return (str(parsed.get("final_url") or parsed.get("url") or "").startswith("chrome-error:")
+            or any(e.get("kind") == "failed_page" for e in _all_events(parsed)))
+
+
+def unfinished_line(parsed: dict) -> str:
+    """The click was done and something after it failed: it must not read as a click that did not happen."""
+    if not parsed.get("unfinished"):
+        return ""
+    return (f"\nTHE CLICK WAS DONE, only what followed failed ({_one_line(parsed['unfinished'], 240)}). Do not click it "
+            "again before you have looked at the page: it may order, pay or delete twice.")
 
 
 def landed_hint(reason: str) -> str:

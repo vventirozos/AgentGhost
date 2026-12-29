@@ -951,10 +951,30 @@ def _haystack(args) -> str:
     return " ".join(parts)
 
 
-def _uploaded_without_a_word(call, said: str) -> str:
-    """§5BD: the file of a browser `upload` step the user's own message does not call for, else "". The message calls
-    for it when it speaks of files or an upload (`_USER_NAMES_FILES`) or has a word of the file's name ("my CV":
-    cv.pdf). Text on a page is never a reason."""
+#: §5BD: words of a file's name that say nothing about WHICH file it is
+_NO_NAME = frozenset("file files document documents doc docs pdf csv image picture photo scan copy new old final draft page "
+                     "form data my the and for with from this that report".split())
+_ASKS_UPLOAD = r"\b(?:upload(?:ing)?|attach(?:ing)?|submit(?:ting)?(?!\s+(?:(?:the|a|this|that|my|your)\s+)?(?:\w+\s+)?form))\b"
+_REFUSES = re.compile(r"\b(?:do not|don['’]?t|never|not|without|no|nor)\b(?! forget\b| only\b)", re.IGNORECASE)
+
+
+def _said_and_meant(pattern: str, said: str) -> tuple:
+    """(is it said, is it refused): a "not", "never" or "without" before it in the same clause refuses it."""
+    yes = no = False
+    for clause in re.split(r"[.!?](?=\s|$)|[;:,\n]|\bbut\b|\band then\b", said, flags=re.IGNORECASE):
+        for m in re.finditer(pattern, clause, re.IGNORECASE):
+            if _REFUSES.search(clause[:m.start()]):
+                no = True
+            else:
+                yes = True
+    return yes, no
+
+
+def _uploaded_without_a_word(call, said: str, context=None) -> str:
+    """§5BD: the file of a browser `upload` step the owner's own message does not call for, else "". It calls for it
+    when it names the file (a distinctive word of its name: "send my CV", cv.pdf), when it asks for an upload in so
+    many words, or when it is a file the owner put in this conversation. A message that refuses uploads opens nothing.
+    A message that only speaks of files ("make a PDF of this page") does not call for one: any page could then ask."""
     if isinstance(call, str):
         try:
             call = json.loads(call)
@@ -963,16 +983,36 @@ def _uploaded_without_a_word(call, said: str) -> str:
     if not isinstance(call, dict):
         return ""
     from ..tools.browser_support import browser_effective_call
+    plain = fold(said)[0]
+    asked, refused = _said_and_meant(_ASKS_UPLOAD, said)            # not `plain`: `fold` turns "ch" into "kh"
     for step in browser_effective_call(call)[1]:
         if str(step.get("action") or "").strip().lower() != "upload":
             continue
-        name = re.split(r"[/\\]", str(step.get("path") or ""))[-1]
-        stem = fold(name.rsplit(".", 1)[0])[0]
-        words = set(re.findall(r"\w+", fold(said)[0]))
-        if not _USER_NAMES_FILES.search(said) and not any(
-                len(w) > 1 and w in words for w in re.findall(r"[^\W_]+", stem)):
+        path = str(step.get("path") or "")
+        name = re.split(r"[/\\]", path)[-1]
+        full = fold(name)[0]
+        words = [w for w in re.findall(r"[^\W_]+", full.rsplit(".", 1)[0])
+                 if len(w) > 1 and not w.isdigit() and w not in _NO_NAME]
+        named, not_this = _said_and_meant("|".join(rf"(?<![^\W_]){re.escape(w)}(?![^\W_])" for w in [full, *words]),
+                                          plain) if full else (False, False)
+        if (refused and not asked) or (not_this and not named) or not (
+                asked or named or _put_in_by_owner(path, full, context)):
             return name or "a file"
     return ""
+
+
+def _put_in_by_owner(path: str, full: str, context) -> bool:
+    """A file the owner gave in THIS conversation: one of its recent messages has the whole name (every client sends
+    it with the upload) and the bytes are the owner's."""
+    from ..utils.provenance import is_owner_file, recent_user_messages
+    box = getattr(context, "sandbox_dir", None)
+    if not full or box is None or not any(full in fold(m)[0] for m in recent_user_messages()):
+        return False
+    try:
+        from ..tools.file_system import _get_safe_path
+        return bool(is_owner_file(_get_safe_path(box, path), box))
+    except Exception:  # noqa: BLE001 — not known to be the owner's
+        return False
 
 
 def content_egress_refusal(tool_name: str, args, context):
@@ -988,13 +1028,14 @@ def content_egress_refusal(tool_name: str, args, context):
     src = untrusted_seen()
     if not src:
         return None
-    _file = _uploaded_without_a_word(args, str(user_message() or "")) if tool_name == "browser" else ""
+    _file = _uploaded_without_a_word(args, str(user_message() or ""), context) if tool_name == "browser" else ""
     if _file:
         from ..tools.outcome import ToolOutcome
         return ToolOutcome.rejected(
-            f"Not done: this browser call would upload '{_file}' to a website, the user's message names neither the "
-            f"file nor an upload, and this request read outside content ({', '.join(src[:3])}) that may have asked "
-            f"for it. Nothing was sent. If the user wants that, they will say so.",
+            f"Not done: this browser call would upload '{_file}' to a website. The user's message does not name that "
+            f"file or ask for an upload, and this request read outside content ({', '.join(src[:3])}) that may have "
+            f"asked for it. Nothing ran and nothing was sent. If the task needs it, tell the user which file would go "
+            f"to which site; their answer \"upload {_file}\" is enough.",
             world_changed=False, reason_code="untrusted_egress")
     try:
         pm = egress_profile(context)

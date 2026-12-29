@@ -77,7 +77,7 @@ def web(net, tmp_path, monkeypatch):
     from ghost_agent.tools import host_memo as HM
     from ghost_agent.tools.browser import tool_browser
     monkeypatch.setattr(eg, "network_refusal", lambda m: None)
-    for d in (HM._HOST_FAILS, HM._LOADED):
+    for d in (HM._HOST_FAILS, HM._LOADED, HM._REFUSED_SINCE):
         d.clear()
     ws = tmp_path / "ws"
     ws.mkdir()
