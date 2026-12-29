@@ -425,6 +425,13 @@ def _rule(c, *words):
     return [OR.rule_command(w, c.memory_dir.parent) for w in words]
 
 
+def _reword(c):
+    from ghost_agent.core import owner_rules as OR
+    f = next(x for x in (c.memory_dir.parent).glob("*.json") if "name the ferry" in x.read_text())
+    f.write_text(f.read_text().replace("name the ferry", "name the boat"))
+    assert "boat" in OR.rules(c.memory_dir.parent)[0]["rule"]
+
+
 def _sql(c, sql):
     import sqlite3
     with sqlite3.connect(c.graph_memory.db_path) as conn:
@@ -447,6 +454,7 @@ WAYS = {
     "a memory deleted": lambda c: c.memory_system.delete_fragment(MARK),
     "a rule forgotten": lambda c: _rule(c, "forget rule 1", "confirm forget rule 1"),
     "all rules forgotten": lambda c: _rule(c, "forget all my rules", "confirm forget all my rules"),
+    "a rule reworded in its file": _reword,
     "a scratchpad note deleted": lambda c: _pad(c, action="delete", key="pin"),
     "a scratchpad note replaced": lambda c: _pad(c, action="set", key="pin", value="nothing"),
     "the scratchpad cleared": lambda c: _pad(c, action="clear"),

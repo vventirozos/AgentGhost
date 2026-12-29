@@ -245,7 +245,7 @@ def _profile_held(ctx):
 
 def _rules_held(ctx):
     from .owner_rules import rules
-    return _digests((r.get("n"), r.get("text")) for r in rules(Path(ctx.memory_dir).parent))
+    return _digests((r.get("n"), r.get("rule")) for r in rules(Path(ctx.memory_dir).parent))
 
 
 def _facts_held(ctx):
