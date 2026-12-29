@@ -6534,6 +6534,8 @@ async def _reset_traces(kw) -> str:
     except Exception as exc:  # noqa: BLE001
         logger.warning("reset_all: traces not removed (%s: %s)", type(exc).__name__, exc)
         note = f" NOTE: the history of the wiped facts could not be removed ({type(exc).__name__})."
+    if kw.get("profile_memory") is None:
+        return note
     return note + (" KEPT: the profile, the diary and the conversations, so recall can still find there what was said "
                    "(forget removes one subject from them).")
 

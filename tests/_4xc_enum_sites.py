@@ -4,6 +4,10 @@ staleness test). SITES: not a by-path operation on a sandbox entry, with why. OP
 ON sandbox paths that round 2 did not convert — listed, not excused (reported to the coordinator)."""
 
 SITES = {
+    ('memory/forgotten.py', '_load', '.read_text'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/forgotten.py', '_load', 'os.replace'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/audio_ingest.py', '_wav_seconds', '.open'):
         '§5BG: wave opens the BYTES ffmpeg gave back (io.BytesIO) to measure a cut window; no path',
     ('api/routes.py', '_pinned_mkdirs', 'os.open'):

@@ -156,7 +156,7 @@ class ReadOnlyGraphMemory(_ReadOnlyProxy):
     """Knowledge graph: queries pass through, triple writes are no-ops."""
 
     _MUTATORS = frozenset({
-        "add_triplets", "delete_by_target", "delete_edge", "forget_entity", "forget_project", "wipe_all", "prune_stale_edges",
+        "add_triplets", "delete_by_target", "delete_edge", "forget_entries", "forget_entity", "forget_project", "wipe_all", "prune_stale_edges",
         "execute_graph_compression", "bump", "initialize_graph",
         "record_rejected_merge_pairs",      # §4WN (A9): writes a file beside the db
         "record_decided_merge_pairs",       # §5AS (G4): the same file

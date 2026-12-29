@@ -181,6 +181,20 @@ def test_the_value_it_had_before_goes_too(w):
     assert not w.led.history("relationships", "sister_boat_berth", limit=50)
 
 
+def test_the_graphs_copy_of_a_replaced_value_goes_too(w):
+    """Fails where the graph dropped the current relation and kept the expired one with the berth before it."""
+    for v in ("12", "41"):
+        w.pm.update("relationships", "sister_boat_berth", v)
+        _in("req-1", lambda: M.sync_owner_mirrors("relationships", "sister_boat_berth", w.pm, w.gm, w.vm))
+    assert w.gm.add_triplets([{"subject": "Oslo", "predicate": "HAS_TRAM", "object": "12"}]) == 1
+    with sqlite3.connect(w.gm.db_path) as c:             # a relation that expired when the value was replaced
+        c.execute("INSERT INTO triplets (subject, predicate, object, valid_until) VALUES "
+                  "('user', 'HAS_RELATIONSHIPS_SISTER_BOAT_BERTH', '7', '2026-01-01 00:00:00')")
+    _in("req-3", lambda: _write(w, "sister_boat_berth", ""))
+    with sqlite3.connect(w.gm.db_path) as c:
+        assert [r[0].lower() for r in c.execute("SELECT subject FROM triplets")] == ["oslo"]
+
+
 def test_a_replaced_value_stays_a_past_value(w):
     """Fails where a change is treated as a deletion: "what was it before" had no answer any more."""
     _tell(w)
@@ -353,7 +367,9 @@ def test_the_dashboards_delete_takes_what_was_said_of_that_note(w):
 def test_a_reset_leaves_no_history_and_no_waiting_message(w):
     """Fails where "wipe everything" left the graph's history rows and a waiting message that taught it again."""
     _tell(w)
-    w.gm.add_triplets([("Vesper", "MOORED_AT", "berth 41")])
+    assert w.gm.add_triplets([{"subject": "user", "predicate": "OWNS", "object": "a kayak"}]) == 1
+    with sqlite3.connect(w.led.path) as c:
+        assert c.execute("SELECT count(*) FROM ledger WHERE store = 'graph'").fetchone()[0]
     out = str(_in("req-3", lambda: M.tool_knowledge_base(action="reset_all", memory_system=w.vm, profile_memory=w.pm,
                                                          graph_memory=w.gm, journal=w.journal, sandbox_dir=w.root / "box")))
     with sqlite3.connect(w.led.path) as c:
