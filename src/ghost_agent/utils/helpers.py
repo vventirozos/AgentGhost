@@ -1069,7 +1069,7 @@ def _fenced_parts(text: str) -> List[str]:
     with "```" (and, to open one, holds no second "```"); one that is never closed is prose."""
     parts, lines, start = [], [], None                # start: where in ``lines`` the open block began
     for ln in text.splitlines(keepends=True):
-        mark = ln.lstrip(" ")
+        mark = ln.lstrip(" \t>")                      # indented, or in a quote
         if start is None and mark.startswith("```") and "```" not in mark.lstrip("`"):
             start = len(lines)
             lines.append(ln)
@@ -1159,7 +1159,7 @@ def semantic_split_text(text: str, chunk_size: int = 600, chunk_overlap: int = 1
         if has_code_blocks and '```' in section_text:
             code_parts = _fenced_parts(section_text)
             for part in code_parts:
-                if part.startswith('```'):
+                if part.lstrip(" \t>").startswith('```') and '\n' in part.strip():
                     # Code block — keep intact up to 2x chunk_size
                     if len(part) <= chunk_size * 2:
                         chunks.append(f"{header_prefix}{part}" if header_prefix else part)

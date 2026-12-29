@@ -799,3 +799,11 @@ def test_a_page_of_nested_blocks_is_read_in_one_pass(opening, closing):
     t0 = time.monotonic()
     text_of("<html><body>" + opening * n + "<h1>x</h1> hi" + closing * n + "</body></html>")
     assert time.monotonic() - t0 < 3
+
+
+@pytest.mark.parametrize("lead", ["", "    ", "\t", "> "])
+def test_an_indented_or_quoted_code_block_stays_whole(lead):
+    """Fails where a block of 900 characters in a list or a quote is cut in the middle."""
+    block = "".join(f"{lead}{ln}\n" for ln in ["```sh", *[f"echo step number {i} of the Kos ferry" for i in range(24)], "```"])
+    chunks = H.semantic_split_text("# Guide\n\nFirst this.\n\n" + block + "\nThen that. " + "More words here. " * 60, 600, 100)
+    assert any("step number 0 " in c and "step number 23 " in c for c in chunks)
