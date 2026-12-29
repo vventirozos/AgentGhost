@@ -401,6 +401,7 @@ def test_a_waiting_message_does_not_write_it_back(w):
 
     async def reader_wins():                 # it was past its check when the owner's request began
         w.pm.add_only(*NAME, "Vesper", source={"req_id": "req-1", "said": SAID, "via": "extractor"})
+        await M.sync_owner_mirrors(*NAME, w.pm, w.gm, w.vm, additive=True)
         w.vm.add(note, {"type": "auto", "timestamp": "2026-12-29T11:00:00Z", "req_id": "req-1"})
     token = O.message_read.set(("req-1", SAID, 1.0))
     try:

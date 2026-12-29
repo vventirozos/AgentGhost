@@ -238,11 +238,12 @@ def _elsewhere(d: dict, values, stores: dict, said: dict) -> tuple:
     from ..core.agent import _holds_hidden_value
     pm = stores["profile_memory"]
     t = _Trace(d, pm)
-    first = {O._words(v)[0].lower() for v in values if O._words(v)}
+    from ..memory.profile import _fold
+    first = {_fold(O._words(v)[0]) for v in values if O._words(v)}
     about = {w for w in O._words(d["key"].replace("_", " ")) if len(w) > 2 and w not in ("name", "the")}
 
     def has(text) -> bool:
-        low = " ".join(O._words(text)).lower()
+        low = _fold(str(text or ""))
         return any(w in low for w in first) and O.holds(text, t.vals)
 
     turns: dict = {}                         # one turn stands in the diary, the past requests and the conversation: one line
@@ -389,7 +390,10 @@ async def _finish(d: dict, stores: dict, said: dict) -> tuple:
             await asyncio.to_thread(O.finish, pm, d, None, True)
             return "changed", []
         # only the reader of an old message put it back, while the request ran
+        from .memory import _profile_field_value, sync_owner_mirrors
+        held = await asyncio.to_thread(_profile_field_value, pm, *entry)
         await asyncio.to_thread(pm.delete, *entry, exact=True)
+        await sync_owner_mirrors(*entry, pm, stores.get("graph_memory"), stores.get("memory_system"), previous=held)
     for fp, _n in d["vals"]:
         for e in await asyncio.to_thread(O.entries_from, pm, d["rid"], fp) if d["rid"] else ():
             to = (e["category"], e["key"])
