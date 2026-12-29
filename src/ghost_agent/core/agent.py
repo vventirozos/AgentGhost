@@ -27734,6 +27734,7 @@ class GhostAgent:
                     # traceback sit at the TAIL; the head+tail cut below keeps both
                     if len(str_res) > shield_limit and fname not in ["file_system", "recall", "deep_research", "web_search", "knowledge_base",
                                                                  "youtube_transcribe",   # §4TA: the same result as knowledge_base's
+                                                                 "vision_analysis",      # §5BG: a scan's pages and the call for the next ones
                                                                  "execute"]:
                         # Use a DISTINCT variable, not `payload`: the
                         # outer `payload` is reused later (e.g. the
@@ -36908,9 +36909,10 @@ class GhostAgent:
             if tgt is None:
                 return None
             from ..utils.picture_files import picture_targets
-            # one target: exactly as written; several: each as the tool will read it
+            # one name: exactly as written; a list: each as the tool will read it
             tgts = picture_targets(tgt)
-            return None if tgts and all(self._member_file_value_ok(t, ok) for t in (tgts if len(tgts) > 1 else [tgt])) else \
+            as_read = [tgt] if isinstance(tgt, str) and tgts == [tgt.strip()] else tgts
+            return None if tgts and all(self._member_file_value_ok(t, ok) for t in as_read) else \
                 "only an image generated for this channel, or a web URL, can be inspected"
         if set(args) - self._MEMBER_IMAGE_KEYS:
             return ("on this channel image_generation takes only the arguments "

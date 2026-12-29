@@ -1,5 +1,6 @@
 """§5BG: which files a `vision_analysis` target names. One reading for the tool, the member check and the file ledger:
 two readings of the same text would let a call open a file that the check never saw."""
+import ast
 import json
 import os
 import re
@@ -7,6 +8,18 @@ from pathlib import Path
 
 FILE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff",
                  ".heic", ".heif", ".avif", ".svg", ".pdf")
+
+
+_NOTHING = frozenset({"", "0", "none", "null", "nil", "undefined", "n/a", "all", "full", "false", "[]", "{}", "()"})
+
+
+def nothing_said(value) -> bool:
+    """An argument that a model filled in although it had nothing to say: None, 0, False, an empty list, "none", "all"."""
+    if value is None or value is False or (isinstance(value, (int, float)) and value == 0):
+        return True
+    if isinstance(value, (list, tuple, dict, set)):
+        return len(value) == 0
+    return str(value).strip().strip("'\"").strip().lower() in _NOTHING
 
 
 def _ends_like_a_file(piece: str) -> bool:
@@ -18,15 +31,20 @@ def picture_targets(target) -> list:
     splits only between two pieces that end like files ("Kos, beach.png" is one name); in an address only a comma
     with a space after it does."""
     if isinstance(target, (list, tuple)):
-        return [str(t).strip() for t in target if str(t or "").strip()]
-    text = str(target or "").strip()
+        return [str(t).strip() for t in target if not nothing_said(t)]
+    if nothing_said(target):
+        return []
+    text = str(target).strip()
     if text.startswith("[") and text.endswith("]"):
-        try:
-            got = json.loads(text)
-        except ValueError:
-            got = None
-        if isinstance(got, list) and got and all(isinstance(t, str) for t in got):
-            return [t.strip() for t in got if t.strip()]
+        for read in (json.loads, ast.literal_eval):          # ['a.png', 'b.png'] is Python's spelling
+            try:
+                got = read(text)
+            except (ValueError, SyntaxError, MemoryError, RecursionError):
+                continue
+            if isinstance(got, list) and all(isinstance(t, str) or nothing_said(t) for t in got):
+                return [t.strip() for t in got if not nothing_said(t)]
+            break
+    text = re.sub(r"^[,\s]+|[,\s]+$", "", text)
     out, held = [], ""
     for bit in re.split(r"(,\s+|\s*\n\s*)" if "://" in text else r"(,\s*|\s*\n\s*)", text):
         if re.fullmatch(r",\s*|\s*\n\s*", bit) and _ends_like_a_file(held):

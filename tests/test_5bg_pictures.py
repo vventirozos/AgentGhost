@@ -148,12 +148,12 @@ async def test_the_answer_has_room_for_the_pages_of_one_look(tmp_path):
 
 
 async def test_pages_that_are_not_there(tmp_path):
-    """Fails where page 30 of 3, page 0 or a protected file ends in an answer about nothing or a raw error."""
+    """Fails where page 30 of 3, page -1 or a protected file ends in an answer about nothing or a raw error."""
     import pymupdf
     (tmp_path / "scan.pdf").write_bytes(_pdf(3))
     out, node = await _look(tmp_path, "scan.pdf", action="extract_text_pdf", page=30)
     assert "only 3 page" in out and not node.payloads
-    out, node = await _look(tmp_path, "scan.pdf", action="extract_text_pdf", page="0")
+    out, node = await _look(tmp_path, "scan.pdf", action="extract_text_pdf", page="-1")
     assert out.startswith("Error") and not node.payloads
     out, node = await _look(tmp_path, "scan.pdf", action="extract_text_pdf", page="2", pages="1")
     assert node.texts()[1:] == ["[Page 2]"]
@@ -422,8 +422,8 @@ def test_the_words_for_a_part():
           "center": (25, 25, 75, 75), "middle": (25, 25, 75, 75), "middle third": (0, 32, 100, 68), "centre": (25, 25, 75, 75),
           "bottom third": (0, 65, 100, 100), "upper left": (0, 0, 52, 52)}
     assert {k: V._region_box(k) for k in ok} == ok
-    for bad in ("the signature", "50,50,20,80", "0,0,200,100", "1,2,3", "top bottom", "left left", "center left", ""):
-        assert V._region_box(bad) is None, bad
+    for bad in ("the signature", "50,50,20,80", "0,0,200,100", "1,2,3", "top bottom", "left left", "center left", "κάτω μισό", "?"):
+        assert V._region_box(bad) is None and not V._no_region(bad), bad
 
 
 async def test_a_part_nobody_can_mean_is_refused_with_the_forms(tmp_path):
@@ -442,7 +442,9 @@ async def test_a_cut_answer_about_a_picture_names_the_parts(tmp_path):
     out, _ = await _look(tmp_path, "a.png", Node("text", "length"), "extract_text_picture")
     assert "region='top half'" in out and "region='bottom half'" in out
     out, _ = await _look(tmp_path, "a.png", Node("text", "length"), "extract_text_picture", region="top half")
-    assert "smaller parts" in out
+    assert "region='0,0,100,28'" in out and "region='0,24,100,52'" in out
+    out, _ = await _look(tmp_path, "a.png", Node("text", "length"), "extract_text_picture", region="0,0,100,28")
+    assert "region=" not in out and "do NOT read it again" in out
 
 
 # ── 6: the names of attached pictures ────────────────────────────────────────
@@ -558,8 +560,9 @@ def test_a_member_may_only_name_member_files_in_a_list(monkeypatch, tmp_path):
         return agent._member_tool_refusal("vision_analysis", json.dumps({"action": "describe_picture", **args}), [])
     assert refused(target="gen_1.png, gen_2.png") is None and refused(target=["gen_1.png", "/gen_2.png"]) is None
     assert refused(target="gen_1.png", region="top half", page=2, pages=1) is None
+    assert refused(target=["gen_1.png", None, ""]) is None and refused(target="['gen_1.png', 'gen_2.png']") is None
     for bad in ("gen_1.png, passport.png", ["gen_1.png", "passport.png"], '["gen_1.png", "passport.png"]', "gen_1.png\npassport.png",
-                "passport.png", " gen_1.png", [], ["passport.png"], "gen_1.png, https://example.org/../x.png"):
+                "passport.png", " gen_1.png", "['gen_1.png', 'passport.png']", "passport.png,", ["", "passport.png"], [], ["passport.png"], "gen_1.png, https://example.org/../x.png"):
         assert refused(target=bad), bad
 
 
@@ -647,3 +650,151 @@ def test_the_tool_offers_what_it_takes():
     assert props["page"]["type"] == props["pages"]["type"] == "integer" and "several pictures" in fn["description"]
     for form in re.findall(r"'([^']+)'", props["region"]["description"]):
         assert form == "left,top,right,bottom" or V._region_box(form), form
+
+
+# ── the reader's findings ────────────────────────────────────────────────────
+
+EMPTY = [None, 0, "0", 0.0, "", " ", "none", "None", "null", "NULL", "all", "full", "[]", "{}", [], {}, False, "false", "False", '""', "'none'"]
+
+
+@pytest.mark.parametrize("empty", EMPTY, ids=repr)
+@pytest.mark.parametrize("name", ["a.png", "scan.pdf"])
+async def test_a_filled_in_empty_argument_never_refuses_an_ordinary_look(tmp_path, name, empty):
+    """Fails where a model that writes page=0 or region="none" for "nothing" gets a refusal, or another look than the one
+    without the argument."""
+    (tmp_path / "a.png").write_bytes(_bytes(_quadrants()))
+    (tmp_path / "scan.pdf").write_bytes(_pdf(7))
+    for action in ("describe_picture", "extract_text_pdf"):
+        plain, want = await _look(tmp_path, name, action=action)
+        for key in ("page", "pages", "region", "prompt", "question", None):
+            args = {key: empty} if key else dict.fromkeys(("page", "pages", "region", "prompt"), empty)
+            out, node = await _look(tmp_path, name, action=action, **args)
+            assert str(out) == str(plain) and node.payloads == want.payloads, (action, args)
+        for target in ([name, empty], [empty, name], json.dumps([name, empty]), repr([name, empty])):
+            out, node = await _look(tmp_path, target, action=action)
+            assert str(out) == str(plain) and node.payloads == want.payloads, target
+    out, node = await _look(tmp_path, empty)
+    assert "MANDATORY" in out and not node.payloads
+
+
+@pytest.mark.parametrize("region", ["the whole picture", "entire page", "full image", "0,0,100,100", [0, 0, 0, 0], "0,0,1,1",
+                                    {"left": 0, "top": 0, "right": 100, "bottom": 100}])
+async def test_the_whole_picture_is_no_part(tmp_path, region):
+    """Fails where region="full page" is refused, or makes a look at a PDF one page long."""
+    (tmp_path / "scan.pdf").write_bytes(_pdf(7))
+    _out, node = await _look(tmp_path, "scan.pdf", action="extract_text_pdf", region=region)
+    assert len(node.pictures()) == 5 and "one part" not in node.texts()[0]
+
+
+async def test_a_range_of_pages_and_a_number_that_is_none(tmp_path):
+    """Fails where pages="6-10" is refused, or page="inf" raises out of the tool."""
+    (tmp_path / "scan.pdf").write_bytes(_pdf(12))
+    for args in ({"pages": "6-10"}, {"page": "6-10"}, {"page": 6, "pages": "6 to 10"}, {"page": "6", "pages": "5"}):
+        _out, node = await _look(tmp_path, "scan.pdf", action="extract_text_pdf", **args)
+        assert node.texts()[1:] == [f"[Page {n}]" for n in range(6, 11)], args
+    for bad in ("inf", "nan", "-3", "ten", "9-6"):
+        out, node = await _look(tmp_path, "scan.pdf", action="extract_text_pdf", page=bad)
+        assert out.startswith("Error") and not node.payloads, bad
+
+
+async def test_ever_smaller_parts_come_to_an_end(tmp_path):
+    """Fails where a cut part names itself again, or a cut "bottom half" sends the reader back to the top."""
+    (tmp_path / "scan.pdf").write_bytes(_pdf(3))
+    for start, low, high in (("top half", 0, 52), ("bottom half", 48, 100), ("left half", 0, 100)):
+        args, seen = {"page": 2, "region": start}, []
+        while args:
+            out, _ = await _look(tmp_path, "scan.pdf", Node("x", "length"), "extract_text_pdf", page=args["page"], region=args["region"])
+            for r in re.findall(r"region='([\d.]+,[\d.]+,[\d.]+,[\d.]+)'", str(out)):
+                _l, t, _r, b = map(float, r.split(","))
+                assert low <= t < b <= high and r not in seen
+                seen.append(r)
+            assert "page=3" in out
+            args = _call_in(str(out))
+        assert seen and "do NOT read it again" in out
+
+
+async def test_a_refused_list_says_how_to_find_the_bad_picture(tmp_path):
+    """Fails where one damaged picture of three makes all three "NOT READ, do NOT retry"."""
+    for n in "abc":
+        (tmp_path / f"{n}.png").write_bytes(_bytes(_quadrants()))
+    c, _ = _client([(400, {"error": {"message": "Could not process image"}})])
+    out = await V.tool_vision_analysis(action="describe_picture", target="a.png, b.png, c.png", llm_client=c, sandbox_dir=tmp_path)
+    assert "one at a time" in out and "Could not process image" in out and out.reason_code == "vision_refused"
+
+
+async def test_the_next_call_keeps_the_prompt(tmp_path):
+    """Fails where "translate to English" is lost after a cut answer: the named call has no word of it."""
+    (tmp_path / "scan.pdf").write_bytes(_pdf(9))
+    (tmp_path / "a.png").write_bytes(_bytes(_quadrants()))
+    looks = [("scan.pdf", "[Page 1]\nx\n[Page 2]\ny", {}), ("scan.pdf", "x", {}), ("scan.pdf", "x", {"page": 2, "pages": 1}),
+             ("scan.pdf", "x", {"page": 2, "region": "top half"}), ("a.png", "x", {}), ("a.png", "x", {"region": "top half"})]
+    for name, say, args in looks:
+        out, _ = await _look(tmp_path, name, Node(say, "length"), "extract_text_pdf", prompt="Translate to English", **args)
+        assert "same prompt" in out, args
+        out, _ = await _look(tmp_path, name, Node(say, "length"), "extract_text_pdf", **args)
+        assert "same prompt" not in out, args
+
+
+async def test_a_tiff_of_several_pages_in_a_list_says_so(tmp_path):
+    """Fails where only page 1 of a scanner's file is compared and nothing says that it has more."""
+    page = Image.new("RGB", (60, 40), "white")
+    (tmp_path / "scan.tif").write_bytes(_bytes(page, "TIFF", save_all=True, append_images=[page]))
+    (tmp_path / "a.png").write_bytes(_bytes(page))
+    out, _ = await _look(tmp_path, "a.png, scan.tif")
+    assert "'scan.tif' has 2 pages" in out and _call_in(str(out))["page"] == 2
+
+
+def test_a_list_in_pythons_spelling():
+    """Fails where "['a.png', 'b.png']" is one file name that nobody has."""
+    T = PF.picture_targets
+    assert T("['a.png', 'b.png']") == ["a.png", "b.png"] and T("['a.png']") == ["a.png"] and T("a.png, ") == ["a.png"]
+    assert T("[__import__('os')]") == ["[__import__('os')]"]
+
+
+@pytest.mark.parametrize("window", [65536, 200000])
+async def test_a_long_scan_answer_is_not_condensed(monkeypatch, tmp_path, window):
+    """Fails where five pages of text become a 300-token summary at a small window and the next call is gone."""
+    from unittest.mock import AsyncMock
+    from ghost_agent.core import agent as A
+    from ghost_agent.tools.outcome import ToolOutcome
+    from tests.test_4kv_slack12_fixes import _drive
+    big = "VISION ANALYSIS RESULT:\n" + "word abc " * 4400 + "\nNOTE: For the next pages: page=6"
+    real = A.GhostAgent.handle_chat
+
+    async def small(self, *a, **k):
+        self.context.args.max_context = window
+        self.context.llm_client.chat_completion = Node("SHORT SUMMARY").chat_completion
+        self.available_tools["vision_analysis"] = AsyncMock(return_value=ToolOutcome.ok(big, world_changed=False))
+        return await real(self, *a, **k)
+    monkeypatch.setattr(A.GhostAgent, "handle_chat", small)
+    _f, model, *_ = await _drive(monkeypatch, tmp_path, [("call", "vision_analysis", {"action": "extract_text_pdf", "target": "s.pdf"}),
+                                                         ("say", "done")], tools=("vision_analysis",), request="Read s.pdf")
+    sent = json.dumps(model.payloads[1]["messages"])
+    assert "next pages: page=6" in sent and "EDGE CONDENSED" not in sent
+
+
+async def test_the_strips_model_is_told_about_the_repeated_lines(tmp_path):
+    """Fails where the rows in the overlap are written or counted twice because nothing says they repeat."""
+    (tmp_path / "page.png").write_bytes(_bytes(_tall(1280, 12000)))
+    _out, node = await _look(tmp_path, "page.png")
+    said = node.texts()[0]
+    assert "last lines of the strip before it" in said and "do not count or write those twice" in said
+
+
+def test_each_strip_stays_inside_what_the_model_sees():
+    """Fails where a strip is sent larger than the model's 3.2 million pixels and is shrunk again there, unsaid."""
+    got = V._prepare_picture("image/png", _bytes(Image.new("L", (1000, 90000))))
+    sizes = [Image.open(io.BytesIO(raw)).size for _m, raw in got["pieces"]]
+    assert len(sizes) == V._MAX_STRIPS and all(3_000_000 < w * h <= V._SEEN_PIXELS for w, h in sizes)
+
+
+def test_a_part_of_a_jpeg_that_was_decoded_smaller_is_the_right_part(monkeypatch):
+    """Fails where a JPEG above the size opened whole is decoded at a half and cut with the coordinates of the full one."""
+    monkeypatch.setattr(V, "_OPEN_MAX_PIXELS", 4_000_000)
+    raw = _bytes(_quadrants(4000, 3000), "JPEG", quality=95)
+    got = V._prepare_picture("image/jpeg", raw, box=(60, 60, 90, 90))
+    img = Image.open(io.BytesIO(got["pieces"][0][1])).convert("RGB")
+    assert img.size[0] < 1200 and abs(img.size[0] / img.size[1] - 4 / 3) < .02
+    for x, y in ((3, 3), (img.size[0] - 3, img.size[1] - 3)):
+        r, g, b = img.getpixel((x, y))
+        assert r > 200 and g > 200 and b < 60, "yellow, the lower right"

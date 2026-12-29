@@ -10,7 +10,7 @@ import os
 import httpx  # pylint: disable=unused-import  # tests patch `vision.httpx.AsyncClient`
 from pathlib import Path
 from ..utils.logging import Icons, pretty_log
-from ..utils.picture_files import FILE_SUFFIXES as _FILE_SUFFIXES, in_projects, picture_targets
+from ..utils.picture_files import FILE_SUFFIXES as _FILE_SUFFIXES, in_projects, nothing_said, picture_targets
 from .file_system import _get_safe_path, _download_redirect_target, _MAX_DOWNLOAD_REDIRECTS
 
 # Thinking suppression for EVERY vision action. The same env knob as the
@@ -408,6 +408,23 @@ def _region_box(region):
     return _SIDES.get(" ".join(words))
 
 
+def _no_region(region) -> bool:
+    """§5BG: no part is meant: an empty value filled in ("none", 0, "0,0,0,0"), or the whole picture in words or numbers.
+    The tool's optional arguments are not held by the engine's grammar, and such a value refused an ordinary look."""
+    if nothing_said(region):
+        return True
+    if isinstance(region, dict):
+        region = [region.get(k) for k in ("left", "top", "right", "bottom")]
+    if isinstance(region, (list, tuple)):
+        region = " ".join("" if nothing_said(x) and x != 0 else str(x) for x in region)
+    text = str(region).lower()
+    nums = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", text)]
+    if nums:
+        return not any(nums) or nums in ([0, 0, 100, 100], [0, 0, 1, 1])
+    said = set(re.findall(r"[^\W\d_]+", text))
+    return bool(said) and said - {"the", "of", "picture", "image", "page", "photo", "region", "part"} <= {"full", "whole", "entire", "complete", "all", "everything", "none", "null", "no", "any"}
+
+
 def _strip_boxes(w: int, h: int) -> list:
     """The (top, bottom) of the strips of a tall picture, in order: each at full size when at most `_MAX_STRIPS` do it,
     with an overlap of some lines of text."""
@@ -574,15 +591,24 @@ ANSWER_TOKENS = 4096
 _PAGE_MARK = re.compile(r"^[\s*#_>-]*\[Page (\d+)\b", re.M | re.I)
 
 
-def _whole_number(value, default):
-    """A page argument: 11, "11", 11.0; ``default`` for nothing, None for what is no number from 1."""
-    if value is None or str(value).strip() == "":
-        return default
-    try:
-        n = int(float(str(value).strip()))
-    except ValueError:
-        return None
-    return n if n >= 1 else None
+def _page_range(page, pages, default: int):
+    """(first page, how many), or None for what is no page. A filled-in empty value (`nothing_said`, 0) counts as not
+    given; "6-10", in either argument, is the pages 6 to 10."""
+    def number(value, fallback):
+        if nothing_said(value) or value is True:
+            return fallback
+        try:
+            n = int(float(str(value).strip().strip("'\"")))
+        except (ValueError, OverflowError):          # words, nan, inf
+            return None
+        return n if n >= 1 else fallback if n == 0 else None
+    for value in (pages, page):
+        m = re.fullmatch(r"['\"\s]*(\d+)\s*(?:-|–|to)\s*(\d+)['\"\s]*", str(value))
+        if m:
+            a, b = int(m[1]), int(m[2])
+            return (a, b - a + 1) if 1 <= a <= b else None
+    first, count = number(page, 1), number(pages, default)
+    return None if first is None or count is None else (first, count)
 
 
 def _pdf_pages(data, first: int, count: int, box=None) -> dict:
@@ -618,22 +644,39 @@ def _pages_said(first: int, last: int) -> str:
     return f"page {first}" if first == last else f"pages {first}-{last}"
 
 
-def _pdf_note(action, target, first, last, total, *, cut, answer, region, text_layer, is_url) -> str:
+def _smaller_parts(box) -> list:
+    """The upper and the lower half of a part (percent), as `region` values with a small overlap; [] for a part so low
+    that it cannot be too much text: there the model repeats itself, and a smaller part ends the same way."""
+    l, t, r, b = box
+    if b - t < 40:
+        return []
+    mid = (t + b) / 2
+    return [f"{l:g},{t:g},{r:g},{mid + 2:g}", f"{l:g},{mid - 2:g},{r:g},{b:g}"]
+
+
+_PART_UNREAD = ("the end of this part is missing, and a smaller part will not help: do NOT read it again, and say that this part "
+                 "could not be read to its end")
+
+
+def _pdf_note(action, target, first, last, total, *, cut, answer, region, box, text_layer, is_url, prompt) -> str:
     """What was read of the PDF and the exact next call, so that following the notes ends at the last page. A cut
     answer goes on from the page it was cut in; one that ends in its own first page gets fewer pages, then parts of the
     page: the same call again would be cut at the same place."""
     def call(**more):
         return f"vision_analysis(action='{action}', target={_said(target)}, " + ", ".join(
-            f"{k}={v!r}" for k, v in more.items()) + ")"
+            f"{k}={v!r}" for k, v in more.items()) + ")" + (" with the same prompt" if prompt else "")
     what = f"of the {total} pages of this PDF, {_pages_said(first, last)} went into this look"
     if region:
         what += f", only the part {_said(region)}"
     going_on = f" After that go on with page={last + 1}." if last < total else ""
     if cut and action.startswith("extract_text"):
         if region:
+            below = " Then read what is below this part, if you have not." if box[3] < 95 else ""
+            parts = _smaller_parts(box)
+            if not parts:
+                return f"\nNOTE: {what}, and the answer was CUT at its length limit: {_PART_UNREAD}.{below}{going_on}"
             return (f"\nNOTE: {what}, and the answer was CUT at its length limit: the end of this part is missing. Read "
-                    f"it in smaller parts, e.g. {call(page=first, region='0,0,100,27')}, then '0,25,100,52', "
-                    f"'0,50,100,77', '0,75,100,100'.{going_on}")
+                    f"it in two smaller parts: {call(page=first, region=parts[0])}, then region='{parts[1]}'.{below}{going_on}")
         reached = first
         for m in _PAGE_MARK.finditer(answer):        # one after the other: a page may print "[Page 90]" itself
             if int(m.group(1)) == reached + 1 <= last:
@@ -652,7 +695,7 @@ def _pdf_note(action, target, first, last, total, *, cut, answer, region, text_l
         note += ("\nNOTE: this answer was cut at its length limit, so it may be incomplete. Ask a narrower question, "
                  "or look at fewer pages with page= and pages=.")
     if last < total and not region:
-        note += f" For the next pages: {call(page=last + 1)}, with the same prompt if you gave one."
+        note += f" For the next pages: {call(page=last + 1)}."
         if text_layer and not is_url:
             note += (f" (Page {last + 1} has a text layer: file_system(operation='read_chunked', path={_said(target)}, "
                      f"page={last + 1}) reads it faster and exactly.)")
@@ -895,9 +938,8 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
 
     # Accept the aliases the model reaches for (same healing policy as
     # file_system): the custom instruction usually lands in one of these.
-    if not prompt:
-        prompt = (kwargs.get("question") or kwargs.get("query")
-                  or kwargs.get("text") or kwargs.get("instruction") or None)
+    prompt = next((p if isinstance(p, str) else str(p) for p in (prompt, *(kwargs.get(k) for k in (
+        "question", "query", "text", "instruction"))) if not nothing_said(p)), None)
 
     # verify_ui is a targeted claim-check, not a caption — without the
     # question there is nothing to verify. Fail fast, before any file I/O.
@@ -918,17 +960,18 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
                 f"at. Call again with {MAX_PICTURES} or fewer, and once more for the rest.")
     several = len(targets) > 1
     target = targets[0] if not several else ", ".join(targets)
-    region = kwargs.get("region") or None
+    region = None if _no_region(kwargs.get("region")) else kwargs.get("region")
     box = _region_box(region) if region else None
     if region and not box:
         return f"Error: region {_said(region)} is not understood. Use one of: {_REGION_FORMS}."
     reads_text = action.startswith("extract_text")
-    first = _whole_number(kwargs.get("page"), 1)
-    count = _whole_number(kwargs.get("pages"), PDF_PAGES_TEXT if reads_text else PDF_PAGES_MOST)
-    if first is None or count is None:
+    asked = _page_range(kwargs.get("page"), kwargs.get("pages"), PDF_PAGES_TEXT if reads_text else PDF_PAGES_MOST)
+    if asked is None:
         return "Error: `page` (the first page) and `pages` (how many) are whole numbers from 1."
+    first, count = asked
     count = 1 if box else min(count, PDF_PAGES_MOST)
 
+    same_prompt = " with the same prompt" if prompt else ""
     is_pdf = False
     pdf = {}
     sent = []                                   # [(label or "", mime, bytes)]
@@ -966,14 +1009,19 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
                 sent = [(f"[Page {first + i}]" if pdf["total"] > 1 else "", *piece)
                         for i, piece in enumerate(pdf["pieces"])]
                 continue
-            if got["mime"] == "image/tiff" and not several:
+            if got["mime"] == "image/tiff" and several:
+                _m, _d, total = await asyncio.to_thread(_tiff_page, got["mime"], got["data"], 1)
+                if total > 1:
+                    picture_note += (f"\nNOTE: '{name}' has {total} pages; only its first page was in this look. Its other "
+                                     f"pages: vision_analysis(action='{action}', target={_said(name)}, page=2).")
+            elif got["mime"] == "image/tiff":
                 got["mime"], got["data"], total = await asyncio.to_thread(_tiff_page, got["mime"], got["data"], first)
                 if first > total:
                     return (f"Error: '{name}' has only {total} page(s); page {first} does not exist. Do NOT ask for a higher "
                             "page.")
                 if total > 1:
                     picture_note += f"\nNOTE: this file has {total} pages; this look was page {first} (give page={first} with a region of it)." + (
-                        f" For the next one: vision_analysis(action='{action}', target={_said(name)}, page={first + 1})."
+                        f" For the next one: vision_analysis(action='{action}', target={_said(name)}, page={first + 1}){same_prompt}."
                         if first < total else " That was the last page.")
             try:
                 pic = await asyncio.to_thread(_prepare_picture, got["mime"], got["data"], box, not several,
@@ -1142,12 +1190,14 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
         cut = _hit_token_cap(resp_data)
         if is_pdf:
             page_note = _pdf_note(action, target, first, first + len(sent) - 1, pdf["total"], cut=cut, answer=analysis,
-                                  region=region, text_layer=pdf["text"], is_url=is_url)
+                                  region=region, box=box, text_layer=pdf["text"], is_url=is_url, prompt=prompt)
         elif cut:
             page_note = "\nNOTE: this answer was cut at its length limit, so it is incomplete. " + (
                 "Look at fewer pictures in one call." if several else
-                "Read the picture in smaller parts, e.g. region='0,0,100,27'." if region else
-                "Read the picture in two parts: call again with region='top half', then with region='bottom half'.")
+                "Read it in two smaller parts: call again{0} with region='{1}', then with region='{2}'.".format(
+                    same_prompt, *_smaller_parts(box)) if box and _smaller_parts(box) else
+                _PART_UNREAD[0].upper() + _PART_UNREAD[1:] + "." if box else
+                f"Read the picture in two parts: call again{same_prompt} with region='top half', then with region='bottom half'.")
         else:
             page_note = ""
         page_note += picture_note
@@ -1230,6 +1280,12 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
                 world_changed=False, reason_code="vision_node_busy")
         if isinstance(e, PictureRefused):
             # §5BG: it said "offline" and the reason was only in the log
+            if several:
+                return ToolOutcome.failed(
+                    f"Vision API Error: {_which}The vision model's server is running and refused this look at {len(targets)} "
+                    f"pictures ({e}). It does not say which picture is the cause. Do NOT send the same list again: look at "
+                    "them one at a time to find it, then compare the others without it.",
+                    world_changed=False, reason_code="vision_refused")
             return ToolOutcome.failed(
                 f"Vision API Error: {_which}The vision model's server is running and refused this request ({e}). The same "
                 "call gets the same answer: do NOT retry it. A picture that could not be processed is usually damaged or "
