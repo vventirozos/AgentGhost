@@ -100,6 +100,18 @@ def test_a_recording_of_another_chat_is_not_sent_into_this_one(run):
     assert backend.chat == []
 
 
+@pytest.mark.parametrize("text", ["", "Mm."])
+def test_a_recording_without_words_starts_no_turn(run, text):
+    """Fails where silence, or a sound that is no word, is sent as a message."""
+    backend = Backend([])
+    page = run(backend, mic=SILENT)
+    _stt(page, [text])
+    _hold_mic(page)
+    _wait(page, lambda: "STT transcribed nothing" in _log(page), what="the note")
+    page.wait_for_timeout(300)
+    assert backend.chat == []
+
+
 @pytest.mark.parametrize("minutes, tray", [(3, True), (180, False)])
 def test_a_recording_from_before_the_computer_slept_is_not_sent(run, minutes, tray):
     """Fails where "delete the old backups" runs hours later: the page counted its own steps, and there were none."""
