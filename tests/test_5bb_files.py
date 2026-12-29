@@ -130,10 +130,10 @@ def test_new_lines_get_the_ending_of_the_place(box, op):
 def test_the_ending_is_that_of_the_place_not_of_the_file(box):
     """Fails where a file with both endings gives every new line the ending of its first line."""
     p = box / "f.txt"
-    p.write_bytes(b"c1\r\nc2\r\nn1\nn2\n")
-    _do(box, "replace", path="f.txt", content=_block("n1", "n1\nadded"))
-    _do(box, "edit", path="f.txt", old_string="c2", new_string="c2\nmore")
-    assert p.read_bytes() == b"c1\r\nc2\r\nmore\r\nn1\nadded\nn2\n"
+    p.write_bytes(b"c1\r\ncrlf 2\r\nlast 1\nlast 2\n")
+    _do(box, "replace", path="f.txt", content=_block("last 1", "last 1\nadded"))
+    _do(box, "edit", path="f.txt", old_string="crlf 2", new_string="crlf 2\nmore")
+    assert p.read_bytes() == b"c1\r\ncrlf 2\r\nmore\r\nlast 1\nadded\nlast 2\n"
 
 
 def test_a_block_with_two_overlapping_places_is_refused(box):
@@ -284,6 +284,23 @@ def test_a_big_replace_sees_a_line_a_program_wrote_meanwhile(box, monkeypatch):
     r = _do(box, "replace", path="big.txt", content="needle", replace_with="thread")
     assert not str(r).startswith("SUCCESS")
     assert p.read_text().endswith("a line of a program\n") and p.read_text().startswith("needle\n")
+
+
+@pytest.mark.parametrize("odd", ["10%\r50%\r100%", "page\x0cbreak", "a\u2028b"])
+def test_line_numbers_are_those_of_search(box, odd):
+    """Fails where a bare CR, a form feed or U+2028 counts as a line: a refusal, or an anchor match, then names
+    another line than search and the ranged read do."""
+    body = (odd + "\n") * 3 + "def area(w, h):\n    side = w\n    log(w, h)\n    return w * h\n"
+    p = box / "a.txt"
+    p.write_bytes(body.encode())
+    miss = str(_do(box, "edit", path="a.txt", old_string="def area(w, h):\n    nothing\n", new_string="x"))
+    assert re.search(r">>>\s+4: def area", miss), miss
+    near = str(_do(box, "edit", path="a.txt", old_string="xx log area return side", new_string="x"))
+    assert re.search(r"\s7:     return w \* h", near), near
+    r = str(_do(box, "replace", path="a.txt", content="def area(w, h):\n    q = 1\n    zzz = 2\n    return w * h",
+                replace_with="def area(w, h):\n    return h * w"))
+    assert "lines 4–7" in r, r
+    assert p.read_bytes() == ((odd + "\n") * 3 + "def area(w, h):\n    return h * w\n").encode()
 
 
 # ── major 3: fences ───────────────────────────────────────────────────────────────────────────────────────
@@ -455,6 +472,16 @@ def test_a_folder_deleted_before_this_was_recorded(box):
     assert (d / "n0.md").read_text() == "stands\n" and (d / "n1.md").read_text() == "note 1\n"
 
 
+def test_a_file_changed_before_the_delete_of_its_folder_comes_back_too(box):
+    """Fails where a file whose version this request had kept already is missing in what the delete took."""
+    d = _docs(box)
+    _do(box, "edit", path="docs/n0.md", old_string="note 0", new_string="other")
+    _do(box, "delete", path="docs")
+    _next_request()
+    _do(box, "restore", path="docs")
+    assert (d / "n0.md").read_text() == "note 0\n"           # as it was before that request
+
+
 def test_the_record_of_a_delete_cannot_name_a_file_elsewhere(box):
     """Fails where a changed record makes `restore docs` write outside the folder."""
     d = _docs(box)
@@ -530,7 +557,8 @@ def test_a_short_write_of_an_append_goes_on(box, monkeypatch):
     assert str(r).startswith("SUCCESS") and p.read_text() == "one\ntwo two two\n"
 
 
-@pytest.mark.parametrize("data", [b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", "text é\n".encode("utf-16")])
+@pytest.mark.parametrize("data", [b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", "text é\n".encode("utf-16"),
+                                  "καλημέρα".encode("utf-16")])
 def test_no_text_at_the_end_of_a_binary_file(box, data):
     """Fails where UTF-8 text is added to a picture or to UTF-16 text."""
     p = box / "x.dat"

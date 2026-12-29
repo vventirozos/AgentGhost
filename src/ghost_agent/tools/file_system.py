@@ -27,7 +27,7 @@ from ..utils.helpers import socks_url_with_identity
 from ..utils.helpers import request_new_tor_identity  # noqa: F401  pylint: disable=unused-import
 # §4XC: every host image decode refuses a decompression bomb (> 2×20M px)
 from ..utils.host_paths import cap_image_pixels as _cap_image_pixels
-from ..utils.text_lines import LineSource, decode_window, show_nuls, utf16_encoding
+from ..utils.text_lines import LineSource, decode_window, show_nuls, split_lines, utf16_encoding
 _cap_image_pixels()
 
 def _pin_root(sandbox_dir) -> Path:
@@ -2799,7 +2799,7 @@ class _PathWriteLock:
 def _first_line_at(file_content: str, text: str) -> int:
     """1-based line where the first non-blank line of ``text`` first occurs
     in the file, else 0. The cheapest anchor a miss diagnosis can offer."""
-    first = next((ln for ln in text.splitlines() if ln.strip()), "")
+    first = next((ln for ln in split_lines(text) if ln.strip()), "")
     if not first:
         return 0
     at = _occurrence_lines(file_content, first, cap=1)
@@ -2809,7 +2809,7 @@ def _first_line_at(file_content: str, text: str) -> int:
 def _snippet_at(file_content: str, line_no: int, context_lines: int = 3) -> str:
     """``context_lines`` around a 1-based line, rendered like
     `_nearest_snippet` (the `>>>` marks the anchor)."""
-    lines = file_content.splitlines()
+    lines = split_lines(file_content)
     if not lines:
         return "(file is empty)"
     i = max(0, min(len(lines) - 1, line_no - 1))
@@ -2851,21 +2851,14 @@ def _edit_miss_diagnosis(file_content: str, old: str) -> Tuple[str, int]:
         return ("old_string ends with a newline but the file's last line has "
                 "no trailing newline; drop the final newline from old_string.",
                 head.count("\n") + 1)
-    # Mixed endings: some lines CRLF, some LF — the all-CRLF inverse does
-    # not apply, and blaming indentation would be false.
-    if "\r" in head and "\r" not in old and old in head.replace("\r\n", "\n"):
-        return ("The file mixes CRLF and LF line endings and the lines you "
-                "named carry a CR the read could not show; edit those lines "
-                "one at a time, or use `execute` to normalise the endings "
-                "first.", line)
-    old_lines = [_ws_line(x) for x in old.splitlines()]
+    old_lines = [_ws_line(x) for x in split_lines(old)]
     _popped = 0
     while old_lines and not old_lines[-1]:
         old_lines.pop()                       # a trailing blank line is not a line to match
         _popped += 1
-    file_lines = [_ws_line(x) for x in head.splitlines()]
-    raw_file_lines = head.splitlines()
-    raw_old_lines = old.splitlines()[:len(old_lines)]
+    file_lines = [_ws_line(x) for x in split_lines(head)]
+    raw_file_lines = split_lines(head)
+    raw_old_lines = split_lines(old)[:len(old_lines)]
     n = len(old_lines)
     # The slice compare runs BEFORE the ends-at sentence: a block present
     # earlier in the file must not be reported as running past EOF (r5).
@@ -2873,7 +2866,7 @@ def _edit_miss_diagnosis(file_content: str, old: str) -> Tuple[str, int]:
         for i in range(len(file_lines) - n + 1):
             if file_lines[i:i + n] == old_lines:
                 if _popped and raw_file_lines[i:i + n] == raw_old_lines:
-                    _tail_old = old.splitlines()[n:n + _popped]
+                    _tail_old = split_lines(old)[n:n + _popped]
                     _tail_file = raw_file_lines[i + n:i + n + _popped]
                     _blank_after = sum(1 for x in _tail_file if not x.strip())
                     if _blank_after < _popped:
@@ -2899,7 +2892,7 @@ def _edit_miss_diagnosis(file_content: str, old: str) -> Tuple[str, int]:
         return ("The text matches only if letter case is ignored.",
                 head.count("\n", 0, m.start()) + 1)
     if line:
-        _first = next(ln for ln in old.splitlines() if ln.strip())
+        _first = next(ln for ln in split_lines(old) if ln.strip())
         at = list(dict.fromkeys(_occurrence_lines(head, _first, cap=3)))
         _where = ", ".join(str(k) for k in at)
         # (the contiguous-slice compare above already failed, so for a
@@ -3655,8 +3648,8 @@ async def _edit_text_impl(filename: str, old_string: Any, new_string: Any,
     view = _LfView(file_content, old)
     seen = view.text
 
-    _n_lines = len(seen.splitlines())
-    _old_n_lines = len(old.splitlines())
+    _n_lines = len(split_lines(seen))
+    _old_n_lines = len(split_lines(old))
     if (_n_lines >= EDIT_WHOLE_FILE_MIN_LINES
             and len(old) >= EDIT_WHOLE_FILE_SHARE * len(seen)
             and _old_n_lines >= EDIT_WHOLE_FILE_SHARE * _n_lines):
@@ -4663,7 +4656,7 @@ def _nearest_snippet(file_content: str, target: str,
     """
     if not file_content:
         return "(file is empty)"
-    lines = file_content.splitlines()
+    lines = split_lines(file_content)
     target_tokens = {
         t for t in re.findall(r"\w+", target.lower()) if len(t) > 2
     }
@@ -4688,6 +4681,11 @@ def _nearest_snippet(file_content: str, target: str,
     if len(out) > max_len:
         out = out[:max_len] + "\n   ... [truncated]"
     return out
+
+
+def _whole_lines(text: str) -> list:
+    """The lines of `text_lines.split_lines` with their ends: joined they are ``text`` again."""
+    return re.findall(r"[^\n]*\n|[^\n]+", text)
 
 
 def _fuzzy_block_match(file_content: str, target: str,
@@ -4716,14 +4714,14 @@ def _fuzzy_block_match(file_content: str, target: str,
         return None
     if len(target) > max_target_chars:
         return None
-    target_lines = target.splitlines()
+    target_lines = split_lines(target)
     n = len(target_lines)
     if n == 0:
         return None
     norm_target = "\n".join(line.strip() for line in target_lines)
     if not norm_target.strip():
         return None  # all-whitespace target is too ambiguous to anchor
-    file_lines = file_content.splitlines(keepends=True)
+    file_lines = _whole_lines(file_content)
     if n > len(file_lines):
         return None
     best_ratio = -1.0
@@ -4777,12 +4775,12 @@ def _anchor_block_match(file_content: str, target: str,
     """
     if not target or not file_content:
         return None
-    tgt_nonblank = [ln for ln in target.splitlines() if ln.strip()]
+    tgt_nonblank = [ln for ln in split_lines(target) if ln.strip()]
     if len(tgt_nonblank) < 2:
         return None
     target_n = target.count("\n") + 1
     span_cap = max(target_n * max_span_factor, target_n + 8)
-    file_lines = file_content.splitlines(keepends=True)
+    file_lines = _whole_lines(file_content)
     stripped = [ln.strip() for ln in file_lines]
 
     # Strategy 1: unique first + last non-blank line.
