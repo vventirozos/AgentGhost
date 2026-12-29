@@ -296,6 +296,14 @@ def test_cells_stand_where_a_browser_puts_them(html, want):
     assert text_of(html) == want
 
 
+def test_a_long_table_with_group_labels_keeps_its_columns():
+    """Fails where the limit on repeated text is a fixed size: an honest table of 2,000 rows lost its columns."""
+    label = "Harbours of the southern islands, winter season"
+    t = text_of("<table>" + "".join(f"<tr><td rowspan=10>{label} {g}</td>" + "</tr><tr>".join(
+        f"<td>Mooring place {g * 10 + i}</td><td>{i} euro</td>" for i in range(10)) + "</tr>" for g in range(200)) + "</table>")
+    assert t.count(" | ") == 4000 and f"{label} 199 | Mooring place 1999 | 9 euro" in t
+
+
 def test_a_table_that_cannot_be_laid_out_shows_no_columns():
     """Fails where the fallback writes " | " rows whose cells stand under the wrong heading."""
     t = text_of("<table><tr><th>Boat</th><th>Fee</th></tr>" + "<tr><td rowspan=60000>x</td><td>y</td></tr>" * 400 + "</table>")

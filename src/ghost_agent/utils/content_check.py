@@ -651,10 +651,11 @@ def _table_rows(rows) -> Optional[list]:
     if grid is None:
         return None
     kept = sorted({a for line in grid for a, _b, text, _c in line if text})
-    budget = 4 * sum(len(cells) for _p, cells in rows) + 20_000
+    # what the spans may repeat: some times what the cells hold themselves
+    budget = 4 * sum(1 + len(x) for _p, cells in rows for c in cells for x in c.lines) + 20_000
     out = []
-    for line in grid:
-        shown, i, over = [], 0, []
+    for (_p, cells), line in zip(rows, grid):
+        shown, i, over, own = [], 0, [], {id(c) for c in cells}
         last = max((b for _a, b, _t, _c in line), default=0)
         for k in kept:
             if k >= last:
@@ -666,7 +667,7 @@ def _table_rows(rows) -> Optional[list]:
             hit = over[-1] if over else None
             text = "" if hit is None else hit[2] if hit[0] == k or len(hit[2]) <= _SPAN_REPEAT_CHARS else ""
             shown.append((text, hit and hit[3]))
-            budget -= 1 + (len(text) if hit and hit[0] != k else 0)
+            budget -= 1 + (len(text) if hit and (hit[0] != k or id(hit[3]) not in own) else 0)
         if budget < 0:
             return None
         out.append(shown)
