@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import sys
 import time
 import types
@@ -14,12 +15,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from ghost_agent.core import fetch_memo as FM
+from ghost_agent.core.triggers import RecentFailureGuard, guard_key_target, primary_target_from_args
 from ghost_agent.tools import darkweb_search as D
+from ghost_agent.tools import memory as MEM
 from ghost_agent.tools import search as S
+from ghost_agent.tools.outcome import ToolOutcome
+from ghost_agent.tools.tool_failure import FailureClass, classify_tool_failure
 from ghost_agent.utils import content_check as CC
 from ghost_agent.utils import helpers as H
 from ghost_agent.utils.helpers import FetchError
 from tests.conftest import make_streaming_resp
+from tests.test_5au_calls import call, drive, make
 from tests.onion_v3 import v3_label
 
 NOTE = "Elena wrote a long note about the island of Kos, its harbour and the boats. " * 6
@@ -119,23 +125,130 @@ def test_named_pages_are_remembered_as_pages():
     assert "this exact page (https://x.example.org/a) was fetched" in FM.repeat_result(memo, k)
 
 
+def guard_target(tool, args):
+    return guard_key_target(primary_target_from_args(args), tool + ":" + json.dumps(args, sort_keys=True))
+
+
+@pytest.mark.parametrize("tool,key,values", [
+    ("deep_research", "urls", [[f"https://{h}.example.org/x"] for h in "abcd"]),
+    ("darkweb_research", "urls", [[f"http://{h}.example.org/x"] for h in "abcd"]),
+    ("deep_research", "question", ["what?", "when?", "who?"]),
+    ("darkweb_search", "extra_queries", [["fees"], ["port"], ["boats"]]),
+])
+def test_the_failure_guard_sees_the_whole_call(tool, key, values):
+    """Fails where the guard compares the query alone: the third page was "this exact call already failed"."""
+    guard = RecentFailureGuard()
+    targets = [guard_target(tool, {"query": "harbour fee", key: v}) for v in values]
+    for t in targets:
+        assert guard.would_repeat(tool, t, "") is None
+        guard.record(tool, t, "ERROR: nothing could be read", "")
+    guard.record(tool, targets[0], "ERROR: nothing could be read", "")
+    again = {"query": "Harbour  FEE", key: values[0]}
+    assert guard.would_repeat(tool, guard_target(tool, again), "")
+    assert guard_target(tool, {"path": "a.py"}) == "a.py" and guard_target("web_search", {"query": "A  b"}) == "a b"
+
+
+def research_calls(urls):
+    return [{"calls": [call(i, "deep_research", query="harbour fee kos", urls=[u])]} for i, u in enumerate(urls)]
+
+
+@pytest.mark.parametrize("failing", [True, False])
+async def test_one_query_over_several_pages_runs_to_the_end(tmp_path, failing):
+    """Fails where any counter of the turn loop is keyed by the query: page C or D is refused and the turn is ended.
+    Through the real loop, with pages that fail and with pages that all give the same words."""
+    ran = []
+
+    async def deep_research(query=None, urls=None, **kw):
+        ran.append(urls[0])
+        return ToolOutcome.failed("ERROR: no source could be read", world_changed=False,
+                                  reason_code="research_all_sources_failed") if failing else "The page is empty of facts."
+    pages = [f"https://{h}.example.org/x" for h in "abcd"]
+    agent = make(tmp_path, deep_research=deep_research)
+    _, model = await drive(agent, *research_calls(pages), user="what does the harbour of Kos cost?")
+    assert ran == pages and "SYSTEM BLOCK — " not in model.text() and "NO new information" not in model.text()
+    assert len(model.seen) == 5 and model.seen[4]
+
+
+async def test_the_same_page_again_and_again_still_stops(tmp_path):
+    """Fails where the wider key lets a true repeat run: one page asked for ten times."""
+    ran = []
+
+    async def darkweb_research(query=None, urls=None, **kw):       # (not in the fetch memory: only the guard sees it)
+        ran.append(urls)
+        return ToolOutcome.failed("ERROR: no source could be read", world_changed=False)
+    agent = make(tmp_path, darkweb_research=darkweb_research)
+    steps = [{"calls": [call(i, "darkweb_research", query="kos forum", urls=["http://a.example.org/x"])]} for i in range(10)]
+    _, model = await drive(agent, *steps, user="what does the forum of Kos say?")
+    assert len(ran) == 2 and "SYSTEM BLOCK — " in "".join(model.text(n) for n in range(len(model.seen)))
+    assert len(model.seen) < 8
+
+
 # ── M2: the plain identity ──────────────────────────────────────────────────
 
 @pytest.mark.parametrize("status", [403, 429])
 @pytest.mark.parametrize("renew", [True, False])
 def test_a_page_refused_to_a_browser_is_asked_for_once_as_curl(status, renew):
-    """Fails where the retry hangs on `renew_identity`: deep_research gave up on what web_search read."""
+    """Fails where the retry hangs on `renew_identity`: deep_research gave up on what web_search read. (A 429 is the
+    caller's to repeat when it renews the circuit itself.)"""
     sent = []
+    if status == 429 and not renew:
+        assert isinstance(fetch([resp(429)], sent=sent, renew_identity=False), FetchError) and len(sent) == 1
+        return
     out = fetch([resp(status), resp(200, f"<p>{NOTE}</p>")], sent=sent, renew_identity=renew)
     assert "Elena wrote" in out and sent[0] is None and sent[1]["User-Agent"].startswith("curl/")
 
 
+def research_over(monkeypatch, answers, seconds=0.0):
+    """deep_research of one named page over a queue of stand-in responses; returns (report, who asked)."""
+    asked, clock = [], {"t": 1000.0}
+
+    class _Session:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, *a, **k):
+            asked.append("curl" if k.get("headers") else "browser")
+            clock["t"] += seconds
+            return answers.pop(0)
+    fake = types.SimpleNamespace(requests=types.SimpleNamespace(AsyncSession=_Session))
+    monkeypatch.setattr(H, "url_ssrf_reason", lambda u, **k: None)
+    monkeypatch.setitem(sys.modules, "curl_cffi", fake)
+    monkeypatch.setitem(sys.modules, "curl_cffi.requests", fake.requests)
+    monkeypatch.setattr(H, "time", types.SimpleNamespace(**{**vars(time), "monotonic": lambda: clock["t"]}))
+    out = asyncio.run(S.tool_deep_research(urls=["https://site.example.org/a"], tor_proxy=PROXY, llm_client=None))
+    return str(out), asked
+
+
+def test_a_429_is_repeated_on_a_fresh_circuit(monkeypatch):
+    """Fails where a 429 is asked again as curl and then given up: curl is refused, a browser on a new exit is not."""
+    out, asked = research_over(monkeypatch, [resp(429), resp(200, f"<p>{NOTE}</p>")])
+    assert "Elena wrote" in out and asked == ["browser", "browser"]
+
+
 def test_a_site_that_said_429_is_not_hammered(monkeypatch):
-    """Fails where deep_research repeats the fetcher's two tries on its next circuit: four requests, not two."""
-    sent = []
-    out = fetch([resp(429) for _ in range(9)], sent=sent, renew_identity=False)
-    assert isinstance(out, FetchError) and len(sent) == 2
-    assert S._fetch_error_is_retryable(out) is False
+    """Fails where the fetcher's own retry and the caller's multiply."""
+    assert research_over(monkeypatch, [resp(429) for _ in range(9)])[1] == ["browser", "browser"]
+    out, asked = research_over(monkeypatch, [resp(403), resp(429)] + [resp(200, NOTE)] * 4)
+    assert asked == ["browser", "curl"] and "(403)" in out
+
+
+@pytest.mark.parametrize("seconds,want", [(3.0, ["browser", "curl"]), (12.0, ["browser"])])
+def test_a_slow_403_is_not_asked_four_times(monkeypatch, seconds, want):
+    """Fails where the retry does not fit in the caller's 22 s: cut off, repeated on the next circuit, reason lost."""
+    out, asked = research_over(monkeypatch, [resp(403) for _ in range(9)], seconds)
+    assert asked == want and "(403)" in out
+
+
+def test_a_curl_retry_that_fails_keeps_the_first_reason():
+    """Fails where the retry's own error replaces the 403 and the caller starts over."""
+    out = fetch([resp(403)], renew_identity=False, budget_s=22.0)          # the second request finds no server
+    assert out.reason == "HTTP 403, access denied" and S._fetch_error_is_retryable(out) is False
 
 
 # ── M3: the layout of a page ────────────────────────────────────────────────
@@ -159,6 +272,45 @@ def test_spans_do_not_shift_columns():
                 '<tr><td rowspan="2">Kos</td><td></td><td>2</td><td>3</td></tr><tr><td>5</td><td></td><td>7</td></tr></table>')
     assert t.split("\n") == ["City | 2025 | 2025 | 2026", "City | Plan | Real | Plan", "Islands",
                              "Kos |  | 2 | 3", "Kos | 5 |  | 7"]
+
+
+@pytest.mark.parametrize("html,want", [
+    # a row without cells is a row: the span ends in it
+    ("<table><tr><th>Boat</th><th>Fee</th></tr><tr><td rowspan=2>Anchor</td><td rowspan=2>70</td></tr><tr></tr>"
+     "<tr><td>Sail</td><td>90</td></tr></table>", "Boat | Fee\nAnchor | 70\nSail | 90"),
+    # a span does not leave its <thead>; one of "0" ends with its <tbody>
+    ("<table><thead><tr><th rowspan=3>Boat</th><th colspan=2>Fee</th></tr><tr><th>2024</th><th>2025</th></tr></thead>"
+     "<tbody><tr><td rowspan=0>Anchor</td><td>70</td><td>80</td></tr></tbody><tr><td>Sail</td><td>90</td><td>95</td></tr></table>",
+     "Boat | Fee | Fee\nBoat | 2024 | 2025\nAnchor | 70 | 80\nSail | 90 | 95"),
+    # section rows that claim 100 columns, twelve times
+    ("<table><tr><th>Boat</th><th>Port</th><th>2024</th><th>2025</th></tr>" + "".join(
+        f"<tr><td colspan=100>Group {i}</td></tr><tr><td rowspan=2>B{i}</td><td>Kos</td><td>5</td><td>6</td></tr>"
+        "<tr><td>Rhodes</td><td></td><td>7</td></tr>" for i in range(60)) + "</table>",
+     "\n".join(["Boat | Port | 2024 | 2025"] + [f"Group {i}\nB{i} | Kos | 5 | 6\nB{i} | Rhodes |  | 7" for i in range(60)])),
+    # cells meet: a wide cell runs into one that reaches down (positions as Chromium lays them out)
+    ("<table><tr><td>a</td><td rowspan=2>b</td><td>c</td></tr><tr><td colspan=3>d</td><td>e</td></tr></table>",
+     "a | b | c\nd | b | d | e"),
+])
+def test_cells_stand_where_a_browser_puts_them(html, want):
+    """Fails where rows are dropped or columns invented before the spans are counted: 70 under the wrong year."""
+    assert text_of(html) == want
+
+
+def test_a_table_that_cannot_be_laid_out_shows_no_columns():
+    """Fails where the fallback writes " | " rows whose cells stand under the wrong heading."""
+    t = text_of("<table><tr><th>Boat</th><th>Fee</th></tr>" + "<tr><td rowspan=60000>x</td><td>y</td></tr>" * 400 + "</table>")
+    assert "columns could not be laid out" in t and "|" not in t and t.split("\n")[1:3] == ["Boat", "Fee"]
+
+
+@pytest.mark.parametrize("cell,want", [
+    ("<table><tr><td>70</td></tr></table>", "Anchor |  | 70"),
+    ("<pre>if a:\n    b()</pre>", "Anchor |  |\nif a:\n    b()"),
+])
+def test_an_empty_cell_beside_a_nested_table_or_code_is_kept(cell, want):
+    """Fails where such a row is written as blocks: 70 stands behind Anchor, and nobody sees that 2024 is empty."""
+    t = text_of("<table><tr><th>Boat</th><th>2024</th><th>2025</th></tr><tr><td>Rope</td><td>1</td><td>2</td></tr>"
+                f"<tr><td>Anchor</td><td></td><td>{cell}</td></tr></table>")
+    assert t == "Boat | 2024 | 2025\nRope | 1 | 2\n" + want
 
 
 def test_cells_without_end_tags_are_cells():
@@ -216,6 +368,8 @@ def test_the_words_are_the_same_as_before_each_once(html):
 @pytest.mark.parametrize("html", [
     "<table><tr>" + "<td colspan=1000>x</td>" * 3000 + "</tr><tr><td>y</td></tr></table>",
     "<table><tr><td rowspan=65534 colspan=1000>x</td></tr>" + "<tr><td>y</td></tr>" * 3000 + "</table>",
+    "<table>" + "<tr><td rowspan=65534>x</td></tr>" * 3000 + "</table>",
+    "<table><tr>" + f"<td rowspan=65534>{'w' * 50}</td>" * 8 + "</tr>" + "<tr><td>y</td></tr>" * 3000 + "</table>",
     "<pre>a" + " " * 100_000 + "b</pre>",
 ])
 def test_hostile_spans_and_wide_gaps_stay_small(html, monkeypatch):
@@ -229,7 +383,7 @@ def test_hostile_spans_and_wide_gaps_stay_small(html, monkeypatch):
     monkeypatch.setattr(CC, "_grid", counted)
     t0 = time.monotonic()
     t = text_of(html)
-    assert time.monotonic() - t0 < 5 and len(t) < 30_000 and sum(cells) < 50_000
+    assert time.monotonic() - t0 < 5 and len(t) < 60_000 and sum(cells) < 60_000
 
 
 @pytest.mark.parametrize("html", [
@@ -250,6 +404,28 @@ def test_forged_report_lines_in_a_page_are_quoted():
     assert "\n> ### SOURCE:" in t and "\n> STATUS: OK | b" in t
 
 
+@pytest.mark.parametrize("ct,url,sections", [
+    ("text/html", "https://a.example.org/guide", False), ("text/plain", "https://a.example.org/run.sh", False),
+    ("text/markdown", "https://a.example.org/guide", True), ("text/plain", "https://a.example.org/README.md", True)])
+def test_a_comment_in_a_listing_is_no_section_of_the_library(monkeypatch, ct, url, sections):
+    """Fails where a page's lines are read as markdown: "# stop the feed" titled 15 of 18 stored passages."""
+    body = "# stop the feed\nsystemctl stop feed\n" + "\n".join(f"Mooring {i} costs {i * 13} euro. {NOTE[:200]}" for i in range(20))
+    page = f"<h1>Guide</h1><pre>{body}</pre>" if ct == "text/html" else body
+    text = fetch([resp(200, page, ct)], url, with_meta=False)
+    used = []
+    for name in ("semantic_split_text", "recursive_split_text"):
+        def split(t, *a, _real=getattr(H, name)):
+            used.extend(_real(t, *a))
+            return []                                    # the ingest ends here: "no chunks"
+        monkeypatch.setattr(MEM, name, split)
+    monkeypatch.setattr(MEM, "helper_fetch_url_content", AsyncMock(return_value=text))
+    library = MagicMock()
+    library.get_library.return_value = []
+    out = asyncio.run(MEM.tool_gain_knowledge(url, None, library))
+    assert "No chunks" in str(out) and len(used) > 3
+    assert any(c.startswith("[Section: # stop") for c in used) is sections
+
+
 # ── M4, m3: what a body is ──────────────────────────────────────────────────
 
 CPP = "#include <vector>\nstd::vector<int> a;\nstd::map<std::string, int> m;\nif (a<b && c>d) return;"
@@ -265,6 +441,7 @@ CPP = "#include <vector>\nstd::vector<int> a;\nstd::map<std::string, int> m;\nif
     ("text/html", "Hello<br>there", "html"), ("text/html", "<h1>Kos</h1>", "html"),
     ("application/rss+xml", "<rss><title>a</title></rss>", "html"), ("text/html", "", "text"),
     ("application/zip", "PK\x03\x04\x14\x00\x00\x00" * 20, "binary"), ("text/html", "%PDF-1.7 x", "binary"),
+    ("text/plain", "short\x07 log\x08", "text"),
     ("text/plain", "one stray\x00 byte in a log " + "of many words " * 20, "text"),
 ])
 def test_a_body_is_judged_by_type_and_first_bytes(ct, body, form):
@@ -383,6 +560,25 @@ def test_onion_pages_are_decoded_and_read_like_clearnet_pages(monkeypatch):
     assert H.decode_page("text/html; charset=hex", b"abc") == "abc"
 
 
+GREEK = "Το λιμάνι της Κω"
+
+
+@pytest.mark.parametrize("ct,raw,want", [
+    ("text/html; charset=us-ascii", GREEK.encode(), GREEK), ("text/html; charset=us-ascii", GREEK.encode()[:-1], GREEK[:-1]),
+    ("text/html; charset=iso-8859-7", GREEK.encode("iso-8859-7"), GREEK),
+    ("text/html; charset=shift_jis", "港の料金".encode("shift_jis")[:-1], "港の料"),
+    ("text/html; charset=windows-1253", GREEK.encode("cp1253") + b"\xd2\xff\xaa", GREEK + "\ufffd\ufffd"),
+    ("text/html; charset=iso-2022-jp", "港の料金".encode("iso2022_jp"), "港の料金"),
+    ("text/html; charset=utf-8", b"a\xffb", "a\ufffdb"),
+    ("text/html; charset=punycode", b"a-b9", "a-b9"), ("text/html; charset=unicode_escape", b"\\u003c", "\\u003c"),
+])
+def test_a_wrong_charset_does_not_cost_the_page(ct, raw, want):
+    """Fails where the header is believed against the bytes, or names a codec that is no page charset (punycode takes
+    quadratic time)."""
+    got = H.decode_page(ct, raw)
+    assert got == want or (ct.endswith("1253") and got.startswith(GREEK) and "\ufffd" in got)
+
+
 def test_a_windows_1251_onion_page_is_readable(monkeypatch):
     """Fails where the onion fetch knows only the header's charset."""
     r = resp(200, "<html><meta charset='windows-1251'><body>Привет, Елена</body></html>".encode("cp1251"))
@@ -427,6 +623,9 @@ def test_a_dark_answer_from_the_cache_says_so(monkeypatch):
     ("https://a.example.org/x", "https://b.example.org/login?next=1", "b.example.org/login"),
     ("https://a.example.org/x", "https://a.example.org/", "a.example.org/"),
     ("http://a.example.org/x/", "https://www.a.example.org/x?lang=en", ""),
+    ("https://a.example.org/café/a b", "https://a.example.org/caf%C3%A9/a%20b", ""),
+    ("https://a.example.org/x/../y%20z", "https://a.example.org/y z/", ""),
+    ("https://a.example.org/x/../y", "https://a.example.org/x", "a.example.org/x"),
     ("https://a.example.org/x", "", ""), ("https://a.example.org/x", "http://[bad", ""),
     ("https://a.example.org/x", 'https://b.example.org/a|b"c', "b.example.org/abc"),
 ])
@@ -506,6 +705,10 @@ def test_nothing_found_while_engines_refused_is_a_weak_negative():
             patch.object(S, "_proxy_reachable", lambda *a: True), patch.object(S, "_cache_get", lambda k: None):
         out = asyncio.run(S.tool_search_ddgs("harbour fee kos", PROXY))
     assert "WEAK negative: fourget, startpage refused or did not answer" in out and "DO NOT retry" not in out
+    # the repeat it invites is not the query's fault
+    assert classify_tool_failure(str(out), reason_code=out.reason_code)[0] == FailureClass.RETRYABLE
+    dark = KEY("darkweb_search", {"query": "kos"})
+    assert not FM.transient_search_failure(dark, "ERROR: ahmia in cooldown. So this is a WEAK negative: …")
     memo, key = {}, KEY("web_search", {"query": "harbour fee kos"})
     FM.remember_failure(memo, key, str(out))
     assert FM.repeat_result(memo, key) is None                   # the one more try the text offers runs

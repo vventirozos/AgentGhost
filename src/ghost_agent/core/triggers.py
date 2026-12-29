@@ -179,6 +179,10 @@ def guard_key_target(primary_target: str, call_hash: str) -> str:
     literally true: before this fix every ``manage_services start`` — any
     service, any port, any command — collapsed into one key, and legitimately
     changed retries (new port, new command) were blocked (2026-07-30)."""
+    from .fetch_memo import search_target
+    asked = search_target(call_hash)
+    if asked:                     # §5BD: a search is its query AND the urls / extra queries / question beside it
+        return asked
     if primary_target:
         return primary_target
     if not call_hash:

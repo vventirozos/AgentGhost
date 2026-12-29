@@ -193,6 +193,7 @@ DECLARED_FAILURE_CLASS: "dict[str, Optional[FailureClass]]" = {
     # the engines answered — the query is the cause (UNKNOWN: the class this prose had; declared, because
     # the low-relevance report lists outside page titles, and a title with "timeout" in it read as one)
     "search_zero_results": FailureClass.UNKNOWN,
+    "search_weak_negative": FailureClass.RETRYABLE,       # §5BD: nothing found while engines refused — one more try
     "search_only_unreadable_hosts": FailureClass.UNKNOWN,
     "research_low_relevance": FailureClass.UNKNOWN,       # §4UY N2
     # §4UY r3: a caller's time bound cut the work — answer from what you have (not a transient fault)

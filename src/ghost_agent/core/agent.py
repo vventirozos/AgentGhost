@@ -28275,8 +28275,9 @@ class GhostAgent:
                         if _same_n in (SAME_RESULT_NOTICE, SAME_RESULT_MAX) and _same_n > _same_look[0]:
                             _same_look = (_same_n, fname, ptarget)
                         _res_fp = _breaker_fingerprint(str_res)
+                        from .fetch_memo import search_target as _search_target
                         _asig, _acnt, _atrip = strikes.note_action(
-                            fname, ptarget, _res_fp, threshold=2,
+                            fname, _search_target(a_hash) or ptarget, _res_fp, threshold=2,
                         )
                         if _atrip and (_noprogress_trip is None or _acnt > _noprogress_trip[1]):
                             _noprogress_trip = (_asig, _acnt, fname, ptarget)

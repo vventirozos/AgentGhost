@@ -602,82 +602,125 @@ def _span(tag, name: str, top: int) -> int:
 
 
 class _Table:
-    __slots__ = ("outer", "pre", "outside", "rows", "layout")
+    __slots__ = ("outer", "pre", "outside", "rows", "layout", "part", "in_row")
 
     def __init__(self, tag, outer: _Lines, pre: int):
+        # rows: (part of the table, its cells); a part is a <thead>/<tbody>/<tfoot> or the rows between two of them
         self.outer, self.pre, self.outside, self.rows = outer, pre, _Lines(), []
+        self.part, self.in_row = 0, False
         self.layout = str(tag.get("role") or "").strip().lower() in ("presentation", "none")
 
 
 def _grid(rows) -> Optional[list]:
-    """Each row as ``{column: (text, cell)}`` with the row and column spans laid out; None when the spans
-    would make far more cells than the table has (a page can claim 65,000 rows)."""
-    budget = 4 * sum(len(r) for r in rows) + 2000
-    out, held = [], {}                               # held: column -> (rows left, text, cell)
-    for r in rows:
-        line = {c: (t, cell) for c, (_n, t, cell) in held.items()}
-        held = {c: (n - 1, t, cell) for c, (n, t, cell) in held.items() if n > 1}
-        col = 0
-        for cell in r:
-            while col in line:
-                col += 1
-            text = cell.one_line()
-            again = text if len(text) <= _SPAN_REPEAT_CHARS else ""
-            budget -= cell.colspan
-            if budget < 0:
-                return None
-            for k in range(col, col + cell.colspan):
-                if k in line:
-                    break
-                line[k] = (text if k == col else again, cell)
-                if cell.rowspan > 1:
-                    held[k] = (cell.rowspan - 1, again, cell)
-            col += 1
-        budget -= max(line, default=0) + 1
+    """The cells of each row where a browser puts them: a list of ``(start column, end column, text, cell)`` per row,
+    a cell that reaches down from a row above included. A cell reaches no further than its part of the table
+    (<thead>, <tbody>, <tfoot>), and a row without cells is a row. None when the spans claim far more than the
+    table holds (a page can say 65,000 rows)."""
+    budget = 4 * sum(len(cells) for _p, cells in rows) + 20_000
+    out, held, part = [], [], None                   # held: [rows left, start, end, text, cell], by start column
+    for p, cells in rows:
+        if p != part:
+            held, part = [], p
+        budget -= len(held) + 1
         if budget < 0:
             return None
-        out.append(line)
+        line = [(a, b, t, c) for _n, a, b, t, c in held]
+        down = [h for h in held if h[0] > 1]
+        for h in down:
+            h[0] -= 1
+        col = i = 0
+        for cell in cells:
+            while i < len(held) and held[i][1] <= col:
+                col = max(col, held[i][2])
+                i += 1
+            end = col + cell.colspan
+            text = cell.one_line()
+            line.append((col, end, text, cell))
+            if cell.rowspan > 1:
+                down.append([cell.rowspan - 1, col, end, text if len(text) <= _SPAN_REPEAT_CHARS else "", cell])
+            col = end
+        held = sorted(down, key=lambda h: h[1])
+        out.append(sorted(line, key=lambda x: x[0]))
     return out
 
 
-def _text_columns(grid) -> list:
-    """The columns in which some cell with text begins."""
-    seen, cols = set(), set()
+def _table_rows(rows) -> Optional[list]:
+    """Each row as the ``(text, cell)`` of every column in which some cell with text begins; None when the
+    columns cannot be laid out."""
+    grid = _grid(rows)
+    if grid is None:
+        return None
+    kept = sorted({a for line in grid for a, _b, text, _c in line if text})
+    budget = 4 * sum(len(cells) for _p, cells in rows) + 20_000
+    out = []
     for line in grid:
-        for k in sorted(line):
-            text, cell = line[k]
-            if id(cell) not in seen:
-                seen.add(id(cell))
-                if text:
-                    cols.add(k)
-    return sorted(cols)
+        shown, i, over = [], 0, []
+        last = max((b for _a, b, _t, _c in line), default=0)
+        for k in kept:
+            if k >= last:
+                break
+            while i < len(line) and line[i][0] <= k:
+                over.append(line[i])
+                i += 1
+            over = [x for x in over if x[1] > k]
+            hit = over[-1] if over else None
+            text = "" if hit is None else hit[2] if hit[0] == k or len(hit[2]) <= _SPAN_REPEAT_CHARS else ""
+            shown.append((text, hit and hit[3]))
+            budget -= 1 + (len(text) if hit and hit[0] != k else 0)
+        if budget < 0:
+            return None
+        out.append(shown)
+    return out
+
+
+#: stands before the cells of a table whose rows and columns could not be worked out
+_NO_COLUMNS_LINE = "[table: its columns could not be laid out; the cells follow one by one]"
+
+
+def _row_lines(shown) -> list:
+    """A row as one line, " | " between its cells — a cell with several lines below it, on lines of its own."""
+    out, cells = [], []
+    for text, c in shown:
+        if c is not None and (c.has_table or c.has_code) and len(c.lines) > 1:
+            if text:
+                out.append(" | ".join(cells + [""]).strip())
+                out.extend(c.lines)
+                cells = [""]
+                continue
+        cells.append(text)
+    out.append(" | ".join(cells).strip())
+    return [x for x in out if x]
 
 
 def _table_lines(t: _Table) -> list:
     """A table's lines. A data table: one line per row, columns kept in place; columns and rows with no text
     at all (spacers) are left out. A row that holds another table, or code of several lines, and a table that
-    only places blocks on the page: the cells' own lines, one cell after the other."""
+    only places blocks on the page: the cells' own lines, one cell after the other (with their columns when one
+    of the row's cells is empty)."""
     lines = list(t.outside.lines)
-    rows = [r for r in t.rows if r]
-    several = sum(1 for r in rows if sum(1 for c in r if c.lines) > 1)
-    grid = None if t.layout else _grid(rows)
+    several = sum(1 for _p, r in t.rows if sum(1 for c in r if c.lines) > 1)
+    grid = None if t.layout else _table_rows(t.rows)
     if grid is None:
-        grid = [{i: (c.one_line(), c) for i, c in enumerate(r)} for r in rows]
-    kept = _text_columns(grid)
-    for r, line in zip(rows, grid):
-        if (t.layout or len(kept) < 2 or any(c.has_table or c.has_code for c in r)
+        if several > 1 and not t.layout:
+            lines.append(_NO_COLUMNS_LINE)
+        return lines + [x for _p, r in t.rows for c in r for x in c.lines]
+    for (_p, r), shown in zip(t.rows, grid):
+        texts = [text for text, _c in shown]
+        if not r or not any(texts):                  # (a row without cells shows nothing of its own)
+            continue
+        cells = {id(c) for _t, c in shown if c is not None}
+        if len(cells) == 1 and all(c is not None for _t, c in shown):
+            # one cell over the whole row (a section title) is said once
+            lines.extend(shown[0][1].lines if shown[0][1] in r else [texts[0]])
+        elif (any(c.has_table or c.has_code for c in r)
                 or (several < 2 and any(len(c.lines) > 1 for c in r))):
-            for c in r:
-                lines.extend(c.lines)
-            continue
-        last = max(line, default=-1)
-        shown = [line.get(k, ("", None)) for k in kept if k <= last]
-        if not any(text for text, _c in shown):
-            continue
-        cells = {id(c) for text, c in shown if c is not None}
-        # one cell over the whole row (a section title) is said once
-        lines.append(shown[0][0] if len(cells) == 1 and len(shown) > 1 else
-                     " | ".join(text for text, _c in shown).strip())
+            if all(texts):
+                for c in r:
+                    lines.extend(c.lines)
+            else:
+                lines.extend(_row_lines(shown))
+        else:
+            lines.append(" | ".join(texts).strip())
     return lines
 
 
@@ -715,20 +758,27 @@ def _layout_text(root, skip=frozenset()) -> str:
                 cur.lines.extend(got)
                 cur.has_table = cur.has_table or bool(got)
         elif tables and name in ("tr", "td", "th", "caption"):
-            if what == "end":
-                cur.end_line()
-                continue
             cur.end_line()
-            rows = tables[-1].rows
+            if what == "end":
+                if name == "tr":
+                    tables[-1].in_row = False
+                continue
+            t = tables[-1]
             if name == "caption":
-                cur = tables[-1].outside
+                cur = t.outside
             elif name == "tr":
-                rows.append([])
+                t.rows.append((t.part, []))
+                t.in_row = True
             else:
-                if not rows:
-                    rows.append([])
+                if not t.in_row:
+                    t.rows.append((t.part, []))
+                    t.in_row = True
                 cur = _Lines(node)
-                rows[-1].append(cur)
+                t.rows[-1][1].append(cur)
+        elif tables and name in ("thead", "tbody", "tfoot"):
+            cur.end_line()
+            tables[-1].part += 1
+            tables[-1].in_row = False
         elif name == "pre":
             cur.end_line()
             pre = max(0, pre + (1 if what == "start" else -1))
@@ -909,7 +959,7 @@ def body_form(content_type: Optional[str], text: str) -> str:
         return "html"
     first = head[:4096]
     odd = sum(1 for c in first if ord(c) < 9 or (13 < ord(c) < 32 and c != "\x1b"))
-    if start.startswith("%PDF-") or odd * 100 > len(first):
+    if start.startswith("%PDF-") or (odd >= 3 and odd * 100 > len(first)):
         return "binary"
     if "xml" in ct:
         return "html"

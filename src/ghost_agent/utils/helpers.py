@@ -407,25 +407,37 @@ async def _drain(chunks, limit: int, until: float) -> tuple:
 
 def served_from(url: str, final_url: str) -> str:
     """Host and path of the page a redirect led to, "" when it is the page that was asked for (another scheme,
-    a ``www.``, a trailing slash or other query words are the same page)."""
-    from urllib.parse import urlsplit
+    a ``www.``, a trailing slash, other query words, or the same path in another spelling — ``%20``, ``/x/../`` —
+    are the same page)."""
+    import posixpath
+    from urllib.parse import unquote, urlsplit
 
     def _place(u: str) -> tuple:
         p = urlsplit(str(u or ""))
         host = (p.hostname or "").lower()
         return host[4:] if host.startswith("www.") else host, p.path.rstrip("/")
+
+    def _same(place: tuple) -> tuple:
+        host, path = place
+        try:
+            host = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            pass
+        return host, posixpath.normpath("/" + unquote(path).lstrip("/"))
     try:
         asked, got = _place(url), _place(final_url)
+        if _same(asked) == _same(got):
+            return ""
     except ValueError:
         return ""
-    if not got[0] or asked == got:
+    if not got[0]:
         return ""
     return "".join(c for c in f"{got[0]}{got[1] or '/'}" if c.isprintable() and c not in ' |"')[:200]
 
 
 async def helper_fetch_url_content(
     url: str, *, proxy_override: Optional[str] = None, renew_identity: bool = True,
-    with_meta: bool = False, read_pdf: bool = False,
+    with_meta: bool = False, read_pdf: bool = False, budget_s: Optional[float] = None,
 ) -> str:
     """Fetch and text-extract a URL over Tor.
 
@@ -441,21 +453,34 @@ async def helper_fetch_url_content(
     fetch rides the same isolated circuit as the search, instead of the bare
     env proxy (which dropped the per-query circuit isolation).
 
-    ``renew_identity=False`` — no retry here after a 503 or a transport error:
-    the caller does its own (deep_research, one circuit per attempt). The one
-    retry with the plain curl identity after a 403 or 429 is made either way
-    (§5BD M2: it hung on this flag, and research gave up on pages web_search read).
+    ``renew_identity=False`` — no retry here after a 429, a 503 or a transport
+    error: the caller does its own (deep_research, one circuit per attempt). Only
+    a 403 is asked for once more with the plain curl identity (§5BD M2: that hung
+    on this flag, and research gave up on pages web_search read) — when the
+    caller's ``budget_s`` has room for a second request as slow as the first.
 
     One call never lasts longer than FETCH_TOTAL_S.
     """
     _t0 = time.monotonic()
+    _plain = False
     from .aio import wait_for as _wait_for
 
     def _left(cap: float) -> float:
-        return max(0.01, min(cap, _t0 + FETCH_TOTAL_S - time.monotonic()))
+        _total = FETCH_TOTAL_S if not _plain or budget_s is None else min(FETCH_TOTAL_S, budget_s - 0.5)
+        return max(0.01, min(cap, _t0 + _total - time.monotonic()))
 
     def _time_for_another() -> bool:
         return time.monotonic() - _t0 < FETCH_TOTAL_S - 5.0
+
+    def _time_for_plain() -> bool:
+        # a refusal that took 12 s of the caller's 22 is reported, not asked again: the caller would cut the second
+        # request off, lose the reason and start over on another circuit (four requests)
+        return _time_for_another() and (budget_s is None or 2 * (time.monotonic() - _t0) + 1.0 < budget_s)
+
+    def _refusal(status: int, plain: bool) -> FetchError:
+        _how = (" (a browser and a plain curl identity, on two circuits)" if plain else "")
+        return FetchError(f"Error: Access Denied ({status}) from {url}{_how}. Application-level forbidden — Tor rotation will not help.",
+                          f"HTTP {status}, access denied")
     # 1. Setup Tor Proxy (computed BEFORE the SSRF guard so the guard knows
     # whether to do a host-side DNS lookup — see below).
     from .egress_guard import socks5h
@@ -495,7 +520,6 @@ async def helper_fetch_url_content(
     # Wikipedia refused the browser fingerprint from Tor exits and served a plain curl — §4FR, §4QF); a 429
     # or 503 rotates the circuit. The browser profile is curl_cffi's current Chrome target with ITS OWN
     # headers (a Chrome/120 UA on a chrome110 TLS fingerprint disagreed with itself).
-    _plain = False
     _refused = 0
     for attempt in range(3):
         try:
@@ -592,7 +616,8 @@ async def helper_fetch_url_content(
                 # §4UN-fetch: 429 (rate limit per exit) and 503 (exit filtered) rotate the circuit; a 403
                 # or 429 also gets the plain-curl identity once (the site refused the FINGERPRINT). 401
                 # is the application's own answer — no retry.
-                if status_code in (403, 429) and not _plain and attempt < 2 and proxy_url and _time_for_another():
+                if ((status_code == 403 or (status_code == 429 and renew_identity)) and not _plain and attempt < 2
+                        and proxy_url and _time_for_plain()):
                     _plain, _refused = True, status_code
                     _log_fetch_kind(url, f"HTTP {status_code}", "retrying once with a plain curl identity "
                                     "on a fresh circuit")
@@ -609,6 +634,8 @@ async def helper_fetch_url_content(
                     await asyncio.sleep(2)
                     continue
                 _log_fetch_kind(url, f"HTTP {status_code}", "gave up")
+                if _refused == 403 and not renew_identity:
+                    return _refusal(403, True)       # whatever curl was told: the browser was refused, the caller stops
                 if status_code == 503 and proxy_url:
                     return FetchError(f"Error: Access Denied (503) via Tor. The site {url} likely blocks Tor exit nodes. Try a different source.",
                                       "HTTP 503")
@@ -617,9 +644,7 @@ async def helper_fetch_url_content(
                                       f"{' and with a plain curl identity' if _plain else ''}. Try a different source.",
                                       "HTTP 429, too many requests")
                 if status_code in (401, 403):
-                    _how = (" (a browser and a plain curl identity, on two circuits)" if _plain else "")
-                    return FetchError(f"Error: Access Denied ({status_code}) from {url}{_how}. Application-level forbidden — Tor rotation will not help.",
-                                      f"HTTP {status_code}, access denied")
+                    return _refusal(status_code, _plain)
                 return FetchError(f"Error: Received status {status_code} from {url}", f"HTTP {status_code}")
             _hdrs = {"last-modified": _last_mod} if isinstance(_last_mod, str) and _last_mod else None
             # §5BD m4: by the BYTES read (the limit was compared with the characters: a Greek page of twice the
@@ -668,9 +693,12 @@ async def helper_fetch_url_content(
                 form = body_form(content_type, body)
                 if form == "binary":                 # §5BD m3: a .docx came back as 3,000 characters of "PK…"
                     return FetchError(_BINARY_FILE_TEXT, "a binary file, not a page")
-                return _parse_html(body) if form == "html" else _finish(plain_text(content_type, body), "", "")
+                if form == "html":
+                    return _parse_html(body)
+                _md = "markdown" in content_type or url_path.endswith((".md", ".markdown", ".mdown"))
+                return _finish(plain_text(content_type, body), "", "", {"markdown": "1"} if _md else {})
 
-            def _finish(text_content, _title, html_content):
+            def _finish(text_content, _title, html_content, _kind=None):
                 from .content_check import challenge_reason, flat_text, page_meta
                 _wall = challenge_reason(200, _title, flat_text(text_content), _final_url)
                 if _wall:
@@ -688,9 +716,9 @@ async def helper_fetch_url_content(
                         _m = {}
                     if _title and not (_m or {}).get("title"):
                         _m["title"] = " ".join(_title.split())[:200]
-                    _m.update(_about)
+                    _m.update(_about, **(_kind or {}))
                     return _page_text(text_content, _m)
-                return text_content
+                return _page_text(text_content, _kind) if _kind else text_content
 
             def _parse_html(html_content):
                 from bs4 import BeautifulSoup
@@ -717,6 +745,8 @@ async def helper_fetch_url_content(
                 await asyncio.sleep(2)
                 continue
             _log_fetch_kind(url, type(e).__name__, "gave up")
+            if _refused == 403 and not renew_identity:
+                return _refusal(403, True)
             if isinstance(e, asyncio.TimeoutError) and not str(e):
                 return FetchError(f"Error reading {url}: timed out, the server sent nothing in time", "timed out")
             return FetchError(f"Error reading {url}: {str(e)}", f"the connection failed: {type(e).__name__}")
@@ -728,11 +758,25 @@ _BINARY_FILE_TEXT = ("Error: URL points to a binary file. To read PDFs, download
 
 
 def decode_page(content_type: Optional[str], raw: bytes) -> str:
-    """A body as text, by `page_charset`. A charset name that decodes no text (``hex``, ``undefined``) is utf-8."""
+    """A body as text: by its declared charset (`page_charset`) when the bytes fit it, else as UTF-8 when they fit
+    that (a page declared ``us-ascii`` that holds UTF-8 Greek), else by the declared one with the odd bytes marked.
+    A last character that was cut off counts as fitting. A name that decodes no text (``hex``) is utf-8."""
+    import codecs
+    b = bytes(raw)
+    declared = page_charset(content_type, b)
+    for cs in (declared, "utf-8"):
+        try:
+            return codecs.getincrementaldecoder(cs)("strict").decode(b, final=False)
+        except Exception:  # noqa: BLE001 — these bytes are not that charset, or it is no text charset
+            continue
     try:
-        return bytes(raw).decode(page_charset(content_type, raw), errors="replace")
+        return b.decode(declared, errors="replace")
     except Exception:  # noqa: BLE001
-        return bytes(raw).decode("utf-8", errors="replace")
+        return b.decode("utf-8", errors="replace")
+
+
+#: codecs of Python that no page is written in; punycode takes quadratic time (§5BD)
+_NOT_PAGE_CHARSETS = frozenset({"punycode", "idna", "unicode_escape", "raw_unicode_escape", "undefined"})
 
 
 _META_CHARSET_RE = re.compile(rb"""<meta[^>]+charset\s*=\s*["']?\s*([A-Za-z0-9_.:-]+)""", re.I)
@@ -752,13 +796,13 @@ def page_charset(content_type: Optional[str], raw: bytes) -> str:
 
     def _valid(cs: str) -> str:
         try:
-            codecs.lookup(cs)
-            return cs
+            name = codecs.lookup(cs).name.replace("-", "_")
+            return "utf-8" if name in _NOT_PAGE_CHARSETS else cs
         except LookupError:
             return ""
     m = re.search(r"""charset\s*=\s*["']?\s*([\w.:-]+)""", str(content_type or ""), re.I)
     if m and _valid(m.group(1)):
-        return m.group(1)
+        return _valid(m.group(1))
     mm = _META_CHARSET_RE.search(b[:4096])
     if mm:
         cs = _valid(mm.group(1).decode("ascii", "ignore"))

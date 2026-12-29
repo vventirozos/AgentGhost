@@ -35,6 +35,7 @@ import time
 from typing import Any, Dict, Optional, Tuple
 
 FETCH_TOOLS = frozenset({"browser", "web_search", "deep_research", "darkweb_search"})
+_SEARCH_TOOLS = (FETCH_TOOLS - {"browser"}) | {"darkweb_research"}
 _BROWSER_NAV_OPS = frozenset({"navigate", "goto"})
 _BROWSER_EXTRACT_OPS = frozenset({"extract_text", "read", "fetch"})
 MEMO_HEAD_CHARS = 2000
@@ -55,7 +56,7 @@ _PAGES = "pages"
 #: first; only a SECOND one is the declared failure the memo refuses.
 #: §5BD m2: a search that found nothing while some engines refused asks for one more try, too
 WEAK_NEGATIVE_MARK = "WEAK negative"
-_TRANSIENT_SEARCH_MARKERS = ("failed on TRANSPORT", "Tor proxy is not reachable", WEAK_NEGATIVE_MARK)
+_TRANSIENT_SEARCH_MARKERS = ("failed on TRANSPORT", "Tor proxy is not reachable")
 
 Key = Tuple[str, str, str, str]
 
@@ -128,8 +129,13 @@ def fetch_key(cname: str, args: Dict[str, Any]) -> Optional[Key]:
                 ("selector", " ".join(str(css or "").split())), ("max_chars", _norm(args.get("max_chars"))),
                 ("offset", "" if offset == "0" else offset)] + waits))
         return None
-    q = _norm(args.get("query") or args.get("q") or args.get("url"))
-    if cname == "deep_research":
+    return _search_key(cname, args)
+
+
+def _search_key(cname: str, args: Dict[str, Any]) -> Optional[Key]:
+    """`fetch_key` of a search or research call: the query, and everything else that changes what is read."""
+    q = _norm(args.get("query") or args.get("q")) or _norm_url(args.get("url"))
+    if cname in ("deep_research", "darkweb_research"):
         urls = sorted({_norm_url(u) for u in _as_list(args.get("urls"))})
         extra = _joined([("question", _norm(args.get("question"))), ("urls", " ".join(urls))])
         if urls and not q:
@@ -140,6 +146,21 @@ def fetch_key(cname: str, args: Dict[str, Any]) -> Optional[Key]:
     else:
         extra = ""
     return (cname, q, "", extra) if q else None
+
+
+def search_target(call: Any) -> str:
+    """What a search or research call asks for, as one text — "" for any other call. ``call`` is the dispatch loop's
+    ``name:json(arguments)``. The repeat guards compare this (§5BD): by the query alone, one query with other
+    ``urls`` was "this exact call" and was refused."""
+    name, _, blob = str(call or "").partition(":")
+    if name not in _SEARCH_TOOLS:
+        return ""
+    try:
+        args = json.loads(blob)
+    except (ValueError, RecursionError):
+        return ""
+    key = _search_key(name, args) if isinstance(args, dict) else None
+    return "|".join(x for x in key[1:] if x) if key else ""
 
 
 def failed_key(key: Optional[Key]) -> Optional[Key]:
@@ -171,6 +192,8 @@ def transient_search_failure(key: Optional[Key], text: Any) -> bool:
     if not key or key[0] == "browser":
         return False
     t = str(text or "")
+    if key[0] == "web_search" and WEAK_NEGATIVE_MARK in t:     # a dark-web cooldown note says "WEAK negative" too
+        return True
     return any(m in t for m in _TRANSIENT_SEARCH_MARKERS)
 
 

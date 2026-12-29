@@ -1335,7 +1335,6 @@ def _fetch_error_is_retryable(err: str) -> bool:
     e = (err or "").lower()
     _definitive = (
         "binary file", "refusing to read", "(403)", "(401)",
-        "(429)",               # §5BD M2: the fetcher has asked twice by then, as a browser and as curl
         "will not help", "not allowed", "internal address",
         "loopback", "private address", "invalid url", "ssrf",
     )
@@ -3917,7 +3916,7 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
             + (" or its reworded form" if _reworded else "") + ". It does not show that nothing exists. Search with "
             "2-4 PLAIN keywords (no quotes/operators/years), or ask the SAME query once more; if that finds nothing "
             "either, say that the search found nothing and that not every engine could be asked.",
-            "search_zero_results")
+            "search_weak_negative")
     return _search_failed(
         "ERROR: web search returned ZERO results — the engines answered, with nothing for this "
         "query" + (" or its reworded form" if _reworded else "") + ". DO NOT "
@@ -4499,14 +4498,15 @@ RESEARCH_ASSEMBLY_S = 3.0
 
 
 def _fetch_extra_kwargs(fetch) -> Dict[str, Any]:
-    """§4UN-deep: ``with_meta``/``read_pdf`` for a fetcher that takes them (a stand-in with a fixed
+    """§4UN-deep: ``with_meta``/``read_pdf`` and the time one attempt has, for a fetcher that takes them (a stand-in with a fixed
     signature gets none)."""
     try:
         import inspect
         params = inspect.signature(fetch).parameters
         if any(p.kind is p.VAR_KEYWORD for p in params.values()):
-            return {"with_meta": True, "read_pdf": True}
-        return {k: True for k in ("with_meta", "read_pdf") if k in params}
+            return {"with_meta": True, "read_pdf": True, "budget_s": _FETCH_ATTEMPT_TIMEOUT}
+        return {k: v for k, v in (("with_meta", True), ("read_pdf", True), ("budget_s", _FETCH_ATTEMPT_TIMEOUT))
+                if k in params}
     except (TypeError, ValueError):
         return {}
 

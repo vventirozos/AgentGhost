@@ -1746,6 +1746,7 @@ async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, langu
                 "ask the user to provide the file — do not fetch it any other way.")
 
     full_text = ""
+    split = semantic_split_text
     if is_web:
         # §5AS r2 (K2-M1): the page is claimed before anything is written, and the library
         # is read again under the claim (another call may have finished it meanwhile)
@@ -1764,6 +1765,9 @@ async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, langu
             # returned as the error
             from ..utils.helpers import FetchError as _FetchError
             if isinstance(full_text, _FetchError): return str(full_text)
+            # §5BD: a page's text has lines now; "# stop the feed" in a listing is a comment, no section title
+            if not (getattr(full_text, "meta", None) or {}).get("markdown"):
+                split = recursive_split_text
         except Exception as e: return f"Web Error: {str(e)}"
     else:
         # ⚠ CONTAINMENT. This used to be a bare
@@ -2282,7 +2286,7 @@ async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, langu
     # silent truncation by all-MiniLM-L6-v2's 256 token limit.
     # off the event loop: a splitter fault must never freeze every request
     # (§4LT CRIT — it looped forever on one ordinary web page)
-    chunks = await asyncio.to_thread(semantic_split_text, full_text, 600, 100)
+    chunks = await asyncio.to_thread(split, full_text, 600, 100)
     if not chunks: return "Error: No chunks created."
 
     pretty_log("KB Embed", f"{len(chunks)} fragments", icon=Icons.MEM_EMBED)
