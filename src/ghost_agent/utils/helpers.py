@@ -314,12 +314,14 @@ _pdf_clock = time.monotonic
 _PDF_PARSER = None
 
 
-def _pdf_job(cur: Dict[str, Any], data: bytes) -> str:
+def _pdf_job(cur: Dict[str, Any], data: bytes, until: float) -> str:
     from . import content_check as _cc
-    parse = _PDF_PARSER or _cc.pdf_text
     cur["since"] = _pdf_clock()
     try:
-        return parse(data)
+        if _PDF_PARSER:
+            return _PDF_PARSER(data)
+        # what is left of the wait after the queue, less a second to hand the pages over
+        return _cc.pdf_text(data, max_seconds=min(_cc.PDF_READ_S, until - time.monotonic() - 1.0))
     finally:
         cur["since"] = None
 
@@ -341,7 +343,7 @@ async def _read_pdf(data: bytes, url: str):
                        PDF_HUNG_AFTER_S, _PDF_STATE["replaced"], PDF_MAX_REPLACEMENTS)
     loop = asyncio.get_running_loop()
     fut = loop.create_future()
-    job = cur["ex"].submit(_pdf_job, cur, bytes(data))
+    job = cur["ex"].submit(_pdf_job, cur, bytes(data), time.monotonic() + PDF_PARSE_TIMEOUT_S)
 
     def _settle(f) -> None:
         if fut.done():

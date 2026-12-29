@@ -5036,6 +5036,10 @@ def extract_prompt(query: str, safe_text: str, question: str = "") -> str:
     the question behind the search words when the caller gave one (M6), the source text as the only source
     (numbers, names and dates copied exactly, nothing added), a fact's as-of date kept with it (M2), and ONE
     exact answer for "nothing relevant" (`NONE`) instead of a refusal sentence in the worker's own words."""
+    # §5BD M4: the page is text inside a user message here, so its role tags are made inert as in a tool result
+    # (a plain-text file now keeps every "<…>" it holds)
+    from ..utils.prompt_safety import defuse_text
+    safe_text = defuse_text(str(safe_text or ""), tool="deep_research")
     q = " ".join(str(query or "").split())
     ask = " ".join(str(question or "").split())
     behind = f" (the question behind it: '{ask[:600]}')" if ask and ask != q else ""
