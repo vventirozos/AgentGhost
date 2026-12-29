@@ -413,7 +413,8 @@ def from_dict(d: Mapping[str, Any], known: Optional[Mapping[str, ModelProfile]] 
         if t is not None and THINK_KEY in t and t[THINK_KEY] is not False:
             raise ProfileError(f"'think_off' may set {THINK_KEY} only to false")
         kw["think_off"] = None if t is None else dict(t)
-    if "think_off_request" in d:
+    # on Splash null is "the engine's own" ({} = none): the profile files on both hosts were written with null
+    if "think_off_request" in d and not (d["think_off_request"] is None and kw["engine"] == "splash"):
         r = {} if d["think_off_request"] is None else d["think_off_request"]      # null = none, as for think_off
         if not isinstance(r, dict):
             raise ProfileError("'think_off_request' is an object of request fields")
@@ -423,7 +424,7 @@ def from_dict(d: Mapping[str, Any], known: Optional[Mapping[str, ModelProfile]] 
             if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 1_000_000:
                 raise ProfileError(f"'think_off_request' {k} is a whole number of tokens, 0 or more")
         kw["think_off_request"] = dict(r)
-    elif kw["engine"] == "splash" and not kw["think_off_request"]:
+    elif kw["engine"] == "splash" and (not kw["think_off_request"] or "think_off_request" in d):
         # §5BF: Splash 1.9.3 serves Muse's ``enable_thinking: false`` as effort low (a one-word answer capped at 8
         # tokens came back empty, 5 of 5). A budget of 0 is off on 1.9.2 and 1.9.3, for Muse and for Qwen4.
         kw["think_off_request"] = {"thinking_token_budget": 0}

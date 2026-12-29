@@ -19,10 +19,23 @@ def test_a_thinking_off_call_carries_a_budget_of_zero_on_splash():
     assert M.shape({**OFF, FIELD: 64}, prof)[FIELD] == 64
 
 
+def test_a_profile_file_as_the_hosts_have_it(tmp_path):
+    """Fails where `null`, which the files say since before Splash had such a field, keeps it out of the live calls."""
+    import json
+    (tmp_path / "p.json").write_text(json.dumps({"name": "p-splash", "extends": "qwen38", "think_off_request": None,
+                                                 "engine": "splash"}))
+    known, bad = M.load_all(tmp_path)
+    assert not bad and M.shape(OFF, known["p-splash"])[FIELD] == 0
+    # a llama field of the profile it extends is not Splash's
+    base = M.from_dict({"name": "b", "think_off_request": {"reasoning_budget_tokens": 0}})
+    child = M.from_dict({"name": "c", "extends": "b", "engine": "splash", "think_off_request": None}, {**M.BUILTIN, "b": base})
+    assert child.think_off_request == {FIELD: 0}
+
+
 def test_no_other_engine_and_no_explicit_choice_is_changed():
     """Fails where llama-server, which has its own field names, gets this one, or where a profile cannot say no."""
     for prof in (M.QWEN38, M.GEMMA, M.GENERIC, M.from_dict({"name": "x"}), M.from_dict({"name": "x", "engine": "llama"}),
-                 M.from_dict({"name": "x", "engine": "splash", "think_off_request": None})):
+                 M.from_dict({"name": "x", "engine": "splash", "think_off_request": {}})):
         assert FIELD not in M.shape(OFF, prof)
     own = M.from_dict({"name": "x", "engine": "splash", "think_off_request": {FIELD: 16}})
     assert M.shape(OFF, own)[FIELD] == 16
