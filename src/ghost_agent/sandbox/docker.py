@@ -2934,6 +2934,29 @@ class DockerSandbox:
         except Exception:  # noqa: BLE001
             return None
 
+    #: curl's exit codes for "no answer from the network": no name, no connection, timeout, TLS or transfer cut
+    _CURL_NO_NETWORK = frozenset((5, 6, 7, 28, 35, 52, 55, 56, 97))
+
+    def network_is_down(self, ask: bool = False) -> bool:
+        """Is it KNOWN that code in the sandbox has no way out now — its network sidecar gone or not joined, Tor not
+        running or not connected? ``ask``: also try one plain request through Tor (up to 10 s), the only thing that
+        sees an outage of the line itself. A read; False when it is not known; never raises."""
+        if not self._sidecar_mode() or getattr(self, "container", None) is None:
+            return False
+        try:
+            if self.network_sidecar_state() != "ok":
+                return True
+            tor = self.tor_status()
+            if tor is not None and not all(tor):
+                return True
+            if not ask:
+                return False
+            from . import tor_egress as _te
+            code, _out = self._sidecar_exec(_te.verify_cmd(10), deadline_s=15.0)
+            return code in self._CURL_NO_NETWORK
+        except Exception:  # noqa: BLE001
+            return False
+
     def _enforce_egress_once(self) -> None:
         """Enforce Tor-only egress for THIS container generation, once.
 

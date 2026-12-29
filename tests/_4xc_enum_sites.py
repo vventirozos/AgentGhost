@@ -816,15 +816,33 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('tools/acquired_skills.py', 'AcquiredSkillManager.__init__', '.mkdir'):
         'the skills dir under GHOST_HOME',
+    ('tools/acquired_skills.py', 'AcquiredSkillManager._code_of', '.read_text'):
+        'the skills dir under GHOST_HOME',
+    ('tools/acquired_skills.py', 'AcquiredSkillManager._keep_version', '.glob (listing)'):
+        'the skills dir under GHOST_HOME',
+    ('tools/acquired_skills.py', 'AcquiredSkillManager._keep_version', '.iterdir (listing)'):
+        'the skills dir under GHOST_HOME',
+    ('tools/acquired_skills.py', 'AcquiredSkillManager._keep_version', '.mkdir'):
+        'the skills dir under GHOST_HOME',
+    ('tools/acquired_skills.py', 'AcquiredSkillManager._keep_version', '.stat (stat)'):
+        'the skills dir under GHOST_HOME',
+    ('tools/acquired_skills.py', 'AcquiredSkillManager._keep_version', '.unlink'):
+        'the skills dir under GHOST_HOME',
+    ('tools/acquired_skills.py', 'AcquiredSkillManager.delete_skill', '.glob (listing)'):
+        'the skills dir under GHOST_HOME',
+    ('tools/acquired_skills.py', 'AcquiredSkillManager.restore_skill', '.unlink'):
+        'the skills dir under GHOST_HOME',
+    ('tools/acquired_skills.py', 'AcquiredSkillManager.unlisted', '.glob (listing)'):
+        'the skills dir under GHOST_HOME',
+    ('tools/acquired_skills.py', 'AcquiredSkillManager.versions', '.glob (listing)'):
+        'the skills dir under GHOST_HOME',
+    ('tools/acquired_skills.py', 'AcquiredSkillManager.versions', '.read_text'):
+        'the skills dir under GHOST_HOME',
     ('tools/acquired_skills.py', 'AcquiredSkillManager._load_registry', '.read_text'):
         'the skills dir under GHOST_HOME',
     ('tools/acquired_skills.py', 'AcquiredSkillManager._migrate_from_legacy_sandbox', '.write_bytes'):
         "§4XC r2: writes into the agent's own skills store (host system dir, outside the sandbox); the bytes were read from the sandbox through the pinned walk",
     ('tools/acquired_skills.py', 'AcquiredSkillManager.delete_skill', '.unlink'):
-        'the skills dir under GHOST_HOME',
-    ('tools/acquired_skills.py', 'AcquiredSkillManager.retire_degraded_skills', '.mkdir'):
-        'the skills dir under GHOST_HOME',
-    ('tools/acquired_skills.py', 'AcquiredSkillManager.retire_degraded_skills', 'shutil.move'):
         'the skills dir under GHOST_HOME',
     ('tools/acquired_skills.py', 'AcquiredSkillManager.save_skill', '.write_text'):
         'the skills dir under GHOST_HOME',

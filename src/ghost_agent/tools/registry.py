@@ -16,7 +16,8 @@ from .probe_model import tool_probe_model, PROBE_MODEL_TOOL_DEFINITION  # §4QA
 from .notify_tool import (
     tool_notify_operator, NOTIFY_OPERATOR_TOOL_DEFINITION,
 )
-from .acquired_skills import tool_create_skill, tool_manage_skills, AcquiredSkillManager
+from .acquired_skills import (tool_create_skill, tool_manage_skills, AcquiredSkillManager, EXIT_OUTAGE,
+                              FAILURES_TO_SWITCH_OFF, _summarise_tdd_failure, switched_off_note, usable_schema)
 from .projects import tool_manage_projects_for_model, MANAGE_PROJECTS_TOOL_DEF
 from .introspect import tool_introspect
 from .workspace import tool_workspace
@@ -61,13 +62,28 @@ def _skill_args_error(schema, args):
     return None
 
 
+async def _sandbox_offline(sandbox_manager, last_strike: bool) -> bool:
+    """§5BH: did the sandbox have no network when a skill failed? Read from the sandbox itself, never from what the
+    skill printed (§4LS). ``last_strike``: the failure would switch the skill off, so one real request is worth its
+    few seconds. Never raises; False when it is not known."""
+    probe = getattr(sandbox_manager, "network_is_down", None)
+    if not callable(probe):
+        return False
+    try:
+        import asyncio
+        return (await asyncio.to_thread(probe, last_strike)) is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _acquired_skill_result_class(result) -> str:
     """Classify an acquired-skill execution result: "ok" / "fail" / "infra".
 
     `tool_execute` RETURNS error strings (non-zero EXIT CODE, tracebacks,
     [SYSTEM ERROR]) rather than raising. "infra" marks outcomes where the
     SANDBOX/host failed, not the skill — [SYSTEM ERROR] (sandbox down) and
-    timeout/SIGKILL exit codes. Charging those to the skill degraded a
+    timeout/SIGKILL exit codes, and the skill's own "the site did not answer"
+    (`EXIT_OUTAGE`). Charging those to the skill degraded a
     healthy tool after three sandbox outages; callers skip telemetry on
     "infra".
     """
@@ -96,7 +112,7 @@ def _acquired_skill_result_class(result) -> str:
     if _code is not None:
         if _code == 0:
             return "ok"
-        if _code in (124, 137):  # timeout / SIGKILL: host pressure
+        if _code in (124, 137, EXIT_OUTAGE):  # timeout / SIGKILL: host pressure; 75: the site
             return "infra"
         return "fail"
     # No exit-code banner (non-execute-shaped result): success unless it
@@ -744,7 +760,7 @@ TOOL_DEFINITIONS = [
                     "name": {"type": "string", "description": "The unique name of the skill."},
                     "description": {"type": "string", "description": "A detailed description of what this skill does."},
                     "parameters_schema": {"type": "string", "description": "A stringified JSON object representing the JSON schema of parameters this tool expects (e.g., '{\"type\": \"object\", \"properties\": {...}}')."},
-                    "python_code": {"type": "string", "description": "The complete Python code for the tool. CRITICAL: The code MUST include an \"if __name__ == '__main__':\" block that parses sys.argv[1] as a JSON string, calls your function with the parsed arguments, and prints the result to stdout. Otherwise, the tool will silently do nothing when executed."},
+                    "python_code": {"type": "string", "description": "The complete Python code for the tool. CRITICAL: The code MUST include an \"if __name__ == '__main__':\" block that parses sys.argv[1] as a JSON string, calls your function with the parsed arguments, and prints the result to stdout. Otherwise, the tool will silently do nothing when executed. When a site or service it needs does not answer, print that and call sys.exit(75): such a failure does not count against the tool. Three other failures in a row switch it off."},
                     "test_payload": {"type": "string", "description": "A stringified JSON representing argument data to test the tool immediately."}
                 },
                 "required": ["name", "description", "parameters_schema", "python_code", "test_payload"]
@@ -755,18 +771,18 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "manage_skills",
-            "description": "List or delete the agent's SKILLS. `action='list'` returns the COMPLETE, COMPACT custom-skill inventory in ONE call — the custom tools created via `create_skill` — and is the AUTHORITATIVE answer to 'show me your skills', 'list your skills', 'what skills do you have', 'what custom tools do you have'. Call it EVERY TIME that's asked and answer FROM ITS OUTPUT: do NOT additionally reproduce every built-in tool with its full schema — that blows the token budget and truncates before the custom skills. The built-in tools are standing capabilities; summarise them by category if asked. Also handles 'forget skill X'.",
+            "description": "List, show, restore or delete the agent's SKILLS. `action='list'` returns the COMPLETE, COMPACT custom-skill inventory in ONE call — the custom tools created via `create_skill` — and is the AUTHORITATIVE answer to 'show me your skills', 'list your skills', 'what skills do you have', 'what custom tools do you have'. Call it EVERY TIME that's asked and answer FROM ITS OUTPUT: do NOT additionally reproduce every built-in tool with its full schema — that blows the token budget and truncates before the custom skills. The built-in tools are standing capabilities; summarise them by category if asked. `action='show'` gives one skill's description and code (read it before you change a skill). `action='restore'` switches a switched-off skill on again, or brings back the version that was replaced. Also handles 'forget skill X' (delete).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "delete"],
-                        "description": "What to do: 'list' all custom skills or 'delete' a specific skill."
+                        "enum": ["list", "show", "restore", "delete"],
+                        "description": "What to do: 'list' all custom skills, or 'show', 'restore' or 'delete' one."
                     },
                     "skill_name": {
                         "type": "string",
-                        "description": "The name of the skill to delete. Required for 'delete'."
+                        "description": "The name of the skill. Required for 'show', 'restore' and 'delete'."
                     }
                 },
                 "required": ["action"]
@@ -1217,11 +1233,9 @@ def get_active_tool_definitions(context, query: str = None, *,
                         )
                         continue
 
-                    schema = skill_info.get("parameters_schema", {})
-                    # sometimes schema could be saved as dict, let's ensure it's loaded if string
-                    if isinstance(schema, str):
-                        try: schema = json.loads(schema)
-                        except Exception: schema = {}
+                    # a malformed one, stored before `create_skill` refused them, is repaired: it goes to the model
+                    # server with every request
+                    schema = usable_schema(skill_info.get("parameters_schema"))
 
                     # Description hardening (2026-04-24 EA incident):
                     # the LLM saw `[ACQUIRED SKILL] {desc}` but didn't
@@ -1692,13 +1706,11 @@ def get_available_tools(context):
                                 logger.error(msg)
                                 pretty_log("Skill Missing", msg, level="ERROR", icon=Icons.FAIL)
                                 # A stale entry must accrue failures like any
-                                # other broken skill — without this it never
-                                # degraded/retired and was re-advertised
+                                # other broken skill — without this it was
+                                # never switched off and was re-advertised
                                 # every turn forever.
-                                try:
-                                    manager.log_telemetry(name, success=False)
-                                except Exception:
-                                    pass
+                                if manager.log_telemetry(name, success=False, error="its code file is missing"):
+                                    msg += switched_off_note(name)
                                 from .outcome import ToolOutcome as _TOf
                                 return _TOf.failed(msg, reason_code='acquired_skill_unreadable')   # §4LZ B8
                             except Exception as e:
@@ -1725,12 +1737,23 @@ def get_available_tools(context):
                                 # infra-shaped outcomes (sandbox down,
                                 # timeout kill) are charged to NEITHER side.
                                 klass = _acquired_skill_result_class(result)
+                                if klass == "fail" and await _sandbox_offline(
+                                        context.sandbox_manager,
+                                        manager.failures_in_a_row(name) + 1 >= FAILURES_TO_SWITCH_OFF):
+                                    klass = "infra"
+                                    from .outcome import append_note as _add
+                                    result = _add(result, "\n\n[The sandbox had no network at that moment, so this failure "
+                                                          "does not count against the skill.]")
                                 if klass == "infra":
                                     logger.warning(
                                         f"Acquired Skill '{name}': infrastructure "
                                         f"failure — telemetry skipped.")
                                 else:
-                                    manager.log_telemetry(name, success=(klass == "ok"))
+                                    if manager.log_telemetry(
+                                            name, success=(klass == "ok"),
+                                            error="" if klass == "ok" else _summarise_tdd_failure(result)):
+                                        from .outcome import append_note as _add
+                                        result = _add(result, switched_off_note(name))
                                     if klass == "ok":
                                         logger.info(f"Acquired Skill '{name}' executed successfully.")
                                     else:
@@ -1738,11 +1761,12 @@ def get_available_tools(context):
                                 return result
                             except Exception as e:
                                 # Telemetry: Log failure
-                                manager.log_telemetry(name, success=False)
+                                _off = manager.log_telemetry(name, success=False, error=f"{type(e).__name__}: {e}")
                                 logger.error(f"Acquired Skill '{name}' execution failed: {e}")
                                 pretty_log("Skill Error", f"Custom tool '{name}' failed: {str(e)}", level="ERROR", icon=Icons.FAIL)
                                 from .outcome import ToolOutcome as _TOf
-                                return _TOf.failed(f"Acquired skill '{name}' failed: {e}",
+                                return _TOf.failed(f"Acquired skill '{name}' failed: {e}"
+                                                   + (switched_off_note(name) if _off else ""),
                                                    reason_code="acquired_skill_exception")   # §4LZ B8
                         _run._ghost_opaque = True   # unvetted content (§4MB provenance)
                         from ..utils.provenance import register_opaque

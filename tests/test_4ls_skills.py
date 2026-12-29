@@ -71,7 +71,7 @@ async def test_a_probe_cannot_delete_or_create_an_acquired_skill(tmp_path):
     assert "gen_pw" in AcquiredSkillManager(tmp_path, memory_system=None).get_all_skills()
 
 
-async def test_a_probe_list_never_retires_a_skill(tmp_path):
+async def test_a_probe_cannot_restore_a_skill(tmp_path):
     from ghost_agent.tools.acquired_skills import AcquiredSkillManager, tool_manage_skills
     mgr = AcquiredSkillManager(tmp_path, memory_system=None)
     mgr.save_skill("flaky", "desc", {}, "def run(args):\n    return 1\n")
@@ -79,25 +79,11 @@ async def test_a_probe_list_never_retires_a_skill(tmp_path):
         mgr.log_telemetry("flaky", success=False)
     tok = _as("probe-3")
     try:
-        await tool_manage_skills(memory_dir=tmp_path, sandbox_dir=tmp_path, action="delete", skill_name="nope")
+        out = await tool_manage_skills(memory_dir=tmp_path, sandbox_dir=tmp_path, action="restore", skill_name="flaky")
     finally:
         request_id_context.reset(tok)
-    assert "flaky" in AcquiredSkillManager(tmp_path, memory_system=None).get_all_skills()
-
-
-async def test_an_owner_list_still_sweeps_degraded_skills(tmp_path):
-    # the tool has only list/delete — a list-exempt sweep never ran (fix review N2)
-    from ghost_agent.tools.acquired_skills import AcquiredSkillManager, tool_manage_skills
-    mgr = AcquiredSkillManager(tmp_path, memory_system=None)
-    mgr.save_skill("flaky", "desc", {}, "def run(args):\n    return 1\n")
-    for _ in range(3):
-        mgr.log_telemetry("flaky", success=False)
-    tok = _as("req-owner")
-    try:
-        await tool_manage_skills(memory_dir=tmp_path, sandbox_dir=tmp_path, action="list")
-    finally:
-        request_id_context.reset(tok)
-    assert "flaky" not in AcquiredSkillManager(tmp_path, memory_system=None).get_all_skills()
+    assert "nothing changed" in out
+    assert AcquiredSkillManager(tmp_path, memory_system=None).get_all_skills()["flaky"]["status"] == "degraded"
 
 
 async def test_a_job_wake_turn_may_delete_an_acquired_skill(tmp_path):

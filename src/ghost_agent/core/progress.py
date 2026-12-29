@@ -366,6 +366,8 @@ _VERBS: Dict[str, Tuple[str, str]] = {
     # ── manage_skills ──
     "manage_skills": _v("worked with the skills"),
     "manage_skills.list": _v("listed the skills"),
+    "manage_skills.show": _v("read a skill", "read {n} skills"),
+    "manage_skills.restore": _v("restored a skill", "restored {n} skills"),
     "manage_skills.delete": _v("deleted a skill", "deleted {n} skills"),
     # ── lab ──
     "lab": _v("worked on a lab"),

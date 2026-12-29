@@ -575,7 +575,7 @@ def test_the_acquire_tool_returns_that_message():
     tree = ast.parse(inspect.getsource(AS))
     calls = [ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.Return) and isinstance(n.value, ast.Call)
              and ast.unparse(n.value.func) == "acquired_text"]
-    assert calls == ["return acquired_text(name)"]
+    assert calls == ["return acquired_text(name, _replaced)"]   # §5BH: it also names what was replaced
 
 
 

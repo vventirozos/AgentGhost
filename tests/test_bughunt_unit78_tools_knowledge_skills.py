@@ -5,7 +5,7 @@ See BUGHUNT.md. Fixed bugs pinned here:
 Unit 8 (skills):
  - (composed: removed with the macro engine, §4TA 2026-11-05)
  - acquired: save_skill returns a status; tool_create_skill no longer reports a
-   LIVE tool when the save was rejected; retire_degraded_skills is now wired
+   LIVE tool when the save was rejected; (a failing skill is switched off, §5BH)
  - (swarm: removed with the tool, §4SI)
 
 Unit 7 (knowledge):
@@ -42,25 +42,6 @@ class TestAcquiredSkills:
     def test_save_skill_returns_false_on_unsafe_name(self, tmp_path):
         mgr = self._mgr(tmp_path)
         assert mgr.save_skill("../evil", "desc", {}, "x = 1") is False
-
-    def test_retire_degraded_skills_is_wired(self, tmp_path):
-        # Register a skill and mark it degraded via telemetry (3 failures),
-        # then confirm manage_skills retires it (loop was previously never
-        # wired, so degraded skills lingered forever).
-        import asyncio
-        from ghost_agent.tools.acquired_skills import tool_manage_skills
-        mgr = self._mgr(tmp_path)
-        mgr.save_skill("flaky", "desc", {}, "def run(args):\n    return 1\n")
-        for _ in range(3):
-            mgr.log_telemetry("flaky", success=False)
-        assert mgr.get_all_skills().get("flaky", {}).get("status") == "degraded"
-
-        out = asyncio.run(tool_manage_skills(memory_dir=tmp_path, sandbox_dir=tmp_path,
-                                             action="list"))
-        # After the manage call, the degraded skill is retired (archived).
-        mgr2 = self._mgr(tmp_path)
-        assert "flaky" not in mgr2.get_all_skills()
-        assert (mgr2.skills_dir / "retired" / "flaky.py").exists()
 
 
 class TestCreateSkillReportsFailure:

@@ -384,19 +384,6 @@ class TestDegradedRecovery:
         assert info["status"] == "active"
         assert info["failure_count"] == 0
 
-    def test_retire_catches_legacy_zombie(self, tmp_path):
-        """Pre-fix zombie shape: status stuck 'degraded' while a success
-        reset failure_count to 0 — retirement used to key only on the
-        counter, so the entry was unretirable AND invisible."""
-        mgr = self._mgr(tmp_path)
-        mgr.save_skill("zombie", "desc", {}, "code")
-        reg = mgr._load_registry()
-        reg["zombie"]["status"] = "degraded"
-        reg["zombie"]["failure_count"] = 0
-        mgr._save_registry(reg)
-        retired = mgr.retire_degraded_skills()
-        assert retired == ["zombie"]
-
 
 # --------------------------------------------------------------------------
 # Small-stores cluster

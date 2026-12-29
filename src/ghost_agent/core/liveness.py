@@ -903,8 +903,8 @@ def _yield_acquired_skills(home: Path) -> YieldResult:
         # ⚠ REVIEW ROUND 2 corrected BOTH halves of the previous note.
         # `status == "active"` really IS an activation gate (it gates
         # advertising, dispatch AND embedding), and `activated == minted`
-        # is not "by construction" — a skill sits `degraded` until
-        # `retire_degraded_skills` runs. And the row aggregated usage
+        # is not "by construction" — a skill that failed three times in a
+        # row stays in the registry as `degraded` (§5BH). And the row aggregated usage
         # across skills, which is exactly the masking this whole surface
         # exists to expose: 24 invocations, all on ONE of five skills.
         note=(f"{never} of {len(rows)} skill(s) have NEVER been used"

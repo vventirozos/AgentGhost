@@ -51,6 +51,62 @@ class SkillNameError(ValueError):
     """Raised when a skill name fails the identifier-shape check."""
 
 
+#: a skill is switched off after this many failures in a row (its status is then "degraded" in the registry)
+FAILURES_TO_SWITCH_OFF = 3
+#: replaced versions kept in ``retired/``: per skill, and for all skills together (older ones are deleted)
+VERSIONS_PER_SKILL = 5
+VERSIONS_IN_ALL = 50
+#: the skill's own exit status for "a site or service I need did not answer" (sysexits.h EX_TEMPFAIL): such a
+#: failure is not the skill's and is not counted
+EXIT_OUTAGE = 75
+_SHOW_CODE_CHARS = 20000
+_JSON_TYPES = frozenset(("string", "integer", "number", "boolean", "array", "object", "null"))
+
+
+def schema_problem(schema) -> str:
+    """Why ``schema`` cannot be a tool's parameters, or "". It is sent with every request of the owner, so one the
+    model server refuses would break all of them (§5BH): a JSON object of type "object" whose properties are objects."""
+    if not isinstance(schema, dict):
+        return "it must be a JSON object"
+    if schema.get("type", "object") != "object":
+        return 'its "type" must be "object"'
+    props = schema.get("properties", {})
+    if not isinstance(props, dict):
+        return '"properties" must be a JSON object'
+    if "properties" not in schema and set(schema) - {"type", "required", "additionalProperties", "description", "title",
+                                                     "$schema"}:
+        return 'the arguments must stand under "properties"'
+    bad = [k for k, v in props.items() if not isinstance(v, dict)]
+    if bad:
+        return f'property {bad[0]!r} must be an object such as {{"type": "string"}}'
+    required = schema.get("required", [])
+    if not isinstance(required, list) or not all(isinstance(r, str) for r in required):
+        return '"required" must be a list of names'
+    return ""
+
+
+def usable_schema(schema) -> dict:
+    """``schema`` as it can be advertised. A skill stored before `schema_problem` was asked keeps working: what is
+    malformed in its schema is repaired or left out, the rest stays."""
+    if isinstance(schema, str):
+        try:
+            schema = json.loads(schema)
+        except ValueError:
+            schema = None
+    if not isinstance(schema, dict):
+        return {"type": "object", "properties": {}}
+    if schema and not schema_problem(schema):
+        return schema if schema.get("type") == "object" else {"type": "object", **schema}
+    raw = schema.get("properties")
+    props = {str(k): (v if isinstance(v, dict) else {"type": v if isinstance(v, str) and v in _JSON_TYPES else "string"})
+             for k, v in (raw.items() if isinstance(raw, dict) else ())}
+    required = schema.get("required")
+    out = {"type": "object", "properties": props}
+    if isinstance(required, list):
+        out["required"] = [r for r in required if isinstance(r, str) and r in props]
+    return out
+
+
 #: §4XC r2: a legacy registry / skill file read from the sandbox is capped
 _LEGACY_MAX_BYTES = 2 * 1024 * 1024
 
@@ -220,7 +276,7 @@ class AcquiredSkillManager:
         try:
             current = self._load_registry()
         except Exception:
-            current = {}
+            return  # there and not readable now: not empty, never written over
         if current:
             return  # new store already populated; don't clobber
 
@@ -282,17 +338,101 @@ class AcquiredSkillManager:
             write_json_atomic(self.registry_path, registry)          # fsync (§4LZ C1)
 
     def _load_registry(self) -> dict:
+        """The registry, {} when there is none or it is damaged (then the damaged file is set aside, §4LZ C1).
+        OSError when it is there and cannot be read NOW: read as empty, the next save kept only the new skill."""
         with self._lock:
             try:
                 content = self.registry_path.read_text()
-                return json.loads(content) if content else {}
-            except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                # set it aside, or the next save keeps only the new skill (§4LZ C1)
+                data = json.loads(content) if content else {}
+                if not isinstance(data, dict):
+                    raise ValueError(f"not a skill registry: a JSON {type(data).__name__}")
+                return {k: v for k, v in data.items() if isinstance(v, dict)}
+            except FileNotFoundError:
+                return {}
+            except ValueError as e:                    # JSONDecodeError and UnicodeDecodeError are ValueErrors
                 from ..utils.json_store import preserve_corrupt
-                preserve_corrupt(self.registry_path, e, "skills_registry.json")
+                preserve_corrupt(self.registry_path, e, "skills_registry.json", is_valid=lambda d: isinstance(d, dict))
                 return {}
-            except Exception:
-                return {}
+
+    # ── replaced versions (§5BH) ──
+    def versions(self, name: str) -> list:
+        """The replaced versions of ``name`` in ``retired/``, newest first: ``[(path, version dict)]``."""
+        out = []
+        if not _SAFE_SKILL_NAME_RE.match(str(name or "")):
+            return out
+        for p in sorted((self.skills_dir / "retired").glob(f"{name}.*.json"), reverse=True):
+            try:
+                v = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(v, dict) and v.get("python_code"):
+                out.append((p, v))
+        return out
+
+    def _code_of(self, name: str) -> str:
+        try:
+            return (self.skills_dir / f"{name}.py").read_text(encoding="utf-8")
+        except (FileNotFoundError, UnicodeDecodeError):
+            return ""
+
+    def _keep_version(self, name: str, entry: dict) -> None:
+        """The skill as it is now goes to ``retired/`` before it is replaced. Raises when it cannot be written: then
+        nothing is replaced."""
+        code = self._code_of(name)
+        if not code:
+            return                                     # nothing to keep: its file is gone
+        from datetime import datetime, timezone
+        from ..utils.json_store import write_json_atomic
+        folder = self.skills_dir / "retired"
+        folder.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(timezone.utc)
+        write_json_atomic(folder / f"{name}.{now.strftime('%Y%m%dT%H%M%S%f')}.json", {
+            "name": name, "description": entry.get("description") or "",
+            "parameters_schema": entry.get("parameters_schema") or {}, "python_code": code,
+            "replaced_at": now.strftime("%Y-%m-%d")})
+        mine = sorted(folder.glob(f"{name}.*.json"), reverse=True)[VERSIONS_PER_SKILL:]
+        everything = sorted((p for p in folder.iterdir() if p.is_file() and p not in mine),
+                            key=lambda p: p.stat().st_mtime, reverse=True)[VERSIONS_IN_ALL:]
+        for p in [*mine, *everything]:
+            p.unlink(missing_ok=True)
+
+    def unlisted(self) -> list:
+        """Names of the skill files the registry does not know (it was damaged, or an older version of the agent
+        moved a failing skill to ``retired/``): only their code is left."""
+        known = self._load_registry()
+        found = {p.stem for d in (self.skills_dir, self.skills_dir / "retired") for p in d.glob("*.py")}
+        return sorted(n for n in found if n not in known and _SAFE_SKILL_NAME_RE.match(n))
+
+    def restore_skill(self, name: str) -> tuple:
+        """``(done, text)``: a skill that is switched off is switched on again; one that works goes back to the
+        version it replaced (and the present one is kept in its place)."""
+        with self._lock:
+            registry = self._load_registry()
+            entry = registry.get(name)
+            if entry is not None and entry.get("status", "active") != "active":
+                entry.update(status="active", failure_count=0)
+                entry.pop("last_error", None)
+                entry.pop("switched_off_at", None)
+                self._save_registry(registry)
+                more = self.versions(name)
+                return True, (f"Skill '{name}' is switched on again, with the same code."
+                              + (" An earlier version is kept too: restore once more goes back to that one."
+                                 if more else ""))
+            kept = self.versions(name)
+            if not kept:
+                if entry is None and name in self.unlisted():
+                    return False, (f"Of skill '{name}' only the code is left; its description and parameters are lost. "
+                                   f"Read it with action='show' and create it again with create_skill.")
+                return False, (f"Skill '{name}' is not switched off and has no earlier version." if entry is not None
+                               else f"Skill '{name}' not found.")
+            path, old = kept[0]
+            if not self.save_skill(name, old.get("description") or name, old.get("parameters_schema") or {},
+                                   old["python_code"]):
+                return False, f"Skill '{name}' could not be restored: the earlier version was not written."
+            path.unlink(missing_ok=True)
+            return True, (f"Skill '{name}' is back at the version replaced on {old.get('replaced_at') or 'an unknown day'}"
+                          f" ({old.get('description') or 'no description'}). The version it had until now is kept: "
+                          f"restore again brings it back.")
 
     def save_skill(self, name: str, description: str, parameters_schema: dict, python_code: str) -> bool:
         try:
@@ -329,33 +469,30 @@ class AcquiredSkillManager:
                     f"Skill path {skill_path} escapes skills_dir {skills_dir_resolved}; refusing write"
                 )
                 return False
-            # Atomic write (temp + os.replace): a concurrent runner reading the
-            # canonical file during an overwrite must not see a partial file.
-            import os as _os
-            _tmp = skill_path.with_suffix(".py.tmp")
-            _tmp.write_text(python_code, encoding="utf-8")
-            _os.replace(_tmp, skill_path)
-
-            # 2. Add/Update the JSON registry
+            # 2. The code and the registry entry, under one lock. The version that is replaced is kept first
+            # (§5BH: a second skill under a used name erased the first, and the answer was a plain "Success").
             with self._lock:
                 registry = self._load_registry()
 
                 existing = registry.get(name, {})
                 content_unchanged = existing.get("content_hash") == new_hash
+                if existing and not content_unchanged:
+                    self._keep_version(name, existing)
+                # Atomic write (temp + os.replace): a concurrent runner reading the
+                # canonical file during an overwrite must not see a partial file.
+                import os as _os
+                _tmp = skill_path.with_suffix(".py.tmp")
+                _tmp.write_text(python_code, encoding="utf-8")
+                _os.replace(_tmp, skill_path)
                 registry[name] = {
                     "name": name,
                     "description": description,
                     "parameters_schema": parameters_schema,
                     "usage_count": existing.get("usage_count", 0),
-                    # A REWRITE (changed content) that reached this point
-                    # passed TDD — it must start clean. Carrying the old
-                    # status/streak forward made "re-create it via
-                    # create_skill" a lie: the rebuilt skill reported
-                    # success yet stayed degraded (invisible) forever.
-                    "failure_count": (existing.get("failure_count", 0)
-                                      if content_unchanged else 0),
-                    "status": (existing.get("status", "active")
-                               if content_unchanged else "active"),
+                    # What reached this point passed its test just now, so it starts clean — the same code too
+                    # (§5BH: a switched-off skill created again was reported LIVE and stayed off).
+                    "failure_count": 0,
+                    "status": "active",
                     "content_hash": new_hash,
                 }
 
@@ -452,126 +589,62 @@ class AcquiredSkillManager:
         """Reads and returns the active registry."""
         return self._load_registry()
 
-    def log_telemetry(self, name: str, success: bool):
+    def failures_in_a_row(self, name: str) -> int:
+        try:
+            return int((self._load_registry().get(name) or {}).get("failure_count") or 0)
+        except (OSError, TypeError, ValueError):
+            return 0
+
+    def log_telemetry(self, name: str, success: bool, error: str = "") -> bool:
+        """Count one run. ``error``: one line of what went wrong, kept for `list`. True when this failure switched
+        the skill off."""
         # §4MI: a self-play / probe / bench / member run must not move the
-        # owner's skill telemetry (three failures RETIRE a skill)
+        # owner's skill telemetry (three failures in a row switch a skill off)
         if not _usage_is_bookable():
-            return
+            return False
         try:
             with self._lock:
                 registry = self._load_registry()
                 if name not in registry:
                     logger.warning(f"Skill '{name}' not found in registry for telemetry.")
-                    return
-                
+                    return False
+
                 skill = registry[name]
-                skill["usage_count"] += 1
-                
+                skill["usage_count"] = int(skill.get("usage_count") or 0) + 1
+                switched_off = False
+
                 if success:
                     skill["failure_count"] = 0
-                    # A success must also clear "degraded" — resetting only
-                    # the counter left the status flag set forever: the
-                    # skill vanished from defs AND runners, yet could never
-                    # retire (retirement keyed on the now-zero counter) —
-                    # a permanent zombie no path could revive.
-                    # ⚠ In practice unreachable (§4LS m2): a degraded skill
-                    # has no runner, so it cannot run to succeed; it is
-                    # retired by the next owner-turn sweep. OPEN: a call with
-                    # bad arguments is still charged to the skill — reading
-                    # the skill's output for argument phrases both missed
-                    # live wordings and excused real HTTP 400s; the fix is
-                    # validating args against the stored schema first.
+                    skill.pop("last_error", None)
+                    # A skill switched off in this request still has its runner until the request ends: a run
+                    # that succeeds switches it on again.
                     if skill.get("status") == "degraded":
                         skill["status"] = "active"
+                        skill.pop("switched_off_at", None)
                         pretty_log("Skill Recovered",
-                                   f"Acquired tool '{name}' succeeded — degraded flag cleared.",
+                                   f"Acquired tool '{name}' succeeded — switched on again.",
                                    icon=Icons.OK)
                     logger.debug(f"Telemetry success logged for skill '{name}'")
                 else:
-                    skill["failure_count"] += 1
-                    logger.warning(f"Telemetry failure logged for skill '{name}'. Threshold: {skill['failure_count']}/3")
-                    if skill["failure_count"] >= 3:
+                    skill["failure_count"] = int(skill.get("failure_count") or 0) + 1
+                    if error:
+                        skill["last_error"] = " ".join(str(error).split())[:200]
+                    logger.warning(f"Telemetry failure logged for skill '{name}'. "
+                                   f"Threshold: {skill['failure_count']}/{FAILURES_TO_SWITCH_OFF}")
+                    if skill["failure_count"] >= FAILURES_TO_SWITCH_OFF and skill.get("status") != "degraded":
+                        from datetime import datetime
                         skill["status"] = "degraded"
-                        logger.debug(f"Skill '{name}' has degraded due to >= 3 repeated failures.")
-                        pretty_log("Skill Degraded", f"Acquired tool '{name}' has been failing and is now flagged.", level="WARNING", icon=Icons.WARN)
-                
+                        skill["switched_off_at"] = datetime.now().strftime("%Y-%m-%d")
+                        switched_off = True
+                        pretty_log("Skill Degraded", f"Acquired tool '{name}' failed "
+                                   f"{skill['failure_count']} times in a row and is switched off.",
+                                   level="WARNING", icon=Icons.WARN)
+
                 self._save_registry(registry)
+                return switched_off
         except Exception as e:
             logger.error(f"Failed to log telemetry for skill {name}: {e}")
-
-    def retire_degraded_skills(self) -> list:
-        """Auto-archive skills that are degraded and underused.
-
-        A skill qualifies for retirement when EITHER condition holds:
-        * ``failure_count >= 3`` — the CURRENT consecutive-failure streak
-          (``log_telemetry`` resets the counter to 0 on success, so any
-          nonzero value IS a streak). The old second rule
-          (``failure_count >= 5 and usage_count < 10``) was dead code —
-          ``>= 3`` always fired first — and has been dropped.
-        * OR ``status == "degraded"`` — belt-and-braces for legacy
-          registry entries whose flag was set while the counter was later
-          reset (the pre-2026-07-26 zombie state); current code clears the
-          flag on success, so this only matches genuinely stuck entries.
-
-        Retired skills are moved to a ``retired/`` subdirectory and removed
-        from the active registry and vector store, but their code is
-        preserved so they can be manually restored if needed.
-
-        Returns the list of retired skill names.
-        """
-        retired_names = []
-        with self._lock:
-            registry = self._load_registry()
-            to_retire = []
-            for name, info in registry.items():
-                failure_count = info.get("failure_count", 0)
-                # `failure_count` resets to 0 on every successful call (see
-                # `log_telemetry`), so a nonzero value here is the current
-                # consecutive-failure streak.
-                if failure_count >= 3 or info.get("status") == "degraded":
-                    to_retire.append(name)
-
-            if not to_retire:
-                return []
-
-            retired_dir = self.skills_dir / "retired"
-            retired_dir.mkdir(parents=True, exist_ok=True)
-
-            for name in to_retire:
-                _fail_n = registry.get(name, {}).get("failure_count", "?")
-                # Move the code file to retired/
-                skill_path = self.skills_dir / f"{name}.py"
-                if skill_path.exists():
-                    try:
-                        import shutil
-                        shutil.move(str(skill_path), str(retired_dir / f"{name}.py"))
-                    except Exception as e:
-                        logger.warning(f"Failed to move skill {name} to retired: {e}")
-
-                # Remove from vector store. Chroma requires multi-key
-                # filters to be wrapped in $and; a flat two-key dict is
-                # rejected with "Expected where to have exactly one
-                # operator".
-                if self.memory_system:
-                    try:
-                        self.memory_system.collection.delete(
-                            where={"$and": [{"name": name}, {"type": "acquired_skill"}]}
-                        )
-                    except Exception as e:
-                        logger.warning(f"Failed to remove retired skill '{name}' from vector memory: {e}")
-
-                # Remove from active registry
-                del registry[name]
-                retired_names.append(name)
-                pretty_log(
-                    "Skill Retired",
-                    f"Auto-retired degraded skill '{name}' (failures={_fail_n})",
-                    level="WARNING", icon=Icons.MEM_WIPE
-                )
-                logger.info(f"Auto-retired skill '{name}'")
-
-            self._save_registry(registry)
-        return retired_names
+            return False
 
     def purge_orphaned_skill_embeddings(self) -> int:
         """Remove stale acquired-skill embeddings: orphans AND duplicates.
@@ -580,7 +653,7 @@ class AcquiredSkillManager:
         back-fills what they left behind):
 
         * **Orphans** — the vector-store cleanup in ``delete_skill`` and
-          ``retire_degraded_skills`` passed Chroma a flat multi-key
+          the former retirement of failing skills passed Chroma a flat multi-key
           ``where`` filter, which Chroma rejects, so every skill ever
           deleted or retired left its embedding behind.
         * **Duplicates** — ``save_skill`` stacked a fresh embedding on
@@ -735,32 +808,35 @@ class AcquiredSkillManager:
             return 0
 
     def delete_skill(self, name: str) -> bool:
+        """The skill, its code and its earlier versions. False when there is nothing of that name."""
         with self._lock:
             registry = self._load_registry()
+            safe = bool(_SAFE_SKILL_NAME_RE.match(str(name or "")))
+            files = [p for p in (self.skills_dir / f"{name}.py", self.skills_dir / "retired" / f"{name}.py")
+                     if p.exists()] if safe else []
+            files += [*(self.skills_dir / "retired").glob(f"{name}.*.json")] if safe else []
+            if name not in registry and not files:
+                return False
             if name in registry:
                 del registry[name]
                 self._save_registry(registry)
-                
-                # Delete the Python file
-                skill_path = self.skills_dir / f"{name}.py"
-                if skill_path.exists():
-                    try:
-                        skill_path.unlink()
-                    except Exception as e:
-                        logger.error(f"Failed to delete file {skill_path}: {e}")
-                
-                # Delete from semantic vector memory. Chroma requires
-                # multi-key filters to be wrapped in $and.
-                if self.memory_system:
-                    try:
-                        self.memory_system.collection.delete(
-                            where={"$and": [{"name": name}, {"type": "acquired_skill"}]}
-                        )
-                    except Exception as e:
-                        logger.warning(f"Failed to remove skill '{name}' from vector memory: {e}")
-                        
-                return True
-            return False
+            for p in files:
+                try:
+                    p.unlink()
+                except Exception as e:
+                    logger.error(f"Failed to delete file {p}: {e}")
+
+            # Delete from semantic vector memory. Chroma requires
+            # multi-key filters to be wrapped in $and.
+            if self.memory_system:
+                try:
+                    self.memory_system.collection.delete(
+                        where={"$and": [{"name": name}, {"type": "acquired_skill"}]}
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to remove skill '{name}' from vector memory: {e}")
+            return True
+
 
 def _summarise_tdd_failure(execution_result: str) -> str:
     """Extract a short, human-readable one-line summary from a TDD
@@ -890,15 +966,26 @@ async def tool_create_skill(sandbox_dir: Path = None, memory_dir: Path = None, m
     except Exception as _shadow_err:
         logger.debug("skill shadow check skipped: %s", _shadow_err)
     
+    if isinstance(parameters_schema, dict):          # sent as an object, not as its text
+        parameters_schema = json.dumps(parameters_schema)
+    if isinstance(test_payload, (dict, list)):
+        test_payload = json.dumps(test_payload)
     try:
         schema_dict = json.loads(parameters_schema)
-    except json.JSONDecodeError as e:
+    except (json.JSONDecodeError, TypeError) as e:
         return ToolOutcome.failed(f"Skill creation failed: invalid parameters_schema JSON -> {e}. Fix the schema and try again.", world_changed=False, reason_code="skill_creation_failed")
-        
+    _bad_schema = schema_problem(schema_dict)
+    if _bad_schema:
+        return ToolOutcome.rejected(
+            f"Skill creation failed: parameters_schema is not usable — {_bad_schema}. Example: "
+            '{"type": "object", "properties": {"town": {"type": "string"}}, "required": ["town"]}. Nothing was created.',
+            world_changed=False, reason_code="skill_creation_failed")
+    schema_dict = usable_schema(schema_dict)
+
     try:
         # Just to validate it's proper JSON
         json.loads(test_payload)
-    except json.JSONDecodeError as e:
+    except (json.JSONDecodeError, TypeError) as e:
         return ToolOutcome.failed(f"Skill creation failed: invalid test_payload JSON -> {e}. Fix the test payload and try again.", world_changed=False, reason_code="skill_creation_failed")
 
     # Normalize the incoming python_code at the earliest possible
@@ -1008,6 +1095,11 @@ async def tool_create_skill(sandbox_dir: Path = None, memory_dir: Path = None, m
     # don't re-run the sanitizer.
     # save_skill returns False when the name was rejected or the write failed;
     # don't report a LIVE tool the model then can't actually call.
+    try:
+        _before = mgr.get_all_skills().get(name)
+        _had_code = mgr._code_of(name)
+    except OSError:
+        _before = None                 # the save below refuses as well
     if not mgr.save_skill(name, description, schema_dict, normalized_code):
         return (
             f"SYSTEM ERROR: skill '{name}' passed its test run but could NOT be "
@@ -1022,13 +1114,17 @@ async def tool_create_skill(sandbox_dir: Path = None, memory_dir: Path = None, m
     # `<name>` directly and warns against the pre-fix workaround of
     # `python3 acquired_skills/<name>.py` via `execute`, which fails
     # because the canonical file lives outside the sandbox.
-    return acquired_text(name)
+    _replaced = None
+    if _before and _had_code and (_had_code, _before.get("description"), _before.get("parameters_schema")) != (
+            normalized_code, description, schema_dict):
+        _replaced = _before.get("description") or "(no description)"
+    return acquired_text(name, _replaced)
 
 
-def acquired_text(name: str) -> str:
+def acquired_text(name: str, replaced: str = None) -> str:
     """What the model is told when a skill is acquired. §4VP: a model shown its
     calls in its own format is not told about a `<tool_call>` block; Qwen reads
-    the sentence it always read."""
+    the sentence it always read. ``replaced``: what the skill did that had this name until now."""
     from ..core import model_profile as _mp
     how = (f"with a tool call, name=\"{name}\"" if _mp.main().dialect.history == "native"
            else f"via a `<tool_call>` block with name=\"{name}\"")
@@ -1039,10 +1135,31 @@ def acquired_text(name: str) -> str:
         f"or `import {name}` via `execute`; the source file lives in "
         f"$GHOST_HOME/system/memory/acquired_skills/ (outside the "
         f"sandbox) so those paths will not resolve."
+        + (f" It REPLACED the skill of the same name that did: {replaced} — tell the owner if that was a different "
+           f"skill. The old version is kept: manage_skills(action='restore', skill_name='{name}') brings it back."
+           if replaced else "")
     )
 
-class _SkipSweep(Exception):
-    """No retirement sweep on this call."""
+
+def _status_note(name: str, info: dict, builtin) -> str:
+    """What `list` and `show` say of a skill that cannot be called, "" for one that can."""
+    if name in builtin:
+        return " [NOT USABLE — a built-in tool has this name now. Create it again under another name]"
+    if info.get("status", "active") == "active":
+        return ""
+    n = int(info.get("failure_count") or 0)
+    when = f" on {info['switched_off_at']}" if info.get("switched_off_at") else ""
+    why = f"after {n} failures in a row" if n else "after repeated failures"
+    err = f"; last error, as the skill printed it: \"{info['last_error']}\"" if info.get("last_error") else ""
+    return f" [SWITCHED OFF{when} {why} — not callable{err}]"
+
+
+def switched_off_note(name: str) -> str:
+    """Added to the result of the failure that switched the skill off."""
+    return (f"\n\n[SKILL SWITCHED OFF: '{name}' has now failed {FAILURES_TO_SWITCH_OFF} times in a row and is not offered "
+            f"any more. Tell the owner. To repair it: manage_skills(action='show', skill_name='{name}') gives its code, "
+            f"create_skill with the same name replaces it. If the cause was outside the skill and is gone: "
+            f"manage_skills(action='restore', skill_name='{name}') switches it on again.]")
 
 
 async def tool_manage_skills(sandbox_dir: Path = None, memory_dir: Path = None, memory_system=None, action: str = None, skill_name: str = None, **kwargs):
@@ -1051,48 +1168,43 @@ async def tool_manage_skills(sandbox_dir: Path = None, memory_dir: Path = None, 
     action = str(action).strip().lower()
     storage_base = Path(memory_dir) if memory_dir is not None else Path(sandbox_dir)
     mgr = AcquiredSkillManager.get_shared(storage_base, memory_system, legacy_sandbox_dir=sandbox_dir)
-    # Close the degraded-skill retirement loop: a skill that failed 3× is
-    # flagged "degraded" but then excluded from advertising/dispatch, so
-    # log_telemetry can never fire for it again and nothing else called
-    # retire_degraded_skills — degraded skills lingered in the list forever.
-    # Sweep them here whenever the agent manages skills. Best-effort.
-    try:
-        # never from a probe/background turn (§4LS m1: a probe's `list`
-        # moved live skills to retired/); an owner's call — `list` included,
-        # the tool's only other action is delete — still sweeps, or degraded
-        # skills linger forever (fix review N2)
-        if _not_an_owner_write():
-            raise _SkipSweep()
-        _retired = mgr.retire_degraded_skills()
-        if _retired:
-            logger.info("Retired %d degraded skill(s): %s", len(_retired), _retired)
-    except _SkipSweep:
-        pass
-    except Exception as _re:
-        logger.debug("retire_degraded_skills skipped: %s", _re)
-    # Also sweep embeddings orphaned by the pre-2026-07-26 broken vector
-    # deletes (flat multi-key where) — their registry entries are gone, so
-    # no other path can ever clean them. Self-guarding, never raises.
+    # (§5BH: a skill that is switched off stays in the registry. It was moved away by the next call of this tool, so
+    # "list my skills" answered "No custom skills have been acquired yet".)
+    # Sweep embeddings whose registry entries are gone (never from a probe or
+    # background turn, §4LS m1). Self-guarding, never raises.
     if not _not_an_owner_write():
         mgr.purge_orphaned_skill_embeddings()
     # ...and the inverse: re-embed any ACTIVE skill that has no embedding.
     # Without this the index can only ever lose entries (see the method's
     # docstring for how a skill goes permanently invisible).
     mgr.backfill_missing_skill_embeddings()
-    if action == "list":
+    try:
         skills = mgr.get_all_skills()
-
+        unlisted = mgr.unlisted()
+    except OSError as e:
+        return ToolOutcome.failed(f"Error: the list of skills is there but could not be read ({type(e).__name__}). It is "
+                                  f"not known which skills exist; nothing was changed.", world_changed=False,
+                                  reason_code="skill_registry_unreadable")
+    try:
+        from .registry import TOOL_DEFINITIONS as _defs
+        builtin = {d.get("function", {}).get("name") for d in _defs} | {"manage_services", "jobs"}   # what dispatch keeps for itself
+    except Exception:  # noqa: BLE001
+        builtin = set()
+    if action == "list":
         parts = []
         if skills:
             parts.append("Acquired skills (custom Python tools):")
             for name, info in skills.items():
-                # Status marker: this listing is the AUTHORITATIVE inventory
-                # the model answers from — presenting a degraded (not
-                # advertised, not dispatchable) skill as callable made the
-                # model invoke names that have no runner.
-                _status = info.get("status", "active")
-                _tag = "" if _status == "active" else f" [{_status.upper()} — not callable]"
-                parts.append(f"- {name}{_tag}: {info.get('description', '')}")
+                # this listing is the AUTHORITATIVE inventory the model answers from: a skill that cannot be
+                # called says so, and why
+                parts.append(f"- {name}{_status_note(name, info, builtin)}: {info.get('description', '')}")
+            if any(i.get("status", "active") != "active" for i in skills.values()):
+                parts.append("A skill that is switched off: action='show' gives its code, action='restore' switches it on "
+                             "again, create_skill with the same name replaces it.")
+        if unlisted:
+            parts.append(f"Skill files without an entry (the list was damaged, or an older version moved them away), not "
+                         f"callable: {', '.join(unlisted)}. Only their code is left: action='show' gives it, create_skill "
+                         f"makes the skill again.")
         if not parts:
             body = "No custom skills have been acquired yet."
         else:
@@ -1107,20 +1219,43 @@ async def tool_manage_skills(sandbox_dir: Path = None, memory_dir: Path = None, 
                   "capabilities, always available — summarise them by category "
                   "if asked; do NOT reproduce each tool's full schema.")
         return body + footer
-
-
-    elif action == "delete" and _not_an_owner_write():
-        from .outcome import ToolOutcome as _TO
-        return _TO.rejected("Error: a probe or background request does not delete skills — nothing changed. STOP: do not retry this in this turn.", world_changed=False, reason_code="not_owner_write")
-    elif action == "delete":
-        if not skill_name:
-            return "Error: skill_name is required for 'delete' action."
-        success = mgr.delete_skill(skill_name)
-        if success:
-            logger.info(f"Successfully deleted acquired skill: {skill_name}")
-            pretty_log("SKILL FORGOTTEN", f"Permanently deleted tool: {skill_name}", icon=Icons.MEM_WIPE)
-            return f"Success: Skill '{skill_name}' has been deleted."
-        else:
+    if action not in ("show", "restore", "delete"):
+        return f"Error: Unknown action '{action}'."
+    if action != "show" and _not_an_owner_write():
+        return ToolOutcome.rejected(f"Error: a probe or background request does not {action} skills — nothing changed. "
+                                    f"STOP: do not retry this in this turn.", world_changed=False,
+                                    reason_code="not_owner_write")
+    skill_name = str(skill_name or "").strip()
+    if not skill_name:
+        return f"Error: skill_name is required for '{action}' action."
+    if action == "show":
+        info = skills.get(skill_name)
+        if info is None and skill_name not in unlisted:
             return f"Error: Skill '{skill_name}' not found."
-            
-    return f"Error: Unknown action '{action}'."
+        code = mgr._code_of(skill_name)
+        if not code and info is None:
+            code = mgr._code_of(f"retired/{skill_name}")
+        cut = f"\n… (cut: {len(code)} characters in all)" if len(code) > _SHOW_CODE_CHARS else ""
+        head = ([f"Skill '{skill_name}'{_status_note(skill_name, info, builtin)}", f"Description: {info.get('description', '')}",
+                 f"Parameters: {json.dumps(info.get('parameters_schema') or {}, ensure_ascii=False)}",
+                 f"Runs so far: {info.get('usage_count', 0)}"] if info is not None
+                else [f"Skill '{skill_name}': not callable, only its code is left (no description, no parameters)."])
+        kept = mgr.versions(skill_name)
+        if kept:
+            head.append("Earlier versions kept: " + "; ".join(
+                f"replaced on {v.get('replaced_at')}: {v.get('description') or 'no description'}" for _p, v in kept)
+                + " (action='restore' brings the newest of them back)")
+        return "\n".join(head + ["Code (to change it, call create_skill with the same name and the whole new code):",
+                                 (code[:_SHOW_CODE_CHARS] + cut) if code else "(its file is missing)"])
+    if action == "restore":
+        done, text = mgr.restore_skill(skill_name)
+        if not done:
+            return ToolOutcome.rejected(f"Error: {text} Nothing was changed.", world_changed=False,
+                                        reason_code="skill_not_restored")
+        pretty_log("Skill Restored", text[:160], icon=Icons.OK)
+        return ToolOutcome.ok(f"Success: {text}", world_changed=True)
+    if mgr.delete_skill(skill_name):
+        logger.info(f"Successfully deleted acquired skill: {skill_name}")
+        pretty_log("SKILL FORGOTTEN", f"Permanently deleted tool: {skill_name}", icon=Icons.MEM_WIPE)
+        return f"Success: Skill '{skill_name}' has been deleted."
+    return f"Error: Skill '{skill_name}' not found."

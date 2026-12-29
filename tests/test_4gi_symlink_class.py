@@ -324,6 +324,9 @@ TREE_OP_ALLOWLIST = {
     ("src/ghost_agent/core/head_saves.py", "walk-read"):
         "§4RO prune/newest_head_for: globs head-*.bin/.json in GHOST_HOME/system/head_saves "
         "(agent and llama-server state, not model-writable) and only stats/unlinks its own names",
+    ("src/ghost_agent/tools/acquired_skills.py", "walk-read"):
+        "§5BH versions/unlisted: globs *.py / <name>.*.json in GHOST_HOME's acquired_skills and its retired/ "
+        "(written by create_skill only; no path of the sandbox or the file tools reaches it)",
     ("src/ghost_agent/core/dream.py", "walk-read"):
         "§4MN archive retention: globs vector_reset_*.jsonl in the memory dir (agent-only, not model-writable)",
 

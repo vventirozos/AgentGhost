@@ -762,8 +762,8 @@ async def test_gate_three_is_on_the_context_even_without_build_agent():
 async def test_memory_dir_is_repointed_into_the_fork(tmp_path):
     """`AcquiredSkillManager` is constructed at TOOL-TABLE BUILD TIME
     from `context.memory_dir`; it mkdirs and writes a registry on
-    construction, and after three failures it MOVES the operator's live
-    skill file into `acquired_skills/retired/`. Nothing downstream of
+    construction, and it writes the live
+    skill files. Nothing downstream of
     dispatch can stop that — only the path can."""
     real_mem = tmp_path / "live-memory"
     (real_mem / "acquired_skills").mkdir(parents=True)

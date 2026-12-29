@@ -1096,8 +1096,8 @@ async def isolated_replay_context(
         # from it rather than from a handle on the context — acquired
         # skills is the sharpest: its manager is constructed at TOOL-TABLE
         # BUILD TIME (before any tool runs), it mkdirs and writes a
-        # registry on construction, and after three failures it MOVES the
-        # operator's live skill file into `acquired_skills/retired/`. No
+        # registry on construction, and it writes the operator's skill files
+        # and counts their failures. No
         # denylist reaches that, because it happens before dispatch.
         # Nulling would break every read; repointing at a fork-local dir
         # contains the writes and keeps the shape.

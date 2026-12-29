@@ -290,10 +290,10 @@ class TestFallbackHint:
 
 
 # ---------------------------------------------------------------------------
-# Fix #13: acquired-skills retirement triggers on 3 consecutive failures
+# Fix #13: an acquired skill is switched off after 3 consecutive failures
 # ---------------------------------------------------------------------------
-class TestRetirementThreshold:
-    def test_three_consecutive_failures_retires(self, tmp_path):
+class TestSwitchOffThreshold:
+    def test_three_consecutive_failures_switch_off(self, tmp_path):
         from ghost_agent.tools.acquired_skills import AcquiredSkillManager
 
         mgr = AcquiredSkillManager(tmp_path, memory_system=None)
@@ -309,10 +309,9 @@ class TestRetirementThreshold:
         registry = mgr._load_registry()
         assert registry["flaky_tool"]["failure_count"] == 3
 
-        retired = mgr.retire_degraded_skills()
-        assert "flaky_tool" in retired
+        assert registry["flaky_tool"]["status"] == "degraded"
 
-    def test_two_consecutive_failures_does_not_retire(self, tmp_path):
+    def test_two_consecutive_failures_do_not_switch_off(self, tmp_path):
         from ghost_agent.tools.acquired_skills import AcquiredSkillManager
 
         mgr = AcquiredSkillManager(tmp_path, memory_system=None)
@@ -320,8 +319,7 @@ class TestRetirementThreshold:
         mgr.log_telemetry("ok_tool", success=False)
         mgr.log_telemetry("ok_tool", success=False)
 
-        retired = mgr.retire_degraded_skills()
-        assert retired == []
+        assert mgr.get_all_skills()["ok_tool"]["status"] == "active"
 
     def test_success_after_failures_resets_streak(self, tmp_path):
         from ghost_agent.tools.acquired_skills import AcquiredSkillManager
@@ -333,5 +331,4 @@ class TestRetirementThreshold:
         mgr.log_telemetry("recovers_tool", success=True)  # resets streak
         mgr.log_telemetry("recovers_tool", success=False)
 
-        retired = mgr.retire_degraded_skills()
-        assert retired == [], "successful call should have reset the streak"
+        assert mgr.get_all_skills()["recovers_tool"]["status"] == "active", "successful call should have reset the streak"

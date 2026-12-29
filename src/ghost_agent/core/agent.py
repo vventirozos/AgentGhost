@@ -26400,7 +26400,7 @@ class GhostAgent:
                     # match, which is the loop this invalidation exists to stop.
                     if _cname == "create_skill" or (
                         _cname == "manage_skills"
-                        and str(t_args.get("action") or "").strip().lower() == "delete"
+                        and str(t_args.get("action") or "").strip().lower() in ("delete", "restore")
                     ):
                         request_state.invalidate_tool_defs()
 
