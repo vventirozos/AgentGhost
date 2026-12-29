@@ -187,8 +187,8 @@ async def _remove(d: dict, stores: dict, said: dict) -> list:
             if m.get("asks") and m.get("session"):
                 O.leave_out(pm, m["session"], m["msg"], m["sents"], t.vals)
         origin = {m["msg"]: m["sents"] for m in t.msgs if not m.get("asks")}
-        for meta in talks.list(limit=talks._SEARCH_MAX_SESSIONS) if origin else ():
-            for msg in talks._cached_messages(meta["id"]):
+        for meta in talks.list(limit=100_000) if origin else ():           # recall reads the newest 50, `expand` any of them
+            for msg in getattr(talks.get(meta["id"]), "messages", None) or ():
                 fp = O.message_fp(msg.get("content")) if msg.get("role") == "user" and isinstance(msg.get("content"), str) else ""
                 if fp in origin:
                     O.leave_out(pm, meta["id"], fp, origin[fp], t.vals)
@@ -287,9 +287,9 @@ def _elsewhere(d: dict, values, stores: dict, said: dict) -> tuple:
         words = " → ".join(_quote(s) for s in (x["asked"], x["reply"] if has(x["reply"]) else "") if s)
         found.append((f"{x['asked']} {x['reply']}", {"kind": "said", "ref": {**x["ref"], "vals": t.vals},
                                                      "label": f"request{' of ' + x['at'] if x['at'] else ''}: {words}"}))
-    if hasattr(gm, "all_edges"):
+    if hasattr(gm, "every_edge"):
         own = set(gm.edges_of_entry(*t.entry))
-        for s, p, o in gm.all_edges():
+        for s, p, o in gm.every_edge():
             if (s, p, o) not in own and str(s).lower() != "user" and has(f"{s} {o}"):
                 found.append((f"{s} {p} {o}".replace("_", " "), {"kind": "graph_edge", "ref": {"s": s, "p": p, "o": o},
                                                                  "label": f"graph {s} {p} {o}"}))

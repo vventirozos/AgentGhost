@@ -1067,6 +1067,12 @@ class GraphMemory:
                            if v not in want or v in _now)
         return added, removed
 
+    def every_edge(self) -> list:
+        """§5BI: the current ``(subject, predicate, object)`` edges."""
+        with self._lock, _db(self.db_path) as conn:
+            return [tuple(map(str, r)) for r in conn.execute(
+                "SELECT subject, predicate, object FROM triplets WHERE valid_until IS NULL")]
+
     def edges_of_entry(self, category, key) -> list:
         """§5BI: ``(subject, predicate, object)`` of a profile entry's own relations, also those a later value SUPERSEDED
         (`sync_owner_field` reads the current ones)."""

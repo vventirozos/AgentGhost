@@ -196,6 +196,50 @@ def test_other_texts_with_the_same_words_stay_and_are_named(w):
     assert other in out and "tell the owner" in out, out
 
 
+TOLD = {("root", "city"): ("I live in Paris.", "Paris"), ("relationships", "daughter_name"): ("My daughter is Paris.", "Paris"),
+        ("pet", "cat_name"): ("Our cat is called Vesper.", "Vesper"), NAME: ("My sister's boat is the Vesper.", "Vesper"),
+        BERTH: ("Her boat lies in berth 41.", "41"), ("root", "shoe_size"): ("I wear shoes in size 41.", "41"),
+        ("assets", "car_color"): ("My car is blue.", "blue"), ("preferences", "favorite_color"): ("I like blue best.", "blue"),
+        ("root", "married"): ("Married? yes.", "yes"), ("health", "blood_type"): ("My blood type is A.", "A"),
+        ("work", "employer"): ("I work at Acme.", "Acme"), ("health", "dentist"): ("My dentist is Dr Rose.", "Dr Rose")}
+NEAR = ["Paris is the largest city in France.", "We are moving the meeting to Paris.", "Danae's daughter Paris is five.",
+        "The cat next door is a Vesper too.", "The film Vesper runs for two hours.", "Bus 41 stops at the museum.",
+        "Berth 41 in Ostend belongs to the ferry company.", "Shoes in size 41 are on sale for Markos.",
+        "The blue car in front of the house blocks the exit.", "Danae's favorite color is blue as well.",
+        "yes, send the letter", "Is Kosmas married? Say yes to him.", "A blood test costs 20 euros.", "Vitamin A is a type of vitamin.",
+        "Acme makes anvils.", "Does Acme pay the employer tax?", "Dr Rose wrote a novel.", "A dentist called Dr Rose lives in Kos."]
+
+
+def test_forty_words_in_common_and_nothing_else_is_lost(w):
+    """Fails where a deletion takes a text that only shares its words: one after the other, every entry is deleted, and the
+    texts about something else are all still in every store."""
+    for n, (entry, (said, value)) in enumerate(TOLD.items()):
+        request(w, f"own-{n}", said, (entry, value))
+        turn_rows(w, f"own-{n}", said, "Noted.", "own")
+    for n, text in enumerate(NEAR):
+        w.vm.add(f"Heard: {text}", {"type": "auto", "timestamp": "2026-12-01T10:00:00Z", "req_id": f"near-{n}"})
+        turn_rows(w, f"near-{n}", text, "Noted.", "near")
+    before = stores(w)
+    for n, (entry, (said, _v)) in enumerate(TOLD.items()):
+        request(w, f"del-{n}", "Forget it.", (entry, "", True))
+        got, live = stores(w), w.pm.load()
+        assert not [s for s in ("talks", "episodes", "diary", "twins") if [t for t in got[s] if said in t]], entry
+        assert {e for e in TOLD if e[1] in live.get(w.pm.canonicalize(*e)[0], {})} >= set(list(TOLD)[n + 1:]), entry
+        for store in ("notes", "twins", "episodes", "diary", "talks"):
+            near = [t for t in before[store] if any(x in t for x in NEAR)]
+            assert len(near) == len(NEAR) and set(near) <= set(got[store]), (entry, store)
+
+
+def test_a_relation_between_others_stays_and_is_named(w):
+    """Fails where "Vesper lies in Ostend" went from the graph with the boat's name, or stayed without a word."""
+    request(w, "req-1", SAID, (NAME, "Vesper"))
+    w.gm.add_triplets([{"subject": "Vesper", "predicate": "IS_BOAT_OF", "object": "Danae"}])
+    out = request(w, "req-3", FORGET, (NAME, "", True))
+    assert len(stores(w)["graph"]) == 1 and "IS_BOAT_OF" in out, out
+    _take_the_offer(w, out)
+    assert stores(w)["graph"] == []
+
+
 def test_a_long_message_loses_only_its_sentence(w):
     """Fails where the whole message went: "Danae's birthday is 5 May" was lost with the employer."""
     long = "Danae's birthday is 5 May. I work at Acme. My new boss is Kosmas."
