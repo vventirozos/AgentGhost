@@ -181,6 +181,11 @@ def test_cells_without_end_tags_are_cells():
      "Plan | Free | Pro\nNotes |  | a b"),
     # the gutter of a code listing
     ("<table><tr><td><pre>1\n2</pre></td><td><pre>if a:\n    b()</pre></td></tr></table>", "1\n2\nif a:\n    b()"),
+    # several such rows: a page put together from tables, a parameter list with examples
+    ("<table>" + "<tr><td>Menu</td><td><table><tr><td>Rope</td><td>12</td></tr></table></td></tr>" * 2 + "</table>",
+     "Menu\nRope | 12\nMenu\nRope | 12"),
+    ("<table>" + "<tr><td>Use</td><td><pre>if a:\n    b()</pre></td></tr>" * 2 + "</table>",
+     "Use\nif a:\n    b()\nUse\nif a:\n    b()"),
 ])
 def test_layout_tables_and_long_cells(html, want):
     """Fails where a layout table is written as a grid, or a data table as blocks."""
@@ -208,12 +213,23 @@ def test_the_words_are_the_same_as_before_each_once(html):
     assert CC.flat_text(text_of(html)).split() == CC._text_of(soup).split()
 
 
-def test_hostile_spans_and_wide_gaps_stay_small():
-    """Fails where a page can claim 65,000 rows of 1,000 columns: minutes and gigabytes."""
+@pytest.mark.parametrize("html", [
+    "<table><tr>" + "<td colspan=1000>x</td>" * 3000 + "</tr><tr><td>y</td></tr></table>",
+    "<table><tr><td rowspan=65534 colspan=1000>x</td></tr>" + "<tr><td>y</td></tr>" * 3000 + "</table>",
+    "<pre>a" + " " * 100_000 + "b</pre>",
+])
+def test_hostile_spans_and_wide_gaps_stay_small(html, monkeypatch):
+    """Fails where a page can claim thousands of rows of 1,000 columns: minutes and gigabytes."""
+    real, cells = CC._grid, []
+
+    def counted(rows):
+        grid = real(rows)
+        cells.append(sum(map(len, grid or ())))
+        return grid
+    monkeypatch.setattr(CC, "_grid", counted)
     t0 = time.monotonic()
-    t = text_of("<table><tr>" + "<td rowspan=65534 colspan=1000>x</td>" * 40 + "</tr>" + "<tr><td>y</td></tr>" * 3000
-                + "</table><pre>a" + " " * 100_000 + "b</pre>")
-    assert time.monotonic() - t0 < 5 and len(t) < 20_000
+    t = text_of(html)
+    assert time.monotonic() - t0 < 5 and len(t) < 30_000 and sum(cells) < 50_000
 
 
 @pytest.mark.parametrize("html", [
@@ -449,6 +465,20 @@ def test_a_body_that_trickles_ends(monkeypatch):
     out = fetch([r])
     assert time.monotonic() - t0 < 5 and "Elena wrote" in out and out.endswith(H.CUT_AT_TIME_MARK)
     assert "still sending" in S.page_meta_line("", out.meta) and r.aclose.await_count == 1
+
+
+@pytest.mark.parametrize("pause", [0, 60])
+def test_a_body_that_never_stops_or_goes_quiet_ends(pause):
+    """Fails where the clock is read only while waiting (bytes always there), or only when bytes come (silence)."""
+    async def chunks():
+        yield b"first "
+        while True:
+            if pause:
+                await asyncio.sleep(pause)
+            yield b"w"
+    t0 = time.monotonic()
+    got, whole = asyncio.run(H._drain(chunks(), 5_000_000, t0 + 0.3))
+    assert got.startswith(b"first ") and not whole and time.monotonic() - t0 < 2
 
 
 def test_a_failed_read_says_which_failure(monkeypatch):

@@ -87,6 +87,7 @@
   <h2 id="limits">Limits and switches</h2>
   <ul>
     <li>Empty results are normal, not an error. They usually mean the engines were unreachable from the current exit. Repeating the same query word for word rarely helps; Ghost is told to try fewer keywords or fall back to ordinary search.</li>
+    <li>A long onion page is read where the question is answered, not only at its start. Asking the same thing again within five minutes gives the stored answer, marked as cached.</li>
     <li>Onion sites appear and vanish often, and many pages are slow or dead.</li>
     <li>Nothing returned is trustworthy by default. Treat names, prices and claims as leads, not facts.</li>
     <li>The engine list is configuration, not code: set <code>GHOST_ONION_ENGINES</code> to a JSON list of <code>{"name", "url", "index"}</code> entries to change it.</li>

@@ -347,5 +347,14 @@ every thin search), using <code>utils.aio.wait_for</code>.</p>
     <li>The tool description says the indexes in practice: mostly Ahmia, the others intermittent, so corroboration is rare.</li>
     <li><strong>Pins:</strong> <code>tests/test_4uy_internet.py</code>.</li>
   </ul>
+
+  <h2 id="5bd">Onion pages read like clearnet pages <span class="tag">2026-12-29 &sect;5BD</span></h2>
+  <ul>
+    <li><strong>Redirects on the same onion.</strong> <code>_fetch_onion_text</code> compares hosts only (<code>_onion_host</code>); an onion whose <code>/</code> leads to its own <code>/index.php</code> is read, and the <code>[PAGE]</code> line names the page it came from. Search engines keep the stricter rule (<code>_redirected_away</code>, host and path).</li>
+    <li><strong>One reader.</strong> The charset (<code>helpers.decode_page</code>, a <code>&lt;meta&gt;</code> charset too), the main text with its tables and code, and the text/binary decision (<code>content_check.body_form</code>) are the clearnet reader's.</li>
+    <li><strong>Long pages.</strong> The raw text and the extractor's text are the parts that carry the query (<code>focus_page_text</code>). <code>question</code>, new and optional as in <code>deep_research</code>, says what is asked when only <code>urls</code> are given; it is never sent to an engine. <code>[...truncated...]</code> stands only under a page that was cut.</li>
+    <li><strong>Cached answers</strong> of both tools end with a <code>[cached: …]</code> line.</li>
+    <li><strong>Pins:</strong> <code>tests/test_5bd_search_reading.py</code>.</li>
+  </ul>
 </body>
 </html>
