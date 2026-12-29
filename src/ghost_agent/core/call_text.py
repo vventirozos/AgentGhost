@@ -519,6 +519,8 @@ class CallText:
             self.state, self.depth = "value", 0
             return True
         if _INVOKE_RE.match(buf):            # the call before was not closed: the parser reads it as such
+            if self.quoted and self._quotation(final) is None:
+                return False
             if self.headless:
                 self._put(_ATADC)
             self.state = "text"
