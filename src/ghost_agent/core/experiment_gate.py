@@ -63,6 +63,8 @@ _PROSE_SUFFIXES = (".md", ".txt", ".rst", ".html", ".htm", ".tex")
 #: a "Model response:" label is model output on its own
 _MODEL_LABEL_RE = re.compile(
     r"(?im)^[ \t>]*[*_]{0,2}[ \t]*model[ \t]+(?:response|answer|output)s?[ \t]*[*_]{0,2}[ \t]*:")
+#: §5BH: what a write-up of model runs mentions and notes about models do not
+_RUN_RE = re.compile(r"(?i)\bprompts?\b|\bprobe_model\b")
 _MAX_READ = 512 * 1024
 _MAX_FILES = 24
 #: the shortest waiver reason the owner's close accepts
@@ -231,9 +233,9 @@ def unrun_experiment_check(store, project_id: str, description: str, *,
                         if rel.lower().endswith(_PROSE_SUFFIXES)
                         and (_MODEL_LABEL_RE.search(t)
                              or (_OUTPUT_SHAPE_RE.search(t) and _names_a_model(t))))
-        # §5BH: outside a model-run task only the label "Model response:" says so. Podcast notes that mention two models
-        # and have a "Transcript" heading were refused as a faked run
-        if not (by_words or any(_MODEL_LABEL_RE.search(bodies[rel]) for rel in shaped)):
+        # §5BH: outside a model-run task the file must also tell of a run: a prompt, probe_model or a "Model response:".
+        # Podcast notes that mention two models and have a "Transcript" heading were refused as a faked run
+        if not (by_words or any(_RUN_RE.search(bodies[rel]) or _MODEL_LABEL_RE.search(bodies[rel]) for rel in shaped)):
             return None, []
 
         rec = PT.recorded(store.memory_dir, project_id)

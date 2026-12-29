@@ -120,6 +120,7 @@ async def test_a_stuck_server_does_not_hold_the_report(monkeypatch):
 @pytest.mark.parametrize("section", ["", "performance"])
 async def test_the_manual_says_it_first_and_over_its_own_pages(server, monkeypatch, tmp_path, section):
     monkeypatch.setattr(sk, "system_dir_from_memory_dir", lambda d: tmp_path)
+    monkeypatch.setattr(sk, "not_configured_here", lambda c: "")     # §5BH: a line of its own, tests/test_5bh_rest.py
     monkeypatch.setattr(sk, "manual_overview", lambda d: "My manual (v1).\n\nI run Heron.")
     monkeypatch.setattr(sk, "manual_section", lambda d, s: "My manual (v1).\n\nI run Heron.")
     lines = str(await I._render_self_knowledge("manual", _ctx(tmp_path), section=section)).split("\n")

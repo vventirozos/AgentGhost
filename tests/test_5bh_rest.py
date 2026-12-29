@@ -48,6 +48,14 @@ def test_a_dead_loop_leads_the_overview_and_stands_in_the_brief(tmp_path, monkey
         else "PERIODIC loop(s) silent" not in brief
 
 
+def test_a_dead_loop_comes_before_the_other_warnings(tmp_path, monkeypatch):
+    """Fails where the overview keeps the first few warnings in the order of the report and the dead loop is cut off."""
+    report = "\n".join([f"⚠ small thing {i}" for i in range(20)] + ["  ⚠⚠ 1 PERIODIC loop(s) silent for 24h: maintenance"])
+    monkeypatch.setattr(I, "_learning_report_cached", lambda *a, **k: (report, 0))
+    out = asyncio.run(I._overview_learning(SimpleNamespace(memory_dir=tmp_path, args=None))).split("\n")
+    assert "maintenance" in out[1] and "small thing 0" in out[2]
+
+
 # ── what is not configured ──
 
 def _settings(monkeypatch, tmp_path, labs, portfolio, images, speech, tone):
@@ -139,7 +147,8 @@ def test_only_old_copies_of_the_same_damaged_store_are_deleted(tmp_path):
 
 @pytest.mark.parametrize("body,refused", [
     ("# Episode 4\nGuests compare Claude and GPT.\n\n## Transcript\nElena: hello\n", False),
-    ("# Notes\nMade with probe_model and Claude.\n\nModel response: 42\n", True)])
+    ("# Notes\nHow Claude did.\n\nModel response: 42\n", True),
+    ("# Notes\n\n## Transcript\nThe prompt went to Claude, it said 42.\n", True)])
 def test_podcast_notes_are_no_model_experiment(tmp_path, monkeypatch, body, refused):
     """Fails where notes on a podcast about language models could not be handed in."""
     from ghost_agent.memory.projects import ProjectStore

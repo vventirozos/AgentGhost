@@ -965,7 +965,7 @@ _SPAWN_SITES = {
     "temp-sweep": True, "main-prefix-warmup": True, "hard-limit": True, "progress-narrator": True,
     # writers: each lands a record the drain must wait for, and names when it cannot
     "graph-extract": False, "graph-extract-legacy": False, "late-verdict-outcome-backfill": False,
-    "rubric-shadow": False, "knowledge-shadow": False, "episode-record": False, "sentiment": False,
+    "rubric-shadow": False, "episode-record": False, "sentiment": False,
     "user-correction-judge": False, "selfhood-correction-backfill": False, "census-stream": False,
     "census-quote": False, "session-cut": False, "session-store": False,
     # §4VE: write no record — the journal-mode lateness watcher (one log line at most, bounded by the sentiment
