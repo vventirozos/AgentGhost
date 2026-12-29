@@ -434,22 +434,26 @@ def test_a_step_on_the_way_and_a_deleted_picture_are_not_listed(tmp_path):
 
 # ── missing use cases ───────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("w,h,words", [(1600, 600, ("wider canvas", "to its left and right")),
-                                       (600, 1200, ("taller canvas", "above and below it"))])
-async def test_a_wider_or_taller_edit_continues_the_scene(tmp_path, nova, w, h, words):
-    """Fails where "make it wider" sends the picture between white bars and says nothing about them."""
-    (tmp_path / "a.png").write_bytes(_flat(1152, 768, fmt="PNG"))
-    _, sent = await _go(tmp_path, prompt="make it wider", reference_images=["a.png"], width=w, height=h)
-    assert sent["prompt"].startswith("make it wider. The picture is placed in the middle of a ")
-    assert all(x in sent["prompt"] for x in words) and "continue the scene into that space" in sent["prompt"]
-    # "a wide white border like a polaroid" is asked for with a new size too: it must stay possible
-    assert "Unless the change asks for a border, a frame or a plain background there," in sent["prompt"]
-    assert "no white border" not in sent["prompt"]
+@pytest.mark.parametrize("have,want,frame,where", [
+    ((1152, 768), (1600, 600), "wider", "goes on to its left and right up to the edges"),
+    ((768, 768), (1152, 768), "wider", "goes on to its left and right up to the edges"),
+    ((1152, 768), (600, 1200), "taller", "goes on above and below it up to the edges"),
+    ((1600, 900), (1024, 1024), "taller", "goes on above and below it up to the edges")])     # "make it square"
+async def test_an_edit_into_another_shape_asks_for_the_scene_in_that_frame(tmp_path, nova, have, want, frame, where):
+    """Fails where "make it wider" says nothing about the new space, or calls it white areas to fill: the
+    node kept the white bars for both. A wide picture made square is kept whole too."""
+    (tmp_path / "a.png").write_bytes(_flat(*have, fmt="PNG"))
+    _, sent = await _go(tmp_path, prompt="change its shape", reference_images=["a.png"], width=want[0], height=want[1])
+    p = sent["prompt"]
+    assert p.startswith("change its shape. Unless the change asks for a crop, a border or a plain background there, ")
+    assert f"in a {frame} frame: what is in image 1 stays in the middle" in p and where in p
+    assert "white" not in p and p.count("Unless") == 1 and p.rstrip(".").count(". ") == 1    # the exception covers it all
+    assert [r.size for r in _refs(sent)] == [have] and (sent["width"], sent["height"]) == want
 
 
 async def test_no_word_about_new_space_when_no_bars_are_added(tmp_path, nova):
     """Fails where an edit at the picture's own shape, a phone photo on its side, a new picture or a scene
-    of several pictures is told about white areas that are not there."""
+    of several pictures is told to go on past edges that do not move."""
     (tmp_path / "a.png").write_bytes(_flat(1152, 768, fmt="PNG"))
     (tmp_path / "phone.jpg").write_bytes(_phone_photo(1200, 900))
     (tmp_path / "gen_0a1b2c3d.png").write_bytes(_flat(600, 400, fmt="PNG"))
@@ -458,14 +462,14 @@ async def test_no_word_about_new_space_when_no_bars_are_added(tmp_path, nova):
               dict(reference_images=["gen_0a1b2c3d.png", "a.png"], width=1600, height=600),
               dict(reference_images=["a.png", "phone.jpg"], keep_first=True, width=1600, height=600)):
         _, sent = await _go(tmp_path, prompt="x", **k)
-        assert "white" not in sent["prompt"], k
+        assert "frame:" not in sent["prompt"], k
 
 
 async def test_a_long_prompt_keeps_the_sentence_about_the_new_space(tmp_path, nova):
     """Fails where an 8000-character prompt plus the sentence is over the node's limit: HTTP 400."""
     (tmp_path / "a.png").write_bytes(_flat(1152, 768, fmt="PNG"))
     out, sent = await _go(tmp_path, prompt="word " * 1600, reference_images=["a.png"], width=1600, height=600)
-    assert len(sent["prompt"]) <= IG.MAX_PROMPT_CHARS and sent["prompt"].endswith("in the same style and light.") and "truncated" in out
+    assert len(sent["prompt"]) <= IG.MAX_PROMPT_CHARS and sent["prompt"].endswith("ONE continuous picture without borders.") and "truncated" in out
 
 
 HEIC = b"\0\0\0\x18ftypheic" + b"\0" * 400

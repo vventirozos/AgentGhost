@@ -823,19 +823,21 @@ def _picture_shape(data: bytes):
 
 
 def _new_space_words(data: bytes, width: int, height: int) -> str:
-    """§5BG: what an edit into another SHAPE tells the model. The node centres the picture between white
-    bars then (past its 2% band, where it crops instead); without a word about them they stay white.
-    "" when no bars are added."""
+    """§5BG: what an edit into another SHAPE tells the model. The node keeps the whole picture in the middle
+    and fills up with white (past its 2% band, where it crops instead), also when a wide picture becomes a
+    square. Measured on nova, the same picture and seed: with nothing said, or with the white areas named as
+    empty space to fill, the bars stayed; asked for the same scene in a wider frame, the scene went on to the
+    edges. So the bars are not mentioned. "" when none are added."""
     shape = _picture_shape(data)
     if not shape or not width or not height:
         return ""
     have, want = shape[0] / shape[1], width / height
     if int(abs(math.log(have) - math.log(want)) / math.log(1.02)) == 0:
         return ""
-    canvas, where = (("wider", "to its left and right") if want > have else ("taller", "above and below it"))
-    return (f" The picture is placed in the middle of a {canvas} canvas: the white areas {where} are empty new "
-            "space. Unless the change asks for a border, a frame or a plain background there, continue the scene into "
-            "that space, up to the edges, in the same style and light.")
+    frame, where = ("wider", "to its left and right") if want > have else ("taller", "above and below it")
+    return (f" Unless the change asks for a crop, a border or a plain background there, show the same scene in a "
+            f"{frame} frame: what is in image 1 stays in the middle, and the scene goes on {where} up to the edges, "
+            "in the same style and light, ONE continuous picture without borders.")
 
 
 async def _face_only_plan(face_only, photos, sandbox_dir=None):
@@ -1527,7 +1529,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             transparent = False
             _transparent_note = ("NOTE: `transparent` was ignored — a render from a reference or "
                                  "from photos keeps an opaque background on this node. ")
-        _edited = (_scene_pic if subject_note and not _keep else ref_paths[0] if ref_paths else None)
+        _edited = (_scene_pic if subject_note else ref_paths[0] if ref_paths else None)
         if (_edited is not None and not _transparent_note
                 and await asyncio.to_thread(_png_has_alpha, _ref_data.get(_edited, b""))):
             _transparent_note = ("NOTE: the picture this started from has a transparent background; the result "
