@@ -423,6 +423,10 @@ def from_dict(d: Mapping[str, Any], known: Optional[Mapping[str, ModelProfile]] 
             if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 1_000_000:
                 raise ProfileError(f"'think_off_request' {k} is a whole number of tokens, 0 or more")
         kw["think_off_request"] = dict(r)
+    elif kw["engine"] == "splash" and not kw["think_off_request"]:
+        # §5BF: Splash 1.9.3 serves Muse's ``enable_thinking: false`` as effort low (a one-word answer capped at 8
+        # tokens came back empty, 5 of 5). A budget of 0 is off on 1.9.2 and 1.9.3, for Muse and for Qwen4.
+        kw["think_off_request"] = {"thinking_token_budget": 0}
     if "effort" in d:
         e = d["effort"]
         if e is None:
@@ -806,8 +810,8 @@ def context_budget(flag: int, n_ctx: int, profile: Optional[ModelProfile] = None
 # --- intent → the model's dialect ---------------------------------------------
 
 #: The request fields a profile may set on a thinking-off call: the server's
-#: cap on reasoning tokens, under both names llama-server reads.
-THINK_OFF_REQUEST_FIELDS = frozenset({"reasoning_budget_tokens", "thinking_budget_tokens"})
+#: cap on reasoning tokens, under both names llama-server reads and the one Splash reads.
+THINK_OFF_REQUEST_FIELDS = frozenset({"reasoning_budget_tokens", "thinking_budget_tokens", "thinking_token_budget"})
 
 
 def _asks_no_think_now(payload: dict) -> bool:
@@ -939,7 +943,7 @@ def shape_main(payload, *, quiet: bool = False):
     if not quiet:
         try:
             added = think_cap_added(payload, shaped, profile)
-            if added:
+            if added and added != {"thinking_token_budget": 0}:      # Splash's own "off": on every such call, no news
                 from ..utils.logging import Icons, pretty_log
                 pretty_log("Thinking Cap", "thinking off for this call — sent with "
                            + ", ".join(f"{k}={v}" for k, v in sorted(added.items())) + f" ({profile.name})",

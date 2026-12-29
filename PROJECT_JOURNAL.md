@@ -64756,3 +64756,9 @@ Decided by the operator: (1) logins last between browser calls; (2) a question a
 - Cost, measured on a local page: about 0.15 s more per click, about 0.5 s more for a click followed by a read when nothing happens (up to 3 s when a request of the click hangs).
 - Lessons: Playwright has no frame for the first request of a new tab (ask for it and it raises). ERR_ABORTED on a click is often a download. A page that waits for an unanswered navigation cannot be read: `evaluate` hangs. The network guard of the tests refuses invented hosts for curl also through a local proxy; that is right (a local proxy may be Tor), the test asks its own 127.0.0.1 server instead.
 - Open: a question from a timer in the 0.5 s after a click counts as the click's. Code run in the sandbox can read the login file.
+
+## §5BF — Splash 1.9.3: tried on eve, rolled back, Ghost made ready for it (operator 12-29: "upgrade splash to 1.9.3", "just upgrade it and restart, have a rollback plan")
+
+- **Tried and rolled back the same hour.** On Muse, 1.9.3 serves `enable_thinking: false` as effort low. Calls with a small reply limit ran out of it while reasoning: a one-word classification (8 tokens) empty 5 of 5, a query rewrite (60) usable 2 of 5. 1.9.2: all right.
+- **Fix.** A Splash profile sends `thinking_token_budget: 0` on thinking-off calls (default in `from_dict`, `null` turns it off). 25 of 25 right on 1.9.3 and on 1.9.2 with Muse; Qwen4 on 1.9.2 takes the field and answers the same. llama-server never gets it.
+- **Facts.** `timings`, `usage` and `probe_splash` read the same on 1.9.3. Its first start deletes the prompt cache of 1.9.2 (32 GB): old conversations are read once more. Homebrew links the newest version, so launchers name `~/Data/AI/bin/splash-1.9.2` until the switch; launcher backup `.pre-193-20261229`.
