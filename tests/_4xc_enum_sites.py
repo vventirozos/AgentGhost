@@ -512,7 +512,9 @@ SITES = {
         'zipfile / tarfile over the uploaded bytes in memory, no path (§5BA)',
     ('utils/provenance.py', '_owner_files', 'os.stat (stat)'):
         'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
-    ('utils/provenance.py', '_owner_files', '.read_text'):
+    ('utils/provenance.py', '_owner_lists', '.read_text'):
+        'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
+    ('utils/provenance.py', 'join_owner_files', '.unlink'):
         'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
     ('utils/provenance.py', '_change_owner_files', '.mkdir'):
         'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
