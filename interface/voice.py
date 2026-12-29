@@ -551,6 +551,7 @@ _SPEECH_SWAPS = (
     (re.compile("[`\u200b]+"), ""),                              # code ticks; the web client's mid-line mark
     (re.compile(r"!\[[^\]]*\]\([^)]*\)"), " "),                  # an image says nothing
     (re.compile(r"\[([^\]]*)\]\([^)\s]*\)"), r"\1"),               # a link says its label
+    (re.compile(r"(?<=[^\W_])[\[\]]+(?=[^\W_])"), " "),              # "disk[0]" is two words
     (re.compile(r"[\[\]]"), ""),
     (re.compile(r"\s*[()]\s*"), ", "),
     (re.compile(r"(?:\.{3,}|…)(?=\s*$)"), "."),

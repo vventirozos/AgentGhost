@@ -338,9 +338,10 @@ def _speech_fns(app_js):
     """The web client's speech helpers (2026-12-14: chunks, not sentences — tests/test_tts_chunking.py)."""
     import re
     consts = "".join(m.group(0) + "\n" for m in re.finditer(
-        r"^const (?:SPEECH_CHUNK_UNITS|SPEECH_CHUNK_CHARS|_SPEECH_FENCE_OPEN) = .*;$", app_js, re.M))
+        r"^const (?:SPEECH_CHUNK_UNITS|SPEECH_CHUNK_CHARS|SPEECH_TABLE|_SPEECH_\w+) = .*;$", app_js, re.M))
     return consts + "".join(extract_js_function(app_js, n) for n in (
-        "_stripSourcesList", "_speechStrip", "_speechProse", "_speechProsePass", "_speechUnits", "_speechTake", "_speechChunks"))
+        "_stripSourcesList", "_speechStrip", "_speechProse", "_speechProsePass", "_speechUnits", "_speechTake", "_speechChunks",
+        "_speechTables", "_speechTableHead", "_speechTableOpen", "_speechInline", "_speechSite", "_speechCode", "_speechPlain"))
 
 
 def test_speech_chunks_speak_the_cleaned_text(app_js):

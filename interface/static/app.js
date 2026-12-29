@@ -1477,15 +1477,17 @@ function _stripSourcesList(text) {
 const SPEECH_CHUNK_UNITS = 3;
 const SPEECH_CHUNK_CHARS = 300;
 
-// Markup out: reasoning, calls, code blocks, tags, images, emphasis, headings.
-// Only REMOVES text, so stripping stripped text changes nothing. Brackets and
-// parentheses stay until a chunk is spoken (a link split across stream chunks
-// still resolves to its label); newlines stay (a line and a paragraph end are
-// boundaries); inline backticks stay (a fence may still be arriving one tick
-// at a time) and go in _speechProse. `live`: the reply is still streaming, so
-// a sources head and a code block not yet closed are KEPT (_speechLive holds
-// at them); at the end the sources list and an unclosed block are dropped.
+// Said in place of a table: its cells one after the other say nothing to an ear.
+const SPEECH_TABLE = 'The table is on the screen.';
+
+// What is not read at all: reasoning, calls, code blocks, the sources list; a table
+// is announced. The marks inside a sentence stay (_speechInline takes them when the
+// sentence is said): half a mark cannot be told from a word before the rest of it
+// has arrived. `live`: the reply is still streaming, so a sources head, a table and
+// a code block not yet closed are KEPT (_speechLive holds at them); at the end the
+// sources list and an unclosed block are dropped.
 const _SPEECH_FENCE_OPEN = /(^|\n)[ \t]*(?:`{3,}(?=[^`\n]*(?:\n|$))|~{3,})[\s\S]*$/;
+const _SPEECH_TABLE_RULE = /^(?=[^|]*\|)[ \t>]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
 function _speechStrip(text, live = false) {
     let s = String(text ?? "").replace(/<think>[\s\S]*?<\/think>|<think>[\s\S]*$|<tool_call[\s\S]*?(?:<\/tool_call>|$)/gi, "");
     if (!live) s = _stripSourcesList(s);
@@ -1495,7 +1497,98 @@ function _speechStrip(text, live = false) {
     s = s.replace(new RegExp("(^|\\n)[ \\t]*(`{3,})[^`\\n]*\\n(?:[\\s\\S]*?\\n)?[ \\t]*\\2`*[ \\t]*" + close, "g"), "$1")
          .replace(new RegExp("(^|\\n)[ \\t]*(~{3,})[^\\n]*\\n(?:[\\s\\S]*?\\n)?[ \\t]*\\2~*[ \\t]*" + close, "g"), "$1");
     if (!live) s = s.replace(_SPEECH_FENCE_OPEN, "$1");                   // a block the reply never closed
-    return s.replace(/<[^>]+>|!\[[^\]\n]*\]\([^)\n]*\)|\*|_|#/g, "");
+    return _speechTables(s, live);
+}
+
+// Can this line be the head of a table? A "|" outside `code`, and no sentence that ended before it.
+function _speechTableHead(line) {
+    const m = line.replace(/(`+)[^`]+\1/g, '').match(/^([^|]*)\|/);
+    return !!m && line[0] !== '\u200B' && !/[.?!](?:["'”’)\]*_~]|<\/[a-z][a-z0-9]*>)*[ \t]/i.test(m[1]);
+}
+
+// Tables out: a line with a "|", a rule line (|---|---|) under it, and the lines with a
+// "|" that follow. Live, a table is over when a whole line that is not one of its rows came.
+function _speechTables(text, live) {
+    if (!text.includes('|')) return text;
+    const lines = text.split('\n'), out = [];
+    for (let i = 0; i < lines.length; i++) {
+        if (!_speechTableHead(lines[i]) || !_SPEECH_TABLE_RULE.test(lines[i + 1] ?? '')) { out.push(lines[i]); continue; }
+        let j = i + 2;
+        while (j < lines.length && lines[j].includes('|')) j++;
+        if (live && j >= lines.length - 1) { out.push(...lines.slice(i)); break; }      // the last line is still being written
+        out.push(SPEECH_TABLE);
+        i = j - 1;
+    }
+    return out.join('\n');
+}
+
+// Where a line starts that may still turn out to be the head of a table, or a table that is not over; or -1.
+function _speechTableOpen(clean) {
+    if (!clean.includes('|')) return -1;
+    const lines = clean.split('\n');
+    for (let i = 0, at = 0; i < lines.length; at += lines[i].length + 1, i++) {
+        if (!_speechTableHead(lines[i])) continue;
+        const next = lines[i + 1];
+        if (next === undefined || (i + 2 === lines.length ? /^[ \t>|:-]*$/ : _SPEECH_TABLE_RULE).test(next)) return at;
+    }
+    return -1;
+}
+
+// An html tag as a reply shows it: "<b>", "</b>", "<br/>", "<a href=…>". "< 4 now, and > 80" is none.
+const _SPEECH_TAG = /<(?:\/([a-z][a-z0-9-]*)\s*|([a-z][a-z0-9-]*)(?:\s+[a-z_:@][\w.:-]*(?:\s*=\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s"'=<>`]+))?)*\s*\/?|!--[^\n]*?--)>/gi;
+const _SPEECH_TAG_IN_WORD = /^(?:a|abbr|b|code|del|em|font|i|ins|kbd|mark|q|s|small|span|strong|sub|sup|u|var)$/i;
+
+// One sentence without its marks. Whatever a reply SHOWS is said: a mark goes, or becomes the word
+// it stands for, and no word or number goes with it (tests/test_5bg_spoken_text.py compares the two).
+function _speechInline(text) {
+    const marks = /(?<![`\\])(`+)(?!`)(.*?[^`])\1(?!`)|!\[([^\]\n]*)\]\((?:[^()\n]|\([^()\n]*\))*\)|(?<!\\)\[((?:[^\[\]`]|`[^`]*`|\[[^\[\]]*\])*)\]\((?:[^()\s]|\([^()\s]*\))*(?:\s+"[^"\n]*")?\)/g;
+    let out = '', at = 0;
+    for (const m of text.matchAll(marks)) {
+        out += _speechPlain(text.slice(at, m.index));
+        if (m[1]) out += _speechCode(m[2]);
+        else if (m[4] !== undefined) out += _speechInline(m[4]);      // a link says its label, a picture nothing
+        at = m.index + m[0].length;
+    }
+    return out + _speechPlain(text.slice(at));
+}
+
+// A web address is said as the name of its site.
+function _speechSite(text) {
+    return text.replace(/(?:https?:\/\/|\bwww\.)[^\s<>"`|*]+/gi, (m) => {
+        const tail = m.match(/[.,;:!?)\]'"’”…]*$/)[0];
+        const host = m.slice(0, m.length - tail.length).replace(/^https?:\/\//i, '').split(/[\/?#]/)[0]
+            .replace(/^[^@]*@/, '').replace(/^www\./i, '').replace(/:\d+$/, '');
+        return host ? host + tail : m;
+    });
+}
+
+// `code` inside a sentence: its words, without the signs between them.
+function _speechCode(text) {
+    return _speechSite(text)
+        .replace(/(?<=[\d\s])\*(?=[\d\s])/g, " times ")
+        .replace(/[*_<>\[\]{}|]+/g, " ");
+}
+
+function _speechPlain(text) {
+    const number = "(?=[-+~$€£]{0,2}\\.?\\d)";
+    return _speechSite(text.replace(_SPEECH_TAG, (m, shut, open) => _SPEECH_TAG_IN_WORD.test(shut || open || "") ? "" : " "))
+        .replace(/&(lt|gt|amp|quot|nbsp|#39);/g, (m, n) => ({ lt: "<", gt: ">", amp: "&", quot: '"', nbsp: " ", "#39": "'" })[n])
+        .replace(/\\([!-\/:-@\[-`\x7b-~])/g, "$1")                                  // "\*" shows a star
+        // comparisons and arrows
+        .replace(/\s*(?:<=|≤)\s*/g, " at most ").replace(/\s*(?:>=|≥)\s*/g, " at least ")
+        .replace(/(\d)\s*(?:<?[-=]+>|[→⇒])\s*(?=[-+]?\d)/g, "$1 to ")
+        .replace(/\s*(?:<?[-=]+>|[→⇒])\s*/g, ", ")
+        .replace(new RegExp("\\s*<\\s*" + number, "g"), " less than ").replace(new RegExp("\\s*>\\s*" + number, "g"), " more than ")
+        .replace(/(?<=\S)\s+<\s+(?=\S)/g, " less than ").replace(/(?<=\S)\s+>\s+(?=\S)/g, ", ")
+        .replace(/[<>]+/g, " ")
+        .replace(/\s*\|+\s*/g, ", ")
+        .replace(/~~/g, "")
+        // stars: bold first, then a product, then what is left hugs a word
+        .replace(/\*\*(?=[^\s*])([^*\n]*[^\s*])\*\*/g, "$1")
+        .replace(/(\d)\s*\*\s*(?=\d)/g, "$1 times ").replace(/(\S\s+)\*(?=\s+\S)/g, "$1times")
+        .replace(/(?<=[\p{L}\p{N}])\*+(?=[\p{L}\p{N}])/gu, " ").replace(/\*+/g, "")
+        // "max_connections" is two words, "_so_" one
+        .replace(/(?<=[\p{L}\p{N}])_+(?=[\p{L}\p{N}])/gu, " ").replace(/_+/g, "");
 }
 
 // One chunk as the voice should read it. Phonon's normaliser drops an em dash
@@ -1518,6 +1611,7 @@ function _speechProsePass(text) {
         .replace(/[`\u200B]+/g, "")                            // code ticks; _speechLive's mid-line mark
         .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")                 // an image says nothing
         .replace(/\[([^\]]*)\]\([^)\s]*\)/g, "$1")             // a link says its label
+        .replace(/(?<=[\p{L}\p{N}])[\[\]]+(?=[\p{L}\p{N}])/gu, " ")      // "disk[0]" is two words
         .replace(/[\[\]]/g, "")
         .replace(/\s*[()]\s*/g, ", ")                          // an aside is set off by commas
         .replace(/(?:\.{3,}|…)(?=\s*$)/g, ".")                 // an ellipsis that ends the text,
@@ -1541,14 +1635,14 @@ function _speechProsePass(text) {
 // "!" or a lone "." (not an ellipsis) followed by a space, outside a link that
 // is still open on its line ("[label" or "](target"; a plain parenthesis does
 // not hold, so a stray ":(" cannot keep a paragraph in one piece); a line ends
-// at its newline, and a list
-// marker opening a line ("- ", "2. ") is not said. Only units whose end has
+// at its newline, and a mark opening a line ("- ", "2. ", "## ", "> ", "[x] ") is
+// not said. Nothing ends inside `code` or a tag. Only units whose end has
 // arrived are returned, unless `final` (the reply is over).
 function _speechUnits(clean, final) {
     const units = [];
     const n = clean.length;
     let start = 0, depth = 0, target = false;
-    const skipMark = (at) => { const m = clean.slice(at, at + 12).match(/^[ \t]*(?:[-+•]|\d{1,3}[.)])[ \t]+/); return m ? at + m[0].length : at; };
+    const skipMark = (at) => at + clean.slice(at, at + 40).match(/^(?:[ \t]*(?:[-+*•]|\d{1,3}[.)]|#{1,6}|>+|\[[ xX]\])[ \t]+|[ \t]*>+)*/)[0].length;
     start = skipMark(0);
     const push = (endText, next, para) => {
         const text = clean.slice(start, endText).trim();
@@ -1567,6 +1661,22 @@ function _speechUnits(clean, final) {
             i = start - 1;
             continue;
         }
+        if (ch === '`') {
+            let r = i;
+            while (clean[r] === '`') r++;
+            const eol = clean.indexOf('\n', i), line = clean.slice(r, eol < 0 ? n : eol), open = eol < 0 && !final;
+            const shut = line.match(new RegExp("[^`](`{" + (r - i) + "})(?!`)" + (open ? "(?=[^`])" : "")));
+            if (shut) { i = r + shut.index + shut[0].length - 1; continue; }
+            if (open) return units;                                           // the closing tick may still come
+            i = r - 1;
+            continue;
+        }
+        if (ch === '<') {
+            const tag = clean.slice(i, i + 2000).match(_SPEECH_TAG);
+            if (tag && clean.startsWith(tag[0], i)) { i += tag[0].length - 1; continue; }
+            if (!final && /^<[a-z][^<>\n]*=\s*(?:"[^"\n]*|'[^'\n]*)$/i.test(clean.slice(i))) return units;      // inside an attribute
+            continue;
+        }
         if (ch === '[') { depth++; continue; }
         if (ch === ']' && depth > 0) { depth--; continue; }
         if (ch === '(' && clean[i - 1] === ']') { target = true; continue; }
@@ -1575,7 +1685,7 @@ function _speechUnits(clean, final) {
         if (!stop || depth > 0 || target) continue;
         let k = i + 1;
         while (k < n && /[?!]/.test(clean[k])) k++;
-        while (k < n && /["'”’)\]]/.test(clean[k])) k++;
+        for (let m; k < n && (m = clean.slice(k, k + 12).match(/^(?:["'”’)\]*_~]|<\/[a-z][a-z0-9]*>)/i)); ) k += m[0].length;
         if (k >= n || (clean[k] !== ' ' && clean[k] !== '\t')) continue;   // not yet, or "3.5", or a newline next
         let j = k;
         while (j < n && (clean[j] === ' ' || clean[j] === '\t')) j++;
@@ -1604,10 +1714,11 @@ function _speechTake(clean, firstSaid, final) {
         group = []; len = 0;
     };
     for (const u of _speechUnits(clean, final)) {
-        if (/[\p{L}\p{N}]/u.test(u.text)) {
-            if (group.length && len + 1 + u.text.length > SPEECH_CHUNK_CHARS) emit();
-            group.push(u.text);
-            len += (len ? 1 : 0) + u.text.length;
+        const text = _speechInline(u.text).trim();
+        if (/[\p{L}\p{N}]/u.test(u.text) && /[\p{L}\p{N}]/u.test(text)) {
+            if (group.length && len + 1 + text.length > SPEECH_CHUNK_CHARS) emit();
+            group.push(text);
+            len += (len ? 1 : 0) + text.length;
         }
         groupEnd = u.end;
         if (!group.length) { used = u.end; continue; }               // nothing to say in it
@@ -1632,7 +1743,7 @@ function _speechLive(buffer, firstSaid) {
     const cut = opens.length ? Math.min(...opens) : raw.length;
     const clean = _speechStrip(raw.slice(0, cut), true);
     const holds = [clean.search(/(^|\n)[ \t]*(?:Sources:|Search results used \(pages not opened\):)[ \t]*(?=\n|$)/),
-                   clean.search(_SPEECH_FENCE_OPEN)].filter(i => i >= 0);  // a code block still open
+                   clean.search(_SPEECH_FENCE_OPEN), _speechTableOpen(clean)].filter(i => i >= 0);  // a code block or a table still open
     const took = _speechTake(holds.length ? clean.slice(0, Math.min(...holds)) : clean, firstSaid, false);
     let rest = raw;
     if (took.used > 0) {

@@ -27,7 +27,8 @@ sys.path.insert(0, str(ROOT / "interface" / "externals" / "clockwork_ghost"))
 import speech  # noqa: E402
 
 _SPEECH_FUNCS = ("_stripSourcesList", "_speechStrip", "_speechProse", "_speechProsePass", "_speechUnits",
-                 "_speechTake", "_speechLive", "_speechChunks")
+                 "_speechTake", "_speechLive", "_speechChunks", "_speechTables", "_speechTableHead", "_speechTableOpen", "_speechInline", "_speechSite",
+                 "_speechCode", "_speechPlain")
 FNS = ""
 
 
@@ -36,7 +37,7 @@ def _speech_js(app_js):  # noqa: F811
     """The speech helpers and their constants, runnable under node."""
     global FNS, APP_FNS
     consts = "".join(m.group(0) + "\n" for m in re.finditer(
-        r"^const (?:SPEECH_CHUNK_UNITS|SPEECH_CHUNK_CHARS|_SPEECH_FENCE_OPEN) = .*;$", app_js, re.M))
+        r"^const (?:SPEECH_CHUNK_UNITS|SPEECH_CHUNK_CHARS|SPEECH_TABLE|_SPEECH_\w+) = .*;$", app_js, re.M))
     APP_FNS = {n: extract_js_function(app_js, n) for n in ("stopTTS", "_forgetTurnSpeech", "_openMarkupTail")}
     FNS = consts + "".join(extract_js_function(app_js, n) for n in _SPEECH_FUNCS) + _STREAM
 
