@@ -149,7 +149,7 @@ def test_the_streamed_view_is_what_delivery_sends():
             for mark in ('[src: "one two three"]', '(src: "one two three")', '[src: "one two three"', "[src: bare words]"):
                 for tail in ("", ".", " ok", "\nNext line."):
                     text = lead + mark + tail
-                    sent = qb.check_reply_append(text, [], [])[0]
+                    sent = qb.check_reply_append(text, [], [{"role": "tool", "content": "one two three, bare words"}])[0]
                     assert qb.format_view(text) == (sent if any(c.isalnum() for c in sent) else text), text
         long = "Canberra" + ' [src: "one two three"]' * 1500
         assert len(long) > qb.FORMAT_VIEW_MAX_CHARS and qb.format_view(long) == "Canberra"

@@ -64693,3 +64693,12 @@ Second reading (2 major, 7 minor), all fixed:
 **Limits.** A service started before this update has no log limit until it is restarted. The rules check of a silent docker cuts the network after 300 s, not at once; it needs somebody outside to have removed the rules. IPv6 rules are not read back. windows-1252 text is searched only when nothing else was found.
 
 **Rollback.** Nothing stored changes its form in a way the older version cannot read. It ignores the `…Zd` copies and `.ghost_folder@` records of the version store.
+
+## §5BC — Words that stood only inside source markers, and small leftovers (operator 12-29: "missing words and leftovers")
+
+- **"It contains 3 files, listed as,, and."** The model had put the names themselves into `[src: …]` markers, which are removed. §5BA left it open for want of a structural rule. There is one: `RULE` asks a source for three words or more, so a LIST of markers of one or two words each, one of which a tool result has, that repeats nothing of its sentence, is the names. They are shown, as after a lead-in ("Files:", "it says", "and", "the"). Any other list is several sources of one claim: it goes with its commas and its "and", except where the sentence goes on right after it.
+- The streamed filter waits for the character after a marker now, so it decides by the same rules as the finished reply, and the record of a streamed reply is made with the same evidence. `format_view` takes every quote for found.
+- The first version compared only the last words of the claim and took "and" for a sign of names: 13 of 30 ordinary sentences with two sources got their quotes written into them. Found by the fresh reader, not by 90,000 random texts: a random text has no meaning that could be wrong.
+- **Left:** a single name in a marker after a verb ("The file is [src: …].") is still dropped: it cannot be told from a source.
+- **Two tests are on again.** Ctrl-C (§5AW): its event loop uses `select()`, which spins for ever once a file number is over 1,023 (reproduced); it now says so and fails. The press in mid-sentence: under load the press came before 280 ms of speech, which is dropped by design; 12 of 12 since it speaks for a second first.
+- The start scripts lost three settings of the judge removed in §5AV.

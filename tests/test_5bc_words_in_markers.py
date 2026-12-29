@@ -8,7 +8,8 @@ from ghost_agent.core import quote_bound as QB
 
 SOURCES = QB.evidence_text([
     "3 entries under /shop: shop/README.md (57 bytes) shop/app.ini shop/calc.py",
-    "The price is 59.99 dollars today. It costs $59.99 in the shop."])
+    "The price is 59.99 dollars today. It costs $59.99 in the shop.",
+    "traffic is diverted via the old road, works until 30 June"])
 
 
 def m(q):
@@ -17,6 +18,8 @@ def m(q):
 
 A, B, C, NO = m("shop/README.md"), m("shop/app.ini"), m("shop/calc.py"), m("shop/none.txt")
 P1, P2 = m("The price is 59.99 dollars"), m("It costs $59.99")
+T1, T2 = m("traffic is diverted via the old road"), m("works until 30 June")
+X1, X2 = m("this was never said anywhere"), m("nor was this other thing")
 HOLE = "(a detail I could not verify)"
 
 
@@ -45,7 +48,19 @@ CASES = [
     (f"The price is $59.99 {P1} and {P2}. More.", "The price is $59.99. More."),
     (f"The price is $59.99 ({P1}, {P2}).", "The price is $59.99."),
     (f"The price is $59.99 {P1}, {P2}, and it is low.", "The price is $59.99, and it is low."),
-    (f"He won the race {A}, {B}.", "He won the race."),
+    (f"The bridge was closed for repairs {T1} and {T2}.", "The bridge was closed for repairs."),
+    (f"The museum is closed on Mondays {X1} and {X2}.", "The museum is closed on Mondays."),
+    (f"It costs $59.99 at the official store {m('59.99 dollars')}, {m('$59.99')}.", "It costs $59.99 at the official store."),
+    # …but an "and" of the sentence stays
+    (f"The price was $79.99 {P1} and {P2} is now $59.99.", "The price was $79.99 and is now $59.99."),
+    (f"The room is ready {NO} and {m('other.bin')}.", "The room is ready."),
+    (f"It is open. {T1}, {T2} Come in.", "It is open. Come in."),
+    (f"Apple rose 3% {T1}, {T2} then fell.", "Apple rose 3%, then fell."),
+    (f"The folder contains {A}, {B}.", 'The folder contains "shop/README.md", "shop/app.ini".'),
+    (f"Los archivos son {A}, {B} y {C}.", 'Los archivos son "shop/README.md", "shop/app.ini" y "shop/calc.py".'),
+    (f"- {A}\n- {B}", '- "shop/README.md"\n- "shop/app.ini"'),
+    (f"The page says {T1} {T2}.", 'The page says "traffic is diverted via the old road".'),
+    (f"Set it in the config, {T1} .env wins.", "Set it in the config, .env wins."),
     (f"Its price, {P1}, is low.", "Its price, is low."),
     # as before
     (f"It is fast {C}, and cheap.", "It is fast, and cheap."),
@@ -104,3 +119,27 @@ def test_random_replies_lose_no_word_and_do_not_depend_on_the_chunks():
             for x in (A, B, C, P1):
                 out = out.replace(bare(x[7:-2]), "")
             assert out == want, text
+
+
+def test_the_checks_read_what_is_delivered():
+    """Fails where the word cap and the exact-form checks read "The files are (a detail I could not verify) and …" while
+    the owner gets the names."""
+    tok = QB.quote_bound_context.set("append")
+    try:
+        text = f"The files are {A} and {B}."
+        assert QB.format_view(text) == streamed(text)
+    finally:
+        QB.quote_bound_context.reset(tok)
+
+
+@pytest.mark.parametrize("text", [A + " " * 100_000, A + "," + " " * 100_000, (A + ", ") * 3000, (A + " and ") * 3000,
+                                  "(" + (A + ", ") * 3000 + ")", m("aa") * 300])
+def test_no_reply_takes_long(text):
+    """Fails where what follows a marker is read again for every character (100,000 spaces: 6 s)."""
+    import time
+    t = time.process_time()
+    f = QB.MarkerFilter(lambda: ["a" * 400_000])
+    f.feed(text)
+    f.finish()
+    QB.apply_quotes(text, ["a" * 400_000])
+    assert time.process_time() - t < 2.5
