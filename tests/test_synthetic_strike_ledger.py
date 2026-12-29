@@ -156,7 +156,7 @@ async def _fs(**kw):
     ("disabled tool", {"reader": _reader, "gone": _reader}, ("gone",), _call("c1", "gone", {})),
     ("bad JSON arguments", {"reader": _reader}, (), _call("c1", "reader", "{not json")),
     ("blocked empty write", {"reader": _reader, "file_system": _fs}, (),
-     _call("c1", "file_system", {"operation": "write", "path": "temp.py", "content": ""})),
+     _call("c1", "file_system", {"operation": "write", "path": "temp.py"})),
 ])
 async def test_a_synthetic_strike_survives_a_clean_read_in_the_same_batch(
         label, tools, disabled, bad_call):

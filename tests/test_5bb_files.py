@@ -438,6 +438,10 @@ def test_a_folder_restore_keeps_what_it_replaces(box):
     _do(box, "write", path="docs/other.md", content="not in the delete\n")
     _next_request()
     r = str(_do(box, "restore", path="docs"))
+    # without a stamp only what is missing comes back, and what was left is named
+    assert (d / "n0.md").read_text() == "newer text\n" and (d / "n1.md").exists() and "docs/n0.md" in r
+    _next_request()
+    r = str(_do(box, "restore", path="docs", version=FV.folder_deletes(d, box)[-1]))
     assert (d / "n0.md").read_text() == "note 0\n" and "replaced" in r
     assert (d / "other.md").read_text() == "not in the delete\n"
     texts = [FV.version_path(v, box).read_text() for v in FV.list_versions(d / "n0.md", box)]
@@ -483,7 +487,18 @@ def test_a_file_changed_before_the_delete_of_its_folder_comes_back_too(box):
     _do(box, "delete", path="docs")
     _next_request()
     _do(box, "restore", path="docs")
-    assert (d / "n0.md").read_text() == "note 0\n"           # as it was before that request
+    assert (d / "n0.md").read_text() == "other\n"            # as it was when the folder was deleted
+
+
+def test_a_file_put_back_before_the_delete_is_in_the_record(box):
+    """Fails where a file that holds its kept content again when the folder goes is missing in what the delete took."""
+    d = _docs(box)
+    _do(box, "edit", path="docs/n0.md", old_string="note 0", new_string="other")
+    _do(box, "restore", path="docs/n0.md")
+    _do(box, "delete", path="docs")
+    _next_request()
+    _do(box, "restore", path="docs")
+    assert (d / "n0.md").read_text() == "note 0\n"
 
 
 def test_the_record_of_a_delete_cannot_name_a_file_elsewhere(box):
@@ -675,10 +690,210 @@ def test_a_move_into_itself_leaves_nothing_behind(box):
     assert "itself" in r and not (box / "d1" / "sub").exists() and (box / "d1" / "a.txt").exists()
 
 
-def test_the_append_hint_is_only_for_new_lines():
-    """Fails where a longer value on the same line is called "text after the file's last lines"."""
-    hint = FS._append_instead_hint
+def test_an_addition_after_the_end_begins_on_its_own_line(box):
+    """Fails where a longer value on the same line is called "text after the file's last lines", in the edit or in
+    the refusal's advice."""
+    adds = FS._adds_after_end
     twice = "[web]\ntimeout = 3\n\n[db]\ntimeout = 3\n"
-    assert hint(twice, "timeout = 3", "timeout = 30") == ""
-    assert "append=true" in hint(twice, "timeout = 3", "timeout = 3\nretries = 2")
-    assert "append=true" in hint("a\nThe end.\nb\nThe end.\n", "The end.\n", "The end.\nChapter 2\n")
+    assert not adds(twice, "timeout = 3", "timeout = 30")
+    assert adds(twice, "timeout = 3", "timeout = 3\nretries = 2")
+    assert adds("a\nThe end.\nb\nThe end.\n", "The end.\n", "The end.\nChapter 2\n")
+    assert not adds(twice + "x = 1\n", "timeout = 3", "timeout = 3\nretries = 2")
+    (box / "f.ini").write_text(twice)
+    r = str(_do(box, "edit", path="f.ini", old_string="timeout = 3", new_string="timeout = 30"))
+    assert "occurs 2 times" in r and "append" not in r
+
+
+# ── a delete keeps what it deletes ────────────────────────────────────────────────────────────────────────
+
+def _shell_rm(box, name):
+    from ghost_agent.tools import execute as ex
+    import shutil
+    ex._keep_versions_before_run(f"rm -rf {name}", box, "/workspace")
+    p = box / name
+    shutil.rmtree(p) if p.is_dir() else p.unlink()
+
+
+@pytest.mark.parametrize("how", ["delete", "rm"])
+@pytest.mark.parametrize("what", ["docs", "docs/n0.md"])
+def test_a_restore_after_a_delete_brings_back_what_was_deleted(box, how, what):
+    """Fails where a file this request had changed comes back as it was before the request, and the change is kept
+    nowhere; the text from before the request stays a version too."""
+    d = _docs(box)
+    _do(box, "edit", path="docs/n0.md", old_string="note 0", new_string="hours of work")
+    _do(box, "delete", path=what) if how == "delete" else _shell_rm(box, what)
+    r = str(_do(box, "restore", path=what))
+    assert r.startswith("SUCCESS") and (d / "n0.md").read_text() == "hours of work\n"
+    texts = [FV.version_path(v, box).read_text() for v in FV.list_versions(d / "n0.md", box)]
+    assert texts == ["note 0\n", "hours of work\n"]
+    if what != "docs":
+        before = FV.list_versions(d / "n0.md", box)[0].rsplit("@", 1)[1]
+        assert before in r and "as it was when it was deleted" in r
+
+
+def test_a_file_that_stands_again_is_restored_as_before_the_request(box):
+    """Fails where the kept state at a delete hides the owner's text once the file is written again (§5AT), or a
+    loop of deletes and writes fills the file's versions."""
+    p = box / "a.txt"
+    p.write_text("Elena's text\n")
+    for i in range(5):
+        _do(box, "write", path="a.txt", content=f"draft {i}\n")
+        _do(box, "delete", path="a.txt")
+    _do(box, "write", path="a.txt", content="last\n")
+    vs = FV.list_versions(p, box)
+    assert [FV.version_path(v, box).read_text() for v in vs] == ["Elena's text\n", "draft 4\n"]
+    assert "as it was when it was deleted" in str(_do(box, "versions", path="a.txt"))
+    _do(box, "restore", path="a.txt")
+    assert p.read_text() == "Elena's text\n"
+
+
+def test_versions_at_a_delete_have_their_own_places(box, monkeypatch):
+    """Fails where they push the contents from before a request out of the file's five places."""
+    monkeypatch.setattr(FV, "MIN_AGE_BEFORE_PRUNE_S", 0)
+    p = box / "a.txt"
+    for i in range(7):
+        _next_request()
+        p.write_text(f"before {i}\n")
+        _do(box, "write", path="a.txt", content=f"mine {i}\n")
+        _do(box, "delete", path="a.txt")
+    texts = [FV.version_path(v, box).read_text() for v in FV.list_versions(p, box)]
+    assert texts == [f"{w} {i}\n" for i in range(2, 7) for w in ("before", "mine")]
+
+
+def test_a_spent_budget_still_records_what_is_kept(box, monkeypatch):
+    """Fails where a changed file that no longer fits the call's budget is missing in the record of the delete."""
+    d = _docs(box)
+    _do(box, "edit", path="docs/n0.md", old_string="note 0", new_string="other")
+    monkeypatch.setattr(FV, "MAX_FILES_PER_CALL", 0)
+    _do(box, "delete", path="docs")
+    _do(box, "restore", path="docs")
+    assert (d / "n0.md").read_text() == "note 0\n"
+
+
+def test_a_change_that_cannot_be_kept_at_the_delete_is_told(box, monkeypatch):
+    """Fails where the delete promises everything and the restore silently brings an older text."""
+    d = _docs(box)
+    _do(box, "edit", path="docs/n0.md", old_string="note 0", new_string="x" * 300)
+    monkeypatch.setattr(FV, "MAX_FILE_BYTES", 100)
+    r = str(_do(box, "delete", path="docs"))
+    assert "docs/n0.md" in r and "as it was before this request" in r
+    r = str(_do(box, "restore", path="docs"))
+    assert (d / "n0.md").read_text() == "note 0\n" and "as it was before this request" in r
+
+
+def test_a_folder_restore_names_what_it_did_not_bring_back(box):
+    """Fails where `build/` and version control data are missing without a word, or empty folders are."""
+    d = _docs(box)
+    for n in ("build", ".git", "empty/deep"):
+        (d / n).mkdir(parents=True)
+    (d / "build" / "plan.md").write_text("by hand\n")
+    (d / ".git" / "HEAD").write_text("x\n")
+    _do(box, "delete", path="docs")
+    _next_request()
+    r = str(_do(box, "restore", path="docs"))
+    assert "docs/build/" in r and "docs/.git/" in r and "docs/empty/deep/" in r
+    assert (d / "empty" / "deep").is_dir() and not (d / "build").exists()
+
+
+def test_files_deleted_one_by_one_come_back_with_their_folder(box):
+    """Fails where a folder that was never deleted as a whole names files that are there, or a stamp it has not."""
+    d = _docs(box)
+    _do(box, "write", path="docs/n0.md", content="newer\n")
+    _do(box, "delete", path="docs/n1.md")
+    r = str(_do(box, "restore", path="docs"))
+    assert (d / "n1.md").exists() and (d / "n0.md").read_text() == "newer\n"
+    assert "docs/n1.md" in r and "n0.md" not in r and "None" not in r
+
+
+# ── the rest of the second reading ────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("name,text,noted", [
+    ("a.html", "Here is the page:\n```html\n<p>hi</p>\n```", True),
+    ("a.html", '```html title="a.html"\n<p>hi</p>\n```', True),
+    ("a.sql", "```sql\nselect 1;\n```", True),
+    ("a.md", "```bash\nls\n```\n", False),
+    ("a.txt", "```\nls\n```\n", False),
+    ("README", "```\nls\n```\n", False),
+    ("b.html", "<pre>\n```\nls\n```\n</pre>\n", False),
+])
+def test_a_fence_that_stays_at_an_end_of_the_file_is_told(box, name, text, noted):
+    """Fails where a fence line opens or ends a page and nobody says so, or a Markdown file is nagged about its own."""
+    r = str(_do(box, "write", path=name, content=text))
+    assert (box / name).read_text() == text and ("code fence line" in r) is noted
+
+
+def test_a_replace_that_leaves_a_fence_at_the_end_is_told(box):
+    """Fails where only `write` tells it, or a fence the file already had is told again."""
+    p = box / "t.sql"
+    p.write_text("select 1;\n")
+    r = str(_do(box, "replace", path="t.sql", content="select 1;", replace_with="So:\n```sql\nselect 2;\n```"))
+    assert "code fence line" in r
+    assert "code fence line" not in str(_do(box, "edit", path="t.sql", old_string="select 2;", new_string="select 3;"))
+
+
+@pytest.mark.parametrize("path,text,want", [
+    ("a.html", "```html\n<pre>\n```\ncode\n```\n</pre>\n```", "<pre>\n```\ncode\n```\n</pre>\n"),
+    ("a.md", "```html\nx\n```\ntext\n```\ncode\n```", "```html\nx\n```\ntext\n```\ncode\n```"),
+    ("a.yaml", "```js\na();\n```\ntext\n```js\nb();\n```\n", "```js\na();\n```\ntext\n```js\nb();\n```\n"),
+    ("a.html", "```html\n<p>x</p>\n```\n<<<END OF FILE>>>", "<p>x</p>\n"),
+])
+def test_the_fence_round_a_continuation(path, text, want):
+    """Fails where the wrapper of a round lands in the middle of the file, or a Markdown file loses its own fences."""
+    from ghost_agent.core.write_continuation import END_MARKER
+    got, done = clean_round(text.replace("<<<END OF FILE>>>", END_MARKER), path)
+    assert got == want and done is ("<<<END" in text)
+
+
+@pytest.mark.parametrize("name,ok", [("tsconfig.build.json", True), (".vscode/settings.json", True),
+                                     ("package.json", False), ("composer.json", False), ("data.json", False)])
+def test_only_files_that_take_comments_are_excused(box, name, ok):
+    """Fails where a comment is let into package.json, which npm then cannot read."""
+    p = box / name
+    p.parent.mkdir(exist_ok=True)
+    p.write_text('{\n  "a": 1\n}\n')
+    r = str(_do(box, "edit", path=name, old_string='  "a"', new_string='  // why\n  "a"'))
+    assert r.startswith("SUCCESS") is ok and ("// why" in p.read_text()) is ok
+
+
+@pytest.mark.parametrize("text,excused", [
+    ("let b = <T>2;\n", False),
+    ("<div>\n  <p>hi</p>\n</div>\n", False),
+    ("foo({{a:1}});\n", False),
+    ("<p>a = <b>x</b></p>\n", False),
+    ("const a = () => <Card title=\"x\" onClick={() => go()} />;\n", True),
+    ("function A() {\n  return (\n    <><b>x</b></>\n  );\n}\n", True),
+    ("const d = {{ data|tojson }};\n", True),
+    ("const u = {{ url_for('a:b', x=1) }};\n", True),
+])
+def test_broken_script_is_not_excused_as_a_dialect(box, text, excused):
+    """Fails where a type assertion, pasted markup or a brace too many "looks like JSX / a template"."""
+    _node()
+    r = str(_do(box, "write", path="a.js", content=text))
+    assert ("That is right only if it is" in r) is excused, r
+    assert ("SYNTAX CHECK FAILED" in r) is (not excused), r
+    if excused:
+        assert "does not parse" in r
+
+
+def test_an_empty_file_is_made_once(box):
+    """Fails where content='' for the same file is a SUCCESS again and again, and no strike ends the loop."""
+    assert str(_do(box, "write", path="n.txt", content="")).startswith("SUCCESS")
+    again = _do(box, "write", path="n.txt", content="")
+    assert again.is_rejection and "nothing was changed" in str(again) and "cat > /workspace/n.txt" in str(again)
+    assert str(_do(box, "write", path="n.txt", content="text\n")).startswith("SUCCESS")
+    _do(box, "write", path="pkg/__init__.py", content="")
+    assert not _do(box, "write", path="pkg/__init__.py", content="").is_rejection
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes everywhere")
+@pytest.mark.parametrize("op", ["edit", "replace", "block"])
+def test_an_edit_of_a_read_only_file_says_what_write_says(box, op):
+    """Fails where the refusal shows the path on the host and no way that works."""
+    p = box / "ro.txt"
+    p.write_text("keep this\n")
+    p.chmod(0o444)
+    kw = {"edit": dict(old_string="keep this", new_string="x"), "replace": dict(content="keep this", replace_with="x"),
+          "block": dict(content=_block("keep this", "x"))}[op]
+    r = str(_do(box, "edit" if op == "edit" else "replace", path="ro.txt", **kw))
+    assert "read-only" in r and "chmod u+w /workspace/ro.txt" in r and str(box) not in r
+    assert p.read_text() == "keep this\n"

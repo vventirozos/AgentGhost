@@ -593,7 +593,7 @@ TOOL_DEFINITIONS = [
                     },
                     "version": {
                         "type": "string",
-                        "description": "Optional for operation='restore': the stamp of the version to put back (as operation='versions' lists them). Omit for the newest. Every file a tool overwrote or deleted keeps its previous versions for 14 days; 'restore' keeps the content it replaces as a version too. A deleted FOLDER works the same with its own path: 'versions' lists the files below it, 'restore' brings back what its last delete took."
+                        "description": "Optional for operation='restore': the stamp of the version to put back (as operation='versions' lists them). Omit for the newest (of a file that is there now: its content from before the request that changed it). Every file a tool overwrote or deleted keeps its previous versions for 14 days; 'restore' keeps the content it replaces as a version too. A deleted FOLDER works the same with its own path: 'versions' lists the files below it, 'restore' brings back what its last delete took and is not there now (with 'version': all of it)."
                     },
                     "start_line": {
                         "type": "integer",
