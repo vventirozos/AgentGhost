@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_interface_bargein_page import _CLIP, _MIC, SENTENCES, SILENT, STATIC, TALK_AFTER_2S, Backend, _heard, _hold_mic, _wait, run  # noqa: E402,F401
+import test_interface_bargein_page as classic  # noqa: E402
+from test_interface_bargein_page import _CLIP, SILENT, STATIC, TALK_AFTER_2S, Backend, _heard, _hold_mic, _wait, run  # noqa: E402,F401
 
 
 def _stt(page, answers):
@@ -91,16 +92,18 @@ def test_a_recording_of_another_chat_is_not_sent_into_the_new_one(run):
 
 
 @pytest.mark.parametrize("fails, whole", [(1, True), (9, False)])
-def test_a_clip_that_fails_leaves_no_hole_in_the_reading(run, fails, whole):
+def test_a_clip_that_fails_leaves_no_hole_in_the_reading(run, monkeypatch, fails, whole):
     """Fails where the second part is missing and the third is read as if nothing were."""
-    backend = Backend(["first question"], chunk_gap=0.8)
+    # long enough for parts after the one that fails
+    monkeypatch.setattr(classic, "SENTENCES", [f"{n} sentence of the reply. " for n in ("First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth", "Ninth")])
+    backend = Backend(["first question"], chunk_gap=0.5)
     page = run(backend, mic=SILENT)
     asked = _tts(page, backend, lambda text, nth: "Second" in text and nth <= fails)
     _hold_mic(page)
     _wait(page, lambda: sum("Second" in t for t in asked) >= 2, what="the second try")
     page.wait_for_timeout(4000)
     said = " ".join(backend.spoken)
-    assert ("Fourth" in said) is whole and ("Second" in said) is whole and "First" in said
+    assert ("Ninth" in said) is whole and ("Second" in said) is whole and "First" in said
     assert ("The rest is not read." in page.text_content("#chat-log")) is not whole
 
 

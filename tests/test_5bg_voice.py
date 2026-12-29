@@ -282,6 +282,31 @@ def test_after_a_lost_connection_a_reading_that_was_ended_stays_ended(page):
     assert len(page.agent.spoken) == n
 
 
+@pytest.mark.parametrize("how", ["escape", "words"])
+def test_an_interruption_while_the_stream_catches_up_ends_the_reading_for_good(page, how):
+    """Fails where the voice comes back a second after Esc or a word, because the old place was put back as it was."""
+    _dropped(page)
+    _again(page, [])
+    page.evaluate("""() => { const real = window.fetch, enc = new TextEncoder();
+      window.fetch = (u, o) => !/resume/.test(String(u)) ? real(u, o) : Promise.resolve(new Response(new ReadableStream({start(c) {
+        window.__write = (t) => c.enqueue(enc.encode('data: ' + JSON.stringify({choices: [{delta: {content: t}}]}) + '\\n\\n')); window.__again = true; }}),
+        {headers: {'content-type': 'text/event-stream'}})); }""")
+    page.evaluate("__cut()")
+    page.wait_for_function("window.__again")
+    page.evaluate("__write('First sentence here. ')")
+    page.wait_for_timeout(150)
+    if how == "escape":
+        page.keyboard.press("Escape")
+    else:
+        _say(page, "Make it shorter.")
+        _until(page, lambda: page.agent.inbox)
+    n = len(page.agent.spoken)
+    page.evaluate("__write('Second sentence is begun and ended. Third one is the result: 42. And more of it. ')")
+    page.wait_for_function("document.querySelector('#log').textContent.includes('42')")
+    page.wait_for_timeout(500)
+    assert len(page.agent.spoken) == n
+
+
 def test_after_a_lost_connection_another_text_is_not_read_into_the_old_one(page):
     """Fails where the voice joins the first half of one answer to the second half of another."""
     _dropped(page)
