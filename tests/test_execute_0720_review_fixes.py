@@ -169,7 +169,7 @@ async def test_root_retry_distinct_failure_adopted_with_note(tmp_path):
         container_workdir="/workspace/projects/77adb3005a92")
     assert "ValueError" in result
     assert "sandbox ROOT" in result
-    assert "UNRELATED to the path" in result
+    assert "can't open file 'parse.py'" in result      # §5BB: what the first run said is kept
 
 
 # --- 3. heredoc piped into an interpreter is executed code -------------------

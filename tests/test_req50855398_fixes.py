@@ -5,10 +5,8 @@ The post-mortem split the blame: the model genuinely struggled (thinking
 loops, double-escaped spec output, buggy backprop math), but four AGENT
 defects turned a struggle into a failed request:
 
-  F1  The inline `-c` auto-conversion ran scripts from shared /tmp — the
-      script dir sits at sys.path[0] AHEAD of the PYTHONPATH=$PWD fix, so a
-      stale /tmp/ai_model.py shadowed the project's file and killed the
-      last two probes (strikes 5+6 → abort).
+  F1  (gone with §5BB: the inline `-c` auto-conversion ran scripts from
+      shared /tmp; a command now runs as written)
   F2  "notify me in slack when you're done" never fired: the finish-line
       guard stands down on forced finals, which is exactly when the turn
       ends without the model making the call.
@@ -186,15 +184,3 @@ def test_missing_file_no_hint_for_bare_path(tmp_path):
     # bare filename that truly doesn't exist → no bogus hint
     msg = _missing_file_message("missing.py", tmp_path)
     assert "ALREADY inside" not in msg
-
-
-# ===================================================================== F1
-# (transport shape pinned in test_execute_path_and_exit1_heal.py) — here:
-# the converted script's directory is per-script and empty by construction.
-
-
-def test_inline_conversion_uses_fresh_directory():
-    src = (_SRC / "tools" / "execute.py").read_text()
-    assert 'f"/tmp/_ghost_inline_{uuid.uuid4().hex[:8]}"' in src
-    assert '_path = f"{_dir}/inline.{_ext}"' in src
-    assert 'f"mkdir -p {_dir} && "' in src

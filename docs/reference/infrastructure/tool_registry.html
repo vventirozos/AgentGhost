@@ -185,7 +185,7 @@
   <p>Routing queries the vector store (<code>where type=acquired_skill</code>) and filters the advertised tool
   schema by the result, so <code>news_headlines</code> was never in the catalogue the model saw. Everything
   after that is downstream: the model called <code>manage_skills</code> twice hunting for it, tried to shell out
-  (blocked — inline body 219 chars), tripped the loop-breaker, and had its final answer eaten by the stream
+  (refused at the time: inline body 219 chars; no such block since &sect;5BB), tripped the loop-breaker, and had its final answer eaten by the stream
   scrub.</p>
   <p><strong>It could never self-heal.</strong> <code>save_skill</code> embeds only when the content hash
   CHANGES, so once an embedding was lost — the pre-2026-07-26 broken deletes, or an orphan sweep — nothing

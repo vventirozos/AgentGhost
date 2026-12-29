@@ -18,7 +18,7 @@ from unittest.mock import patch
 import pytest
 
 from ghost_agent.core.agent import GhostAgent
-from ghost_agent.tools.execute import _HOST_PROCESS_RE, _HOST_PROCESS_NOTE
+from ghost_agent.tools.execute import _HOST_PROCESS_NOTE, _host_process_note
 
 
 def _agent(verifier=None):
@@ -84,23 +84,21 @@ class TestHostProcessDetector:
         "kill -9 $(pidof flask)",
     ])
     def test_name_based_kills_are_detected(self, cmd):
-        assert _HOST_PROCESS_RE.search(cmd)
+        assert _host_process_note(cmd, 1, [])
 
     @pytest.mark.parametrize("cmd", [
         "python app.py",
         "ls -la",
         "kill 12345",              # explicit PID of an in-sandbox child: fine
-        "echo 'pkill is a command'",  # inside quotes but harmless; note is advisory
+        "echo 'pkill is a command'",
     ])
     def test_ordinary_commands_are_not_flagged(self, cmd):
-        if cmd.startswith("echo"):
-            pytest.skip("advisory note on a quoted mention is acceptable")
-        assert not _HOST_PROCESS_RE.search(cmd)
+        assert not _host_process_note(cmd, 1, [])
 
     def test_note_tells_the_truth_and_names_the_action(self):
-        assert "own pid namespace" in _HOST_PROCESS_NOTE.lower()
-        assert "killed nothing even if it exited 0" in _HOST_PROCESS_NOTE
-        assert "restart it to pick up the fix" in _HOST_PROCESS_NOTE
+        assert "reaches only processes started inside this sandbox" in _HOST_PROCESS_NOTE
+        assert "NOT visible here" in _HOST_PROCESS_NOTE
+        assert "restart it to pick up the fix" in " ".join(_HOST_PROCESS_NOTE.split())
 
     def test_execute_schema_warns_about_pid_namespace(self):
         from ghost_agent.tools.registry import TOOL_DEFINITIONS

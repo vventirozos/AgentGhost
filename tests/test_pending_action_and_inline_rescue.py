@@ -11,11 +11,7 @@ Follow-ups from the code-correction failure-chain session (journal
   steer, and `_dropped_mutation_note` appends a "NOT been applied" note when
   a mutating tool call is dropped at finalization.
 
-* A 769-char repair one-liner with mixed quotes was SYSTEM-BLOCKED (the
-  unescaped delimiter defeats the shlex auto-convert), costing a strike plus
-  a ~4-step write-probe detour. New: when the RAW regex-captured body parses
-  as valid Python, it is shipped via base64 (bash never sees it) instead of
-  blocked.
+(The second loss, a refused inline `-c` one-liner, ended with §5BB: a command runs as written.)
 """
 import base64
 import re
@@ -96,92 +92,3 @@ def test_dropped_mixed_names_sorted_and_deduped():
     note = _dropped_mutation_note(["self_play", "execute", "file_system", "execute"])
     assert "execute, file_system" in note
     assert "self_play" not in note
-
-
-# ---------------------------------------------------------------------------
-# Inline `-c` AST rescue (tool_execute)
-# ---------------------------------------------------------------------------
-
-def _mock_mgr():
-    mgr = MagicMock()
-    mgr.execute = MagicMock(return_value=("ok", 0))
-    return mgr
-
-
-def _ran_command(mgr) -> str:
-    return mgr.execute.call_args[0][0]
-
-
-def _decode_transported_body(ran: str) -> str:
-    m = re.search(r'printf %s (.+?) \| base64 -d', ran)
-    assert m, f"no base64 transport found in: {ran}"
-    b64 = shlex.split(m.group(1))[0]
-    return base64.b64decode(b64).decode("utf-8")
-
-
-# A body with BOTH quote types where the double-quote delimiter appears
-# unescaped — `_quote_safe` is False so the shlex path can't run. Valid
-# Python, so the AST rescue must auto-convert instead of blocking. Padded
-# past the 120-char trigger to mirror the live 769-char repair script.
-_MIXED_QUOTE_BODY = (
-    "import os\n"
-    "d = 'x' * 3\n"
-    'print("ok" + d)\n'
-    "paths = [p for p in os.listdir('.') if p.endswith('.py')]\n"
-    'print("count:", len(paths))'
-)
-
-
-@pytest.mark.asyncio
-async def test_mixed_quote_valid_python_rescued(tmp_path):
-    assert len(_MIXED_QUOTE_BODY) >= 120
-    mgr = _mock_mgr()
-    result = await tool_execute(command=f'python3 -c "{_MIXED_QUOTE_BODY}"',
-                                sandbox_dir=tmp_path, sandbox_manager=mgr)
-    assert "SYSTEM BLOCK" not in result
-    ran = _ran_command(mgr)
-    assert "base64 -d" in ran
-    assert _decode_transported_body(ran) == _MIXED_QUOTE_BODY
-
-
-@pytest.mark.asyncio
-async def test_mixed_quote_invalid_python_still_blocked(tmp_path):
-    body = _MIXED_QUOTE_BODY + "\nprint('unclosed"
-    mgr = _mock_mgr()
-    result = await tool_execute(command=f'python3 -c "{body}"',
-                                sandbox_dir=tmp_path, sandbox_manager=mgr)
-    assert "SYSTEM BLOCK" in result
-    mgr.execute.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_skill_wrap_not_rescued(tmp_path):
-    body = ("from my_skill import my_skill\n"
-            'print("run:", my_skill(\'arg\'))\n' + "pad = 1\n" * 12)
-    mgr = _mock_mgr()
-    result = await tool_execute(command=f'python3 -c "{body}"',
-                                sandbox_dir=tmp_path, sandbox_manager=mgr)
-    assert "SYSTEM BLOCK" in result
-    assert "my_skill" in result
-    mgr.execute.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_trailing_pipe_not_rescued(tmp_path):
-    mgr = _mock_mgr()
-    result = await tool_execute(
-        command=f'python3 -c "{_MIXED_QUOTE_BODY}" | head -5',
-        sandbox_dir=tmp_path, sandbox_manager=mgr)
-    assert "SYSTEM BLOCK" in result
-    mgr.execute.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_bash_body_not_rescued(tmp_path):
-    # bash has no host-side parse — mixed-quote bash bodies stay blocked.
-    body = 'for f in *.py; do echo "$f" && grep -c \'def\' "$f"; done; echo done; echo again'
-    mgr = _mock_mgr()
-    result = await tool_execute(command=f"bash -c '{body}'",
-                                sandbox_dir=tmp_path, sandbox_manager=mgr)
-    assert "SYSTEM BLOCK" in result
-    mgr.execute.assert_not_called()

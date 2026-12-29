@@ -21,7 +21,7 @@ written:
    reported as `EXIT CODE: 1`, which the agent loop scores as an execution
    strike. They now return a success-shaped result explaining the exit code.
 
-4. The inline `python -c` → temp-file auto-conversion lost `-c`'s
+4. (removed §5BB: a command runs as written) The inline conversion lost `-c`'s
    cwd-on-sys.path import semantics (`from chess_engine import Board` ran
    fine inline but ModuleNotFoundError'd from /tmp). The converted run now
    carries PYTHONPATH="$PWD...".
@@ -228,41 +228,6 @@ async def test_grep_piped_to_non_grep_not_carved_out(tmp_path):
     assert "EXIT CODE: 1" in result
 
 
-# --- 4. inline -c auto-convert keeps cwd import semantics --------------------
-
-async def test_inline_py_autoconvert_carries_pythonpath(tmp_path):
-    """A converted `python3 -c` body runs with PYTHONPATH="$PWD..." so local
-    imports (`from chess_engine import Board`) resolve exactly as the inline
-    form would have."""
-    body = ("from chess_engine import Board, Piece\n"
-            "board = Board()\n"
-            "print('Initial board setup OK')\n"
-            "moves = board.generate_all_legal_moves()\n"
-            "print(f'Legal moves for white: {len(moves)}')")
-    mgr = _mock_mgr()
-    result = await tool_execute(command=f'python3 -c "{body}"',
-                                sandbox_dir=tmp_path, sandbox_manager=mgr)
-    assert "SYSTEM BLOCK" not in result
-    ran = mgr.execute.call_args[0][0]
-    # Per-script EMPTY directory (2026-08-01, req 50855398): the script must
-    # NOT live in shared /tmp — Python puts the script's dir at sys.path[0],
-    # AHEAD of PYTHONPATH, so any stale module there shadows the workspace's.
-    assert re.search(
-        r'PYTHONPATH="\$PWD[^"]*" python3 /tmp/_ghost_inline_\w+/inline\.py',
-        ran)
-    assert re.search(r'mkdir -p /tmp/_ghost_inline_\w+ &&', ran)
-
-
-async def test_inline_bash_autoconvert_has_no_pythonpath(tmp_path):
-    body = "echo a; echo b; echo c; echo d"
-    mgr = _mock_mgr()
-    await tool_execute(command=f'bash -c "{body}"',
-                       sandbox_dir=tmp_path, sandbox_manager=mgr)
-    ran = mgr.execute.call_args[0][0]
-    assert "PYTHONPATH" not in ran
-    assert re.search(r'bash /tmp/_ghost_inline_\w+/inline\.sh', ran)
-
-
 async def test_remap_note_rides_failed_runs_too(tmp_path):
     """Req A3 (2026-07-17): the teaching note rode only exit-0 remapped
     runs, so when the remapped command failed for its OWN reasons (the
@@ -280,7 +245,7 @@ async def test_remap_note_rides_failed_runs_too(tmp_path):
         container_workdir="/workspace/projects/77adb3005a92")
     assert mgr.execute.call_count == 2
     assert "remapped" in result
-    assert "UNRELATED to the path" in result
+    assert "can't open file '/workspace/parser.py'" in result      # §5BB: the first attempt's words are kept
     # The real failure still comes through untouched.
     assert "ValueError" in result
 

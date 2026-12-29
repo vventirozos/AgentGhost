@@ -198,17 +198,19 @@ class TestWorkLogSnapshotConcurrency:
 # --------------------------------------------------------------------------
 
 class TestExecuteRerunGuard:
+    MISS = "python3: can't open file '/workspace/game.py': [Errno 2] No such file or directory"
+
     def test_compound_with_mutating_prefix_is_unsafe(self):
-        from ghost_agent.tools.execute import _rerun_unsafe
-        assert _rerun_unsafe("mkdir out && cat out/x.txt") is True
-        assert _rerun_unsafe("git clone https://x && cd x") is True
-        assert _rerun_unsafe("echo hi > f.txt && cat g.txt") is True
+        from ghost_agent.tools.execute import _never_started
+        assert not _never_started("mkdir out && python3 game.py", self.MISS)
+        assert not _never_started("git clone https://x && python3 game.py", self.MISS)
+        assert not _never_started("echo hi > f.txt && python3 game.py", self.MISS)
 
     def test_safe_compounds_and_simple_are_ok(self):
-        from ghost_agent.tools.execute import _rerun_unsafe
-        assert _rerun_unsafe("cd /workspace && python3 game.py") is False
-        assert _rerun_unsafe("pwd && ls && cat x.py") is False
-        assert _rerun_unsafe("python3 game.py") is False  # simple
+        from ghost_agent.tools.execute import _never_started
+        assert _never_started("cd /workspace && python3 game.py", self.MISS) == "game.py"
+        assert _never_started("pwd && ls && python3 game.py", self.MISS)
+        assert _never_started("python3 game.py", self.MISS)  # simple
 
 
 class TestDepsCycle:

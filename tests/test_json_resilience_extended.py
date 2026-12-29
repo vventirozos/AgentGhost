@@ -29,8 +29,7 @@ def test_json_array_root():
     assert len(data) == 3
 
 def test_json_repair_trailing_comma():
-    # Sanitizer might not fix trailing commas unless specifically implemented
-    # But let's check if it strips extraneous text
-    text = "Here is the json:\n```json\n{\"a\": 1}\n```\nHope that helps."
+    # the fence around a whole content comes off (§5BB: never a block out of a longer text)
+    text = "```json\n{\"a\": 1}\n```"
     code = extract_code_from_markdown(text)
     assert code.strip() == '{"a": 1}'

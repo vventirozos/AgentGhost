@@ -6,7 +6,6 @@ import sys
 import re
 import logging
 import uuid
-import base64
 import datetime
 import contextvars
 import hashlib
@@ -71,11 +70,34 @@ _DAEMON_BLOCK_MSG = (
 )
 
 
+#: programs that are not the server their words name: a search for `server.py`, a client with `--port 5432`
+_NOT_A_SERVER_HEADS = frozenset(
+    "grep egrep fgrep rg ag cat head tail less more wc ls find sed awk sort uniq diff cp mv rm tar zip gzip git echo "
+    "printf tee touch mkdir curl wget ssh scp rsync pip pip3 psql pg_dump pg_dumpall pg_restore pg_isready "
+    "pg_basebackup createdb dropdb mysql mysqldump mysqladmin mariadb mariadb-dump redis-cli mongosh mongodump "
+    "mongorestore".split())
+
+
+def _names_a_server(text: str) -> bool:
+    """§5BB: one of the simple commands in ``text`` runs a server — read by its own program, not by a word of it."""
+    return bool(_SERVERISH_RE.search(text)) and any(
+        _SERVERISH_RE.search(part) and _command_head(part) not in _NOT_A_SERVER_HEADS
+        for part in re.split(r"[;|\n]|(?<![<>])&(?!>)", text))
+
+
 def _detached_server_signals(text: str) -> bool:
-    return bool(_SERVERISH_RE.search(text)
-                and (_BG_AMP_RE.search(text)
-                     or re.search(r"\bsetsid\b", text)
-                     or re.search(r"\bgunicorn\b[^;&|\n]*\s(?:--daemon|-D)(?=\s|$)", text)))   # §4UY C14
+    if not _SERVERISH_RE.search(text):
+        return False
+    if _BG_AMP_RE.search(text):
+        view = _shape_view(text)
+        fns = _defined_functions(view)
+        for _s, end, _seg in _background_starts(view):
+            job = _job_text(view, end)
+            if _names_a_server(text[end - len(job):end]) or (
+                    fns and any(w in fns for w in job.split()) and _names_a_server(text)):    # `f(){ srv; }; f &`
+                return True
+    return bool((re.search(r"\bsetsid\b", text) and _names_a_server(text))
+                or re.search(r"\bgunicorn\b[^;&|\n]*\s(?:--daemon|-D)(?=\s|$)", text))   # §4UY C14
 
 
 #: §4UY C7: the smoke-test forms the server guards point to — a background start the SAME command ends AFTER it
@@ -178,7 +200,7 @@ def _job_text(view: str, end: int) -> str:
         elif depth == 0 and c == "\n":
             if not re.search(r"(?:&&|\|\||\|)\s*$", view[max(0, i - 80):i]):
                 break
-        elif depth == 0 and (c == ";" or (c == "&" and view[i - 1:i] != "&" and view[i + 1:i + 2] != "&"
+        elif depth == 0 and (c == ";" or (c == "&" and view[i - 1:i] != "&" and view[i + 1:i + 2] not in ("&", ">")
                                            and view[i - 1:i] not in (">", "<"))):
             break
         i -= 1
@@ -424,8 +446,8 @@ _FG_SERVER_RE = re.compile(
     r"|(?:npx\s+(?:-y\s+)?)?(?:serve|http-server|live-server)(?=\s|$)(?!\s+--?(?:h|help|v|version)\b)"
     r"|(?:npx\s+(?:-y\s+)?)?vite(?:\s+(?:dev|serve|preview))?" + _END + r"(?!\s*(?:build|optimize))"
     r"|(?:npx\s+)?next\s+(?:dev|start)" + _END +
-    # §4UY C14: `jupyter notebook list|stop|password` and `--version` exit
-    r"|jupyter\s+(?:notebook|lab)" + _END + r"(?!\s+(?:list|stop|password|--version|--help|-h)\b)" +
+    # §4UY C14: `jupyter notebook list|stop|password` and `--version` exit; §5BB: so does `jupyter lab build`
+    r"|jupyter\s+(?:notebook|lab)" + _END + r"(?!\s+(?:list|stop|password|build|clean|paths?|extension|labextension|workspaces|licenses|--version|--help|-h)\b)" +
     r"|hugo\s+server" + _END + r"|rails\s+s(?:erver)?" + _END + r")", re.I)
 _FG_SERVER_BLOCK_MSG = (
     "SYSTEM BLOCK: this command starts a server in the FOREGROUND — NOT executed. A server never exits on its own, so "
@@ -469,7 +491,11 @@ def _foreground_server_block(command: str):
 #: sandbox (pip rides Tor) — without the agent's PO token every exit is
 #: bot-walled and the attempt becomes a 600 s promoted job (the 2026-08-11
 #: loop in sandbox/jobs.py). Refused, with the route it should use.
-_YT_TOOL_RE = re.compile(r"(?<![\w./-])(?:yt-dlp|yt_dlp|youtube-dl|youtube_dl|pytube|pytubefix)(?![\w-])", re.I)
+_YT_NAMES = r"(?:yt-dlp|yt_dlp|youtube-dl|youtube_dl|pytube|pytubefix)"
+#: the package as an installer names it: `yt-dlp`, `yt-dlp[default]`, `yt-dlp==2026.1`
+_YT_PACKAGE_RE = re.compile(_YT_NAMES + r"(?:\[[^\]]*\])?(?:\s*[<>=!~@].*)?", re.I | re.S)
+_YT_INSTALL_VERB_RE = re.compile(r"install|download|add|run|inject")
+_YT_INSTALLER_RE = re.compile(r"pip[\d.]*|pipx|uvx?|poetry|conda|mamba|apt|apt-get|brew", re.I)
 _YT_BLOCK_MSG = (
     "SYSTEM BLOCK: this command downloads from YouTube inside the sandbox (yt-dlp / youtube-dl / "
     "pytube) — NOT executed. The sandbox leaves only over Tor, and YouTube refuses every Tor exit "
@@ -481,27 +507,42 @@ _YT_BLOCK_MSG = (
 
 
 _YT_IMPORT_RE = re.compile(
-    r"\b(?:import\s+(?:yt_dlp|pytube|pytubefix)\b|from\s+(?:yt_dlp|pytube|pytubefix)\s+import\b"
-    r"|pip3?\s+(?:install|download)\s+[^\n;|&]*?(?:yt-dlp|yt_dlp|youtube-dl|pytube))", re.I)
+    r"\bimport\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*(?:yt_dlp|youtube_dl|pytube|pytubefix)\b|\bfrom\s+(?:yt_dlp|youtube_dl|pytube|pytubefix)\b[\w.]*\s+import\b")
 
 
 def _youtube_download_block(command: str):
+    """The refusal when a simple command of ``command`` RUNS or INSTALLS such a tool, or its inline Python imports
+    one. §5BB: read by each command's own program — `pip uninstall yt-dlp`, `grep yt-dlp requirements.txt` and
+    a comment are none of these."""
     cmd = str(command or "")
+    if not re.search(_YT_NAMES, cmd, re.I):
+        return None
     try:
-        cmd = _strip_data_heredocs(cmd)
-    except Exception:  # noqa: BLE001
-        pass
-    # r2 (reader m2): the natural shapes live INSIDE quotes — `python -c
-    # 'import yt_dlp'`, `pip install "yt-dlp"` — so the import/install forms
-    # are read on the heredoc-stripped text; the bare tool names on the
-    # quote-stripped text (a note that mentions yt-dlp is not a download)
-    if _YT_IMPORT_RE.search(cmd):
-        return _YT_BLOCK_MSG
-    cmd = _QUOTED_RE.sub(" ", cmd)
-    return _YT_BLOCK_MSG if _YT_TOOL_RE.search(cmd) else None
+        for head, args, raw, _x in _shell_segments(cmd):
+            if re.search(r"\bcommand\s+-[vV]\b", raw):
+                continue                                  # `command -v yt-dlp`: is it there?
+            if re.fullmatch(r"python[\d.]*", head):
+                if "-c" in args[:-1] and _YT_IMPORT_RE.search(args[args.index("-c") + 1]):
+                    return _YT_BLOCK_MSG
+                if "-m" not in args[:-1]:
+                    continue
+                at = args.index("-m") + 1
+                head, args = args[at].split(".", 1)[0].lower(), args[at + 1:]
+            if re.fullmatch(_YT_NAMES, head, re.I):
+                return _YT_BLOCK_MSG
+            elif (_YT_INSTALLER_RE.fullmatch(head) and any(_YT_PACKAGE_RE.fullmatch(a) for a in args)
+                  and (head == "uvx" or any(_YT_INSTALL_VERB_RE.fullmatch(a) for a in args))):
+                return _YT_BLOCK_MSG
+        for _line, reader, body, _n in heredocs(cmd):
+            if re.fullmatch(r"python[\d.]*", reader) and _YT_IMPORT_RE.search(body):
+                return _YT_BLOCK_MSG
+    except Exception:  # noqa: BLE001 — a guard never breaks the tool
+        logging.getLogger("GhostAgent").debug("youtube guard skipped", exc_info=True)
+    return None
 
 
-from .shell_analysis import _shell_segments, _bulk_destructive, _released_written_ids  # noqa: E402
+from .shell_analysis import (_shell_segments, _bulk_destructive, _released_written_ids, heredocs,  # noqa: E402
+                             _written_paths, _destructive_targets, _norm_shell_arg, _expand_braces, _subst_vars)
 
 
 def _keep_versions_before_run(command: str, sandbox_dir, container_workdir: str = "") -> int:
@@ -515,7 +556,6 @@ def _keep_versions_before_run(command: str, sandbox_dir, container_workdir: str 
         if not command or sandbox_dir is None:
             return 0
         from .file_versions import keep_previous
-        from .shell_analysis import _destructive_targets, _written_paths, _norm_shell_arg
         sd = Path(sandbox_dir)
         root = sd.parent.parent if (sd.parent.name == "projects" and re.fullmatch(r"[0-9a-f]{12}", sd.name)) else sd
         cwd = str(container_workdir or "/workspace")
@@ -579,6 +619,10 @@ def _keep_versions_before_run(command: str, sandbox_dir, container_workdir: str 
                 hp = _host(t)
                 if hp is not None and hp.is_file():
                     written.append(hp)
+                elif hp is not None and head in ("cp", "mv", "install", "rsync") and hp.is_dir():
+                    # §5BB: `cp new/app.py src/` overwrites src/app.py
+                    written += [hp / n for n in (os.path.basename(a.rstrip("/")) for a in args
+                                                 if not a.startswith("-") and a != t) if n and (hp / n).is_file()]
         if not removed and not written:
             return 0
         kept, skipped = keep_previous(removed + written, root)
@@ -601,19 +645,12 @@ def _keep_versions_before_run(command: str, sandbox_dir, container_workdir: str 
 #: project the working directory is that project's folder, and `projects/p1/.services` is the project's own).
 _SUPERVISOR_ABS_RE = re.compile(r"""/workspace/+\.services(?![\w.-])""")
 _SUPERVISOR_REL_RE = re.compile(r"""(?:^|[\s'"=:;&|(<>`])(?:\./)?\.services(?![\w.-])""")
-_SUPERVISOR_WRITE_TOKEN_RE = re.compile(
-    r"""\b(?:rm|rmdir|mv|cp|ln|dd|install|rsync|truncate|unlink|shred|tee|xargs|rmtree|remove|removedirs|"""
-    r"""unlink_?|write_text|write_bytes)\b|-(?:delete|exec|execdir)\b|\bsed\b[^;&|\n]*\s(?:-[a-zA-Z]*i|--in-place)|"""
-    r"""\bperl\b[^;&|\n]*\s-[a-zA-Z]*i|>|\bopen\([^)]*['"][wa]b?\+?['"]""")
-#: §4ZQ (2026-12-23, req 1cf8e9e5): a redirect that can write no file — to `/dev/null`, `/dev/stdout`,
-#: `/dev/stderr`, or onto another descriptor (`2>&1`, `>&2`, `2>&-`). The bare `>` above read these as writes, so
-#: `ls .services 2>/dev/null` and `cat .services/x.log 2>&1 | tail` were refused although the refusal itself says
-#: reads are fine. They are taken out before the write tokens are looked for; every other `>` still counts.
-#: The target must END there, at the end of the command or at a character that ends a shell word: bash writes a
-#: FILE for `>&2"x"`, `>&2,x`, `>&2}` (the word is not a number), which the review of this fix found allowed.
-#: Space, tab and newline only: to bash a form feed, a carriage return or a no-break space is part of the word.
-_NO_FILE_REDIRECT_RE = re.compile(
-    r"""(?:\d*|&)>>?[ \t]*(?:/dev/(?:null|stdout|stderr)|&(?:\d+|-))(?=$|[ \t\n;|&()<>])""")
+#: inline code that writes: a removal API, or an `open(…, 'w')` of a path it names there or holds in a variable
+#: (`open('/tmp/copy', 'w')` beside a read of a record is none)
+_SUPERVISOR_CODE_WRITE_RE = re.compile(
+    r"""\b(?:rmtree|rmSync|removedirs|unlink(?:Sync)?|write_text|write_bytes|writeFile(?:Sync)?|appendFile(?:Sync)?)\b"""
+    r"""|\bos\.(?:remove|rename|replace)\b|\.unlink\("""
+    r"""|\bopen\(\s*(?:[^'")]*['"][^'"]*\.services[^)]*|[A-Za-z_][^)'"]*),\s*(?:mode\s*=\s*)?['"][wax]b?\+?['"]""")
 
 
 _SUPERVISOR_FILES_REFUSAL = ("SYSTEM BLOCK: this command writes or removes files under `/workspace/.services/` — the run "
@@ -623,23 +660,79 @@ _SUPERVISOR_FILES_REFUSAL = ("SYSTEM BLOCK: this command writes or removes files
     "the records alone and do not count them as leftovers. Reading them (ls, cat, grep) is fine.")
 
 
-def _strip_shell_comments(command: str) -> str:
-    return re.sub(r"""(?m)(^|\s)#[^\n'"]*$""", r"\1", str(command or ""))
-
-
 def _supervisor_files_block(command: str, workdir: str = "") -> str:
     """§4XO run 7: refusal text for a shell command that removes or rewrites the run supervisor's records under
     `/workspace/.services/`, else "". ``workdir``: the command's working directory (a relative `.services` counts
-    only at the workspace root)."""
-    cmd = _strip_shell_comments(command)
-    if not cmd:
+    only at the workspace root).
+
+    §5BB: decided by what each simple command WRITES or REMOVES (`shell_analysis`, `cd` followed), not by a word
+    anywhere: `grep remove .services/web.log`, `tail .services/web.log > /tmp/w.txt` and `cp .services/web.log .`
+    only read. A removal whose target is not known (`xargs rm`, `rm $f`) in a command that names the folder is
+    still refused."""
+    cmd = str(command or "")
+    if ".services" not in cmd:
         return ""
     wd = str(workdir or "").rstrip("/")
-    at_root = wd in ("", "/workspace", ".")
-    names = bool(_SUPERVISOR_ABS_RE.search(cmd)) or (at_root and bool(_SUPERVISOR_REL_RE.search(cmd)))
-    if not names or not _SUPERVISOR_WRITE_TOKEN_RE.search(_NO_FILE_REDIRECT_RE.sub(" ", cmd)):
-        return ""
-    return _SUPERVISOR_FILES_REFUSAL
+    cwd = "/workspace" if wd in ("", ".") else wd.lower()
+    names = bool(_SUPERVISOR_ABS_RE.search(cmd)) or (cwd == "/workspace" and bool(_SUPERVISOR_REL_RE.search(cmd)))
+    home, loops = "/workspace/.services", {}
+    env = {m.group(1): m.group(2).strip("'\"") for m in re.finditer(r"(?:^|[\s;&|(])(\w+)=([^\s;&|()$`]+)", cmd)}
+
+    def _inside(path: str) -> bool:
+        for one in _expand_braces(_subst_vars(str(path), env)):
+            p = _norm_shell_arg(one)
+            if not p.startswith("/"):
+                if not cwd:
+                    continue
+                p = cwd + "/" + p
+            p = re.sub(r"^/+", "/", os.path.normpath(p))
+            if p == home or p.startswith(home + "/"):
+                return True
+        return False
+
+    def _codes():
+        for _line, reader, body, _n in heredocs(cmd):
+            if re.fullmatch(r"python[\d.]*|node(?:js)?|perl|ruby|php", reader):
+                yield body
+
+    try:
+        for head, args, raw, via_xargs in _shell_segments(cmd):
+            while head in ("if", "elif", "while", "until") and args:
+                head, args = args[0].lower().rsplit("/", 1)[-1], args[1:]
+            if head == "for" and args[1:2] == ["in"]:
+                loops[args[0]] = args[2:]
+                continue
+            if head in ("cd", "pushd", "popd"):
+                tgt = next((a for a in args if not a.startswith("-")), None)
+                if tgt is None or "$" in tgt or tgt.startswith("~") or (not cwd and not tgt.startswith("/")):
+                    cwd = ""
+                else:
+                    t = _norm_shell_arg(tgt)
+                    cwd = os.path.normpath(t if t.startswith("/") else cwd + "/" + t)
+                continue
+            removed = _destructive_targets(head, args, via_xargs) or []
+            if via_xargs and names and head in ("rm", "rmdir", "unlink", "shred", "mv", "truncate", "tee", "cp"):
+                return _SUPERVISOR_FILES_REFUSAL
+            if head == "find" and _written_paths(head, args, "") and any(
+                    a in ("-path", "-wholename", "-ipath") and ".services" in args[k + 1]
+                    and args[k - 1] not in ("!", "-not") for k, a in enumerate(args[:-1])):
+                return _SUPERVISOR_FILES_REFUSAL
+            for t in list(removed) + _written_paths(head, args, raw):
+                v = re.fullmatch(r"\$\{?(\w+)\}?(.*)", t)
+                if v and v.group(1) in loops:
+                    if any(_inside(x + v.group(2)) for x in loops[v.group(1)]):
+                        return _SUPERVISOR_FILES_REFUSAL
+                elif _inside(t) or (names and t in removed and (v or t == "<unknown>")):
+                    return _SUPERVISOR_FILES_REFUSAL
+            if head in ("python", "python3", "node", "nodejs", "perl", "ruby", "php"):
+                code = next((args[k + 1] for k, a in enumerate(args[:-1]) if a in ("-c", "-e", "--eval")), "")
+                if ".services" in code and _SUPERVISOR_CODE_WRITE_RE.search(code):
+                    return _SUPERVISOR_FILES_REFUSAL
+        if any(".services" in b and _SUPERVISOR_CODE_WRITE_RE.search(b) for b in _codes()):
+            return _SUPERVISOR_FILES_REFUSAL
+    except Exception:  # noqa: BLE001 — a guard never breaks the tool
+        logging.getLogger("GhostAgent").debug("supervisor guard skipped", exc_info=True)
+    return ""
 
 
 def _released_shell_block(project_store, command: str, workdir: str = ""):
@@ -755,9 +848,10 @@ def _sandbox_mem_limit() -> str:
 #: over a failing program. The old cover was output signatures (a Python traceback, `N failed`, `npm ERR!`) and
 #: a printed `exit=N` — prose, wrong both ways. Now the shell itself records every top-level command that
 #: failed: an ERR trap (bash fires it exactly for an unhandled failure — never for the left side of `&&`/`||`,
-#: an `if`/`while` test or a `!`) appends `<code>:<stage codes>:<command>`, and an EXIT trap writes the list to
+#: an `if`/`while` test or a `!`) appends `<code>:<stage codes>:<command>` to
 #: a STATUS FILE (`/workspace/.ghost_status/<id>`, read back and removed by the host — review r1: a marker on
-#: stdout went into the user's own file under `exec > out.txt`). The run's status is then:
+#: stdout went into the user's own file under `exec > out.txt`). §5BB: written at once, so a failure INSIDE a
+#: `( … )` is recorded too (marked `s`: a list kept in a variable died with the subshell). The run's status is then:
 #:   * the shell's status when it is non-zero (pipe / find forgiveness as before);
 #:   * else the LAST recorded failure of a program that RUNS CODE (`_RUNNER_HEAD_RE`: an interpreter, a test
 #:     runner, a compiler or build tool, `./x`) — review r1 inverted the rule: `rm` of an absent file, `lsof`,
@@ -780,9 +874,9 @@ _STATUS_FILE_RE = re.compile(r"__g_sf=['\"]?(" + re.escape(_CONTAINER_STATUS_DIR
 _STATUS_FILE_MAX = 64 * 1024
 
 _ERR_TRAP = ('__g_lp=("$?" "${PIPESTATUS[@]}"); printf -v __g_ps "%s," "${__g_lp[@]:1}"; '
-             '[ ${#__g_f[@]} -lt 32 ] && __g_f+=("${__g_lp[0]}:${__g_ps}:${BASH_COMMAND//[$\'\\t\\n\']/ }"); :')
-_EXIT_TRAP = ('[ ${#__g_f[@]} -gt 0 ] && { mkdir -p "${__g_sf%/*}" && (IFS=$\'\\t\'; '
-              'printf "%s\\n" "${__g_f[*]}") > "$__g_sf"; } 2>/dev/null')
+             '[ "${__g_n:-0}" -lt 32 ] && { __g_n=$((${__g_n:-0}+1)); __g_k=; [ "$BASH_SUBSHELL" -gt 0 ] && __g_k=s; '
+             '__g_c="${BASH_COMMAND:0:4000}"; { [ -d "${__g_sf%/*}" ] || mkdir -p "${__g_sf%/*}"; '
+             'printf "%s\\n" "$__g_k${__g_lp[0]}:${__g_ps}:${__g_c//[$\'\\t\\n\']/ }" >> "$__g_sf"; } 2>/dev/null; }; :')
 
 #: the command reads statuses itself — our trap would change what it sees (PIPESTATUS is reset by the trap's own
 #: commands) or fight its own handling: no trap, the shell's status stands
@@ -803,9 +897,8 @@ def _reads_own_status(command: str) -> bool:
 
 def _status_traps(container_path: str) -> str:
     # `set -E`: the ERR trap reaches inside shell functions (review r2 m5: `f(){ python3 x.py; echo t; }; f`
-    # recorded nothing) — a subshell's record stays in the subshell (its EXIT trap is not ours)
-    return (f"set -E; __g_f=(); __g_sf={shlex.quote(container_path)}; trap {shlex.quote(_ERR_TRAP)} ERR; "
-            f"trap {shlex.quote(_EXIT_TRAP)} EXIT; ")
+    # recorded nothing) and inside a `( … )` (§5BB)
+    return f"set -E; __g_n=0; __g_sf={shlex.quote(container_path)}; trap {shlex.quote(_ERR_TRAP)} ERR; "
 
 
 def new_status_file(host_root):
@@ -820,14 +913,20 @@ def new_status_file(host_root):
         return None, None
 
 
+class _SubshellText(str):
+    """The text of a command that failed inside a subshell (`( … )`, a function in a pipeline, `$( … )`)."""
+
+
 def _parse_status(text: str) -> list:
     out = []
     for line in str(text or "").splitlines():
         for item in line.split("\t"):
             code, _, rest = item.partition(":")
             stages, _, cmd = rest.partition(":")
+            text_of = _SubshellText if code.startswith("s") else str
             try:
-                out.append((int(code), [int(c) for c in stages.split(",") if c.strip()], cmd.strip()))
+                out.append((int(code.lstrip("s")), [int(c) for c in stages.split(",") if c.strip()],
+                            text_of(cmd.strip())))
             except ValueError:
                 continue
     return out
@@ -1014,38 +1113,84 @@ def _failure_parts(item):
     return int(item[0]), [], str(item[1] or "")
 
 
-def _several_inline_programs(command: str) -> bool:
-    """§4YI: does bash read `python3 -c "A" || python3 -c "B"` as two or more `-c` programs, each whole? The greedy
-    body of the auto-convert spans from the first quote to the last, and `A" 2>&1 || python3 -c "B` can parse as ONE
-    Python text (two recorded runs): B was swallowed and its result never came."""
-    if len(command) > 100_000:
-        return False
-    try:
-        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
-        lex.whitespace_split, lex.commenters = True, ""
-        toks = list(lex)
-    except ValueError:
-        return False
-    bodies = []
-    for i, tok in enumerate(toks):
-        interp = tok.rsplit("/", 1)[-1]
-        if not re.fullmatch(r"python[\d.]*|bash", interp):
+def _squeezed(text: str) -> str:
+    return "".join(str(text or "").split())
+
+
+def _subshell_groups(command: str) -> list:
+    """[(start, end)] of every top-level `( … )` of ``command`` that is a list member of its own — not `$( … )`,
+    not `! ( … )`, not one put in the background."""
+    view = _shape_view(command)
+    out, depth, start = [], 0, 0
+    for i, c in enumerate(view):
+        if c == "(":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif c == ")" and depth:
+            depth -= 1
+            before = view[:start].rstrip(" \t") if depth == 0 else ""
+            if depth or (before and before[-1] not in ";&|\n{" and not re.search(r"\b(?:then|do|else)$", before)):
+                continue
+            if view[start - 1:start] in ("<", ">", "$") or re.match(
+                    r"[^;&|\n]*&(?!&)", _REDIR_AMP_RE.sub(" ", view[i + 1:i + 400])):
+                continue
+            out.append((start, i + 1))
+    return out
+
+
+def _settle_subshells(command: str, failures: list) -> list:
+    """The recorded failures as the shell's own list members see them (§5BB). A failure inside a `( … )` counts as
+    any other; one inside `$( … )` or a pipeline's function does not (its caller's status does). bash 5 then
+    records the `( … )` itself under the name of the command BEFORE it, so that echo is dropped, not blamed."""
+    if not any(isinstance(f[-1], _SubshellText) for f in failures if f):
+        return failures
+    text = _HEREDOC_ANY_RE.sub(lambda m: m.group(1), str(command or ""))
+    groups = _subshell_groups(text)
+    out, last = [], None                                 # last: (code, end of its group) of a subshell failure
+    for item in failures:
+        code, stages, what = _failure_parts(item)
+        if isinstance(item[-1], _SubshellText):
+            end = next((b for a, b in groups if _squeezed(what)[:2000] in _squeezed(text[a:b])), None)
+            if end is not None:
+                last = (code, end)
+                if code not in _PIPE_CLOSED_EARLY_CODES:
+                    out.append((code, stages, str(what)))
             continue
-        j = i + 1
-        while j < len(toks) and re.fullmatch(r"-[A-Zabd-z]+", toks[j]):      # `python3 -u -c "…"`
-            j += 1
-        if j + 1 < len(toks) and toks[j] == "-c":
-            bodies.append((interp, toks[j + 1]))
-    if len(bodies) < 2:
-        return False
-    for interp, body in bodies:
-        if interp == "bash":
+        if last and code == last[0] and len(stages) < 2 and _squeezed(what) not in _squeezed(text[last[1]:]):
+            last = None
             continue
-        try:
-            parse_python(body)
-        except (SyntaxError, ValueError):
-            return False
-    return True
+        last = None
+        out.append(item)
+    return out
+
+
+def _awaited_job(command: str, wait_text: str) -> str:
+    """The program a failed `wait $!` / `wait $PID` / `wait %1` waited for, or ""."""
+    text = _HEREDOC_ANY_RE.sub(lambda m: m.group(1), str(command or ""))
+    args = [a.strip("'\"") for a in str(wait_text).split()[1:] if not a.startswith("-")]
+    view = _shape_view(text)
+    starts = _background_starts(view)
+    if len(args) != 1 or not starts:
+        return ""
+    a = re.sub(r"[${}]", "", args[0])
+    at = text.find(str(wait_text))
+    at = len(text) if at < 0 else at
+    if a == "!":
+        k = len([1 for _s, e, _t in starts if e <= at]) - 1
+    elif re.fullmatch(r"%\d+", a):
+        k = int(a[1:]) - 1
+    else:
+        held = [m.start() for m in re.finditer(rf"\b{re.escape(a)}=[\"']?\$(?:!|\{{!\}})", text) if m.start() < at]
+        k = len([1 for _s, e, _t in starts if held and e <= held[-1]]) - 1
+    return text[starts[k][0]:starts[k][1]].strip() if 0 <= k < len(starts) else ""
+
+
+def _only_closed_pipes(stage_codes) -> bool:
+    """§5BB: a pipeline whose LAST program succeeded while the ones before it ended only because it had read enough
+    (`yes | rm -i old`, `seq 1000000 | python3 first_line.py`): 141 / 120 there is no failure."""
+    codes = list(stage_codes or [])
+    return len(codes) > 1 and codes[-1] == 0 and all(c in (0,) + _PIPE_CLOSED_EARLY_CODES for c in codes)
 
 
 class _FailedText(str):
@@ -1058,6 +1203,7 @@ def _list_failure(command: str, failures, output: str = ""):
     (0, "")."""
     if not failures:
         return 0, ""
+    failures = _settle_subshells(command, failures)
     members = _list_members(command)
     norm = [[" ".join(st.split()) for st in pl] for pl in members]
     pos, found = 0, (0, "")
@@ -1076,6 +1222,8 @@ def _list_failure(command: str, failures, output: str = ""):
             idx = next((i for i in rng if t and any(t == st if exact else t in st for st in norm[i])), None)
             if idx is not None:
                 break
+        if _only_closed_pipes(stage_codes):
+            continue
         stages = members[idx] if idx is not None else [t]
         if idx is not None:
             pos = idx + 1
@@ -1084,6 +1232,11 @@ def _list_failure(command: str, failures, output: str = ""):
             nxt = members[idx + 1] if idx + 1 < len(members) else []
             if any(re.search(r"\$\?|\$\{\?\}", st) for st in nxt):
                 continue
+        if re.match(r"wait\b", t):                     # §5BB: `python3 job.py & wait $!` — the job's own failure
+            job = " ".join(_awaited_job(command, text).split())
+            if not job or (code > 128 and _sends_own_kill(command)):
+                continue
+            t, stages = job, [job]
         if len(stages) > 1 and _normalise_pipe_exit(" | ".join(stages), code, output) == 0:
             continue                                 # an early-closed pipe (`… | head`), as for the last one
         # the failing stage: the rightmost non-zero stage that runs code (review r1 (d): BASH_COMMAND names a
@@ -1120,6 +1273,10 @@ def _normalise_exit(command: str, exit_code, output: str = "", failures=None) ->
     code = _normalise_find_exit(command,
                                 _normalise_pipe_exit(command, exit_code, output), output)
     try:
+        if failures and int(code or 0) in _PIPE_CLOSED_EARLY_CODES:
+            last_code, last_stages, _t = _failure_parts(failures[-1])
+            if last_code == int(code) and _only_closed_pipes(last_stages):
+                code = 0
         if int(code or 0) == 0 and failures:
             got, _t = _list_failure(command, failures, output)
             if got:
@@ -1180,6 +1337,25 @@ _BG_NOTE = ("\n[NOTE: `&` detached a process — EXIT CODE 0 here means only tha
             "then read). Check it in a later command (its log, `pgrep`) before saying it works.]")
 
 
+def _waits_for_its_jobs(text: str) -> bool:
+    """§5BB: a `wait` after the last `&` start waits for every job (`a & b & wait`): their output IS in the
+    result."""
+    view = _shape_view(text)
+    ends = [e for _s, e, _seg in _background_starts(view)]
+    if not ends:
+        return False
+    inside = min(_subshell_closes(view, ends))           # a `wait` outside the subshell that started them is none
+    waited = set()
+    for m in re.finditer(r"(?:[;&|\n({]|\bthen|\bdo)\s*wait\b([^;&|\n)]*)", view):
+        if not ends[-1] <= m.start() < inside:
+            continue
+        args = _REDIR_AMP_RE.sub(" ", m.group(1)).split()
+        if not args:
+            return True
+        waited |= {"-n"} if "-n" in args else set(args)
+    return len(waited) >= len(ends)
+
+
 def _bg_detached(command: str) -> bool:
     """A bare `&` OUTSIDE heredoc bodies and quotes (r3 reader M4: `Tom &amp;
     Jerry` in a heredoc is data), not server-shaped (those are refused) and
@@ -1192,7 +1368,7 @@ def _bg_detached(command: str) -> bool:
     if _ends_its_background(cmd):             # §4UY C7: one reading of "the command ends what it started"
         return False
     cmd = _QUOTED_RE.sub(" ", cmd)
-    return bool(_BG_AMP_RE.search(cmd)) and not _detached_server_signals(cmd)
+    return bool(_BG_AMP_RE.search(cmd)) and not _detached_server_signals(cmd) and not _waits_for_its_jobs(cmd)
 
 
 #: §4IE: `find … 2>/dev/null` exits 1 whenever ANY directory under its root
@@ -1328,7 +1504,7 @@ def _bash_c(command: str, status_path: str = None) -> str:
     moved off 1/6, the failure taught the model nothing, and it re-ran the
     same broken probe. A pipeline's failure is the pipeline's failure.
     """
-    # §4UY C9/C10: the ERR/EXIT traps record every top-level failure in a status file the host reads back
+    # §4UY C9/C10: the ERR trap records every top-level failure in a status file the host reads back
     # (`read_status_file`) — none when the command reads statuses itself (`_reads_own_status`)
     traps = "" if _reads_own_status(command) else _status_traps(
         status_path or f"{_CONTAINER_STATUS_DIR}/{uuid.uuid4().hex}")
@@ -1765,16 +1941,34 @@ _NET_CLIENT_RE = re.compile(
     re.IGNORECASE)
 
 
+_NET_CLIENT_HEADS = frozenset("curl wget nc ncat netcat telnet httpx http https xh httpie ab hey wrk socat websocat "
+                              "lynx".split())
+
+
 def _command_probes_agent_port(command: str) -> bool:
-    """True iff a SHELL command actually probes the agent's ports: the
-    loopback URL must appear OUTSIDE data heredoc bodies AND a
-    network-client token must be present. Inline ``content`` (code handed
-    to an interpreter) is judged by the caller with the strict any-match
-    rule — executed code that mentions the URL is always suspect."""
-    stripped = _strip_data_heredocs(str(command))
-    if not _AGENT_PORT_PROBE_RE.search(stripped):
+    """True iff a SHELL command actually probes the agent's ports: a network client is given the loopback URL, or
+    code an interpreter runs (`-c`, a heredoc) names it and uses a client. §5BB: read per simple command —
+    `grep -rn "localhost:8000" src/ | grep requests` looks at files. A script file passed by name is judged by the
+    caller (`_AGENT_PORT_FILE_NOTE`)."""
+    cmd = str(command or "")
+    if not _AGENT_PORT_PROBE_RE.search(cmd):
         return False
-    return bool(_NET_CLIENT_RE.search(stripped))
+
+    def _code_probes(code: str) -> bool:
+        return bool(_AGENT_PORT_PROBE_RE.search(code) and _NET_CLIENT_RE.search(code))
+
+    outside = _AGENT_PORT_PROBE_RE.search(_strip_data_heredocs(cmd))
+    for head, args, _raw, _x in _shell_segments(cmd):
+        while head in ("if", "elif", "while", "until", "!") and args:     # `until curl -s localhost:8000; do …`
+            head, args = args[0].lower().rsplit("/", 1)[-1], args[1:]
+        if head in _NET_CLIENT_HEADS:
+            words = " ".join(args)
+            if _AGENT_PORT_PROBE_RE.search(words) or (outside and re.search(r"\$\{?[A-Za-z_]", words)):
+                return True                               # `export U=http://localhost:8000; curl $U/x`
+        elif re.fullmatch(r"python[\d.]*|node(?:js)?|ruby|perl|php", head) and _code_probes(" ".join(args)):
+            return True
+    return any(re.fullmatch(r"python[\d.]*|node(?:js)?|ruby|perl|php", reader) and _code_probes(body)
+               for _line, reader, body, _n in heredocs(cmd))
 
 _AGENT_PORT_PROBE_MSG = (
     "SANDBOX EGRESS BLOCKED (known blind spot — command NOT executed): "
@@ -1801,9 +1995,21 @@ _AGENT_PORT_PROBE_MSG = (
 # restarted the server — then keeps debugging against stale code. Observed
 # twice in the chess session. Same family as the loopback blind spot: the
 # tool must tell the truth, because the exit code lies.
-_HOST_PROCESS_RE = re.compile(
-    r"\b(?:pkill|killall)\b|\bkill\s+(?:-\w+\s+)?\$?\(?\s*(?:pgrep|pidof)\b",
-    re.IGNORECASE)
+def _host_process_note(command: str, exit_code, failures) -> str:
+    """The PID-namespace note for a command that kills by NAME, "" otherwise — and "" when it is known that the
+    kill found its process (`pkill` exits 1 when it matched nothing, and the shell recorded no such failure): that
+    was a process of this sandbox (§5BB: it was told "killed nothing")."""
+    try:
+        segs = _shell_segments(str(command or ""))
+    except Exception:  # noqa: BLE001
+        return ""
+    heads = {h for h, _a, _r, _x in segs}
+    if not (heads & {"pkill", "killall"} or ("kill" in heads and heads & {"pgrep", "pidof"})):
+        return ""
+    if not exit_code and "||" not in _QUOTED_RE.sub(" ", str(command)) and not _reads_own_status(command) and not any(
+            _command_head(_failure_parts(f)[2]) in ("pkill", "killall", "kill", "pgrep", "pidof") for f in failures or []):
+        return ""
+    return _HOST_PROCESS_NOTE
 
 #: a database CLIENT that found no server here: libpq (psql, psycopg, pg_dump…) and the MySQL client. 11-05 prod
 #: probe PG: told "postgres_admin" was gone, the model ran `psql` in the sandbox, read the socket error, then spent 6
@@ -1859,13 +2065,10 @@ def _no_db_server_note(output, context=None) -> str:
 
 _HOST_PROCESS_NOTE = (
     "\n\n--- 💡 SANDBOX PID NAMESPACE ---\n"
-    "You just tried to kill a process by name. The sandbox has its OWN pid "
-    "namespace: processes the USER runs on their machine (their "
-    "`python app.py`, their dev server) are NOT visible here, so this "
-    "command killed nothing even if it exited 0 — do NOT conclude the "
-    "server restarted. If the user runs the process, tell them: \"I've "
-    "changed <file>; restart it to pick up the fix.\" Only processes YOU "
-    "started inside this sandbox can be killed from here.\n"
+    "A kill by name reaches only processes started inside this sandbox; `pkill` / `killall` exit 1 when they find "
+    "none. A process the USER runs on their machine (their `python app.py`, their dev server) is NOT visible here "
+    "and was not restarted by this command. If the user runs it, tell them: \"I've changed <file>; restart it to "
+    "pick up the fix.\"\n"
     "------------------------"
 )
 
@@ -1890,100 +2093,75 @@ _AGENT_PORT_FILE_NOTE = (
 )
 
 
-_MISSING_NAME_RES = (
-    re.compile(r"can't open file ['\"]([^'\"]+)['\"]"),
-    re.compile(r"No such file or directory:? ['\"]([^'\"]+)['\"]"),
-    re.compile(r"(?m)^(?:[\w./-]+: )?([^\s:]+): No such file or directory"),
-    re.compile(r"ENOENT[^'\"]*['\"]([^'\"]+)['\"]"),
-    re.compile(r"Cannot find module ['\"]([^'\"]+)['\"]"),
-)
+#: programs of a command that change nothing, so running it a second time is safe
+_NO_EFFECT_HEADS = frozenset(
+    "cd pushd popd pwd ls cat head tail grep egrep fgrep rg wc cut tr sort uniq echo printf true false : test [ [[ "
+    "export unset set shopt sleep date which type file stat tac nl column for done fi".split())
+_VALUED_FLAGS = {"python": ("-W", "-X"), "node": ("-r", "--require", "--import"), "bash": ("-o", "-O", "+o", "+O")}
 
 
-def _missing_target_named_by(command: str, out: str) -> bool:
-    """§4LO: the root re-run is for a WRONG-CWD miss — the file the COMMAND
-    names was not where it looked. When the error names a file the command
-    does not mention (a data file the program looked for at runtime: node's
-    ENOENT, a script printing its own error), re-running elsewhere repeats
-    the program's side effects and the root's exit 0 replaced the real
-    failure (reproduced). Unknown (no name extractable) keeps the old rule."""
-    names = [m.group(1) for rx in _MISSING_NAME_RES for m in rx.finditer(out or "")]
-    if not names:
-        return True
-    cmd = str(command or "")
-    if re.match(r"\s*(?:npm|yarn|pnpm)\b", cmd) and any(Path(n).name == "package.json" for n in names):
-        return True                  # `npm start` names its package.json implicitly
-    return any(Path(n).name and Path(n).name in cmd for n in names)
+def _script_of(head: str, args: list, raw: str):
+    """(kind, script path) of a simple command that runs a script FILE — `python3 [flags] x.py`, `node x.js`,
+    `bash x.sh`, `./x.sh` — or None (`-c`, `-m`, any other program)."""
+    kind = ("python" if re.fullmatch(r"python[\d.]*", head) else "node" if head in ("node", "nodejs")
+            else "bash" if head in ("bash", "sh", "zsh", "dash", "ksh") else "")
+    if not kind:
+        word = next((w for w in str(raw).split() if "/" in w and w.rsplit("/", 1)[-1].lower() == head), "")
+        return ("path", word) if word else None
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in _VALUED_FLAGS[kind]:
+            skip = True
+        elif a.startswith(("-", "+")):
+            if a == "-" or re.match(r"-[a-zA-Z]*[cme]|--eval|--print", a):
+                return None
+        else:
+            return kind, a
+    return None
 
 
-def _looks_like_file_not_found(out) -> bool:
-    """Heuristic: did a command fail because the target file wasn't where it
-    looked? Used to trigger the project-scoped → root cwd retry. Matches the
-    common interpreter/shell messages (python, node, bash, cat, ...).
+def _never_started(command: str, out) -> str:
+    """The script that was not where its interpreter looked, when that failure proves NOTHING of the command took
+    effect; else "" (§5BB).
 
-    Guard (2026-07-22): a Python TRACEBACK means the interpreter FOUND and RAN
-    the script (it got past startup), so a "no such file" inside it is a
-    RUNTIME data-file error raised AFTER the script's side effects — not a
-    wrong-cwd miss. Re-running from another cwd would just repeat those side
-    effects (DB inserts, appends, API calls). A genuine wrong-cwd miss is a
-    startup error (`can't open file '…'`) with NO traceback, so this only
-    suppresses the unsafe re-run."""
-    if not isinstance(out, str):
-        return False
-    o = out.lower()
-    if "traceback (most recent call last)" in o:
-        return False
-    return (
-        "can't open file" in o
-        or "no such file or directory" in o
-        or "cannot find" in o
-        or "not found" in o and ".py" in o
-    )
-
-
-# Command heads that MUTATE state (create/remove/write/clone). If one of
-# these leads a non-final segment of a COMPOUND command, the file-not-found
-# heals must NOT re-run the whole command: the earlier segment already
-# committed its side effect, so the re-run fails differently (e.g.
-# `mkdir out && cat out/x` → the re-run's `mkdir out` fails "File exists",
-# `&&` short-circuits, and that non-file-not-found output is ADOPTED,
-# replacing the real cat error with a misleading one).
-_MUTATING_HEADS = frozenset({
-    "mkdir", "touch", "rm", "rmdir", "mv", "cp", "ln", "git", "wget",
-    "curl", "tee", "dd", "truncate", "install", "unzip", "tar", "chmod",
-    "chown", "sed", "npm", "pip", "pip3", "apt", "apt-get", "make",
-})
+    Only then may the command be run again from another folder. The old rule read any "no such file" / "cannot
+    find" as a wrong folder: a `make` that failed on a missing header was run again from the workspace root and
+    its error replaced, a type error of `tsc` too, and a payment script printing "customer not found" booked its
+    entry twice. So: the message is the interpreter's own about the very script the command names (python "can't
+    open file", node "Cannot find module" with an empty require stack, a shell "x.sh: No such file"), and every
+    other program of the command only reads."""
+    text = str(out or "")
+    try:
+        segs = _shell_segments(str(command or ""))
+    except Exception:  # noqa: BLE001
+        return ""
+    missing = ""
+    for head, args, raw, _x in segs:
+        if any(not str(w).startswith("/dev/") for w in _written_paths(head, args, raw)):
+            return ""
+        got = _script_of(head, args, raw)
+        if not got:
+            if head not in _NO_EFFECT_HEADS:
+                return ""
+            continue
+        kind, script = got
+        tail = r"(?:[^'\n]*/)?" + re.escape(re.sub(r"^(?:\./)+", "", script).lstrip("/"))
+        rx = {"python": rf"(?m)^\S*[Pp]ython[\d.]*: can't open file '{tail}'(?!: \[Errno (?!2\]))",
+              "node": rf"Cannot find module '{tail}'[\s\S]*requireStack: \[\]",
+              }.get(kind, rf"(?m)^(?:/\S*/)?(?:ba|da|z|k)?sh: (?:line \d+: |\d+: )?(?:cannot open |can't open )?'?(?:\./)*{tail}'?: "
+                          r"(?:No such file(?: or directory)?|not found)\s*$")
+        if missing or not re.search(rx, text):
+            return ""
+        missing = script
+    return missing
 
 
-#: A final segment headed by one of these is never re-run elsewhere.
-_DESTRUCTIVE_HEADS = frozenset({"rm", "rmdir", "unlink", "shred", "mv", "cp", "ln", "truncate", "dd",
-                                "rsync", "chmod", "chown", "tee"})
-
-
-def _rerun_unsafe(command: str) -> bool:
-    """True when re-running the WHOLE command could repeat a side effect: a
-    write redirect anywhere, a removing/moving verb anywhere (the final
-    segment too — a failed `rm notes.md` re-run from the root deleted the
-    root's copy), or a mutating verb in a non-final segment. Verbs are read
-    per simple command through wrappers (`FOO=1`, `sudo -u x`, `timeout 5`,
-    `nice`, `exec`, `xargs -0 -r`, `bash -c '…'` — fourth review: `xargs -0
-    rm` hid the verb). A read-only compound (cd/pwd/ls/cat/echo…) is safe."""
-    if not isinstance(command, str):
-        return False
-    segs = _shell_segments(command)
-    for i, (head, args, raw, _x) in enumerate(segs):
-        # a redirect that WRITES a file (`2>&1`, `>/dev/null` are not;
-        # a `>` inside quotes is not a redirect)
-        _unq = re.sub(r"'[^']*'|\"[^\"]*\"", "''", raw)
-        if re.search(r"&>>?\s*(?!/dev/null)\S|(?<![0-9&])>>?(?!&)\s*(?!/dev/null)\S|(?<=[0-9])>>?\s*(?!&|/dev/null)\S", _unq):
-            return True
-        if head == "find":
-            if any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for a in args):
-                return True
-        elif head in _DESTRUCTIVE_HEADS:
-            return True
-        elif i < len(segs) - 1 and head in _MUTATING_HEADS:
-            return True
-    return False
+def _first_attempt(out, where: str) -> str:
+    """What the first run said, for the note of a run from another folder (nothing of it is lost)."""
+    t = str(out or "").strip()
+    return f"The first attempt, from {where}, said: " + (t if len(t) <= 600 else t[:300] + " … " + t[-300:])
 
 
 # §4BX/#5 — raw-Playwright anonymity backstop. The `browser` tool enforces the
@@ -2109,6 +2287,95 @@ def _self_loading_overwrite(filename, content, host_path, sandbox_dir=None) -> s
     return _SELF_OVERWRITE_MSG.format(filename=filename, base=base)
 
 
+def _search_found_nothing(command: str, exit_code, pipe_codes, failures) -> str:
+    """The name of the search (`grep`, `rg`, `pgrep`) whose own status 1 is the command's, or "" when that is not
+    KNOWN (§5BB) — then the real exit code is shown.
+
+    Known: the command is that one search (behind loud `cd`s at most); the shell reported the last pipeline's
+    statuses and its search said 1 with nothing failed before it; or the ERR trap recorded that very search — it
+    records the last member of an `&&` list and never one that stopped the list."""
+    try:
+        code = int(exit_code or 0)
+    except (TypeError, ValueError):
+        return ""
+    if code not in (1,) + _PIPE_CLOSED_EARLY_CODES:
+        return ""
+    pipelines = _shell_pipelines(command)
+    stages = pipelines[-1]
+    head = _stage_head(stages[-1].lstrip("({ "))
+    if head not in _EXIT1_MEANS_NO_MATCH:
+        return ""
+    if len(stages) > 1 and (not pipe_codes or len(pipe_codes) != len(stages) or pipe_codes[-1] != 1
+                            or _an_upstream_stage_failed(command, pipe_codes)):
+        return ""
+    if len(stages) == 1 and code != 1:
+        return ""
+    if not re.search(r"[(){}]", _shape_view(command)) and all(
+            re.fullmatch(r"cd\s+[^<>]+", " | ".join(pl).strip()) for pl in pipelines[:-1]):
+        return head
+    want = _squeezed(stages[-1]).rstrip(")};")
+    times = sum(_squeezed(pl[-1]).rstrip(")};") == want for pl in pipelines)
+    seen = [f for f in failures or [] if _squeezed(_failure_parts(f)[2]) == want]
+    last = _failure_parts(failures[-1]) if failures else None
+    return head if (last and _squeezed(last[2]) == want and len(seen) >= times) else ""
+
+
+#: native tools the model tries to import; distinctive names only (`file_system`, `scratchpad` and `recall` are
+#: plausible local modules)
+_NATIVE_TOOL_NAMES = frozenset({
+    "knowledge_base", "system_utility", "manage_tasks", "web_search", "fact_check", "deep_research",
+    "vision_analysis", "update_profile", "browser"})
+_TOOL_AS_MODULE_RE = re.compile(r"No module named ['\"]([A-Za-z_]\w*)['\"]|acquired_skills/([A-Za-z_]\w*)\.py'?: \[Errno 2\]")
+
+
+def _tool_as_module_note(output, memory_dir=None) -> str:
+    """One line when a run failed because it imported one of the agent's own tools (a native one or an acquired
+    skill) as a Python module. After the run, from the real error — nothing is refused for it."""
+    for m in _TOOL_AS_MODULE_RE.finditer(str(output or "")):
+        name = m.group(1) or m.group(2)
+        try:
+            if name in _NATIVE_TOOL_NAMES or (
+                    memory_dir and (Path(memory_dir) / "acquired_skills" / f"{name}.py").is_file()):
+                return f"\n[NOTE: `{name}` is one of your tools, not a Python module: call it directly.]"
+        except (OSError, TypeError, ValueError):
+            continue
+    return ""
+
+
+def _imports_native_tool(code: str, near=()) -> str:
+    """The native tool a script imports as a TOP-LEVEL module, or "" — read from the parsed code, so
+    `from app.users import update_profile`, a comment or a string is none, nor a module of that name that stands
+    beside the script (§5BB)."""
+    import ast
+    try:
+        tree = parse_python(code)
+    except (SyntaxError, ValueError):
+        return ""
+    for node in ast.walk(tree):
+        names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                 else [node.module or ""] if isinstance(node, ast.ImportFrom) and not node.level else [])
+        for n in names:
+            top = n.split(".", 1)[0]
+            if top in _NATIVE_TOOL_NAMES and not any(
+                    (Path(d) / f"{top}.py").is_file() or (Path(d) / top).is_dir() for d in near if d):
+                return top
+    return ""
+
+
+def _repair_note(sent: str, saved: str, filename: str) -> str:
+    """What was changed in the code before it was saved, line by line, or "" (§5BB: an unmatched `)` left the file
+    without a word to the model)."""
+    import difflib
+    if sent.strip() == saved.strip():
+        return ""
+    changed = [ln[:160] for ln in difflib.unified_diff(sent.strip().splitlines(), saved.strip().splitlines(),
+                                                       lineterm="", n=0)
+               if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
+    more = f"\n… and {len(changed) - 8} more" if len(changed) > 8 else ""
+    return (f"\n\n[NOTE: the code you sent did not parse and was repaired before it ran; '{filename}' differs from "
+            f"what you sent (- sent, + saved):\n" + "\n".join(changed[:8]) + more + "]")
+
+
 async def tool_execute(filename: str = None, content: str = None, sandbox_dir: Path = None, sandbox_manager=None, scrapbook=None, args: list = None, memory_dir: Path = None, stateful: bool = False, command: str = None, workspace_model=None, container_workdir: str = None, **kwargs):
     # When a project is active, run from /workspace/projects/<id> so files
     # written via file_system (also scoped) read back. Passed ONLY when set,
@@ -2133,10 +2400,10 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
     # so the block teaches without burning a strike.
     _is_probe = bool(
         (command and _command_probes_agent_port(command))
-        # Inline code EXECUTES — keep the strict any-match rule there; a
-        # probe script always carries the URL, and file-writing belongs in
-        # file_system.write (which is not gated on content).
-        or (content and _AGENT_PORT_PROBE_RE.search(str(content)))
+        # Inline code probes only with a network client in it (§5BB: a config
+        # constant or a test string naming the URL is no probe) — the same
+        # reading an existing script gets below.
+        or (content and _AGENT_PORT_PROBE_RE.search(str(content)) and _NET_CLIENT_RE.search(str(content)))
     )
     if _is_probe:
         pretty_log(
@@ -2287,244 +2554,13 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                 "file with file_system(operation=\"write\") and then execute(command=...)."),
                 reason_code="execute_ambiguous_args")
 
-        # §4XC D1: THE command the model sent. Every guard below reads THIS, never `command` — the inline `-c`
-        # auto-convert further down rewrites `command` into `printf <base64> | base64 -d > … && bash …`, and the
-        # guards that used to read the rewrite saw only base64 (`bash -c 'cd /workspace; rm -rf projects; echo
-        # x'` ran past the bulk-removal guard, with no version kept). Enumerated by tests/test_4xc_shell_guards.py.
-        _sent = command
-
         # §4UY C1: the leading-`cd` rewrite is gone. It stripped `cd /opt|/home|/root|/app|/sandbox|/usr/src… &&`
         # and ran the rest in the project folder — `cd /opt/scratch && rm -rf *` became `rm -rf *` in the project,
         # while the original is safe (a failed `cd` stops the `&&` chain). 0 firings in the live log since 11-12.
-
-        # Inline `-c` handling. Inline `python -c "<body>"` / `bash -c
-        # "<body>"` is a recurring failure source: bash quote-escaping mangles
-        # f-strings / nested quotes (observed live: a one-line fix spiralled
-        # into ~15 turns of sed/-c quoting errors), and the model otherwise
-        # crams whole scripts into one `-c`.
         #
-        # We USED to REJECT every substantive inline body (>= 120 chars, >1
-        # `;`, or import+nested-quotes) and force the model to re-emit as
-        # file_system(write)+execute. That cost a turn EACH and fired on
-        # perfectly well-formed scripts — a multi-statement one-liner or a long
-        # body would run fine, yet got bounced. So now we split the action:
-        #
-        #   * AUTO-CONVERT a well-formed body into an in-sandbox file run. The
-        #     body is extracted with `shlex` (POSIX word-splitting — byte-
-        #     identical to what bash would hand the interpreter) and shipped
-        #     into the container via base64, so bash quoting can't corrupt it.
-        #     This is the CWD-Auto-fix philosophy applied one block down.
-        #   * BLOCK only the two shapes a redirect genuinely helps: an
-        #     acquired-skill call wrapped in `-c` (steer to the skill name),
-        #     and a body bash can't even parse / a piped-or-redirected inline
-        #     form we can't safely rewrite — re-emitting cleanly is the fix.
-        #
-        # The `-c` invocation is matched after an OPTIONAL command-separator
-        # prefix (`cd <dir> && …`, `… ; …`) because the model almost always
-        # works inside a project subdir (`cd projects/<id>/app && python3 -c
-        # "<body>"`). True one-liners (short, single-statement, no import)
-        # never enter this block and still run inline.
-        _inline_py_match = re.search(
-            r'(?P<sep>^|&&|\|\||;)\s*'
-            r'(?P<interp>python3?|bash)\s+-c\s+'
-            r'(?P<q>[\'"])(?P<body>.*)(?P=q)'
-            r'(?P<post>\s*(?:\|.*)?)$',
-            command, re.DOTALL,
-        )
-        if _inline_py_match and _several_inline_programs(command):
-            _inline_py_match = None          # §4YI: bash reads each body as it stands — run the list as sent
-        if _inline_py_match:
-            _body = _inline_py_match.group("body")
-            _body_compact = _body.strip()
-            _too_long = len(_body_compact) >= 120
-            _too_many_stmts = _body_compact.count(";") >= 2
-            # Acquired-skill wrap detection: the LLM trying to call a skill as a
-            # module/file — `from foo import foo` or `acquired_skills/foo.py`.
-            # Acquired skills are top-level tools; this ALWAYS blocks (with a
-            # skill-name hint), never auto-converts, regardless of length.
-            _skill_pattern = re.search(
-                r'from\s+([a-zA-Z_][\w]*)\s+import\s+\1\b', _body_compact)
-            _subprocess_pattern = re.search(
-                r'acquired_skills/([a-zA-Z_][\w]*)\.py', _body_compact)
-            _candidate_name = (_skill_pattern.group(1) if _skill_pattern
-                               else _subprocess_pattern.group(1) if _subprocess_pattern
-                               else None)
-            _nested_quotes = ("'" in _body_compact and '"' in _body_compact)
-            _has_import = bool(re.search(r'\b(?:from|import)\s+\w', _body_compact))
-            _risky_import = _has_import and _nested_quotes
-            # Only intervene when the body is substantive enough to deserve a
-            # file; otherwise fall through and run it inline.
-            if _too_long or _too_many_stmts or _risky_import or _candidate_name:
-                reason = []
-                if _too_long:
-                    reason.append(f"body is {len(_body_compact)} chars (>= 120)")
-                if _too_many_stmts:
-                    reason.append(f"{_body_compact.count(';')} semicolons (multi-statement)")
-                if _risky_import:
-                    reason.append("import + nested quotes (bash-escape corruption risk)")
-                if _candidate_name and not reason:
-                    reason.append("looks like an acquired-skill call wrapped in -c")
-                reason_str = "; ".join(reason)
-
-                # Decide whether the body is SAFE to auto-run as a file.
-                #
-                # The corruption mode is an UNESCAPED copy of the outer
-                # delimiter quote inside the body: bash splits the string there
-                # (close + reopen), silently changing the body's meaning — e.g.
-                # `-c "x = "literal""` turns the string literal into bare words.
-                # If the captured body contains the delimiter quote NOT preceded
-                # by a backslash, we cannot trust the inline form, so we BLOCK
-                # and let the model re-emit cleanly. A properly ESCAPED `\"` is
-                # fine (shlex unescapes it correctly), as is any body that never
-                # embeds its delimiter. A skill wrap is never auto-run either.
-                _delim = _inline_py_match.group("q")
-                _quote_safe = (
-                    not _candidate_name
-                    and len(re.findall(r'(?<!\\)' + re.escape(_delim), _body)) == 0
-                )
-
-                # Extract the body exactly as bash would unquote it. A
-                # ValueError from shlex means the quotes are unbalanced — the
-                # body is genuinely corrupt, so we cannot safely auto-run it. We
-                # also require the `-c` body to be the LAST token (no trailing
-                # pipe/redirect we'd have to faithfully reconstruct); anything
-                # fancier falls back to BLOCK.
-                _bash_body = None
-                _body_is_last = False
-                if _quote_safe:
-                    try:
-                        _toks = shlex.split(command)
-                    except ValueError:
-                        _toks = None
-                    if _toks:
-                        for _i, _t in enumerate(_toks):
-                            if (_t in ("python", "python3", "bash")
-                                    and _i + 1 < len(_toks)
-                                    and _toks[_i + 1] == "-c"
-                                    and _i + 2 < len(_toks)):
-                                _bash_body = _toks[_i + 2]
-                                _body_is_last = (_i + 3 == len(_toks))
-                                break
-
-                # AST-RESCUE (2026-07-14). Mixed/unescaped quotes defeat the
-                # shlex path above (`_quote_safe` False, or unbalanced-quote
-                # ValueError), so a long repair one-liner with both quote
-                # types got BLOCKED — in a live code-fix turn that cost a
-                # strike plus a ~4-step write-probe detour, twice. But the
-                # corruption the block protects against is bash mangling the
-                # inline form; the auto-convert transport (base64 → file)
-                # never lets bash see the body at all. So when the RAW
-                # regex-captured body parses as valid Python it is almost
-                # certainly the code the model intended — a transport-mangled
-                # or mis-captured body essentially never parses — and we can
-                # ship it as a file instead of blocking. Python only (bash
-                # has no cheap host-side parse), never a skill wrap, and no
-                # trailing pipe (regex `post` must be empty).
-                if (_bash_body is None
-                        and not _candidate_name
-                        and _inline_py_match.group("interp") != "bash"
-                        and not (_inline_py_match.group("post") or "").strip()):
-                    try:
-                        parse_python(_body)
-                    except (SyntaxError, ValueError):
-                        pass
-                    else:
-                        _bash_body = _body
-                        _body_is_last = True
-
-                if _bash_body is not None and _body_is_last:
-                    # --- AUTO-CONVERT → in-sandbox file run -------------------
-                    _interp = _inline_py_match.group("interp")
-                    _ext = "sh" if _interp == "bash" else "py"
-                    # Each converted script gets its OWN EMPTY directory. A
-                    # shared /tmp is an import minefield: Python puts the
-                    # SCRIPT'S directory at sys.path[0] — ahead of PYTHONPATH
-                    # — so any stale module in /tmp (e.g. an ai_model.py a
-                    # previous scaffolding script left there) silently
-                    # SHADOWS the workspace file of the same name. Observed
-                    # live 2026-08-01 (req 50855398): two consecutive
-                    # converted probes imported /tmp/ai_model.py instead of
-                    # the project's, struck out the turn at 6/6, and the
-                    # request aborted. An empty per-script dir has nothing
-                    # to shadow with.
-                    _dir = f"/tmp/_ghost_inline_{uuid.uuid4().hex[:8]}"
-                    _path = f"{_dir}/inline.{_ext}"
-                    _b64 = base64.b64encode(_bash_body.encode("utf-8")).decode("ascii")
-                    _prefix = command[:_inline_py_match.start()]
-                    _sep = _inline_py_match.group("sep")
-                    # `cd proj && python3 /tmp/.../inline.py` — cd (if any) is
-                    # preserved so the script's relative paths resolve like
-                    # the inline form did; the file is written to an absolute
-                    # /tmp path so the write itself is cwd-independent.
-                    #
-                    # For Python, `python -c "<body>"` puts the CWD on
-                    # sys.path ('' as sys.path[0]); running the converted
-                    # file puts the script dir there instead, so a body that
-                    # imports a module sitting in the working directory
-                    # breaks with ModuleNotFoundError (observed live,
-                    # 2026-07 chess trace: `from chess_engine import Board`
-                    # failed only BECAUSE of this conversion). Prepend the
-                    # runtime CWD to PYTHONPATH to keep the inline form's
-                    # import semantics; the empty script dir (above) keeps
-                    # sys.path[0] harmless.
-                    if _ext == "py":
-                        _invoke = ('PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" '
-                                   f"{_interp} {_path}")
-                    else:
-                        _invoke = f"{_interp} {_path}"
-                    _run = f"{_prefix}{_sep} {_invoke}".strip()
-                    command = (
-                        f"mkdir -p {_dir} && "
-                        f"printf %s {shlex.quote(_b64)} | base64 -d > {_path} "
-                        f"&& {_run}"
-                    )
-                    pretty_log(
-                        "Inline Script Auto-fixed",
-                        f"Converted inline `-c` body → {_path} via base64 "
-                        f"({reason_str}); running as a file to dodge bash "
-                        f"quote corruption.",
-                        icon=Icons.SHIELD,
-                    )
-                    # fall through to execution with the rewritten command
-                else:
-                    # --- BLOCK (skill-wrap, or a body we can't safely run) ----
-                    pretty_log(
-                        "Inline Script Blocked",
-                        f"Rejected inline `-c` body ({reason_str})",
-                        level="WARNING", icon=Icons.SHIELD,
-                    )
-
-                    # Targeted hint when the blocked body looks like a failed
-                    # attempt to call an acquired skill (2026-04-24 EA
-                    # incident). Acquired skills are TOP-LEVEL callable tools —
-                    # steer the retry to invoke by name, not write+execute.
-                    _skill_hint = ""
-                    if _candidate_name:
-                        _skill_hint = (
-                            f"\n\nHINT: The body looks like an attempt to call "
-                            f"the `{_candidate_name}` skill as a module / file. "
-                            f"Acquired skills are TOP-LEVEL TOOLS. Invoke it "
-                            f"directly as `{_candidate_name}(...)` — the same way "
-                            f"you'd call a built-in like `web_search`. Don't "
-                            f"import it, don't run its .py file, don't write a "
-                            f"wrapper script."
-                        )
-
-                    return _format_error(ToolOutcome.rejected(
-                        f"SYSTEM BLOCK: this inline `python -c '...'` / `bash -c "
-                        f"'...'` form was rejected. Trigger: {reason_str}. Bash "
-                        f"quote-escape corrupts f-strings and imported-symbol "
-                        f"calls — this is the pattern that caused the previous "
-                        f"run's SyntaxError. USE THIS PATTERN INSTEAD (both "
-                        f"tool_calls can be stacked in the SAME turn):\n\n"
-                        f"  1. file_system(operation=\"write\", path=\"probe.py\", "
-                        f"content=...)\n"
-                        f"  2. execute(filename=\"probe.py\")\n\n"
-                        f"For TRUE one-liners (<120 chars, single statement, no "
-                        f"imports) like `python3 -c \"import sys; print(sys.path)\"` "
-                        f"the inline form is still allowed."
-                        f"{_skill_hint}",
-                        reason_code="inline_shell_form_rejected"))
+        # §5BB (operator 12-29): a command runs EXACTLY as written. The block on inline `python -c` / `bash -c`
+        # bodies and their rewriting into a base64 file are gone: `shlex` does not expand `"…$NAME…"` as bash does,
+        # so the rewrite printed `$i` for 1 2 3 with exit 0, and the block refused `from datetime import datetime`.
 
         pretty_log("Shell Command", command, icon=Icons.TOOL_SHELL)
 
@@ -2538,7 +2574,7 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
         _metacog = kwargs.get("_metacog_bundle")
         try:
             from .validators import validate_shell
-            _shell_ok, _shell_reason = validate_shell(_sent)
+            _shell_ok, _shell_reason = validate_shell(command)
             # Released-workspace shell guard (2026-07-25 round 2): the
             # file-tool write block was bypassable via `execute` (redirects,
             # rm/mv/sed -i). A command that references a RELEASED project's
@@ -2546,19 +2582,19 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
             # create_version steer. Read-only commands pass untouched.
             if _shell_ok:
                 _rb = _released_shell_block(
-                    kwargs.get("project_store"), _sent, workdir=str(container_workdir or ""))
+                    kwargs.get("project_store"), command, workdir=str(container_workdir or ""))
                 if _rb:
                     return _format_error(_rb)
-                _sb = _supervisor_files_block(_sent, workdir=str(container_workdir or ""))   # §4XO run 7
+                _sb = _supervisor_files_block(command, workdir=str(container_workdir or ""))   # §4XO run 7
                 if _sb:
                     return ToolOutcome.rejected(_format_error(_sb), reason_code="supervisor_files_blocked")
-                _yb = _youtube_download_block(_sent)          # §4PI (R3-M5)
+                _yb = _youtube_download_block(command)          # §4PI (R3-M5)
                 if _yb:
                     return ToolOutcome.rejected(_format_error(_yb), reason_code="youtube_download_blocked")
                 # Backgrounded-server guard (2026-07-30, §4G): a detached
                 # server must go through manage_services, or it becomes an
                 # invisible port-holder the registry can't see or stop.
-                _db = _daemonized_server_block(_sent) or _foreground_server_block(_sent)
+                _db = _daemonized_server_block(command) or _foreground_server_block(command)
                 if _db:
                     # A refusal: the command is not run. Left as a string it
                     # classified OK, so a blocked daemon start booked a
@@ -2567,7 +2603,7 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                         _format_error(_db),
                         reason_code="daemonized_server_blocked")
                 # §4UY C6/C21: nothing it removes or overwrites is lost (one rule with file_system)
-                await asyncio.to_thread(_keep_versions_before_run, _sent, sandbox_dir,
+                await asyncio.to_thread(_keep_versions_before_run, command, sandbox_dir,
                                         str(container_workdir or ""))
         except Exception as _vexc:
             logging.getLogger("GhostAgent").debug("shell validator crashed: %s", _vexc)
@@ -2622,140 +2658,52 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
         else:
             output, _pipe_codes = _take_pipestatus(output)
             exit_code = _normalise_exit(command, exit_code, output)
-        if promoted_job is None and _bg_detached(_sent):
+        if promoted_job is None and _bg_detached(command):
             output = str(output or "") + _BG_NOTE                        # §4PH (R2-4)
-        # Root fallback for project-scoped commands. When a project is active
-        # the command runs from /workspace/projects/<id>, but the model may
-        # reference a file that lives at the sandbox ROOT — e.g. one it wrote
-        # in the SAME turn it switched into the project, before the switch
-        # took effect (observed: file_system write emitted just before the
-        # `switch` tool call → file at root, then `python3 chart.py` from the
-        # scoped cwd fails). If the scoped run failed with a file-not-found
-        # signature, retry once from the root. Safe: "can't open file" means
-        # nothing executed, so there are no partial side effects to repeat.
-        # Scope-flap heal (2026-07-18): the INVERSE of the heal below. This
-        # call ran WITHOUT a project workdir — stateful sessions opt out of
-        # scoping by design (kernel conn file pinned to /workspace), and a
-        # transient scope clear does the same — while a project is actually
-        # bound. A relative `python3 extract_data.py` then resolved against
-        # /workspace and died even though the file sits in the project dir.
-        # Live request 9c9b75aa burned FOUR strikes on this exact shape (the
-        # model even ran `pwd` — a later, scoped call — saw the right cwd,
-        # retried, failed again): the remap heal below is gated on the
-        # workdir kwarg, i.e. disabled precisely when this happens. Re-derive
-        # the project dir from the workspace-model mirror and retry once
-        # from there, with a note naming the actual mechanism.
-        if exit_code != 0 and exit_code not in _TIMEOUT_KILL_CODES and not _workdir_kw and _looks_like_file_not_found(output) and _missing_target_named_by(command, output) and not _rerun_unsafe(_sent):
-            _flap_pid = ""
-            try:
-                _flap_pid = str(getattr(
-                    workspace_model, "current_project_id", "") or "").strip().lower()
-            except Exception:
-                _flap_pid = ""
-            # Canonical 12-hex project ids only — a mocked/garbage mirror
-            # must not fabricate a workdir.
-            if not re.fullmatch(r"[0-9a-f]{12}", _flap_pid or ""):
-                _flap_pid = ""
-            if _flap_pid:
-                _proj_wd = f"/workspace/projects/{_flap_pid}"
-                pretty_log(
-                    "Project Path Heal",
-                    f"file-not-found with no project cwd while project "
-                    f"'{_flap_pid}' is bound — retrying from {_proj_wd}",
-                    level="INFO", icon=Icons.SHIELD,
-                )
-                _fh_out, _fh_code = await asyncio.to_thread(
-                    sandbox_manager.execute, cmd_str, timeout=_EXEC_TIMEOUT_S,
-                    spill_large_output=True, workdir=_proj_wd)
-                _fh_code, _fh_out, _fh_pipe = _read_shell_run(command, _fh_code, _fh_out,
-                                                               await _run_failures(cmd_str, sandbox_manager))
-                if _fh_code == 0 or not _looks_like_file_not_found(_fh_out):
-                    output, exit_code = _fh_out, _fh_code
-                    output = (output or "") + (
-                        f"\n[SYSTEM NOTE: the original attempt ran at /workspace "
-                        f"because this call opted out of project scoping (most "
-                        f"often stateful=true — the kernel session is pinned to "
-                        f"/workspace). It was retried from {_proj_wd} (the active "
-                        f"project) and that is the output above. For project "
-                        f"files either drop stateful, or use the absolute "
-                        f"project path.]")
-
-        if exit_code != 0 and exit_code not in _TIMEOUT_KILL_CODES and _workdir_kw and _looks_like_file_not_found(output) and _missing_target_named_by(command, output) and not _rerun_unsafe(_sent):
-            # Absolute-path variant first: when the command names files under
-            # `/workspace/...` a workdir change can't help (absolute paths are
-            # cwd-independent) — but the model almost always means the ACTIVE
-            # PROJECT's copy: file_system heals `/workspace/game.py` into the
-            # project dir, so the file the model just wrote/read really lives
-            # at /workspace/projects/<id>/game.py. Left alone, this asymmetry
-            # produced a 10+ turn ENOENT loop (2026-07 chess trace: `cd
-            # /workspace && python3 game.py`, `python3 /workspace/game.py`).
-            # Retry once with `/workspace` remapped to the scoped workdir.
-            # Safe: file-not-found means nothing executed. Skipped when the
-            # command already targets the scoped dir explicitly.
-            _remapped = None
-            if (container_workdir and container_workdir != "/workspace"
-                    and container_workdir not in command
+        # A script looked for in the wrong folder (§5BB: `_never_started` — ONLY when nothing of the command took
+        # effect; a command that may have had effects is never run twice). Three folders are possible:
+        #   * no workdir on this call while a project is bound (a stateful session, a scope change): the project;
+        #   * the command names /workspace/… while the file is the active project's: the same paths there;
+        #   * a file written to the workspace root just before the switch into the project: the root.
+        # The other run is adopted unless it could not find the script either, and its note carries what the
+        # first attempt said.
+        if promoted_job is None and exit_code != 0 and exit_code not in _TIMEOUT_KILL_CODES \
+                and _never_started(command, output):
+            _retry, _retry_kw, _note = command, {}, ""
+            if not _workdir_kw:
+                _flap_pid = str(getattr(workspace_model, "current_project_id", "") or "").strip().lower()
+                # Canonical 12-hex project ids only — a mocked/garbage mirror
+                # must not fabricate a workdir.
+                if re.fullmatch(r"[0-9a-f]{12}", _flap_pid):
+                    _proj_wd = f"/workspace/projects/{_flap_pid}"
+                    _retry_kw = {"workdir": _proj_wd}
+                    _note = (f"this call opted out of project scoping (most often stateful=true — the kernel session "
+                             f"is pinned to /workspace), so the command ran again from {_proj_wd} (the active "
+                             f"project): that is the output above. For project files either drop stateful, or use the "
+                             f"absolute project path.")
+            elif (container_workdir != "/workspace" and container_workdir not in command
                     and re.search(r"/workspace(?![\w-])", command)):
-                _remapped = re.sub(r"/workspace(?![\w-])", container_workdir, command)
-            if _remapped is not None:
-                pretty_log(
-                    "Project Path Remap",
-                    f"File not found under /workspace — retrying with paths "
-                    f"remapped to {container_workdir}. Original: {command[:80]}",
-                    level="INFO", icon=Icons.SHIELD,
-                )
-                # spill_large_output on the retry too — dropping it meant a
-                # noisy retried command dumped its full output into context,
-                # the exact flood the primary call's spill mode prevents.
-                _re_cmd = _bash_c(_remapped)
-                _re_out, _re_code = await asyncio.to_thread(
-                    sandbox_manager.execute,
-                    _re_cmd, timeout=_EXEC_TIMEOUT_S,
-                    spill_large_output=True, **_workdir_kw)
-                _re_code, _re_out, _re_pipe = _read_shell_run(_remapped, _re_code, _re_out,
-                                                              await _run_failures(_re_cmd, sandbox_manager))
-                if _re_code == 0 or not _looks_like_file_not_found(_re_out):
-                    output, exit_code, _pipe_codes = _re_out, _re_code, _re_pipe
-                    # Teach on EVERY adopted remap, not just clean exits.
-                    # The note used to ride only exit_code == 0 — so when a
-                    # remapped run failed for its own reasons (req A3: the
-                    # parser crashed on assembly expressions), the model was
-                    # never told its paths were being rewritten and kept
-                    # misaddressing /workspace for all 22 turns. The lesson
-                    # is about the PATH, not the run outcome.
-                    output = (output or "") + (
-                        f"\n[SYSTEM NOTE: paths under /workspace were remapped to "
-                        f"{container_workdir} (the active project's workspace) and "
-                        f"the command ran there"
-                        + ("" if exit_code == 0 else
-                           " (it failed for reasons UNRELATED to the path)")
-                        + ". Reference project files by BARE relative path "
-                          "instead.]")
+                _retry, _retry_kw = re.sub(r"/workspace(?![\w-])", container_workdir, command), _workdir_kw
+                _note = (f"paths under /workspace were remapped to {container_workdir} (the active project's "
+                         f"workspace) and the command ran there: that is the output above. Reference project files "
+                         f"by BARE relative path instead.")
             else:
-                # Root-cwd retry (relative paths, file at the sandbox root).
+                _note = ("the script is not in the active project's workspace; the command ran again from the sandbox "
+                         "ROOT (/workspace): that is the output above. Reference it as /workspace/<path>, or move it "
+                         "into the project.")
+            if _note:
+                pretty_log("Project Path Retry", f"script not found, nothing ran — trying again from "
+                           f"{_retry_kw.get('workdir', '/workspace')}: {_retry[:80]}", icon=Icons.SHIELD)
+                _re_cmd = _bash_c(_retry)
                 _re_out, _re_code = await asyncio.to_thread(
-                    sandbox_manager.execute, cmd_str, timeout=_EXEC_TIMEOUT_S,
-                    spill_large_output=True)
-                _re_code, _re_out, _re_pipe = _read_shell_run(command, _re_code, _re_out,
-                                                              await _run_failures(cmd_str, sandbox_manager))
-                # Same adoption guard as the two heals above: a scoped
-                # script that RAN and then died on a missing data file
-                # matches the file-not-found signature too, and adopting
-                # unconditionally replaced its real traceback with the
-                # root run's bogus "can't open file '<script>'".
-                if _re_code == 0 or not _looks_like_file_not_found(_re_out):
-                    output, exit_code = _re_out, _re_code
-                    # Say WHERE it ran — silently succeeding from the root
-                    # taught the model nothing, so its next command used the
-                    # scoped-relative path again and failed again.
-                    output = (output or "") + (
-                        "\n[SYSTEM NOTE: the target was not in the active "
-                        "project's workspace; this ran from the sandbox ROOT "
-                        "(/workspace)"
-                        + ("" if exit_code == 0 else
-                           " and failed there for reasons UNRELATED to the path")
-                        + ". Reference it as /workspace/<path>, or "
-                          "move it into the project.]")
+                    sandbox_manager.execute, _re_cmd, timeout=_EXEC_TIMEOUT_S,
+                    spill_large_output=True, **_retry_kw)
+                _re_fail = await _run_failures(_re_cmd, sandbox_manager)
+                _re_code, _re_out, _re_pipe = _read_shell_run(_retry, _re_code, _re_out, _re_fail)
+                if _re_code == 0 or not _never_started(_retry, _re_out):
+                    _first = _first_attempt(output, container_workdir or "/workspace")
+                    output, exit_code, _pipe_codes, _failures = (
+                        str(_re_out or "") + f"\n[SYSTEM NOTE: {_note} {_first}]", _re_code, _re_pipe, _re_fail)
         _dt = _time.time() - _t0
 
         # Budget reached with the command still alive and still working: it
@@ -2787,28 +2735,27 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
         _out_stripped = (output or "").strip()
         _no_output = (not _out_stripped
                       or _out_stripped == f"[SYSTEM ERROR]: Process failed (Exit {exit_code}) with no output.")
-        _grep_no_match = False
-        # …and only when every stage BEFORE the grep succeeded (§4LO)
-        if exit_code == 1 and _no_output and not _an_upstream_stage_failed(command, _pipe_codes):
-            _tail_seg = _shell_pipelines(command)[-1][-1]
-            try:
-                _tail_toks = shlex.split(_tail_seg)
-            except ValueError:
-                _tail_toks = _tail_seg.split()
-            while _tail_toks and re.fullmatch(r"[A-Za-z_]\w*=.*", _tail_toks[0]):
-                _tail_toks = _tail_toks[1:]
-            _tail_head = Path(_tail_toks[0]).name if _tail_toks else ""
-            _grep_no_match = _tail_head in _EXIT1_MEANS_NO_MATCH
-            if _grep_no_match:
-                # §4XC: `python3 build.py > log 2>&1; grep -n WARNING log` — the grep found nothing, but the build
-                # it reads FAILED: that earlier program's status is the run's, as under a final 0 (§4UY C9/C10)
-                _got, _what = _list_failure(command, _failures, output)
-                if _got:
-                    _grep_no_match = False
-                    exit_code = _got
-                    output = str(output or "") + _list_failure_note(_got, _what).replace(
-                        "the shell's own status was 0 (the LAST command of the list succeeded)",
-                        "the last command (a search) only found no match")
+        # §5BB: and only when it is KNOWN that the search ran and the 1 is its own (`_search_found_nothing`):
+        # behind `python3 build.py && grep …` a failed build was told "no matches", exit 0.
+        _counted_zero = bool(re.fullmatch(r"(?:(?:[^\n]*:)?0\s*)+", _out_stripped))      # `grep -c` prints its 0
+        _tail_head = (_search_found_nothing(command, exit_code, _pipe_codes, _failures)
+                      if _no_output or _counted_zero else "")
+        if _tail_head or (exit_code == 1 and _no_output
+                          and _stage_head(_shell_pipelines(command)[-1][-1]) in _EXIT1_MEANS_NO_MATCH):
+            # §4XC: `python3 build.py > log 2>&1; grep -n WARNING log` — the grep found nothing, but the build
+            # it reads FAILED: that earlier program's status is the run's, as under a final 0 (§4UY C9/C10)
+            # (`bash -c 'grep x f'` is a program that failed too, but it is the search itself, not an earlier one)
+            _earlier = list(_failures or [])
+            if _earlier and _squeezed(command).endswith(_squeezed(_failure_parts(_earlier[-1])[2])):
+                _earlier.pop()
+            _got, _what = _list_failure(command, _earlier, output)
+            if _got:
+                exit_code = _got
+                output = str(output or "") + _list_failure_note(_got, _what).replace(
+                    "the shell's own status was 0 (the LAST command of the list succeeded)",
+                    "the last command (a search) only found no match" if _tail_head else "the shell's own status was 1")
+                _tail_head = ""
+        _grep_no_match = bool(_tail_head)
 
         # Workspace command-outcome capture: record significant runs so
         # the user can later ask "what commands did I run yesterday?" or
@@ -2830,17 +2777,15 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
         if _grep_no_match:
             return (
                 "--- COMMAND RESULT ---\nEXIT CODE: 0\nSTDOUT/STDERR:\n"
+                + (_out_stripped + "\n" if _counted_zero else "") +
                 f"(no matches — `{_tail_head}` exited 1, which for this command "
                 "means the pattern/target was NOT FOUND, not that the command "
                 "failed.)"
             )
 
-        # A name-based kill in the sandbox can never touch a host process.
-        # Append the ground truth to BOTH outcomes — a "successful" pkill
-        # that killed nothing is the dangerous case (the model believes it
-        # restarted the user's server).
-        _host_proc_note = (_HOST_PROCESS_NOTE
-                           if _HOST_PROCESS_RE.search(command) else "")
+        # A name-based kill in the sandbox can never touch a host process:
+        # say so unless it is known that it found its process here.
+        _host_proc_note = _host_process_note(command, exit_code, _failures)
         if _host_proc_note:
             pretty_log(
                 "Sandbox PID Namespace",
@@ -2855,11 +2800,12 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                        level="INFO", icon=Icons.SHIELD)
 
         if exit_code != 0:
+            _tool_note = await asyncio.to_thread(_tool_as_module_note, output, memory_dir)
             return _append_note(
                 _format_error(
                     output or f"Process failed (Exit {exit_code}) with no output.",
                     exit_code=exit_code, elapsed_s=_dt,
-                ), _host_proc_note + _db_note)
+                ), _host_proc_note + _db_note + _tool_note)
 
         return (f"--- COMMAND RESULT ---\nEXIT CODE: {exit_code}\n"
                 f"STDOUT/STDERR:\n{output}{_host_proc_note}{_db_note}")
@@ -2941,7 +2887,10 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
             )
 
     # 1. Holistic Sanitization
+    _sent_code = str(content)
     content, syntax_error = await asyncio.to_thread(sanitize_code, content, str(filename))
+    if is_new_code and not syntax_error:
+        _probe_note += _repair_note(_sent_code, content, str(filename))
     
     if syntax_error:
         pretty_log("Sanitization Failed", syntax_error, level="WARNING", icon=Icons.BUG)
@@ -2956,33 +2905,17 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
         
     # 2. Hard Sandbox Guard against Native Tool Imports
     # The LLM frequently hallucinates that native JSON tools are importable Python modules.
-    # The list holds distinctive tool names that are never plausible local
-    # module names. The generic ones that collided with legitimate code —
-    # `file_system` (very common module name), `scratchpad`, `recall`
-    # — were REMOVED: a strong model importing a local `file_system.py` helper
-    # was getting its valid code hard-blocked. `browser` is KEPT: it's a
-    # prominent native tool the model does hallucinate importing, and a dedicated
-    # guard test pins it (the Pyodide-`browser` false positive is rare in this
-    # sandbox). The rest are unambiguous tool names.
     if ext == "py":
-        forbidden_modules = [
-            "knowledge_base", "system_utility", "manage_tasks",
-            "web_search", "fact_check", "deep_research",
-            "vision_analysis",
-            "update_profile", "browser",
-        ]
-        
-        # Check for direct imports or pip installs
-        for mod in forbidden_modules:
-            # We look for simple patterns: import mod, from mod import, !pip install mod
-            if re.search(rf"\bimport\s+{mod}\b", content) or re.search(rf"\bfrom\s+{mod}\s+import\b", content) or re.search(rf"pip\s+install\s+{mod}\b", content):
-                pretty_log("Sandbox Guard Invoked", f"Blocked hallucinated import: {mod}", level="WARNING", icon=Icons.SHIELD)
-                return _format_error(
-                    f"SYSTEM ERROR: FORBIDDEN IMPORT DETECTED -> '{mod}'\n"
-                    f"CRITICAL: '{mod}' is a Native JSON Tool, NOT a Python module.\n"
-                    f"You CANNOT import it or install it in this sandbox.\n"
-                    f"To use '{mod}', you MUST stop writing code and call the JSON tool directly!"
-                )
+        mod = await asyncio.to_thread(_imports_native_tool, content,
+                                      (host_path.parent, sandbox_dir) if isinstance(host_path, Path) else ())
+        if mod:
+            pretty_log("Sandbox Guard Invoked", f"Blocked hallucinated import: {mod}", level="WARNING", icon=Icons.SHIELD)
+            return _format_error(
+                f"SYSTEM ERROR: FORBIDDEN IMPORT DETECTED -> '{mod}'\n"
+                f"CRITICAL: '{mod}' is a Native JSON Tool, NOT a Python module.\n"
+                f"You CANNOT import it or install it in this sandbox.\n"
+                f"To use '{mod}', you MUST stop writing code and call the JSON tool directly!"
+            )
 
     # 3. Final Trim
     clean_content = content.strip()
@@ -3244,24 +3177,17 @@ if has_error:
     if is_new_code and _isreg(host_path, sandbox_dir):
         if _sap(host_path, sandbox_dir).st_size < 1_000_000:
             try:
-                # For Python files, indentation is semantic — two scripts that
-                # differ only in internal whitespace are NOT the same program.
-                # So for .py we do an (almost-)exact comparison: only outer
-                # whitespace is trimmed (because the caller pipeline strips
-                # `clean_content` above, so a trailing "\n" on disk would
-                # otherwise always force a rewrite).
-                # For other languages (shell, JS, …) the whitespace-
-                # insensitive heuristic still catches the LLM re-submitting
-                # cosmetically-reformatted but identical code.
-                ext_for_compare = rel_path.split('.')[-1].lower()
+                # Only outer whitespace is no difference (the pipeline strips
+                # `clean_content` above). §5BB: for shell and JS every
+                # whitespace used to count as none, so `[ "$X"="4" ]`
+                # corrected to `[ "$X" = "4" ]` was "the same code": the old
+                # file ran and nothing said so.
                 def _check_same():
                     # errors='replace' keeps this safe on near-binary files.
                     existing = _read_capped(host_path, max(_READ_CAP, 2 * len(clean_content) + 1024), sandbox_dir=sandbox_dir)
                     if existing is None:                    # §4XC (reader C M2): larger than the new code
                         return False
-                    if ext_for_compare == "py":
-                        return existing.strip() == clean_content.strip()
-                    return "".join(existing.split()) == "".join(clean_content.split())
+                    return existing.strip() == clean_content.strip()
                 is_same = await asyncio.to_thread(_check_same)
                 if is_same:
                     is_new_code = False

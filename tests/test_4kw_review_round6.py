@@ -9,7 +9,7 @@ import time
 import pytest
 
 from ghost_agent.tools.shell_analysis import _bulk_destructive, _released_written_ids, _written_paths, _shell_segments
-from ghost_agent.tools.execute import _released_shell_block, _rerun_unsafe
+from ghost_agent.tools.execute import _released_shell_block, _never_started
 
 REL = "48e0373aaab3"
 DEV = "111111111111"
@@ -81,7 +81,7 @@ def test_a_huge_quoted_argument_is_parsed_fast():
     cmd = "echo '" + "A" * 2_000_000 + "' | base64 -d > f"
     t = time.time()
     _bulk_destructive(cmd, [REL], "/workspace")
-    _rerun_unsafe(cmd)
+    _never_started(cmd, "")
     assert time.time() - t < 1.0
 
 
@@ -126,11 +126,13 @@ def test_written_paths(head, args, raw, written):
 
 
 @pytest.mark.parametrize("cmd,unsafe", [
-    ("(rm notes.md)", True), ("( rm notes.md )", True), ('bash -lc "rm notes.md"', True),
-    ("cat missing.txt # > out.txt", False), ("cmd 2> err.log; cat missing", True),
+    ("(rm notes.md); python3 run.py", True), ("( rm notes.md ); python3 run.py", True),
+    ('bash -lc "rm notes.md"; python3 run.py', True),
+    ("python3 run.py # > out.txt", False), ("cmd 2> err.log; python3 run.py", True),
 ])
 def test_the_rerun_guard_fifth_review(cmd, unsafe):
-    assert _rerun_unsafe(cmd) is unsafe
+    miss = "python3: can't open file '/workspace/run.py': [Errno 2] No such file or directory"
+    assert bool(_never_started(cmd, miss)) is not unsafe
 
 
 def test_nesting_past_the_limit_fails_closed():

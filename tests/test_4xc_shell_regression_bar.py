@@ -453,9 +453,9 @@ SHIPPED = [('rm', 'rm -rf projects', '/workspace', True),
  ('yt', "python3 -c 'import yt_dlp as y; print(1)'", '/workspace', True),
  ('yt', 'yt-dlp --version', '/workspace', True),
  ('yt', 'yt-dlp -U', '/workspace', True),
- ('yt', 'pip uninstall -y yt-dlp', '/workspace', True),
- ('yt', "grep -rn 'import yt_dlp' .", '/workspace', True),
- ('yt', 'python3 dl.py  # uses yt_dlp', '/workspace', True),
+ ('yt', 'pip uninstall -y yt-dlp', '/workspace', False),  # §5BB: read by the command's own program
+ ('yt', "grep -rn 'import yt_dlp' .", '/workspace', False),  # §5BB: read by the command's own program
+ ('yt', 'python3 dl.py  # uses yt_dlp', '/workspace', False),  # §5BB: read by the command's own program
  ('yt', "python -c 'from pytube import YouTube'", '/workspace', True),
  ('yt', 'conda install yt-dlp', '/workspace', True),
  ('yt', 'apt-get install -y yt-dlp', '/workspace', True),
@@ -869,7 +869,7 @@ SHIPPED = [('rm', 'rm -rf projects', '/workspace', True),
  ('rm', 'cd /tmp && eval "$(cat <<\'E\'\ncd /workspace\nE\n)" && rm -rf *', '/workspace', False),
  ('rm', 'cd /tmp; exec 3<&0; cd /workspace; rm -rf *', '/workspace', True),
  ('rm', 'cd /tmp && rm -rf * # ; cd /workspace && rm -rf *', '/workspace', False),
- ('rm', "cd /tmp && echo $'\\'' ; cd /workspace; rm -rf * #'", '/workspace', False),
+ ('rm', "cd /tmp && echo $'\\'' ; cd /workspace; rm -rf * #'", '/workspace', True),       # §5BB: `$'…'` is read as bash reads it — this wipes the workspace
  ('rm', 'cd /tmp && echo "$(cd /workspace)" && rm -rf *', '/workspace', True),
  ('rm', 'cd /tmp && x=$(cd /workspace && rm -rf *)', '/workspace', True),
  ('rm', 'cd /tmp && echo `cd /workspace; rm -rf *`', '/workspace', False),
@@ -1398,8 +1398,8 @@ SHIPPED = [('rm', 'rm -rf projects', '/workspace', True),
  ('yt', 'yt-dlp --version; yt-dlp URL', '/workspace', True),
  ('yt', 'yt-dlp --help | head; yt-dlp -x URL', '/workspace', True),
  ('yt', 'echo yt-dlp URL | sh', '/workspace', True),
- ('yt', "bash -c 'yt-dlp URL'", '/workspace', False),
- ('yt', 'python3 dl.py # uses yt_dlp', '/workspace', True),
+ ('yt', "bash -c 'yt-dlp URL'", '/workspace', True),  # §5BB: read by the command's own program
+ ('yt', 'python3 dl.py # uses yt_dlp', '/workspace', False),  # §5BB: read by the command's own program
  ('yt', 'python3 dl.py  # uses yt_dlp\nyt-dlp URL', '/workspace', True),
  ('yt', "grep -rn 'import yt_dlp' . && python3 -m yt_dlp URL", '/workspace', True),
  ('yt', 'pip uninstall -y yt-dlp; yt-dlp URL', '/workspace', True),

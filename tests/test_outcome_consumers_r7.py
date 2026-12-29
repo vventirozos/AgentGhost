@@ -402,7 +402,7 @@ class TestEveryDeclarationIsTheRightOne:
             for kw in n.keywords
             if kw.arg == "reason_code" and isinstance(kw.value, ast.Constant)
         }
-        for code in ("inline_shell_form_rejected", "shell_command_rejected"):
+        for code in ("shell_command_rejected",):
             assert code in declared, f"{code} is no longer declared"
 
     def test_no_skill_creation_failure_is_a_bare_string(self):

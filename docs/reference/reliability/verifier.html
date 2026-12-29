@@ -360,7 +360,7 @@
   <ul>
     <li><code>tools_run_this_turn</code> accumulates across the whole <strong>request</strong>, not one turn, so a scratch write at step 5 of 16 poisoned the verdict at step 16, the auto-repair round, <em>and</em> the post-reply async re-verify.</li>
     <li>The auto-repair round was <strong>unwinnable by construction</strong> — no amount of re-checking can make a deliberately-deleted file reappear. The bounded repair attempt was spent for nothing.</li>
-    <li>The <a href="../coding/execute.html">execute</a> tool's inline-<code>python -c</code> block message <em>prescribes</em> <code>file_system(write, path="probe.py")</code> as the sanctioned workaround. The agent was refuted for obeying another subsystem's instruction.</li>
+    <li>The <a href="../coding/execute.html">execute</a> tool's inline-<code>python -c</code> block message (gone since &sect;5BB) <em>prescribed</em> <code>file_system(write, path="probe.py")</code> as the sanctioned workaround. The agent was refuted for obeying another subsystem's instruction.</li>
   </ul>
   <p>The late <code>REFUTED</code> would have backfilled a correct turn into the learning corpus as a FAILURE and scrubbed its lessons; only the operator's human label (<code>_human_label_locked</code>) withheld it. Without the thumbs-up this would have been silent label noise.</p>
 

@@ -1,147 +1,78 @@
 import re
 import tokenize
 import io
-from typing import Optional, Tuple, List
+from typing import Optional, Tuple
 
 from .pysyntax import parse_python
 
-# Upper bound on input size for the *looser* fence scans. The strict
-# primary pattern is newline-anchored and safe at any size; the tolerant
-# fallbacks are only needed for short, malformed model output, so on very
-# large inputs we skip them entirely (defense-in-depth against pathological
-# inputs in addition to the de-ambiguated regexes below).
-_MAX_FENCE_SCAN = 200_000
-
-# Opening fence for the tolerant fallback scan: ``` + optional spaces +
-# optional language tag + at most one separator (space or newline). All
-# three runs are greedy and none of them can match a backtick, so this
-# prefix alone matches in linear time with no backtracking.
-_LOOSE_FENCE_OPEN = re.compile(r'```[ \t]*[a-zA-Z0-9_.+-]*[ \t\n]?')
+#: a line that is a Markdown fence: three backticks and an info string without a backtick
+_FENCE_LINE_RE = re.compile(r"[ \t]*```[ \t]*([^\n`]*?)[ \t]*")
+#: the language word that may open a fence with the code on the SAME line (```` ```python x = 1 ````)
+_LANG_WORDS = frozenset(("python python3 py bash sh shell zsh js javascript mjs cjs node ts typescript html css json "
+                         "yaml yml csv xml text txt").split())
 
 
-def _loose_fence_bodies(text: str) -> List[str]:
-    """Bodies of loosely-fenced ``` blocks, found in linear time.
+def _after_fence(line: str) -> str:
+    """What stands on the opening fence's own line after the language word ("" for an ordinary fence)."""
+    info = line.strip()[3:].strip()
+    word, _, rest = info.partition(" ")
+    if word.lower() in _LANG_WORDS:
+        return rest.strip()
+    return "" if re.fullmatch(r"[\w.+-]*", info) else info
 
-    Equivalent to ``re.findall(r'```<prefix>(.*?)```', text, re.DOTALL)``
-    but immune to the quadratic backtracking that lazy-body pattern hits
-    when an opening fence has no closing fence (see comment at use site).
-    """
-    bodies: List[str] = []
-    pos = 0
-    while True:
-        m = _LOOSE_FENCE_OPEN.search(text, pos)
-        if m is None:
-            break
-        close = text.find('```', m.end())
-        if close == -1:
-            break
-        bodies.append(text[m.end():close])
-        pos = close + 3
-    return bodies
+
+def _is_python(text: str) -> bool:
+    try:
+        parse_python(text)
+        return True
+    except (SyntaxError, ValueError):
+        return False
 
 
 def extract_code_from_markdown(text: str, filename: str = "") -> str:
-    """
-    Extracts code from markdown blocks if present.
+    """The code of a content that is, as a WHOLE, one fenced block; any other text unchanged (outer whitespace
+    stripped).
 
-    When the model emits multiple code blocks (e.g. an example followed by
-    the real implementation), we pick the LONGEST block — in practice that
-    is the actual executable payload. The previous version used a single
-    non-greedy regex match which stopped at the FIRST closing fence, so a
-    Python file containing ``` inside a docstring would be silently cut
-    short.
-
-    Nested-fence handling: a fenced block that itself contains ``` (e.g. a
-    markdown sample wrapping a python sample) is hard to disambiguate with
-    pure regex. We deliberately prefer the LONGEST candidate fence — that
-    is almost always the outer block, which preserves the inner fences
-    intact for downstream parsers. If that heuristic ever picks wrong, the
-    inner fence is still recoverable from the returned text.
-
-    Fallback path: if there's no complete fenced block at all, we return
-    the input unchanged (lightly stripped). This preserves model intent
-    rather than silently truncating to whatever happens to follow a stray
-    ``` opening.
-    """
+    §5BB: it used to take the longest fenced block found ANYWHERE. A setup script that writes a README holding a
+    ```` ```bash ```` sample was saved and run as that sample alone, exit 0, the rest gone. So the wrapper is taken
+    off only when the text begins with a fence and that fence closes at its end. A fence that never closes (a
+    message cut off) is taken off too: a first line of three backticks is code in no language. One pass over the
+    lines."""
     if not text:
         return ""
+    s = text.strip()
+    if not s.startswith("```"):
+        return s
+    first, newline, rest = s.partition("\n")
+    if not newline:                                      # all on one line
+        if len(s) > 6 and s.endswith("```") and "```" not in s[3:-3]:
+            return _after_fence(s[:-3]).strip() or s
+        word = s[3:].split(" ", 1)[0].lower()
+        return _after_fence(s) or s if word in _LANG_WORDS else s
+    if not _FENCE_LINE_RE.fullmatch(first):
+        return s
+    lead = _after_fence(first)
+    body = (lead + "\n" if lead else "") + rest
+    if not body.endswith("```"):
+        if any(_FENCE_LINE_RE.fullmatch(ln) for ln in body.split("\n")):
+            return s                                     # it closed earlier: text follows the block
+        return body.strip().rstrip("`")
+    body = body[:-3]
+    if str(filename).rsplit(".", 1)[-1].lower() == "py" and _is_python(body):
+        return body.strip()
+    depth = 0
+    for ln in body.split("\n"):
+        m = _FENCE_LINE_RE.fullmatch(ln)
+        if not m:
+            continue
+        if m.group(1):
+            depth += 1                                   # a sample inside the block
+        elif depth:
+            depth -= 1
+        else:
+            return s                                     # the first fence closes here: several blocks
+    return s if depth else body.strip()
 
-    # Primary pattern (per audit guidance). Strict newline-anchored fences
-    # so we don't accidentally match inline backticks. `re.DOTALL` lets
-    # `.` cross newlines inside the body capture.
-    primary_pattern = re.compile(r'```(?:\w+)?\n(.*?)\n```', re.DOTALL)
-    matches = primary_pattern.findall(text)
-
-    # Secondary, looser pass as a tolerant fallback (handles fences with
-    # trailing spaces, missing language tag, or content on the same line as
-    # the opening fence). Combine candidates from both passes; the LONGEST
-    # match wins, regardless of which pass produced it.
-    #
-    # This pass is deliberately NOT a single regex. The obvious pattern —
-    # opening-fence prefix + lazy `(.*?)` body + closing ``` — is quadratic
-    # whenever an opening fence has no closing fence after it: the space
-    # run after ``` can be split between the prefix's `[ \t]*` and the
-    # DOTALL body, and on overall failure the engine retries every split
-    # (measured: 16K trailing spaces ≈ 1.2s, ~minutes at the 200KB cap —
-    # a DoS reachable from any code the model writes). Instead we match
-    # only the opening prefix (greedy, unambiguous, linear) and locate the
-    # closing fence with str.find — same semantics, O(n) total.
-    if len(text) <= _MAX_FENCE_SCAN:
-        matches.extend(_loose_fence_bodies(text))
-
-    if matches:
-        # Guard against mangling raw-code files that contain fenced
-        # examples inside docstrings (sphinx / mkdocs style).
-        # Previously `extract_code_from_markdown` always pulled the
-        # longest fence match, so a perfectly valid Python file whose
-        # docstring embedded ```python … ``` got REPLACED by just the
-        # inner `x = 1` snippet — the rest of the file silently
-        # dropped. The agent would then write `x = 1` to disk,
-        # execute it, and get a meaningless success with none of the
-        # real logic.
-        #
-        # The fix: if the input, taken as a whole, already parses
-        # cleanly in the target language, treat it as raw code that
-        # HAPPENS to contain markdown-style examples — return the
-        # input unchanged. Only when the whole thing is unparseable
-        # (i.e. the fence IS the intended payload, wrapped in prose)
-        # do we extract.
-        ext = str(filename).split('.')[-1].lower() if filename else ""
-        if ext == "py":
-            try:
-                parse_python(text)
-                # The whole input is valid Python → keep it whole.
-                # The trailing `.strip()` here matches the old return
-                # shape (downstream expects stripped content).
-                return text.strip()
-            except SyntaxError:
-                pass
-        best = max(matches, key=len)
-        # NB: do NOT `.strip('`')` here. The regex already excludes the
-        # fence delimiters from the capture group, so any backtick in
-        # `best` is part of the payload (e.g. shell command substitution
-        # `echo \`date\``). Stripping them corrupted valid non-Python code.
-        return best.strip()
-
-    # Truncated block with no closing ticks (model output got cut off
-    # mid-stream). Match the opening fence + the rest. We `.rstrip('`')`
-    # (TRAILING only) here — a malformed close (`...`` instead of ````)
-    # leaves dangling fence backticks at the end; leading backticks, by
-    # contrast, are legitimate payload (the opening fence was already
-    # consumed by the prefix). Same de-ambiguated prefix as above.
-    truncated_pattern = re.compile(
-        r'```[ \t]*[a-zA-Z0-9_.+-]*[ \t\n]?(.*)',
-        re.DOTALL | re.IGNORECASE,
-    )
-    if len(text) <= _MAX_FENCE_SCAN:
-        match = truncated_pattern.search(text)
-        if match:
-            return match.group(1).strip().rstrip('`')
-
-    # No fence at all — return the whole input as-is (whitespace-stripped).
-    # We deliberately do NOT `.strip('`')` here: an unfenced input may
-    # legitimately contain backticks at its edges (e.g. shell-quoted code).
-    return text.strip()
 
 def _repair_line(line: str) -> str:
     """
@@ -469,10 +400,8 @@ def sanitize_code(content: str, filename: str) -> Tuple[str, Optional[str]]:
     content = _strip_cdata_envelope(content)
     content = _try_html_unescape_rescue(content, ext)
 
-    # 1. Extract from Markdown. Pass the filename so the extractor
-    # can skip extraction when the input is already valid code for
-    # the target language — protects against mangling raw files that
-    # embed fenced examples in their docstrings.
+    # 1. Take off a Markdown fence around the WHOLE content (never a
+    # block out of its middle).
     content = extract_code_from_markdown(content, filename=filename)
 
     # 1.5 Scrub Control Characters (Prevent ^H / Backspace injection)
