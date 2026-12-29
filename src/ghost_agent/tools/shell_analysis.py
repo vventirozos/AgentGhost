@@ -143,6 +143,83 @@ def _split_shell_sep(cmd: str) -> list:
     return out
 
 
+def _span_end(s: str, i: int) -> int:
+    """Where the quoted or substituted span that starts at `s[i]` ends (`'…'`, `"…"`, `` `…` ``, `$(…)`,
+    `$((…))`, `${…}`, `\\x`), or `i` when none starts there."""
+    n, c = len(s), s[i]
+    if c == "\\":
+        return min(n, i + 2)
+    if c == "'":
+        j = s.find("'", i + 1)
+        return n if j < 0 else j + 1
+    if c in "\"`":
+        j = i + 1
+        while j < n and s[j] != c:
+            j += 2 if s[j] == "\\" else 1
+        return min(n, j + 1)
+    if c == "$" and s[i + 1:i + 2] in ("(", "{"):
+        o, k, d, j = s[i + 1], {"(": ")", "{": "}"}[s[i + 1]], 1, i + 2
+        while j < n and d:
+            if s[j] in "\\'\"":
+                j = _span_end(s, j)
+                continue
+            d += (s[j] == o) - (s[j] == k)
+            j += 1
+        return j
+    return i
+
+
+#: a redirection operator at an unquoted position: its descriptor (`2`, `&`, `{fd}`) and the operator
+_REDIR_OP_RE = re.compile(r"(?:\{\w+\}|\d+|&)?(?:>>|>\||>&|<<<|<<-?|<>|<&|>|<)")
+
+
+def split_redirects(seg: str):
+    """THE reader of redirections (§5BB): ``(the simple command without them, [files they WRITE])``.
+
+    Quote-aware, so `> "my notes.txt"`, `>'a b'`, `> my\\ notes.txt`, `>|f`, `&>f`, `2>f` and `>&f` name their
+    file and the `>` of `grep '>' f`, `$((a > b))` or `[[ a > b ]]` names none. A copy onto a descriptor
+    (`2>&1`, `>&-`), a device and an input (`<`, `<<EOF`, `<<<`) write nothing. A target holding `$VAR` is
+    returned as it stands. (It blanked the quotes first: `cat > "app.py"` kept no earlier version of the file
+    and passed the wall of a released project.)"""
+    import shlex
+    out, targets, i, n, word = [], [], 0, len(seg), 0        # `word`: where the current word starts in seg
+    if re.match(r"\s*\[\[(?=\s)", seg):
+        return seg, []
+    while i < n:
+        j = _span_end(seg, i)
+        if j > i:
+            out.append(seg[i:j])
+            i = j
+            continue
+        m = _REDIR_OP_RE.match(seg, i) if i == word or seg[i] in "<>&" else None
+        if not m or (seg[i] == "&" and m.group(0)[1] != ">"):
+            out.append(seg[i])
+            i += 1
+            if seg[i - 1].isspace():
+                word = i
+            continue
+        op = m.group(0).lstrip("0123456789&") if m.group(0)[0] != "{" else m.group(0).split("}", 1)[1]
+        i = m.end()
+        while i < n and seg[i] in " \t":
+            i += 1
+        start = i
+        while i < n and not seg[i].isspace() and seg[i] not in "<>;|&()":
+            i = max(i + 1, _span_end(seg, i))
+        raw = seg[start:i]
+        out.append(" ")
+        word = i
+        if op.startswith("<") or not raw:
+            continue
+        try:
+            name = "".join(shlex.split(raw))
+        except ValueError:
+            name = raw.strip("'\"")
+        if (op == ">&" and re.fullmatch(r"\d+-?|-", name)) or not name or name.startswith("/dev/"):
+            continue
+        targets.append(name)
+    return "".join(out), targets
+
+
 #: wrappers that run the next word as the command, and the options of each
 #: that take a value
 _WRAPPERS = {"sudo": {"-u", "-g", "-C", "-h", "-p", "-U"}, "doas": {"-u", "-C"}, "env": {"-u", "-C", "-S"},
@@ -205,6 +282,9 @@ def _shell_segments(cmd: str, _depth: int = 0) -> list:
             return [("rm", ["-rf", _UNKNOWN], str(cmd)[:200], False)]
         return []
     text, bodies = _strip_heredocs(_shrink_quotes(str(cmd or "")))
+    if "$'" in text or '$"' in text:
+        from .validators import _ansi_c_unquote
+        text = _ansi_c_unquote(text)                     # `> $'a b.txt'` names `a b.txt`
     out = []
     # code quoted as text (a lesson's fix, an inline snippet): the
     # parenthesis split below would cut `shutil.rmtree('projects')` apart
@@ -218,10 +298,11 @@ def _shell_segments(cmd: str, _depth: int = 0) -> list:
         if "$(" in seg or "`" in seg:
             seg = _resolve_substitutions(seg, extra, _depth)
         out.extend(extra)
+        plain_seg, redirected = split_redirects(seg)     # a redirection is no argument of the program
         try:
-            toks = shlex.split(seg, posix=True)
+            toks = shlex.split(plain_seg, posix=True)
         except ValueError:
-            toks = seg.split()
+            toks = plain_seg.split()
         via_xargs = False
         assigns = {}
         while toks:
@@ -247,6 +328,8 @@ def _shell_segments(cmd: str, _depth: int = 0) -> list:
                 toks = toks[1:]
         if not toks:
             env.update(assigns)                          # `D=projects; rm -rf $D`
+            if redirected:
+                out.append((":", [], seg, False))        # `> app.py` alone empties the file
             continue
         local_env = dict(env, **assigns)
         toks = [_subst_vars(t, local_env) for t in toks]
@@ -807,9 +890,7 @@ def _written_paths(head: str, args: list, raw: str) -> list:
     Sources of a copy are read, not written (fourth review); `find -exec
     grep`, `tar -czf /tmp/x.tgz .`, a `>` inside `$(( ))` or a heredoc body
     are no writes (fifth review)."""
-    unq = re.sub(r"'[^']*'|\"[^\"]*\"|\$\(\([^)]*\)\)", "''", raw)
-    out = [m.group(1) for m in re.finditer(r"(?:\d?>>?\|?|&>>?)\s*(?!&)([^\s;|&<>()]+)", unq)
-           if m.group(1) != "/dev/null"]
+    out = split_redirects(raw)[1]
     plain = [a for a in args if not a.startswith("-")]
     if head in ("cp", "install", "ln", "rsync", "scp"):
         if "-t" in args and args.index("-t") + 1 < len(args):
@@ -855,6 +936,8 @@ def _written_paths(head: str, args: list, raw: str) -> list:
         sub = [a for a in plain if a != cdir]
         if sub and sub[0] in _GIT_WRITES:
             out.append(cdir or ".")
+            if sub[0] in ("checkout", "restore", "rm", "mv"):       # the files it NAMES (§5BB: `git checkout -- f`)
+                out += [f"{cdir}/{a}" if cdir and not a.startswith("/") else a for a in sub[1:]]
     elif head == "find":
         expr_at = next((i for i, a in enumerate(args) if a.startswith("-") or a in ("(", "!")), len(args))
         expr = args[expr_at:]
