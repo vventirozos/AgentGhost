@@ -11,6 +11,7 @@ a faked SSE stream, and the 👍/👎 rating path (human outcome labels →
 are not exercised.
 """
 
+import gc
 import importlib.machinery
 import importlib.util
 import io
@@ -38,6 +39,17 @@ REPO_CLI = (Path(__file__).resolve().parents[1]
 # tool; mutants go to a temp copy and the deployed file is never written.
 _CLI_OVERRIDE = os.environ.get("GHOST_CLI_PATH")
 CLI_PATH = Path(_CLI_OVERRIDE) if _CLI_OVERRIDE else REPO_CLI
+
+@pytest.fixture(autouse=True)
+def _files_left_open_by_others():
+    """The prompt's event loop uses select(), which takes no file number over 1023 and then spins for ever (proven
+    2026-12-29, twice). What earlier tests of this worker only forgot is closed by the collector; the rest is named."""
+    def next_number():
+        with open(os.devnull) as probe:
+            return probe.fileno()
+    if next_number() >= 1000:
+        gc.collect()
+        assert next_number() < 1000, "earlier tests left about a thousand files open"
 
 
 def _load():
@@ -1097,9 +1109,6 @@ class TestInterrupts:
 
     def test_idle_ctrl_c_clears_the_line_and_ctrl_d_exits(self, monkeypatch):
         """Driven through real prompt_toolkit key handling, not a stub."""
-        # its event loop uses select(), which takes no file number over 1023 and then spins for ever (proven 2026-12-29)
-        with open(os.devnull) as probe:
-            assert probe.fileno() < 1000, "an earlier test left about a thousand files open"
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
         from prompt_toolkit.application import create_app_session
