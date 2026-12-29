@@ -3,7 +3,7 @@ import { initEffortSelector, effortForPayload } from './effort.js?v=1.5';   // �
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
 import { StepList, progressMode } from './progress.js?v=1.3';   // §4UT: the agent's steps   // what the status line under the reply shows
-import { createBargeIn, isStopWord, isWordless, writeDownClips } from './bargein.js?v=1.6';   // talk over a spoken reply
+import { createBargeIn, isStopWord, isWordless, createKept, tooLate } from './bargein.js?v=1.6';   // talk over a spoken reply
 import { apiKey, ensureManifest, keyMissing, showKeyNeeded } from './key.js?v=1.0';   // the API key: read here only
 
 // --- Voice Globals ---
@@ -4497,6 +4497,7 @@ async function sendMessage(isResume = false, queuedText = null) {
 
     if (text === '/clear' && !resuming) {
         _convEpoch += 1;                 // §4RZ: nothing held is sent into the new conversation
+        _heldWords.forget();
         chatInput.value = '';
         chatInput.style.height = '';
         _endRecoveryForNewTurn(true);   // §4PR r4: a running poll would rebuild a placeholder
@@ -5243,6 +5244,7 @@ if (interruptBtn) interruptBtn.addEventListener('click', () => { interruptRunnin
 
 sendBtn.addEventListener('click', () => {
     if (isProcessingRequest && currentChatController) {
+        _heldWords.forget();
         _endVoiceSession();
         currentChatController.abort();
         toggleSendButtonUI(false);
@@ -7509,8 +7511,28 @@ function _bargeResume() {
     }
 }
 
-let _unwritten = [];      // push-to-talk recordings not written down yet: {blob, name, sid, text}
-let _writingDown = Promise.resolve();
+// Push-to-talk recordings that are not sent yet (bargein.js): tried again by themselves, in order, and not sent
+// when it took more than two minutes. The tray is where words wait that the page does not send.
+const _heldWords = createKept({
+    stops: isStopWord,
+    send(text, k) {
+        if (!text || isWordless(text)) { addMessage('system', '🎙️ STT transcribed nothing.'); return; }
+        // "stop" is for what ran when it was said, not for what was asked since
+        if (isStopWord(text) && currentTurnStartedAt > k.at) return;
+        if (k.spokenIn.sid !== _queuedSid()) _restoreToComposer([text], 'You said this in another conversation, so it was not sent.', k.spokenIn.sid);
+        else _voiceWords(text, k.spokenIn, k.token);
+    },
+    tray(text, k) { if (!isWordless(text) && !isStopWord(text)) _restoreToComposer([text], 'You said this some minutes ago, so it was not sent.', k.spokenIn.sid); },
+    // voice.py raises real diagnoses ("'ffmpeg' not found on PATH… set GHOST_FFMPEG_BIN", "Audio is 22.3 min;
+    // the limit is 15 min") and stt_proxy returns each verbatim: the message is shown, not only the status (R3 lens A).
+    kept(k, err, first) { if (first) addMessage('system', _sttTrouble(err).replace(/\.?$/, '.') + ' The recording is kept and tried again.'); },
+    gone(k, err) { addMessage('system', _sttTrouble(err).replace(/\.?$/, '.') + ' That recording was not sent.'); },
+});
+setInterval(() => _heldWords.tick(), 1000);
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && _heldWords.forget()) addMessage('system', '🎙️ The recording was dropped.');
+});
+document.getElementById('new-chat-btn')?.addEventListener('click', () => _heldWords.forget());
 
 function _bargeFalseStart() {
     _bargeFalseStarts += 1;
@@ -7533,37 +7555,13 @@ async function _writeDown(blob, name, timeoutMs) {
 
 const _sttTrouble = (err) => err.status ? err.message : '🎙️ STT Upload Failed: ' + err.message;
 
-async function _sendUnwritten(spokenIn, voiceToken) {
-    const clips = _unwritten;
-    _unwritten = [];
-    const { ready, wait, gone, error } = await writeDownClips(clips, c => _writeDown(c.blob, c.name));
-    _unwritten = [...wait, ..._unwritten];
-    // voice.py raises real diagnoses ("'ffmpeg' not found on PATH… set GHOST_FFMPEG_BIN", "Audio is 22.3 min;
-    // the limit is 15 min") and stt_proxy returns each verbatim: the message is shown, not only the status (R3 lens A).
-    if (wait.length) {
-        addMessage('system', _sttTrouble(error).replace(/\.?$/, '.') + ' The recording is kept and goes out with your next one.');
-    } else if (gone.length) {
-        addMessage('system', _sttTrouble(error) + (ready.length ? ' (an earlier recording)' : ''));
-    } else if (!ready.some(c => c.text)) {
-        addMessage('system', '🎙️ STT transcribed nothing.');
-    }
-    const words = ready.filter(c => c.text && !isWordless(c.text));
-    for (const c of words) {
-        if (c.sid !== spokenIn.sid) _restoreToComposer([c.text], 'You said this in another conversation, so it was not sent.', c.sid);
-    }
-    const said = words.filter(c => c.sid === spokenIn.sid).map(c => c.text).join(' ');
-    if (said) _voiceWords(said, spokenIn, voiceToken);
-}
-
 async function _bargeTranscribe(wav, spokenIn) {
-    const token = _bargeToken;
+    const token = _bargeToken, saidAt = Date.now();
     let text = '', failed = true;
     if (!isProcessingRequest) activeFace.setWorkingState(true);
     try {
-        const clip = {}, blob = new Blob([wav], { type: 'audio/wav' });
-        await writeDownClips([clip], () => _writeDown(blob, 'voice_record.wav', BARGE_STT_TIMEOUT_MS));
-        if (clip.error) throw clip.error;
-        text = clip.text;
+        const ask = () => _writeDown(new Blob([wav], { type: 'audio/wav' }), 'voice_record.wav', BARGE_STT_TIMEOUT_MS);
+        text = await ask().catch(() => new Promise(r => setTimeout(r, 1000)).then(ask));
         failed = false;
     } catch (err) {
         addMessage('system', _sttTrouble(err));
@@ -7585,6 +7583,11 @@ async function _bargeTranscribe(wav, spokenIn) {
         // With the button held the operator is talking, so this says nothing about the room.
         if (isRecording || _micPressHeld) _bargeResume();
         else _bargeFalseStart();
+        return;
+    }
+    if (tooLate(saidAt)) {      // the computer slept meanwhile
+        _restoreToComposer([text], 'You said this some minutes ago, so it was not sent.', spokenIn.sid);
+        _bargeResume();
         return;
     }
     _voiceWords(text, spokenIn, token);
@@ -7793,25 +7796,10 @@ if (micBtn) {
                 const ext = blobType.includes('mp4') || blobType.includes('aac') ? 'm4a'
                     : blobType.includes('wav') ? 'wav' : 'webm';
                 addMessage('system', '🎙️ Uploading audio for STT...');
-                // One that could not be written down waits here and goes out with the next recording.
-                _unwritten.push({ blob: audioBlob, name: `voice_record.${ext}`, sid: spokenIn.sid });
-
-                try {
-                    // (Second orphaned updateActivityIcon call removed
-                    // 2026-08-02 — see the upload path. This one was invisible
-                    // while the mic button was deleted; restoring the button
-                    // revived it and it broke STT with "can't find variable".)
-                    activeFace.setWorkingState(true);
-
-                    // One after the other: a second press while the first is written down sends its own message after it.
-                    const run = _writingDown.then(() => _sendUnwritten(spokenIn, voiceToken));
-                    _writingDown = run.catch(() => {});
-                    await run;
-                } catch (err) {
-                    addMessage('system', _sttTrouble(err));
-                } finally {
-                    if (!isProcessingRequest) activeFace.setWorkingState(false);
-                }
+                activeFace.setWorkingState(true);
+                const resting = () => { if (!isProcessingRequest) activeFace.setWorkingState(false); };
+                _heldWords.add({ at: Date.now(), quiet: 2, spokenIn, token: voiceToken, over: resting,
+                    hear: () => _writeDown(audioBlob, `voice_record.${ext}`).finally(resting) });
             };
 
             mediaRecorder.start();
@@ -7893,6 +7881,7 @@ window.GhostCore = {
     // the palette can stop a turn without the blind "whatever holds the
     // semaphore" cancel it used to issue (R3 lens B).
     cancelOwnTurn: (hard) => {
+        _heldWords.forget();
         _endVoiceSession();
         if (currentChatController) { try { currentChatController.abort(); } catch (e) {} }
         return _cancelAgentTurn(currentReqId, _lastSentUserText, hard);

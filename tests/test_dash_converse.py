@@ -16,6 +16,7 @@ from test_interface_dash_sessions import Agent, STATIC, browser, page as _page  
 
 HARNESS = """
 import { createConversation, isEcho, to16k, TALK } from %s;
+let clock = 1e12; Date.now = () => clock;      // the wall's clock goes as the sound does
 const log = [], asked = []; let failing = 0, ignore = false, speaking = false, working = false, deaf = false, win = 0, echo = false, sounding = false, aparts = [], answers = [], pending = null, onFrame, onLost, closed = 0, tag = 0; const infos = [];
 const c = createConversation({
   openMic: async (f, l) => { onFrame = f; onLost = l; return { name: 'Desk Mic', close() { closed++; } }; },
@@ -28,7 +29,7 @@ const c = createConversation({
   dead: (n) => log.push('dead:' + n), kept: (e, first) => log.push('kept:' + e.message + (first ? '!' : '')), unheard: () => log.push('unheard'),
   error: (e, s, sofar) => log.push('error:' + e.message + (s ? ':start' : '') + (sofar ? ':' + sofar : '')), closed: (w, a, timed) => log.push('closed:' + w + (timed && w === 'idle' ? ':window' : '')) }, globalThis.OPT || {});
 const tick = () => new Promise((r) => setTimeout(r));
-const sound = async (ms, level) => { for (let t = 0; t < ms; t += 32) { onFrame(new Float32Array(512).fill(level), 16000); await tick(); } };
+const sound = async (ms, level) => { for (let t = 0; t < ms; t += 32) { clock += 32; onFrame(new Float32Array(512).fill(level), 16000); c.tick(.032); await tick(); } };
 // speech dips between its sounds; a machine does not
 const talk = async (ms, l = .1) => { for (let t = 0; t < ms; t += 320) { await sound(Math.min(288, ms - t), l); if (ms - t > 288) await sound(32, .002); } }, quiet = (ms) => sound(ms, .001);
 await c.open(!!globalThis.OPT.wake); if (!globalThis.OPT.early) await quiet(320);

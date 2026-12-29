@@ -367,12 +367,13 @@ enum SelfTest {
         let mic: @convention(block) () -> String = { "Test Mic" }
         let no: @convention(block) () -> Bool = { false }
         let nothing: @convention(block) () -> Void = {}
+        let never: @convention(block) () -> Double = { 0 }
         let empty: @convention(block) () -> String = { "" }
         let flag: @convention(block) (Bool) -> Void = { _ in }
         let sendIt: @convention(block) (String) -> Void = { asked.append($0) }
         let noteIt: @convention(block) (String) -> Void = { notes.append($0) }
         if let rules = Rules(host: ["openMic": mic, "closeMic": nothing, "hear": heardNow, "speaking": no, "sounding": no, "working": no, "wasRead": no, "aloud": empty, "lastReply": empty,
-                                    "send": sendIt, "add": sendIt, "note": noteIt, "cancel": nothing, "hush": nothing, "changed": nothing, "retry": nothing, "pause": flag, "duck": flag, "chime": flag, "fell": nothing,
+                                    "send": sendIt, "add": sendIt, "note": noteIt, "cancel": nothing, "hush": nothing, "changed": nothing, "retry": nothing, "pause": flag, "duck": flag, "chime": flag, "fell": nothing, "began": never,
                                     "silence": nothing, "mute": nothing, "refused": nothing, "dictating": no]) {
             rules.call("setWake", true)
             func feed(_ ms: Int, _ level: Float) { for _ in 0..<(ms / 32) { rules.frame([Float](repeating: level, count: 512)); rules.call("tick", 0.032) } }

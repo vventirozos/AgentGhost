@@ -232,30 +232,76 @@ export function createBargeIn({ openMic, onListening, onSpeechStart, onUtterance
     };
 }
 
+// Words that were said and could not be written down at once: how long they may still be used.
+export const KEPT = {
+    freshMs: 120000,    // sent by themselves until this long after they were said
+    goneMs: 600000,     // until then they are written down for the owner to send; after it they are given up
+    laterMs: 15000,     // asked about again after 1, 2, 4 … seconds, at most this many
+    alone: 3,           // so often it failed while the service wrote down others: the sound itself is the reason
+};
+/** The one age limit of everything that is sent by itself. By the clock on the wall: a hidden page and a sleeping computer count no steps. */
+export const tooLate = (at) => Date.now() - at > KEPT.freshMs;
 // These answers are about the clip itself (too long, unreadable): the same clip gets the same answer again.
 const _CLIP_REFUSED = [400, 413, 415, 422];
-/** Recordings made by holding the button, oldest first: {text?, …}. hear(clip) writes one down, asked twice.
- *  ready: to be sent now, in order. wait: the service does not work, all of them stay for the next press.
- *  gone: never to be written down; kept, it would hold up everything after it. */
-export async function writeDownClips(clips, hear, pauseMs = 1000) {
-    const refused = (e) => _CLIP_REFUSED.includes(e?.status);
-    let error = null;
-    for (const clip of clips) {
-        if (clip.text !== undefined) continue;
-        clip.error = null;
-        try {
-            clip.text = await hear(clip);
-        } catch (e) {
-            clip.error = e;
-            if (!refused(e)) {
-                await new Promise((r) => setTimeout(r, pauseMs));
-                try { clip.text = await hear(clip); clip.error = null; } catch (again) { clip.error = again; }
-            }
-        }
-        if (clip.error) error = clip.error;
+
+/** Everything that was said and is not sent yet, oldest first: sentences of a conversation and recordings of the held button.
+ *  One list, one way out (flush), one way to drop it (forget). An entry: {at: when it was said, text | hear() -> Promise<text>, place, quiet: so many failures before it is told, over(): it is not asked about any more}.
+ *  on = {send(text, entry), tray?(text, entry): too old to be sent by itself (without it such words are given up),
+ *        kept(entry, error, first): it failed and is asked about again; first: of this outage, gone(entry, error): given up,
+ *        stops(text): it ends what was said before it, hold(): somebody is talking, which may be such a word} */
+export function createKept(on) {
+    let list = [], outage = false, worked = 0;
+    const age = (k) => Date.now() - k.at, has = (k) => list.includes(k), out = (k) => { list = list.filter((x) => x !== k); };
+    const fresh = (k) => !tooLate(k.at), gone = (k) => age(k) > (on.tray ? KEPT.goneMs : KEPT.freshMs);
+    const giveUp = (k, e) => { out(k); k.over?.(); on.gone(k, e || k.error || new Error('It took too long, so it was not sent.')); };
+    /** An answer came, for whatever was asked: the service works, and what waits is asked about at once. */
+    function works() { worked++; outage = false; for (const k of list) k.next = 0; }
+    function failed(k, e) {
+        k.n++; k.error = e;
+        if (worked > k.seen && k.n > 1) k.alone++;
+        k.seen = worked;
+        if (_CLIP_REFUSED.includes(e?.status) || k.alone >= KEPT.alone) { giveUp(k, e); return flush(); }
+        k.next = Date.now() + Math.min(KEPT.laterMs, 1000 * 2 ** (k.n - 1));
+        if (k.n < (k.quiet || 1)) return;
+        const first = !outage && !k.told; outage = k.told = true; on.kept(k, e, first);
     }
-    const works = clips.length > 0 && clips[clips.length - 1].text !== undefined;      // then an older one that failed is itself the reason
-    const gone = clips.filter((c) => c.text === undefined && (works || refused(c.error))), rest = clips.filter((c) => !gone.includes(c));
-    const waits = rest.some((c) => c.text === undefined);
-    return { ready: waits ? [] : rest, wait: waits ? rest : [], gone, error };
+    const forget = (at, but) => { const old = list.filter((k) => k.at <= at && k !== but); for (const k of old) { out(k); k.over?.(); } return old.length; };
+    const written = (k, t) => { k.text = String(t || '').trim(); if (on.stops?.(k.text)) forget(k.at, k); };
+    function ask(k) {
+        k.busy = true;
+        return k.hear().then((t) => { works(); if (!has(k)) return; k.busy = false; written(k, t); flush(); },
+            (e) => { if (!has(k)) return; k.busy = false; failed(k, e); });
+    }
+    /** In the order it was said, and only when all of it is known: the last of it may be "stop". What is too old to be sent holds nothing up. */
+    function flush() {
+        const waits = new Set(list.filter((k) => k.text === undefined && fresh(k)).map((k) => k.place));
+        for (const k of list) {
+            if (!has(k)) continue;                             // sending one may have dropped the others ("stop")
+            if (gone(k)) { giveUp(k); continue; }
+            if (k.text === undefined) continue;
+            if (fresh(k) && (waits.has(k.place) || on.hold?.())) { k.late = true; continue; }
+            out(k);
+            if (fresh(k)) k.result = on.send(k.text, k); else if (k.text) on.tray(k.text, k);
+        }
+    }
+    return {
+        /** error: it was asked about already, and that failed. Gives what `send` gave, or a promise while it is asked about. */
+        add(k, error) {
+            Object.assign(k, { n: 0, alone: 0, seen: worked, next: 0, busy: false, late: !!error }); list.push(k);
+            if (error) return failed(k, error);
+            if (k.text === undefined) return ask(k);
+            written(k, k.text); flush(); return k.result;
+        },
+        works,
+        /** The owner gives it up, up to what was said at `at`: an answer that is still on its way finds nothing to send. */
+        forget: (at = Infinity) => forget(at),
+        size: () => list.length,
+        /** The page's clock. Its steps only wake this; every time is read from the wall. */
+        tick() {
+            if (!list.length) return;
+            flush();
+            if (on.hold?.() || list.filter((k) => k.busy).length > 1) return;
+            const k = list.find((x) => x.text === undefined && !x.busy && Date.now() >= x.next); if (k) { k.late = true; ask(k); }
+        },
+    };
 }

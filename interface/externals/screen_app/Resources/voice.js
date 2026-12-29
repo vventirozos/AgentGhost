@@ -8,7 +8,7 @@
 //          send(text), add(text) (to the request that runs), cancel(), hush(), pause(on), duck(on),
 //          mute() (the rest of what is being written is not read; the agent's next step is), silence() (nothing more of
 //          this reply is read), dictating() (the words go to a text field: no rule reads them), refused() (no microphone
-//          permission: "Hey Ghost" goes off), chime(up), fell() (the tone of something that failed), note(text), changed(), retry() }
+//          permission: "Hey Ghost" goes off), began() -> when the last request was sent (Date.now()), chime(up), fell() (the tone of something that failed), note(text), changed(), retry() }
 // "Nothing", "never mind": said when Ghost listens and nothing is wanted after all. Only when it is all that was said:
 // "never mind the weather, what time is it" is a request. No "forget it": Ghost can forget things, and that asks for it.
 const NO_MORE = /^(?:(?:no|nah|oh|ah|ok|okay|well|actually|sorry) )*(?:(?:nothing|never ?mind|it s nothing|it is nothing|leave it|not now)(?: (?:it|that|then|now|really|thanks|thank you|sorry))*(?: |$))+$/;
@@ -22,7 +22,9 @@ function createVoice(host) {
   const lastPart = (t) => (String(t).match(/[^.!?…,]+/g) || []).filter((x) => /\p{L}/u.test(x)).at(-1) || '';
 
   // what was said, by where things stand: a request, an addition to the one that runs, or only the end of the reading
-  function said(t) {
+  // i.at: when it was said. It may have waited: what began after that is none of its business (null: nothing was done)
+  function said(t, i) {
+    if ((isStopWord(t) || endWord(t) || i.late && wantsNothing(t)) && (i.past || host.began() > i.at)) return null;
     if (isStopWord(t)) { if (host.working()) host.cancel(); else host.hush(); return false; }
     // nothing is wanted: the listening ends, with its sound, and whatever runs goes on. After the owner cut the reading
     // off Ghost asked nothing; else "nothing" may be the answer to its question, and that is sent
@@ -54,13 +56,12 @@ function createVoice(host) {
       const box = !!(i.tag && i.tag.box);
       if (box && !host.dictating()) { host.note('For the question box, heard late: “' + t + '”'); host.changed(); return; }
       if (box || host.dictating() && !i.late) { host.send(t); chat = false; host.changed(); return; }       // "stop" too is only a word there
-      chat = said(t) && i.once;
+      const c = said(t, i); if (c !== null) chat = c && i.once;
       // a conversation begun with the Talk button has no window that ends by itself: "never mind" ends it
       if (over) { over = false; if (!i.once && C.on()) C.close(false); }
       host.changed();
     },
     error(e, start, sofar) {
-      host.pause(false);
       // without the permission there is nothing to try again: the switch goes off, and says why
       if (start && wakes && e && e.name === 'NotAllowedError') { wakes = false; host.refused(); }
       if (start && wakes && e && e.name !== 'NotAllowedError') { if (!told) host.note(String(e.message || e) + ' Ghost keeps trying.'); told = true; host.changed(); return; }
@@ -106,13 +107,15 @@ function createVoice(host) {
     setWake(v) { wakes = !!v; told = false; if (wakes) { if (!C.on() && !C.asleep()) C.open(true); } else if (!C.on()) C.shut(); host.changed(); },
     /** The app tries again after a failure, or with another microphone. */
     again(fresh) { if (fresh && (C.asleep() || !C.on())) C.shut(); if (wakes && !C.on() && !C.asleep()) C.open(true); },
-    /** The Talk button: start listening now, or end the conversation (what was said so far still counts). */
-    talk() { misses = 0; told = false; if (C.on()) { C.close(true); return; } C.open(); host.changed(); },
+    /** The Talk button: start listening now, or end the conversation (what is being said still counts, what waited does not). */
+    talk() { misses = 0; told = false; if (C.on()) { C.forget(); C.close(true); return; } C.open(); host.changed(); },
     /** Esc while Ghost reads through loudspeakers, where words cannot: the reading ends and Ghost listens for what is
      *  wanted instead, as after "stop" said over it. Whatever the agent works on goes on. */
     interrupt() { if (!host.speaking()) return; if (C.asleep()) cutIn = true; chat = false; host.silence(); host.hush(); host.changed(); },
-    /** Stop listening without sending. all: also what waits to be written down (Esc). */
-    drop(all) { if (all) C.forget(); if (C.on()) C.close(false); },
+    /** Stop listening without sending. all: also what waits to be written down (Esc, the bar's button). */
+    drop(all) { if (all) C.drop(); if (C.on()) C.close(false); },
+    /** A new conversation: nothing said before it goes into it. The listening goes on. */
+    forget() { C.drop(); },
     /** 'off', 'waiting' (for the phrase), 'listening', 'hearing' */
     state: () => C.capturing() ? 'hearing' : C.live() ? 'listening' : C.asleep() ? 'waiting' : 'off',
     left: () => C.left(), level: () => C.level(), mic: () => C.name(),
