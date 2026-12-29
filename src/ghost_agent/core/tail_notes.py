@@ -15,16 +15,24 @@ each step read again from the request's first note on; each follow-up question r
 A note never enters the conversation: it is put back at its place, by position and by a print of everything before
 it, when the messages of a call are built. What stores, condenses or reads the conversation does not see it. The
 notes of a question are carried only in the owner's own conversation (the caller decides) and only in memory.
+
+A note holds what was recalled for it, so nothing that was forgotten may stay in one. ``held`` reads what the stores
+hold when a question begins; when anything the last question could see is gone or reads differently, every note of the
+conversation is dropped, whoever changed it and however. ``forget_all`` (the forget tool) drops those of every one at once.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import time
 from collections import OrderedDict
+from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger("GhostAgent")
 
 KEEP_ENV = "GHOST_KEEP_TAIL_NOTES"
 #: a changed clock alone is worth a note only after this long
@@ -138,11 +146,11 @@ def _changes(shown: dict, sections: Dict[str, str], new_ask: bool) -> tuple:
     return parts, now
 
 
-def _in_force(shown: dict, sections: Dict[str, str], sent: set) -> str:
+def _in_force(shown: dict, sections: Dict[str, str]) -> str:
     """The names of what a new question's note does not repeat."""
     from .agent import _first_line
     names = [re.split(r": | \(", _first_line(t, k))[0][:60].rstrip(" :") for k, t in sections.items()
-             if t and t == shown.get(k) and k not in sent and k not in ("time", "request_context")]
+             if t and t == shown.get(k) and k not in ("time", "request_context")]
     return f"(Not repeated here, still in force as shown last: {'; '.join(names)}.)\n" if names else ""
 
 
@@ -154,8 +162,8 @@ def _opening(head: str, added: str, new_ask: bool, remind: bool, same_request: b
                 "messages are answered, reply to the user. A section below replaces the earlier one of its kind.)")
     if new_ask:
         return ("(Automated runtime state — NOT a message from the user; do not comment on it. "
-                f"PENDING REQUEST: {quote} — the PENDING REQUEST lines of earlier updates are over. "
-                "Answer this one. A section below replaces the earlier one of its kind.)")
+                f"PENDING REQUEST: {quote} — the PENDING REQUEST lines of earlier updates are over.{added} "
+                + ("Answer the request and those messages." if added else "Answer this one.") + " A section below replaces the earlier one of its kind.)")
     return ("(Automated runtime state — NOT a message from the user; do not comment on it. "
             + (f"The request is still {quote}.{added} " if remind else "")
             + "What stands here replaces the earlier copy; the rest is unchanged. Continue.)")
@@ -201,7 +209,7 @@ def place(rows: List[dict], sections: Dict[str, str], pending: Any, anchor: dict
             if parts or new_ask or remind:
                 body = "\n".join(d.rstrip("\n") + "\n" for _k, d in parts)
                 if new_ask and not same:
-                    body += _in_force(shown, sections, {k for k, _d in parts})
+                    body += _in_force(shown, sections)
                 text = _render_volatile_block(body, opening=_opening(head, added, new_ask, remind, same))
             if new_ask or remind:
                 now[_ASK_AT] = n
@@ -224,6 +232,86 @@ def place(rows: List[dict], sections: Dict[str, str], pending: Any, anchor: dict
 _FORGOTTEN = [0]                # raised by a forget: what was carried before it is not shown again
 
 
+def _digests(rows) -> frozenset:
+    """Marks of the rows, not their text: a forgotten fact must not live on here either."""
+    return frozenset(hashlib.sha1(repr(r).encode("utf-8", "ignore")).digest()[:10] for r in rows)
+
+
+def _profile_held(ctx):
+    return _digests((cat, key, v) for cat, fields in ctx.profile_memory.load().items()
+                    for key, value in (fields.items() if isinstance(fields, dict) else [("", fields)])
+                    for v in (value if isinstance(value, (list, tuple)) else [value]))
+
+
+def _rules_held(ctx):
+    from .owner_rules import rules
+    return _digests((r.get("n"), r.get("text")) for r in rules(Path(ctx.memory_dir).parent))
+
+
+def _facts_held(ctx):
+    return _digests(ctx.graph_memory.live_edges())
+
+
+def _memories_held(ctx):
+    # documents are held by name; episodes, and skills, push out their own oldest rows
+    return _digests(ctx.memory_system.collection.get(
+        where={"type": {"$nin": ["document", "document_summary", "episode", "acquired_skill"]}}, include=[])["ids"])
+
+
+def _documents_held(ctx):
+    from ..tools.memory import documents_on_file
+    names, readable = documents_on_file(ctx.memory_system)
+    return _digests(names) if readable else None
+
+
+def _scratchpad_held(ctx):
+    from ..memory.scratchpad import is_runtime_key
+    return _digests((n["namespace"], n["key"], n["value"]) for n in ctx.scratchpad.all_notes()
+                    if not is_runtime_key(n["key"], n["namespace"]))
+
+
+def _projects_held(ctx):
+    return _digests(ctx.project_store.titles_and_tasks())
+
+
+def _diary_held(ctx):
+    path = Path(ctx.self_model.autobio.path)
+    return path.stat().st_size if path.exists() else 0
+
+
+#: what a note can hold, and how much of it there is: a set may only gain members, a number may only grow
+_HELD = (("profile", "profile_memory", _profile_held), ("rules", "memory_dir", _rules_held),
+         ("facts", "graph_memory", _facts_held), ("memories", "memory_system", _memories_held),
+         ("documents", "memory_system", _documents_held), ("scratchpad", "scratchpad", _scratchpad_held),
+         ("projects", "project_store", _projects_held), ("diary", "self_model", _diary_held),
+         ("fact history", "fact_ledger", lambda ctx: ctx.fact_ledger.count()),
+         ("earlier work", "experience_memory", lambda ctx: ctx.experience_memory.count()))
+
+
+def held(context) -> dict:
+    """What the stores hold now. A store that cannot be read is None: it may have lost anything. Blocking."""
+    out = {}
+    for name, attr, read in _HELD:
+        if getattr(context, attr, None) is None:
+            continue
+        try:
+            got = read(context)
+            out[name] = got if isinstance(got, (frozenset, int)) else None
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("carried notes: %s not read: %s: %s", name, type(exc).__name__, exc)
+            out[name] = None
+    return out
+
+
+def _gone(before: Optional[dict], now: Optional[dict]) -> str:
+    """The stores that hold less than before, or something else in its place; "" = everything is still there."""
+    if before is None or now is None:
+        return "not read"
+    def less(a, b):
+        return a is None or b is None or not a <= b
+    return ", ".join(n for n in before if less(before[n], now.get(n)))
+
+
 def _store(context) -> "OrderedDict[str, tuple]":
     got = getattr(context, "_carried_notes", None)
     if not isinstance(got, OrderedDict):
@@ -231,13 +319,21 @@ def _store(context) -> "OrderedDict[str, tuple]":
     return got
 
 
-def carry_in(context, session_id: Any, anchor: Optional[dict]) -> None:
-    """A request's record that has placed nothing yet starts with the notes of the conversation's earlier questions."""
+def carry_in(context, session_id: Any, anchor: Optional[dict], now: Optional[dict]) -> None:
+    """A request's record that has placed nothing yet starts with the notes of the conversation's earlier questions.
+    ``now``: `held`, read before this request recalled anything."""
     sid = str(session_id or "").strip()
     if not sid or anchor is None or anchor.get("placed") or anchor.get("blocks"):
         return
-    gen, notes = _store(context).get(sid) or (-1, [])
-    if gen == _FORGOTTEN[0]:
+    anchor["held"] = now
+    gen, notes, before = _store(context).get(sid) or (-1, [], None)
+    if gen != _FORGOTTEN[0]:
+        return
+    gone = _gone(before, now)
+    if gone:
+        logger.info("carried notes dropped: changed or removed since the last question: %s", gone)
+        forget(context, sid)
+    else:
         anchor["blocks"] = list(notes)
 
 
@@ -249,7 +345,7 @@ def carry_out(context, session_id: Any, anchor: Optional[dict]) -> None:
         return
     anchor["carried"] = True
     store = _store(context)
-    store[sid] = (_FORGOTTEN[0], list(anchor.get("blocks") or []))
+    store[sid] = (_FORGOTTEN[0], list(anchor.get("blocks") or []), anchor.get("held"))
     store.move_to_end(sid)
     while len(store) > CARRIED_SESSIONS:
         store.popitem(last=False)
@@ -261,5 +357,5 @@ def forget(context, session_id: Any) -> None:
 
 
 def forget_all() -> None:
-    """The owner had something forgotten: a carried note may hold it (recalled memory)."""
+    """The owner had something forgotten: a note may hold it, also one of a request that runs now."""
     _FORGOTTEN[0] += 1

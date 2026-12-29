@@ -38,7 +38,7 @@ class Talk:
     def ask(self, words, sid="s"):
         self.rows.append({"role": "user", "content": words})
         self.anchor, self.pending, self.start = {"room": self.room}, words, len(self.rows)
-        T.carry_in(self.ctx, sid, self.anchor)
+        T.carry_in(self.ctx, sid, self.anchor, T.held(self.ctx))
         self.sid = sid
         return self
 
@@ -167,6 +167,19 @@ def test_a_whole_listing_goes_as_files_added_and_removed():
     t.ran()
     out = t.step(**{"sandbox_state:": listing(names[1:] + ["new.py"])})[-1]["content"]
     assert "Added:\n  new.py\nRemoved: `dir/file0.txt`" in out and "file30" not in out
+
+
+def test_a_line_of_a_listing_that_is_no_file_is_not_lost():
+    """Fails where only the files of two listings are compared: "[Not listed — …]" came, changed or went unsaid."""
+    def tree(tail=""):
+        return ("CURRENT SANDBOX STATE:\n60 entries under the workspace root (files):\n"
+                + "".join(f"  file_{i}.txt\n" for i in range(60)) + tail + "\n")
+    t = Talk().ask("q")
+    t.step(sandbox_state=tree())
+    for tail in ("[Not listed — empty folders: reports/]\n", "[Not listed — empty folders: reports/, charts/]\n"):
+        t.ran()
+        last = t.step(sandbox_state=tree(tail))[-1]["content"]
+        assert tail.strip() in last and "file_7.txt" not in last
 
 
 def test_after_a_condensing_what_still_fits_stays():
@@ -345,6 +358,157 @@ class _NoVectors:
         return lambda *a, **k: []
 
 
+MARK = "Markos sails the blue ferry"
+
+
+class _Rec:
+    """The one attribute of the self model that is read here."""
+
+    def __init__(self, root):
+        from ghost_agent.selfhood.autobiographical import AutobiographicalMemory
+        self.autobio = AutobiographicalMemory(root)
+
+
+@pytest.fixture
+def stores(tmp_path):
+    """Every store a note can be made from, real ones, each with one thing in it that stays."""
+    from ghost_agent.core import owner_rules as OR
+    from ghost_agent.memory.fact_ledger import FactLedger
+    from ghost_agent.memory.graph import GraphMemory
+    from ghost_agent.memory.profile import ProfileMemory
+    from ghost_agent.memory.projects import ProjectStore
+    from ghost_agent.memory.scratchpad import Scratchpad
+    from ghost_agent.memory.store_lock import release_writer_lock
+    from ghost_agent.memory.vector import VectorMemory
+    from ghost_agent.selfhood.autobiographical import Experience
+    mem = tmp_path / "system" / "memory"
+    mem.mkdir(parents=True)
+    c = types.SimpleNamespace(
+        memory_dir=mem, profile_memory=ProfileMemory(mem), graph_memory=GraphMemory(mem), scratchpad=Scratchpad(),
+        memory_system=VectorMemory(mem, "http://mock-url"), project_store=ProjectStore(mem, tmp_path / "sandbox"),
+        fact_ledger=FactLedger(mem), self_model=_Rec(tmp_path / "self"), experience_memory=None, home=tmp_path)
+    c.profile_memory.update("hobbies", "sport", "sailing")
+    c.graph_memory.add_triplets([{"subject": "markos", "predicate": "SAILS", "object": "blue ferry"}])
+    c.memory_system.add(MARK, {"type": "manual"})
+    c.memory_system.ingest_document("ferry.txt", ["the timetable of the blue ferry"])
+    c.scratchpad.set("pin", MARK)
+    OR.rule_command("learn this rule: name the ferry in every answer", tmp_path / "system")
+    assert OR.rules(tmp_path / "system")
+    c.pid = c.project_store.create_project("Ferry app", goal=MARK)
+    c.tid = c.project_store.add_task(c.pid, "draw the ferry")
+    c.fact_ledger.record(store="profile", category="hobbies", key="sport", value="sailing", event="stated")
+    assert c.fact_ledger.count()
+    for _ in range(3):
+        c.self_model.autobio.append(Experience(summary=MARK, user_first_words=MARK))
+    yield c
+    release_writer_lock(mem)
+
+
+def _kb(c, **kw):
+    from ghost_agent.tools import memory as M
+    return asyncio.run(M.tool_knowledge_base(sandbox_dir=c.home, memory_system=c.memory_system, profile_memory=c.profile_memory,
+                                             graph_memory=c.graph_memory, scratchpad=c.scratchpad, **kw))
+
+
+def _profile(c, value):
+    from ghost_agent.tools import memory as M
+    return asyncio.run(M.tool_update_profile("hobbies", "sport", value, profile_memory=c.profile_memory))
+
+
+def _pad(c, **kw):
+    from ghost_agent.tools import memory as M
+    return asyncio.run(M.tool_scratchpad(scratchpad=c.scratchpad, **kw))
+
+
+def _rule(c, *words):
+    from ghost_agent.core import owner_rules as OR
+    return [OR.rule_command(w, c.memory_dir.parent) for w in words]
+
+
+def _sql(c, sql):
+    import sqlite3
+    with sqlite3.connect(c.graph_memory.db_path) as conn:
+        conn.execute(sql)
+
+
+WAYS = {
+    "reset_all": lambda c: _kb(c, action="reset_all"),
+    "forget": lambda c: _kb(c, action="forget", target="markos"),
+    "forget a document": lambda c: _kb(c, action="forget", target="ferry.txt"),
+    "a document removed by its sweep": lambda c: c.memory_system.delete_document_by_name("ferry.txt"),
+    "a profile field emptied": lambda c: _profile(c, ""),
+    "a profile field replaced": lambda c: (_profile(c, ""), _profile(c, "chess")),
+    "a profile field deleted in the store": lambda c: c.profile_memory.delete("hobbies", "sport"),
+    "one value of a profile field": lambda c: c.profile_memory.prune_value("hobbies", "sport", "sailing"),
+    "the profile file put back from a backup": lambda c: (c.home / "system/memory/user_profile.json").write_text("{}"),
+    "a fact deleted": lambda c: c.graph_memory.delete_edge("markos", "SAILS", "blue ferry"),
+    "a fact no longer true": lambda c: _sql(c, "UPDATE triplets SET valid_until = '2026-12-29'"),
+    "a memory corrected": lambda c: c.memory_system.correct_fragment(MARK, "Markos sails the red ferry"),
+    "a memory deleted": lambda c: c.memory_system.delete_fragment(MARK),
+    "a rule forgotten": lambda c: _rule(c, "forget rule 1", "confirm forget rule 1"),
+    "all rules forgotten": lambda c: _rule(c, "forget all my rules", "confirm forget all my rules"),
+    "a scratchpad note deleted": lambda c: _pad(c, action="delete", key="pin"),
+    "a scratchpad note replaced": lambda c: _pad(c, action="set", key="pin", value="nothing"),
+    "the scratchpad cleared": lambda c: _pad(c, action="clear"),
+    "a project deleted": lambda c: c.project_store.delete_project(c.pid, hard=True),
+    "a project's goal changed": lambda c: c.project_store.update_project(c.pid, goal="an app"),
+    "a task deleted": lambda c: c.project_store.delete_task(c.tid),
+    "the diary": lambda c: c.self_model.autobio.forget_rows(lambda e: "all"),
+    "the fact history": lambda c: c.fact_ledger.forget_mentions(lambda text: "sailing" in text),
+    "a store that can no longer be read": lambda c: setattr(c, "graph_memory", object()),
+    "a store that is no longer there": lambda c: setattr(c, "graph_memory", None),
+}
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_nothing_that_was_removed_stays_in_a_carried_note(stores, way):
+    """Fails where a note of an earlier question still tells the model what the owner had forgotten, corrected or
+    replaced since (it had only the forget tool's word for it: `reset_all` and an emptied profile field kept it)."""
+    t = Talk()
+    t.ctx = stores
+    t.ask("one").step(rc_memory=f"### MEMORY\n{MARK}\n\n")
+    t.answer()
+    token = request_id_context.set("req-1")
+    try:
+        said = WAYS[way](stores)
+    finally:
+        request_id_context.reset(token)
+    assert MARK not in json.dumps(t.ask("two").step()), said
+
+
+def test_what_only_adds_keeps_the_notes(stores):
+    """Fails where the ordinary work of a conversation drops the notes: each question then reads everything again."""
+    from ghost_agent.selfhood.autobiographical import Experience
+    c, t = stores, Talk()
+    t.ctx = c
+    c.memory_system.collection.add(ids=["e1"], documents=["an episode"], metadatas=[{"type": "episode"}])
+    c.scratchpad.set("__job__", "running")
+    first = t.ask("one").step(rc_memory="### MEMORY\nthe ferry is blue\n\n")
+    t.answer()
+    c.profile_memory.update("hobbies", "game", "chess")
+    c.profile_memory.update("hobbies", "sport", "sailing")
+    c.graph_memory.add_triplets([{"subject": "elena", "predicate": "LIVES_IN", "object": "kos"},
+                                 {"subject": "markos", "predicate": "SAILS", "object": "blue ferry"}])
+    c.memory_system.add("Elena lives in Kos", {"type": "auto"})
+    c.memory_system.ingest_document("kos.txt", ["the harbour of Kos"])
+    c.scratchpad.set("second", "a note")
+    c.project_store.update_task(c.tid, status="DONE", result_summary="drawn")
+    c.project_store.add_task(c.pid, "paint it")
+    _rule(c, "learn this rule: be brief")
+    c.self_model.autobio.append(Experience(summary="one more", user_first_words="one more"))
+    c.memory_system.collection.delete(ids=["e1"])          # the oldest episode makes room for a new one
+    c.scratchpad.set("__job__", "done")
+    out = t.ask("two").step()
+    assert out[:len(first)] == first
+
+
+def test_the_marks_of_what_is_stored_hold_none_of_its_words(stores):
+    """Fails where the record that notices a forget keeps the forgotten words itself."""
+    marks = T.held(stores)
+    assert {type(v) for v in marks.values()} == {frozenset, int} and None not in marks.values()
+    assert "ferry" not in repr(marks) and "sailing" not in repr(marks)
+
+
 def test_other_conversations_do_not_share_and_the_store_is_bounded():
     """Fails where a note crosses into another conversation, or the store grows without end."""
     t = Talk().ask("one", sid="a")
@@ -408,6 +572,7 @@ async def _ask(E, words, rid, script, headers=None, sid="sx"):
 
 def _env(tmp_path):
     E = Env(tmp_path, [])
+    E.ctx.profile_memory = E.ctx.fact_ledger = E.ctx.experience_memory = None
 
     async def ran(**k):
         return "EXIT CODE: 0\nsda 3 ms, sdb 90 ms"
@@ -484,6 +649,66 @@ def test_who_is_never_carried(monkeypatch, what):
     assert ag._carried_notes_session({"session_id": "s"}) == ""
 
 
+def test_through_the_route_what_is_removed_between_two_questions_leaves_the_prompt(tmp_path, live):
+    """Fails where the loop compares nothing, or reads the stores only after it recalled from them."""
+    async def go():
+        E = _env(tmp_path)
+        E.ctx.scratchpad.set("pin", MARK)
+        first = await _ask(E, "which disk is slow?", "r1", [text("sdb")])
+        assert MARK in json.dumps(first)
+        kept = await _ask(E, "and now?", "r2", [text("sdb")])
+        assert kept[0][:len(first[0])] == first[0]
+        E.ctx.scratchpad.delete("pin")
+        assert MARK not in json.dumps(await _ask(E, "thanks", "r3", [text("ok")]))
+    asyncio.run(go())
+
+
+def test_a_fact_corrected_while_the_question_was_being_built_leaves_with_the_next_one(tmp_path, live, monkeypatch):
+    """Fails where the stores are read after the recall: the background work of the answer before corrects a fact right
+    behind it, the note has the old one, and nothing ever notices."""
+    from ghost_agent.core.bus import MemoryBus
+    from ghost_agent.memory.graph import GraphMemory
+
+    async def go():
+        E = _env(tmp_path)
+        (tmp_path / "g").mkdir()
+        g = E.ctx.graph_memory = GraphMemory(tmp_path / "g")
+        g.add_triplets([{"subject": "markos", "predicate": "SAILS", "object": "blue ferry"}])
+
+        async def recall(self, query, **k):
+            if not g.count_edges():
+                return ""
+            g.delete_edge("markos", "SAILS", "blue ferry")
+            return f"### MEMORY\n{MARK}\n"
+        monkeypatch.setattr(MemoryBus, "hydrate_context", recall)
+        assert MARK in json.dumps(await _ask(E, "what does Markos sail?", "r1", [text("a ferry")]))
+        assert MARK not in json.dumps(await _ask(E, "which disk is slow?", "r2", [text("sdb")]))
+    asyncio.run(go())
+
+
+def test_a_message_added_before_the_first_call_is_named(tmp_path, live, monkeypatch):
+    """Fails where the first note of a new question says "Answer this one." and leaves out what was added to it: the
+    later notes do not name it either, it counts as said."""
+    from ghost_agent.core.turns import get_turn_registry
+
+    async def go():
+        E = _env(tmp_path)
+        await _ask(E, "hello", "r1", [text("Hi.")])
+        cls, given = type(get_turn_registry(E.agent)), []
+        real = cls.drain
+
+        def drain(self, rid):
+            if rid == "r2" and not given:
+                given.append(1)
+                return [{"text": "in English please", "ts": 0}]
+            return real(self, rid)
+        monkeypatch.setattr(cls, "drain", drain)
+        last = (await _ask(E, "write the report", "r2", [text("Done.")]))[0][-1]["content"]
+        assert 'PENDING REQUEST: "write the report"' in last and "The user also sent 1 message" in last
+        assert "Answer the request and those messages." in last and "Answer this one." not in last
+    asyncio.run(go())
+
+
 def test_a_deleted_conversation_leaves_no_notes(tmp_path):
     """Fails where /clear or a delete goes on under the same id with the notes of before."""
     from ghost_agent.api.routes import _forget_conversation
@@ -491,3 +716,53 @@ def test_a_deleted_conversation_leaves_no_notes(tmp_path):
     T.carry_out(E.ctx, "sx", {"placed": True, "blocks": [(1, "x", "a note", {})]})
     _forget_conversation(E.ctx, "sx")
     assert "sx" not in E.ctx._carried_notes
+
+
+# ── what the second reader's mutants showed to be unguarded ───────────────── #
+
+def test_the_reminder_names_the_added_messages_too(monkeypatch):
+    """Fails where a request quoted again far from its first quote leaves out what the user added to it."""
+    monkeypatch.setattr(QM, "added_line", lambda *a, **k: " They added: \"in English\".")
+    t = Talk().ask("write the report")
+    t.step()
+    t.ran("x" * (T.REMIND_CHARS + 1))
+    last = t.step()[-1]["content"]
+    assert 'The request is still "write the report". They added: "in English".' in last
+
+
+def test_a_new_question_starts_with_less_than_a_running_request_may_reach():
+    """Fails where both have the one limit: a conversation then goes on with 15 % of the window in old notes."""
+    t = Talk(room=400_000)                        # 20,000 for a new question, 60,000 for a running one
+    t.ask("one").step(scrapbook="SCRAPBOOK:\n" + "a" * 25_000 + "\n\n")
+    t.ran()
+    assert len(notes(t.step(scrapbook="SCRAPBOOK:\nb\n\n"))) == 2, "inside the request it stays"
+    t.answer()
+    assert len(notes(t.ask("two").step())) == 1
+
+
+def test_a_new_question_does_not_say_of_a_section_it_shows_that_it_is_not_repeated():
+    """Fails where the list of what still stands also names what the same note has just sent."""
+    t = Talk()
+    t.ask("one").step()
+    t.answer()
+    last = t.ask("two").step(scrapbook="SCRAPBOOK:\nnew\n\n")[-1]["content"]
+    line = next(ln for ln in last.splitlines() if ln.startswith("(Not repeated here"))
+    assert "OWNER RULES" in line and "SCRAPBOOK" not in line and "SCRAPBOOK:\nnew" in last
+
+
+def test_a_new_question_always_has_the_clock(monkeypatch):
+    """Fails where the clock comes only with other news or after five minutes: the question asked next reads the time
+    of the one before it."""
+    now = [1000.0]
+    monkeypatch.setattr(T.time, "monotonic", lambda: now[0])
+    t = Talk()
+    t.ask("one").step()
+    t.answer()
+    now[0] += 60
+    assert "CURRENT TIME: 10:01" in t.ask("what time is it?").step(time=CLOCK.format(1))[-1]["content"]
+
+
+def test_the_same_words_in_another_role_are_another_text():
+    """Fails where a note is put back behind a message that says the same but comes from someone else."""
+    a, b = [{"role": r, "content": "yes"} for r in ("user", "assistant")]
+    assert T._prints([a])[1] != T._prints([b])[1] and T._prints([a])[1] == T._prints([dict(a)])[1]

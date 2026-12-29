@@ -3337,6 +3337,12 @@ def _listing_changes(base: str, cur: str, *, brief: bool = False) -> str:
     old, new = _listing_entries(base), _listing_entries(cur)
     if not old or not new:
         return ""
+    if brief:                           # §5BI: a line that is no entry ("[Not listed — …]") would go unsaid
+        def _rest(text, entries):
+            entries = set(entries.values())
+            return [ln for ln in text.splitlines() if ln.strip() and ln not in entries and " entries under " not in ln]
+        if _rest(base, old) != _rest(cur, new):
+            return ""
     added = [ln for p, ln in new.items() if p not in old]
     changed = [ln for p, ln in new.items() if p in old and old[p] != ln]
     removed = [p for p in old if p not in new]
@@ -34143,6 +34149,9 @@ class GhostAgent:
                 # again byte-identical across turns. The model still sees all
                 # of this content — just at the end of the prompt, next to
                 # the live system state, rather than the start.
+                _held_now = None                    # §5BI: what the stores hold BEFORE this request recalls from them
+                if _tail_notes.keep_on() and _state_anchor_enabled() and self._carried_notes_session(body):
+                    _held_now = await asyncio.to_thread(_tail_notes.held, self.context)
                 continuity_blocks = []
 
                 base_prompt = self._select_system_prompt(body).replace(
@@ -35455,7 +35464,7 @@ class GhostAgent:
                     _notes_sid = self._carried_notes_session(body) if _keep_notes else ""
                     if _keep_notes:
                         _anchor["room"] = int((getattr(self.context.args, "max_context", 0) or 0) * 3.5)
-                        _tail_notes.carry_in(self.context, _notes_sid, _anchor)
+                        _tail_notes.carry_in(self.context, _notes_sid, _anchor, _held_now)
                     req_messages = self._compose_injection(
                         req_messages, _stable_injection, dynamic_state, _pin_stable,
                         # The CURRENT request (not the session's first message):

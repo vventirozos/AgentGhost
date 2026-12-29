@@ -657,6 +657,12 @@ class GraphMemory:
                 out.add(str(other))
         return out
 
+    def live_edges(self) -> list:
+        """Every current ``(subject, predicate, object)``."""
+        with self._lock:
+            with _db(self.db_path) as conn:
+                return conn.execute("SELECT subject, predicate, object FROM triplets WHERE valid_until IS NULL").fetchall()
+
     def is_owner_family(self, name: str) -> bool:
         """Is ``name`` a node the owner (``user``) is linked to by a family
         relation (either direction, current edges)? See `owner_family_nodes`."""

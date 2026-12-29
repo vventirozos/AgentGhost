@@ -264,6 +264,8 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/self_knowledge.py', '_build_snapshot', 'os.rename'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/tail_notes.py', '_diary_held', '.stat (stat)'):
+        'host state under GHOST_HOME (§5BI: the size of the diary) — no sandbox path reaches it',
     ('core/self_knowledge.py', '_build_snapshot', 'shutil.rmtree'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/self_knowledge.py', '_code_files', 'os.walk'):
