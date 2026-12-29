@@ -979,6 +979,8 @@ _SPAWN_SITES = {
     # §5AZ: sleeps until the task store reads. What it writes (one page, then the restore) is done in single steps
     # with no await, so a cancel cannot cut a record; cancelled while it sleeps it owes nothing, the next boot restores
     "task-store-retry": True,
+    # §5BI: asks the main server which model it runs; what it learns lives in memory
+    "model-watch": True,
 }
 
 
