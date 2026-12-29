@@ -526,7 +526,8 @@ class TestProcessMessageRegistration:
         _run(bot._process_message(
             [{"role": "user", "content": "hi"}], process_env,
             requester=REQUESTER))
-        assert bot._REPLY_INDEX == {}
+        # kept as a notice (§5BE B2), which no reaction can rate
+        assert [(e["req_id"], e["note"]) for e in bot._REPLY_INDEX.values()] == [("", "open")]
 
     def test_empty_reply_is_not_registered(self, bot, process_env):
         _FakeAsyncClient.next_response = _FakeResp(200, {
@@ -535,7 +536,8 @@ class TestProcessMessageRegistration:
         _run(bot._process_message(
             [{"role": "user", "content": "hi"}], process_env,
             requester=REQUESTER))
-        assert bot._REPLY_INDEX == {}
+        # kept as a notice (§5BE B2), which no reaction can rate
+        assert [(e["req_id"], e["note"]) for e in bot._REPLY_INDEX.values()] == [("", "open")]
 
     def test_captionless_attachment_note_becomes_the_request(self, bot,
                                                              process_env,

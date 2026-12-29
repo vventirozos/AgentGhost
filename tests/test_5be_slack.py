@@ -118,7 +118,7 @@ class Agent:
     async def upload(self, r):
         f = (await r.post())["file"]
         role = r.headers["X-Ghost-Requester"]
-        self.up.append((f.filename, role, r.headers.get("X-Ghost-Member"), r.headers.get("X-Ghost-Session")))
+        self.up.append((f.filename, role, r.headers.get("X-Ghost-Member"), r.headers.get("X-Ghost-Session"), dict(r.query)))
         return web.json_response(dict(filename=(f"mu_{len(self.up)}_" if role == "member" else "") + f.filename))
 
     async def dl(self, r):
@@ -257,7 +257,7 @@ def test_the_wait_for_a_rate_limit_is_bounded_and_the_loss_is_said(tmp_path, cap
         await w.ask(ELENA, "what is on Kos?")
         assert time.monotonic() - t < 10
         assert w.slack.texts("C1") == [w.bot._UNDELIVERED_TEXT]
-        assert not w.bot._REPLY_INDEX
+        assert [e["note"] for e in w.bot._REPLY_INDEX.values()] == ["undelivered"]
     with caplog.at_level(logging.INFO):
         run(tmp_path, s)
     lost = [r.getMessage() for r in caplog.records if "NOT DELIVERED" in r.getMessage()]
@@ -431,7 +431,8 @@ def test_the_owners_dm_carries_its_last_messages(tmp_path):
         w.slack.add("D1", OWNER, "from the thread, shown here too", q["ts"], subtype="thread_broadcast")
         w.slack.add("D1", MARKOS, "I am in here too")
         await w.ask(OWNER, "And when was it published?", ch="D1")
-        assert w.rows() == [("user", "Who wrote Dune?"), ("assistant", "answer 1"), ("user", "And when was it published?")]
+        assert w.rows() == [("user", "Who wrote Dune?"), ("assistant", "answer 1"),
+                            ("assistant", w.bot._NOTICE_ROWS["open"]), ("user", "And when was it published?")]
     run(tmp_path, s)
 
 
@@ -624,9 +625,9 @@ def test_the_bots_own_notices_are_no_conversation(tmp_path):
     for t in ("🌐 Searching web...", ":globe_with_meridians: Searching web...", bot._SYSTEM_ERROR_TEXT,
               bot._INTERRUPTED_TEXT.replace("⚠️", ":warning:"), "Error: Agent returned 500", bot.THREAD_HINT_TEXT,
               bot._NOT_ATTACHED_TEXT + " x.png"):
-        assert bot.is_bot_notice(t), t
+        assert bot.notice_kind(t), t
     for t in ("Searching web results shows three ferries.", "Error handling in Python uses try.", "Kos.", ""):
-        assert not bot.is_bot_notice(t), t
+        assert not bot.notice_kind(t), t
 
 
 def test_a_picture_stays_in_the_history_of_the_next_turn(tmp_path):
@@ -685,6 +686,8 @@ def test_one_slack_file_has_a_name_for_each_side(tmp_path):
         assert "'house.png'" in w.rows()[-1][1]
         assert [(u[1], u[2]) for u in w.agent.up] == [("owner", ""), ("member", ELENA), ("member", MARKOS), ("owner", "")]
         assert w.agent.up[0][3] != w.agent.up[3][3]
+        # shared a second time: the agent may have worked on its copy since (B1)
+        assert w.agent.up[0][4] == {} and w.agent.up[3][4] == {"on_conflict": "keep"}
         await w.ask(OWNER, "again", thread=first["ts"])                    # the same conversation: no second copy
         assert len(w.agent.up) == 4
         g = a_file(w, "tree.png", "F8")
@@ -720,15 +723,19 @@ def test_a_forwarded_message_arrives_as_another_persons(tmp_path, who, lag):
 
 
 def test_a_file_in_a_forwarded_message_is_not_the_owners(tmp_path):
-    """Fails where the owner forwards someone's PDF and it is stored as the owner's own words."""
+    """Fails where the owner forwards someone's PDF and it is stored as the owner's own words, among the members'
+    files where the owner's project does not see it, or again after each restart."""
     from ghost_agent.selfhood.sentiment import message_text
 
     async def s(w):
         fwd = dict(is_share=True, author_name="Elena", text="the offer", files=[a_file(w, "offer.pdf", "F5")])
         await w.ask(OWNER, "is this fair?", ch="D1", attachments=[fwd])
-        assert [u[1] for u in w.agent.up] == ["member"]
-        assert "mu_1_offer.pdf" in w.rows()[-1][1] and "UNTRUSTED" in w.rows()[-1][1]
+        assert w.agent.up == [("fwd_F5_offer.pdf", "owner", "", f"slack:dm:{OWNER}", dict(on_conflict="keep", foreign="1"))]
+        assert "'fwd_F5_offer.pdf'" in w.rows()[-1][1] and "UNTRUSTED" in w.rows()[-1][1]
         assert message_text(w.rows()[-1][1]) == "is this fair?"
+        w.bot._UPLOADED_FILE_IDS.clear()                                   # after a restart: the same file, the same name
+        await w.ask(OWNER, "sure?", ch="D1")
+        assert w.agent.up[1] == w.agent.up[0] and "'fwd_F5_offer.pdf'" in w.rows()[1][1]
     run(tmp_path, s)
 
 
@@ -756,3 +763,265 @@ def test_a_status_line_still_under_way_is_removed(tmp_path):
         await w.ask(ELENA, "x")
         assert w.slack.count("chat.postMessage") == 2 and w.slack.texts("C1") == ["answer 1"]
     run(tmp_path, s)
+
+
+# ── second round: what two fresh readers found in the fixes ─────────────────
+
+def test_a_file_from_the_history_never_replaces_what_is_there(tmp_path):
+    """Fails where the agent's edited copy is overwritten by the original: from a thread under the DM's message, or
+    after a restart of the bot."""
+    async def s(w):
+        m = await w.ask(OWNER, "add a total", ch="D1", files=[a_file(w, "costs.csv")])
+        assert w.agent.up[0][4] == {}                                      # a new file: as before
+        await w.ask(OWNER, "now sort it", ch="D1", thread=m["ts"])
+        w.bot._UPLOADED_FILE_IDS.clear()
+        await w.ask(OWNER, "thanks", ch="D1")
+        assert [u[4] for u in w.agent.up[1:]] == [{"on_conflict": "keep"}] * 2
+        assert "'costs.csv'" in w.rows()[0][1]
+    run(tmp_path, s)
+
+
+@pytest.mark.parametrize("answer, kind", [((409, "x"), "open"), ((500, "x"), "open"), ((200, ""), "open"),
+                                          ("maintenance", "open"), ("msg_too_long", "undelivered")])
+def test_a_request_without_its_answer_is_no_open_question(tmp_path, answer, kind):
+    """Fails where "delete the old Kos files", stopped, failed, refused or done without its answer arriving, stands
+    in the next request as a question that waits."""
+    async def s(w):
+        if answer == "maintenance":
+            w.bot.set_maintenance(True, "back <soon>")
+        elif isinstance(answer, str):
+            w.slack.fail["chat.postMessage"] = [answer]
+        else:
+            w.agent.reply = lambda n, b: answer if n == 1 else (200, "fine")
+        await w.ask(OWNER, "delete the old Kos files", ch="D1")
+        w.bot.set_maintenance(False)
+        await w.ask(OWNER, "what time is it?", ch="D1")
+        rows = [("user", "delete the old Kos files"), ("assistant", w.bot._NOTICE_ROWS[kind]), ("user", "what time is it?")]
+        assert w.rows() == rows
+        posts = []
+
+        async def feedback(p):
+            posts.append(p)
+        w.bot.post_feedback = feedback                                      # a thumb on such a notice rates nothing
+        notice = next(m for m in w.slack.msgs["D1"] if m["user"] == BOT)
+        await w.bot._on_reaction(dict(user=OWNER, reaction="+1", item=dict(type="message", channel="D1", ts=notice["ts"])), False)
+        assert not posts
+        if answer != "maintenance":                                         # known by its text without the record, too
+            w.bot._REPLY_INDEX.clear()
+            await w.ask(OWNER, "and now?", ch="D1")
+            assert w.rows()[:2] == rows[:2]
+    run(tmp_path, s)
+
+
+def test_a_stopped_request_is_closed_for_the_one_who_waited(tmp_path):
+    """Fails where Markos, who asked while Elena's request ran, gets it without the word that it was stopped: the
+    notice is younger than his question."""
+    async def s(w):
+        w.agent.delay, w.agent.steps = 0.3, ""
+        w.agent.reply = lambda n, b: (409, "x") if n == 1 else (200, "fine")
+        a = await w.ask(ELENA, "draw Kos", wait=False)
+        await asyncio.sleep(0.1)
+        await w.ask(MARKOS, "hello", thread=a["ts"])
+        assert w.rows()[1:] == [("assistant", w.bot._NOTICE_ROWS["open"]), ("user", "hello")]
+        assert len(w.agent.got) == 2
+        w.agent.reply = lambda n, b: (200, "fine")
+        b = await w.ask(ELENA, "draw Rhodes", ch="C2", wait=False)
+        await asyncio.sleep(0.1)
+        await w.bot.notify_inflight_interrupted()                           # the bot is restarted
+        await w.settle()
+        [entry] = [e for k, e in w.bot._REPLY_INDEX.items() if k.startswith("C2") and e.get("note")]
+        assert (entry["note"], entry["requester"], entry["asked"]) == ("open", ELENA, b["ts"])
+    run(tmp_path, s)
+
+
+def test_only_files_of_messages_that_stay_are_uploaded(tmp_path):
+    """Fails where "hello" after a /clear uploads the forty files before it, or those beyond the last 20 messages."""
+    async def s(w):
+        for i in range(30):
+            w.slack.add("D1", OWNER, "", files=[a_file(w, f"p{i}.csv", f"P{i}")], subtype="file_share")
+        await w.ask(OWNER, "which one?", ch="D1")
+        assert [u[0] for u in w.agent.up] == [f"p{i}.csv" for i in range(10, 30)]
+        assert w.rows()[0][1].startswith("[SYSTEM NOTE: The user attached a file named 'p10.csv'") and len(w.rows()) == 21
+        assert all(set(m) == {"role", "content"} for m in w.agent.got[-1][0])
+        w.bot._UPLOADED_FILE_IDS.clear()
+        w.slack.add("D1", OWNER, "/clear")
+        await w.ask(OWNER, "hello", ch="D1")
+        assert len(w.agent.up) == 20 and w.rows() == [("user", "hello")]
+    run(tmp_path, s)
+
+
+def test_a_clear_the_agent_does_not_know_is_not_said_to_be_done(tmp_path):
+    """Fails where an agent without the route (404) keeps its notes and the owner reads "Cleared"."""
+    async def s(w):
+        w.bot.GHOST_API_BASE += "/nothing"
+        await w.ask(OWNER, "/clear", ch="D1")
+        assert w.slack.texts("D1") == [w.bot._CLEARED_PARTLY_TEXT]
+    run(tmp_path, s)
+
+
+def test_what_the_message_itself_forwards_is_not_cut_silently(tmp_path):
+    """Fails where the DM's limit takes the first of five long forwarded messages, or the sixth goes unsaid."""
+    def fwd(i, **k):
+        return dict(is_share=True, author_name=f"P{i}", text=f"start{i} " + "x" * 19000, **k)
+
+    async def s(w):
+        w.slack.add("D1", OWNER, "before")
+        await w.ask(OWNER, "compare", ch="D1", attachments=[fwd(i) for i in range(7)])
+        assert w.rows()[0] == ("user", "before") and len(w.rows()) == 7
+        assert all(f"start{i} " in w.rows()[i + 1][1] for i in range(5)) and "cut here" not in str(w.rows())
+        assert w.rows()[5][1].endswith("(left out here: 2 more forwarded messages)")
+        await w.ask(OWNER, "and this", ch="D2", attachments=[fwd(1, attachments=[fwd(2, files=[a_file(w)])])])
+        assert "start2 " in w.rows()[1][1] and "'fwd_F1_kos.pdf'" in w.rows()[2][1]      # forwarded inside a forward
+    run(tmp_path, s)
+
+
+def test_a_forward_names_its_forwarder_in_later_turns(tmp_path):
+    """Fails where Markos's request says that he forwarded what Elena did."""
+    async def s(w):
+        a = await w.ask(ELENA, "", attachments=[FORWARD])
+        await w.ask(MARKOS, "what was forwarded?", thread=a["ts"])
+        rows = w.rows()
+        assert "the person asking" not in rows[0][1] and "by the writer of the next message" in rows[0][1]
+        assert rows[1][1].startswith("[message from another channel member") and rows[1][1].endswith(w.bot._FORWARD_ONLY_TEXT)
+    run(tmp_path, s)
+
+
+@pytest.mark.parametrize("link, shown", [
+    ("[`kos.pdf`](/api/download/kos.pdf)", "`kos.pdf`"),
+    ("Use `make`: [the `kos` report](/api/download/kos.pdf)", "Use `make`: the `kos` report (kos.pdf)"),
+    ("[Kos [draft]](/api/download/kos.pdf)", "Kos [draft] (kos.pdf)"),
+    ("![Kos [draft]](/api/download/c.svg)\n[c.svg](/api/download/c.svg)", "c.svg")])
+def test_links_with_marks_in_their_label_work(tmp_path, link, shown):
+    """Fails where a label with backticks or brackets keeps the link dead, or where a file that is shown as a picture
+    and linked as a file goes missing because Slack gets no SVG as a picture."""
+    async def s(w):
+        w.agent.files.update({"kos.pdf": (b"%PDF", "application/pdf"), "c.svg": (b"<svg/>", "image/svg+xml")})
+        w.agent.reply = lambda n, b: (200, link)
+        await w.ask(OWNER, "x", ch="D1")
+        assert w.slack.texts("D1") == [shown] and w.slack.files == ["c.svg" if "svg" in link else "kos.pdf"]
+        await w.ask(ELENA, "x")                                             # a member: pictures only, still
+        assert len(w.slack.files) == 1 or "svg" not in link
+    run(tmp_path, s)
+
+
+def test_two_uncertain_answers_are_not_taken_for_each_other(tmp_path):
+    """Fails where the second answer, which never arrived, is recorded as delivered because the first one, unknown
+    too, stands in the thread."""
+    async def s(w):
+        w.agent.delay, w.agent.steps, w.slack.n = 0.3, "", int(time.time()) - 100
+        w.slack.fail["chat.postMessage"] = [500, None, "lost500"]
+        w.slack.fail["conversations.replies"] = [None, "internal_error"]
+        a = await w.ask(ELENA, "q1", wait=False)
+        await asyncio.sleep(0.1)
+        await w.ask(MARKOS, "q2", thread=a["ts"])
+        assert w.slack.texts("C1") == ["answer 1", w.bot._UNSURE_TEXT, "answer 2"]
+    run(tmp_path, s)
+
+
+def test_an_answer_that_looks_like_a_notification_is_found(tmp_path):
+    """Fails where "✅ **[Done]** …" is posted twice. Slack returns the emoji by name and the address as a link."""
+    async def s(w):
+        w.agent.reply = lambda n, b: (200, "✅ **[Done]** 1️⃣ The ferry is booked, see mail@example.org.")
+        w.slack.fail["chat.postMessage"] = [500]
+        real = w.slack.add
+
+        def as_slack_keeps_it(ch, user, text, *a, **k):
+            for x, y in (("✅", ":white_check_mark:"), ("1️⃣", ":one:"),
+                         ("mail@example.org", "<mailto:mail@example.org|mail@example.org>")):
+                text = text.replace(x, y)
+            return real(ch, user, text, *a, **k)
+        w.slack.add = as_slack_keeps_it
+        await w.ask(ELENA, "x")
+        assert len(w.slack.texts("C1")) == 1 and len(w.bot._REPLY_INDEX) == 1
+    run(tmp_path, s)
+
+
+def test_an_uncertain_status_line_is_removed(tmp_path):
+    """Fails where Slack took the status line, answered 500, and it stays under the answer for good, or gets a second
+    line beside it."""
+    async def s(w):
+        w.agent.delay, w.agent.steps = 0.4, "🌐 AB web_search\n🐍 AB execute\n"
+        w.slack.fail["chat.postMessage"] = [500]
+        await w.ask(ELENA, "x")
+        assert w.slack.texts("C1") == ["answer 1"] and w.slack.count("chat.postMessage") == 2
+    run(tmp_path, s)
+
+
+def test_an_unconfirmed_file_is_not_said_to_have_failed(tmp_path):
+    """Fails where the picture stands in the thread with "could not be attached" under it."""
+    async def s(w):
+        w.agent.reply = lambda n, b: (200, f"![x](/api/download/{GEN})")
+        w.slack.fail["files.completeUploadExternal"] = ["lost500"]
+        await w.ask(ELENA, "x")
+        assert w.slack.texts("C1")[1:] == [w.bot._NOT_CONFIRMED_TEXT + " " + GEN]
+        assert w.bot.notice_kind(w.slack.texts("C1")[1]) == "about"
+    run(tmp_path, s)
+
+
+def test_a_failed_second_post_does_not_repeat_the_first(tmp_path):
+    """Fails where the first of two posts of notifications came again with every poll."""
+    import httpx
+
+    async def s(w):
+        w.agent.records = [dict(phase="project", summary=f"n{i} " + "Kos " * 3000, ts=time.time()) for i in range(4)]
+        w.agent.records += [dict(phase="job", summary="long " + "Kos " * 15000, ts=time.time())]
+        w.slack.fail["chat.postMessage"] = [None, "internal_error", None, "internal_error"]
+        async with httpx.AsyncClient() as c:
+            for _ in range(2):
+                with pytest.raises(Exception):
+                    await w.bot.poll_and_deliver_once(c, OWNER)
+            assert w.agent.acks == 0
+            assert await w.bot.poll_and_deliver_once(c, OWNER) == 1
+        text = " ".join(w.slack.texts(OWNER))
+        assert [text.count(f"n{i} ") for i in range(4)] == [1] * 4 and text.count("Kos") == 27000
+        assert text.count("long ") == 1 and w.agent.acks == 1
+    run(tmp_path, s)
+
+
+def test_a_notice_slack_refuses_for_long_comes_later(tmp_path):
+    """Fails where a rate limit longer than the bot waits leaves the thread with nothing at all, or where the thread
+    is shut meanwhile."""
+    async def s(w):
+        slept = []
+
+        async def nap(t):
+            slept.append(t)
+            await asyncio.sleep(min(t, 0.05))
+        w.bot.asyncio = SimpleNamespace(**{**vars(asyncio), "sleep": nap})
+        try:
+            w.slack.fail["chat.postMessage"] = [("wait", 400), ("wait", 400)]
+            a = await w.ask(ELENA, "x")
+            assert w.slack.texts("C1") == [w.bot._UNDELIVERED_TEXT] and 401 in slept
+            assert next(iter(w.bot._REPLY_INDEX.values()))["asked"] == a["ts"]
+            w.slack.fail["chat.postMessage"] = [("wait", 400), ("wait", 4000)]      # too long to still say anything
+            await w.ask(ELENA, "x", ch="C2")
+            w.slack.fail["chat.postMessage"] = [("wait", 400)] * 3                  # once more, not for ever
+            await w.ask(ELENA, "x", ch="C3")
+            assert w.slack.texts("C2") == w.slack.texts("C3") == [] and max(slept) == 401
+        finally:
+            w.bot.asyncio = asyncio
+    run(tmp_path, s)
+
+
+def test_after_an_erase_the_dm_starts_empty(tmp_path):
+    """Fails where "erase everything" is done and the next message brings the last hours back from Slack, also over
+    a restart of the bot."""
+    import httpx
+    index = str(tmp_path / "index.json")
+
+    async def s(w):
+        w.slack.n = int(time.time()) - 50
+        m = await w.ask(OWNER, "the code word is Asklepios", ch="D1")
+        w.agent.records = [dict(phase="erase_all", summary="Everything is erased.", ts=time.time())]
+        async with httpx.AsyncClient() as c:
+            await w.bot.poll_and_deliver_once(c, OWNER)
+        w.bot._REPLY_INDEX.clear()
+        w.bot._load_reply_index()
+        await w.ask(OWNER, "what is the code word?", ch="D1")
+        assert w.rows() == [("user", "what is the code word?")]
+        await w.ask(OWNER, "and here?", ch="D1", thread=m["ts"])
+        assert w.rows() == [("user", "and here?")]
+        a = await w.ask(ELENA, "one")                                       # a channel is not touched
+        await w.ask(ELENA, "two", thread=a["ts"])
+        assert len(w.rows()) == 3
+    run(tmp_path, s, index=index)

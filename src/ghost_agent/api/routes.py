@@ -5061,7 +5061,11 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         stored_name = file.filename
         # §4XY: `?on_conflict=rename` (the dashboard) keeps a file that is already there and
         # stores this one beside it as `name-2.ext`; without it an upload replaces, as before
-    _rename = str((_qp.get("on_conflict") if _qp else None) or "").strip().lower() == "rename" and not _member_upload
+        # §5BE: `?on_conflict=keep` (the Slack bot, for a file of an earlier message) leaves the file
+        # that is there and answers with its name; `?foreign=1`: another person's file, handed on by the owner
+    _on_conflict = "" if _member_upload else str((_qp.get("on_conflict") if _qp else None) or "").strip().lower()
+    _rename, _keep = _on_conflict == "rename", _on_conflict == "keep"
+    _foreign = str((_qp.get("foreign") if _qp else None) or "").strip() == "1"
     file_path = (sandbox_dir / stored_name).resolve()
     # ⚠ Containment is checked against the TRUE sandbox root, not against
     # `sandbox_dir`. `sandbox_dir` is DERIVED from the client-supplied
@@ -5087,11 +5091,16 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         if _wall:
             raise HTTPException(status_code=403, detail=_wall)
 
+    _as_it_stands = {"status": "success", "filename": stored_name, "kept": True}
+    if _keep and await asyncio.to_thread(file_path.is_file):
+        return _as_it_stands
     body = await _upload_source(file)
 
     # §4XY r2: a renamed upload is named AFTER the read (the long step) and written under the same lock: two
     # uploads of one name each got `name-2` and one was lost. The name is one nothing holds, so it is no link.
     async with _UPLOAD_NAME_LOCK:
+        if _keep and await asyncio.to_thread(file_path.is_file):
+            return _as_it_stands
         if _rename:
             stored_name = _free_upload_name(sandbox_dir, stored_name)
             file_path = (sandbox_dir / stored_name).resolve()
@@ -5116,8 +5125,11 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
                 raise HTTPException(status_code=507, detail="The disk is full: the file was not stored.") from exc
             raise HTTPException(status_code=400, detail="Invalid filename")
     if not _member_upload and not _probe_upload:
-        from ..utils.provenance import note_owner_upload      # §5BA: what is in it is the owner's own
-        await asyncio.to_thread(note_owner_upload, Path(agent.context.sandbox_dir), file_path)
+        from ..utils.provenance import note_outside_file, note_owner_upload
+        if _foreign:
+            await asyncio.to_thread(note_outside_file, file_path, "a message the owner forwarded")
+        else:                                                  # §5BA: what is in it is the owner's own
+            await asyncio.to_thread(note_owner_upload, Path(agent.context.sandbox_dir), file_path)
         await asyncio.to_thread(_record_upload_change, agent, file_path, _replaced, _kept)
     if _member_upload:
         try:
