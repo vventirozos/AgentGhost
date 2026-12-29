@@ -582,7 +582,28 @@ from .node_throughput import NodeThroughput, DistillPlan
 from . import model_profile as _mp
 from . import engine as _engine
 from .head_saves import server_base as _hs_server_base
+from . import call_text as _call_text
 from .think_split import repair_message as _repair_think_split, repair_stream as _repair_think_split_stream
+
+
+def _writes_call_text(llm, leg: str) -> bool:
+    """§5BI: a model that answered on ``leg`` ("main" or a pool) writes its calls in the format `call_text` reads."""
+    nodes = [] if leg == "main" else list(getattr(llm, f"{leg}_clients", None) or [])
+    return any(_call_text.applies(llm.node_profile(n)) for n in nodes) if nodes else _call_text.applies(_mp.main())
+
+
+def _read_call_text(llm, result, payload, task_label: str = "") -> None:
+    """§5BI: a completion's text in the one call format the agent knows. A call that offers no tools gets none
+    written into its text (a title, a summary). The rest of a cut file is the file's own text: left alone."""
+    if (task_label != "write-continuation"
+            and _writes_call_text(llm, served_leg(result).get("served_by") or "main")):
+        _call_text.clean_message(result, drop=not payload.get("tools"), messages=payload.get("messages"))
+
+
+def _reply_stream(llm, payload, use_coding: bool):
+    stream = _repair_think_split_stream(llm._do_stream_chat_completion(payload, use_coding))
+    on = _writes_call_text(llm, "main") or (use_coding and _writes_call_text(llm, "coding"))
+    return _call_text.clean_stream(stream, payload.get("messages")) if on else stream
 
 
 class NodeCircuitBreaker:
@@ -4386,6 +4407,7 @@ class LLMClient:
                             raise BackgroundDeferred(f"background call deferred: {task_label}")
                 _result = await self._do_chat_completion(payload, use_worker, use_vision, use_coding, use_critic, timeout, off_main_only, task_label, require_healthy, slot_wait, total_budget)
                 _repair_think_split(_result)     # §4KP: a mentioned </think> is not the close
+                _read_call_text(self, _result, payload, task_label)
                 self._note_usage(_result)
                 _leg = served_leg(_result)
                 _served = _leg.get("served_by") or ""
@@ -4440,6 +4462,7 @@ class LLMClient:
                         note_main_slot_prompt(self, payload, task_label)
                     raise
                 _repair_think_split(_result)     # §4KP: a mentioned </think> is not the close
+                _read_call_text(self, _result, payload, task_label)
                 self._note_usage(_result)
                 # ⚠ Record WHICH LEG SERVED IT, not which was requested. The
                 # meta used to carry the caller's flags verbatim, so a
@@ -5321,7 +5344,7 @@ class LLMClient:
                         await self._outside_head_before_background(payload, "stream")
                     _opened()
                     # §4KP: a mentioned </think> is not the close
-                    async for chunk in _repair_think_split_stream(self._do_stream_chat_completion(payload, use_coding)):
+                    async for chunk in _reply_stream(self, payload, use_coding):
                         _state["answered"] = True
                         yield chunk
             else:
@@ -5337,7 +5360,7 @@ class LLMClient:
                     elif _on_main:
                         await self._before_main_dispatch(payload)
                     _opened()
-                    async for chunk in _repair_think_split_stream(self._do_stream_chat_completion(payload, use_coding)):
+                    async for chunk in _reply_stream(self, payload, use_coding):
                         _state["answered"] = True
                         if _on_main and ('"usage"' in chunk if isinstance(chunk, str) else
                                          isinstance(chunk, (bytes, bytearray)) and b'"usage"' in chunk):
