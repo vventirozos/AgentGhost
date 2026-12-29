@@ -8177,7 +8177,7 @@ def _timed_run(sandbox_manager, command: str, timeout: int):
     """``(output, exit code, how it was stopped or "")``"""
     t0 = time.monotonic()
     out, code = sandbox_manager.execute(command, timeout=timeout)
-    out = str(out or "")
+    out = str(out or "").replace("\r\n", "\n")           # `rg --crlf` ends its own lines, and file names, that way
     if out.strip() == f"[SYSTEM ERROR]: Process failed (Exit {code}) with no output.":
         out = ""                            # the docker layer's words for "it printed nothing"
     if code == 137 and out.startswith("[SANDBOX INFRA ERROR"):

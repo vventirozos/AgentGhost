@@ -14,6 +14,7 @@ import subprocess
 import threading
 import tracemalloc
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -823,3 +824,9 @@ def test_a_download_is_readable_by_others(tmp_path):
     root = Path(os.path.realpath(tmp_path))
     asyncio.run(FS._save_download_stream(root / "p.html", body(), root=root))
     assert stat.S_IMODE((root / "p.html").stat().st_mode) == 0o644
+
+
+def test_no_carriage_return_sticks_to_a_name_or_a_line():
+    """Fails where ripgrep 13 with --crlf answers "o.txt\\r": the model copies a name that does not exist."""
+    box = SimpleNamespace(execute=lambda cmd, timeout=0: ("/workspace/o.txt\r\n/workspace/a.py:1:x\r\n", 0))
+    assert FS._timed_run(box, "rg", 5) == ("/workspace/o.txt\n/workspace/a.py:1:x\n", 0, "")
