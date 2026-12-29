@@ -786,6 +786,8 @@ def test_a_run_of_backticks_does_not_hold_the_splitter():
     code = "```py\n" + "x = 1\n" * 20 + "```"
     chunks = H.semantic_split_text(f"Use ```a``` here. {NOTE}\n{code}\nafter {NOTE}\n```\nnever closed", 600, 100)
     assert code in [c.strip() for c in chunks] and "never closed" in chunks[-1]
+    text = f"```a``` is a word\n{code}\nafter"                # a line that closes its own mark opens nothing
+    assert H._fenced_parts(text) == ["```a``` is a word\n", code + "\n", "after"]
 
 
 @pytest.mark.parametrize("opening,closing", [
