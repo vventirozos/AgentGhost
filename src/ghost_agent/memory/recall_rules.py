@@ -627,6 +627,7 @@ class OwnerIndex:
         #: profile's placeholder name is no past value (every line with "user" in it was marked).
         _now = {_norm_value(v).rstrip(".") for f in fields for v in f.values}
         self._past = []
+        self.forgotten = set()               # §5BI: (field ident, value print) the owner had forgotten
         for ident, value in past or ():
             nv = _norm_value(value).rstrip(".")
             if (len(nv) >= 4 and nv not in _now and nv not in _NAMED_OWNER
@@ -904,8 +905,13 @@ class OwnerIndex:
     def past_note(self, text) -> str:
         """The words to put beside a quoted past line, or "" (one sentence; at most three values named)."""
         got = self.past_values_in(text)
+        # §5BI: a value the owner had FORGOTTEN is not named: this note told a new conversation the deleted boat's name
+        gone = [(i, v) for i, v in got if (i, _value_print(v)) in self.forgotten]
+        got = [x for x in got if x not in gone]
         if not got:
-            return ""
+            live = " ".join(f" {_norm_value(v)} " for f in self.fields for v in f.values)
+            return (" — NOTE: the owner has since had this deleted: PAST, not the current value"
+                    if any(_norm_value(v) not in live for _i, v in gone) else "")
         named = "; ".join(f'{ident} "{value[:60]}"' for ident, value in got[:3])
         return (f" — NOTE: since removed or replaced in the profile ({named}"
                 + (f"; +{len(got) - 3} more" if len(got) > 3 else "") + "): PAST, not the current value")
@@ -1078,7 +1084,15 @@ def owner_index(profile_memory) -> Optional[OwnerIndex]:
                        and (bool(addr_key.search(key)) or not by_key))
             # a removed field has no ident a query can open: "@address" follows the address rule, the rest stay hidden
             old_hidden.append(("@address" if is_addr else "@removed", v, is_addr))
-    return OwnerIndex(fields, pairs, names, old_hidden, failures, past)
+    idx = OwnerIndex(fields, pairs, names, old_hidden, failures, past)
+    from .origins import forgotten
+    idx.forgotten = set(forgotten(profile_memory))
+    return idx
+
+
+def _value_print(value) -> str:
+    from .origins import value_fp
+    return value_fp(value)[0]
 
 
 def history_current_only(lines, idx) -> list:

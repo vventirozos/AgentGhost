@@ -210,6 +210,11 @@ class AddOnlyResult(str):
 
 
 
+def _plain(value) -> str:
+    """A stored value as text; several of them with a comma between."""
+    return ", ".join(str(unwrap(x)) for x in value) if isinstance(value, list) else str(unwrap(value))
+
+
 def _fold(text) -> str:
     """Case- and accent-folded text (Greek "Έλενα" ~ "ελενα")."""
     import unicodedata
@@ -894,7 +899,7 @@ class ProfileMemory:
                     self._ledger_record("removed", _c, _k, _v, how=f"forget {t}")
         return out
 
-    def update(self, category: str, key: str, value: Any, as_of=None, source=None):
+    def update(self, category: str, key: str, value: Any, as_of=None, source=None, replace: bool = False):
         """Write ``value`` under ``category.key``, stamped with when it was
         learned. ``source`` (§4QM): ``{"req_id", "said", "via"}`` — the
         request and the owner's sentence behind this write, for the ledger;
@@ -903,7 +908,8 @@ class ProfileMemory:
         §5AS (P4): a second, different value REPLACES the first (the old one is
         kept as `previous` and named in the result, "(was: …)") only when the
         field is single-valued (`is_single_valued`). Every other field keeps
-        both values as a list.
+        both values as a list, unless ``replace`` (§5BI): the new value takes
+        the place of all that is stored there.
 
         ``as_of`` defaults to now — the caller is telling us this fact NOW.
         It is explicit so the backfill script can attribute a recovered
@@ -1005,26 +1011,30 @@ class ProfileMemory:
             # §5AS: …and for the keys that are one by nature (`is_single_valued`), unless the field already
             # holds a LIST: that list is kept and the value is merged into it below.
             if target_key in _SINGLETON_KEYS or (
-                    is_single_valued(target_key, cat) and not isinstance(data[cat].get(target_key), list)):
+                    is_single_valued(target_key, cat) and not isinstance(data[cat].get(target_key), list)) or (
+                    replace and data[cat].get(target_key) is not None):
                 _prev = data[cat].get(target_key)
+                if isinstance(_prev, list):          # §5BI: every value beside the new one becomes a past one
+                    _prev = [x for x in _prev if str(unwrap(x)).strip().lower() != v.lower()]
+                    _prev = _prev[0] if len(_prev) == 1 else (_prev or None)
                 data[cat][target_key] = _wrap(v, as_of)
                 # a REPLACED value is kept beside the new one, not lost: a
                 # background writer (smart-memory consolidation) could swap
                 # root.name with no trace (profile-writes review)
-                if _prev is not None and str(unwrap(_prev)).strip() not in ("", v):
+                if _prev is not None and _plain(_prev).strip() not in ("", v):
                     # ONE level: the value before this one, not a growing chain
                     data[cat][target_key]["previous"] = (
                         {kk: vv for kk, vv in _prev.items() if kk != "previous"} if isinstance(_prev, dict) else _prev)
                 self.save(data)
-                _prev_plain = str(unwrap(_prev)).strip() if _prev is not None else ""
+                _prev_plain = _plain(_prev).strip() if _prev is not None else ""
                 if _prev_plain.lower() == "user":        # the seeded placeholder name is not a fact
                     _prev_plain = ""
                 self._ledger_record("replaced" if _prev_plain and _prev_plain != v
                                     else ("restated" if _prev_plain == v else "stated"),
                                     cat, target_key, v, prev=(_prev_plain if _prev_plain and _prev_plain != v else None),
                                     source=source, at=as_of)
-                _was = (f" (was: {str(unwrap(_prev))[:200]!r})"
-                        if _prev is not None and str(unwrap(_prev)).strip() not in ("", v) else "")
+                _was = (f" (was: {_plain(_prev)[:200]!r})"
+                        if _prev is not None and _plain(_prev).strip() not in ("", v) else "")
                 if (cat, target_key) != (original_cat, original_key):
                     return (f"Synchronized: {cat}.{target_key} = {v}{_was}  "
                             f"[normalised from {original_cat}.{original_key}]")

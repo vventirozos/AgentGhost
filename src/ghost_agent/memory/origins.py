@@ -66,6 +66,12 @@ def value_fp(value) -> list:
     return [_fp(" ".join(ws)), len(ws)] if ws else ["", 0]
 
 
+def value_parts(value) -> List[list]:
+    """The value and, when it is a list in one line ("Vesper, berth 41"), each of its parts."""
+    parts = [p for p in re.split(r"[,;/()|]+|\s+(?:and|&|–|—)\s+", str(value or "")) if _words(p)]
+    return [value_fp(value)] + ([value_fp(p) for p in parts] if len(parts) > 1 else [])
+
+
 def holds(text, vals: Iterable) -> bool:
     """Does ``text`` hold one of the values, all its words one after the other?"""
     ws = _words(text)
@@ -113,14 +119,26 @@ def _flat(text) -> str:
     return redact_pii(str(text or "")).strip().replace("\n", " ")
 
 
-def message_marks(message, vals, said: str = "") -> dict:
-    """What identifies the message a value was said in, and which of its sentences said it: those with the owner's clause
-    ``said`` when it is known, else those that hold the value."""
+def message_marks(message, values: Iterable, said: str = "") -> dict:
+    """What identifies the message ``values`` (texts) were said in, and which of its sentences said them: those with the
+    owner's clause ``said`` when it is known, those that hold a value, and for "Vesper, berth 41" those with its parts."""
     def saying(text) -> set:
         clause = " ".join(_words(str(said or "").rstrip("…")))
         parts = [f' {" ".join(_words(p[0]))} ' for p in _parts(text)]
         got = {i for i, s in enumerate(parts) if clause and (f" {clause} " in s or (len(s.split()) >= 3 and s in f" {clause} "))}
-        return got or _holders(text, vals)
+        for value in values:
+            whole, *rest = value_parts(value)
+            whole_in = _holders(text, [whole])
+            if whole_in:
+                got |= set() if got & whole_in else whole_in
+                continue
+            one = {i for i, p in enumerate(_parts(text)) if rest and all(holds(p[0], [r]) for r in rest)}
+            for part in [] if one else rest:
+                if not any(holds(_parts(text)[i][0], [part]) for i in got):
+                    got |= _holders(text, [part])
+            got |= one
+        return got
+    values = list(values)
     numbers, flat = saying(message), _flat(message)
     return {"msg": message_fp(message), "head": head_fp(message),
             "sents": [text_fp(p[0]) for i, p in enumerate(_parts(message)) if i in numbers], "flat": sorted(saying(flat))}
@@ -133,14 +151,36 @@ def _path(profile_memory) -> Optional[Path]:
 
 
 def _conn(path: Path) -> sqlite3.Connection:
+    """The store, open. A file that is no database is set aside: every later write failed on it, and so did the backup's
+    check. What it knew is then unknown, as for an entry older than the file."""
+    try:
+        return _open(path)
+    except sqlite3.OperationalError:
+        raise                                # locked, or the disk
+    except sqlite3.DatabaseError as exc:
+        aside = path.with_name(f"{path.name}.broken-{int(time.time())}")
+        path.replace(aside)
+        logger.warning("%s was not readable (%s): set aside as %s, a new one is started", path.name, exc, aside.name)
+        return _open(path)
+
+
+def _open(path: Path) -> sqlite3.Connection:
     c = sqlite3.connect(str(path), timeout=10)
+    try:
+        return _tables(c)
+    except BaseException:
+        c.close()
+        raise
+
+
+def _tables(c: sqlite3.Connection) -> sqlite3.Connection:
     c.row_factory = sqlite3.Row
     c.executescript("""
         CREATE TABLE IF NOT EXISTS origin (id INTEGER PRIMARY KEY, category TEXT, key TEXT, value TEXT, n INTEGER,
             rid TEXT, at REAL, marks TEXT);
         CREATE INDEX IF NOT EXISTS origin_entry ON origin(category, key);
         CREATE TABLE IF NOT EXISTS deletion (id INTEGER PRIMARY KEY, at REAL, rid TEXT, category TEXT, key TEXT, whole INTEGER,
-            vals TEXT, msgs TEXT, done INTEGER DEFAULT 0);
+            vals TEXT, parts TEXT, also TEXT, msgs TEXT, done INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS left_out (session TEXT, msg TEXT, sents TEXT, vals TEXT, at REAL,
             PRIMARY KEY (session, msg));""")
     return c
@@ -179,33 +219,86 @@ def note(profile_memory, category, key, value, source=None) -> None:
                 fp, n = value_fp(text)
                 c.execute("INSERT INTO origin(category, key, value, n, rid, at, marks) VALUES (?,?,?,?,?,?,?)",
                           (str(category).strip().lower(), str(key).strip().lower(), fp, n, str(rid)[:64], time.time(),
-                           json.dumps(message_marks(message, [[fp, n]], source.get("said")))))
+                           json.dumps(message_marks(message, [text], source.get("said")))))
     except Exception as exc:  # noqa: BLE001
         logger.warning("origin of a profile value not noted (%s: %s)", type(exc).__name__, exc)
 
 
 def _row(r) -> dict:
-    return {**dict(r), "vals": json.loads(r["vals"]), "msgs": json.loads(r["msgs"])}
+    return {**dict(r), **{k: json.loads(r[k]) for k in ("vals", "parts", "also", "msgs")}}
+
+
+def note_dropped(profile_memory, category, key, values, rid: str) -> None:
+    """The entry was emptied because it is no longer true, in request ``rid``. If that request files the same value under another
+    key it was a rename, and forgetting the new entry must find the old one's messages (`moved_from`). Never raises."""
+    try:
+        path = _path(profile_memory)
+        if path is None or not rid:
+            return
+        with _LOCK, closing(_conn(path)) as c, c:
+            c.executemany("INSERT INTO origin(category, key, value, n, rid, at, marks) VALUES (?,?,?,?,?,?,?)",
+                          [(str(category).lower(), str(key).lower(), *value_fp(v), str(rid)[:64], time.time(), '{"dropped": 1}')
+                           for v in values])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("emptied entry not noted (%s: %s)", type(exc).__name__, exc)
+
+
+def requests_of(profile_memory, entries) -> set:
+    """The requests whose sentence for one of ``entries`` is known."""
+    path = _path(profile_memory)
+    if path is None or not path.exists():
+        return set()
+    with _LOCK, closing(_conn(path)) as c:
+        return {r["rid"] for r in c.execute("SELECT * FROM origin") if (r["category"], r["key"]) in entries
+                and json.loads(r["marks"]).get("sents")}
+
+
+def moved_from(profile_memory, category, key, values) -> List[tuple]:
+    """The entries this one was renamed from: emptied in the request that filed the same value here."""
+    path, out = _path(profile_memory), [(str(category).lower(), str(key).lower())]
+    fps = {value_fp(v)[0] for v in values}
+    if path is None or not path.exists():
+        return []
+    with _LOCK, closing(_conn(path)) as c:
+        rows = [(r["category"], r["key"], r["value"], r["rid"], "dropped" in json.loads(r["marks"]))
+                for r in c.execute("SELECT * FROM origin")]
+    for entry in out:                        # (grows while it is read: a value renamed twice)
+        here = {(v, rid) for cat, k, v, rid, gone in rows if (cat, k) == entry and not gone and v in fps}
+        out += [e for e in dict.fromkeys((cat, k) for cat, k, v, rid, gone in rows if gone and (v, rid) in here) if e not in out]
+    return out[1:]
 
 
 def begin(profile_memory, category, key, values, whole: bool, rid: str = "", message: str = "",
-          session: str = "") -> Optional[dict]:
+          session: str = "", also: Iterable = (), found: Iterable = ()) -> Optional[dict]:
     """Write down that the entry is being deleted, with the messages its values came from and the one that asks for it.
-    Raises when it cannot be written: the caller says so. None without a place to write."""
+    ``also``: the entries it was renamed from. ``found``: messages known otherwise (`forget_entry._from_history`). Raises when it cannot be written: the caller says so. None without a place to write."""
     path = _path(profile_memory)
     if path is None:
         return None
     cat, k = str(category).strip().lower(), str(key).strip().lower()
-    vals = [v for v in map(value_fp, dict.fromkeys(values)) if v[1]]
+    values = list(dict.fromkeys(values))
+    vals = [v for v in map(value_fp, values) if v[1]]
+    parts = [json.loads(x) for x in dict.fromkeys(json.dumps(p) for v in values for p in value_parts(v) if p[1])]
+    also = [list(e) for e in also]
     with _LOCK, closing(_conn(path)) as c, c:
-        rows = c.execute("SELECT * FROM origin WHERE category = ? AND key = ? ORDER BY id", (cat, k)).fetchall()
-        msgs = {(r["rid"], json.loads(r["marks"])["msg"], r["value"]): {"rid": r["rid"], "value": r["value"], **json.loads(r["marks"])}
-                for r in rows if whole or [r["value"], r["n"]] in vals}
+        rows = [(r, json.loads(r["marks"])) for r in c.execute("SELECT * FROM origin ORDER BY id")]
+        rows = [(r, m) for r, m in rows if "dropped" not in m]
+        msgs = {(r["rid"], m["msg"], r["value"]): {"rid": r["rid"], "value": r["value"], **m} for r, m in rows
+                if ((r["category"], r["key"]) == (cat, k) and (whole or [r["value"], r["n"]] in vals))
+                or ([r["category"], r["key"]] in also and [r["value"], r["n"]] in vals)}
+        for m in found:
+            msgs.setdefault((m["rid"], m["msg"], m["value"]), m)
+        # the very same message, told before (and filed under another key): its rows are found by their own request
+        for m in [m for m in msgs.values() if m["sents"]]:
+            for r, o in rows:
+                if o["msg"] == m["msg"] and r["rid"] != m["rid"]:
+                    msgs.setdefault((r["rid"], m["msg"], m["value"]), {**m, "rid": r["rid"]})
         msgs = list(msgs.values())
         if rid and str(message or "").strip():
-            msgs.append({"rid": rid, "value": "", "asks": True, "session": str(session or ""), **message_marks(message, vals)})
-        cur = c.execute("INSERT INTO deletion(at, rid, category, key, whole, vals, msgs) VALUES (?,?,?,?,?,?,?)",
-                        (time.time(), str(rid or ""), cat, k, int(bool(whole)), json.dumps(vals), json.dumps(msgs)))
+            msgs.append({"rid": rid, "value": "", "asks": True, "session": str(session or ""), **message_marks(message, values)})
+        cur = c.execute("INSERT INTO deletion(at, rid, category, key, whole, vals, parts, also, msgs) VALUES (?,?,?,?,?,?,?,?,?)",
+                        (time.time(), str(rid or ""), cat, k, int(bool(whole)), json.dumps(vals), json.dumps(parts),
+                         json.dumps(also), json.dumps(msgs)))
         return _row(c.execute("SELECT * FROM deletion WHERE id = ?", (cur.lastrowid,)).fetchone())
 
 
@@ -219,32 +312,37 @@ def deletions(profile_memory, open_only: bool = False) -> List[dict]:
             "done != 1" if open_only else f"at > {time.time() - KEEP_DAYS * 86400}") + " ORDER BY id")]
 
 
+def forgotten(profile_memory) -> List[tuple]:
+    """``[(entry "category.key", fingerprint)]`` of what was forgotten: no note may print such a value. Never raises."""
+    try:
+        return [(f"{c}.{k}", v[0]) for d in deletions(profile_memory) for c, k in [(d["category"], d["key"]), *d["also"]]
+                for v in d["vals"]]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("deletions not read (%s: %s)", type(exc).__name__, exc)
+        return []
+
+
 def decided(profile_memory, d: dict, msgs) -> None:
-    """It is a deletion, not a change, and these are its messages: from here on nothing of them is stored again
+    """The value was not saved again in the request, and these are the messages it came from: from here on nothing of them is stored again
     (`without_deleted`, `strip_item`). Finished only when every store is done."""
     with _LOCK, closing(_conn(_path(profile_memory))) as c, c:
-        c.execute("UPDATE deletion SET done = 2, msgs = ? WHERE id = ?", (json.dumps(msgs), d["id"]))
+        c.execute("UPDATE deletion SET done = 2, msgs = ?, parts = ? WHERE id = ?",
+                  (json.dumps(msgs), json.dumps(d["parts"]), d["id"]))
 
 
 def written_after(profile_memory, d: dict) -> List[str]:
     """The requests that stored a value in the deleted entry after it was deleted."""
     with _LOCK, closing(_conn(_path(profile_memory))) as c:
-        return [r["rid"] for r in c.execute("SELECT rid FROM origin WHERE category = ? AND key = ? AND at > ?",
+        return [r["rid"] for r in c.execute("SELECT rid FROM origin WHERE category = ? AND key = ? AND at > ? AND marks NOT LIKE '%dropped%'",
                                             (d["category"], d["key"], d["at"]))]
 
 
-def finish(profile_memory, d: dict, moved_to=None, kept: bool = False) -> None:
-    """``moved_to``: the value stands under another key now, and its origins with it. ``kept``: the same key was written again,
-    so it was a change. Otherwise the origins go with the entry. Old deletions are dropped here."""
+def finish(profile_memory, d: dict, kept: bool = False) -> None:
+    """``kept``: the same value was saved again. Otherwise the origins go with the entry. Old deletions are dropped here."""
     with _LOCK, closing(_conn(_path(profile_memory))) as c, c:
-        entry = (d["category"], d["key"])
-        for fp, _n in d["vals"]:
-            if moved_to is not None:
-                c.execute("UPDATE origin SET category = ?, key = ? WHERE category = ? AND key = ? AND value = ?",
-                          (*moved_to, *entry, fp))
-            elif not kept:
-                c.execute("DELETE FROM origin WHERE category = ? AND key = ? AND value = ?", (*entry, fp))
-        if moved_to is not None or kept:                     # nothing was forgotten: nothing is held back either
+        for entry in () if kept else [(d["category"], d["key"]), *d["also"]]:
+            c.executemany("DELETE FROM origin WHERE category = ? AND key = ? AND value = ?", [(*entry, fp) for fp, _n in d["vals"]])
+        if kept:                     # nothing was forgotten: nothing is held back either
             c.execute("DELETE FROM deletion WHERE id = ?", (d["id"],))
         else:
             c.execute("UPDATE deletion SET done = 1 WHERE id = ?", (d["id"],))
@@ -255,7 +353,8 @@ def entries_from(profile_memory, rid: str, fp: str) -> List[dict]:
     """The entries whose value ``fp`` was said in request ``rid``: ``{category, key, sents}``."""
     with _LOCK, closing(_conn(_path(profile_memory))) as c:
         return [{"category": r["category"], "key": r["key"], "sents": json.loads(r["marks"])["sents"]}
-                for r in c.execute("SELECT * FROM origin WHERE rid = ? AND value = ?", (rid, fp))]
+                for r in c.execute("SELECT * FROM origin WHERE rid = ? AND value = ? "
+                                   "AND marks NOT LIKE '%dropped%'", (rid, fp))]
 
 
 def archive(profile_memory, d: dict, store: str, rows: Iterable) -> None:
@@ -356,9 +455,9 @@ def deleted_since(profile_memory, rid: str, at, text, field: str = "") -> bool:
     from the message that value came from (or the one that asked), or when an OLDER message fills the very entry that was
     deleted (``field``, "category.key"). Never raises."""
     try:
-        return any(holds(text, d["vals"]) and (
-            (bool(rid) and any(m["rid"] == str(rid) for m in d["msgs"]))
-            or (field == f"{d['category']}.{d['key']}" and float(at or 0) <= d["at"])) for d in deletions(profile_memory))
+        return any(
+            (bool(rid) and any(m["rid"] == str(rid) for m in d["msgs"]) and holds(text, d["parts"]))
+            or (holds(text, d["vals"]) and field == f"{d['category']}.{d['key']}" and float(at or 0) <= d["at"]) for d in deletions(profile_memory))
     except Exception as exc:  # noqa: BLE001
         logger.warning("deletions not read (%s: %s)", type(exc).__name__, exc)
         return False
@@ -370,7 +469,7 @@ def without_deleted(profile_memory, rid: str, text) -> str:
     try:
         for d in deletions(profile_memory) if rid else ():
             if d["done"] and d["rid"] == str(rid):          # (not decided yet: the rows are cut when it is)
-                text = without_values(text, d["vals"])
+                text = without_values(text, d["parts"])
     except Exception as exc:  # noqa: BLE001
         logger.warning("deletions not read (%s: %s)", type(exc).__name__, exc)
     return str(text or "")

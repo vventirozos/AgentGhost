@@ -1004,6 +1004,7 @@ class MemoryBus:
                     update.get("category"),
                     update.get("key"),
                     update.get("value", ""),
+                    **({"replace": True} if update.get("replace") else {}),
                 )
                 # a refusal is RETURNED, not raised (read-degraded store)
                 # §4VS-5: "Unchanged: …" is the store saying it wrote NOTHING (an age the birth date
