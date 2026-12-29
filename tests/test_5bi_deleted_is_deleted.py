@@ -338,14 +338,11 @@ def test_told_again_later_it_is_known_again(w, again):
     assert "41" not in _recall(w)
 
 
-@pytest.mark.parametrize("rid", ["probe-1", ""])
-def test_only_the_owners_own_request_removes_more_than_the_entry(w, rid):
-    """Fails where a scheduled or test turn that empties a key wiped the owner's diary and notes."""
+def test_only_the_owners_own_request_removes_more_than_the_entry(w):
+    """Fails where a program that empties a key outside any request of the owner wiped the owner's diary and notes."""
     _tell(w)
-    from ghost_agent.tools.memory import _not_the_user
-    if not _not_the_user(rid):
-        pytest.skip("this id counts as the owner")
-    _in(rid, lambda: _write(w, "sister_boat_name", "", None))
+    _in("", lambda: _write(w, "sister_boat_name", ""))
+    assert "sister_boat_name" not in w.pm.load()["relationships"]
     assert not FG.standing(w.pm) and "Vesper" in w.sm.autobio.path.read_text()
 
 

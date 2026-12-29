@@ -1182,7 +1182,7 @@ def test_the_store_maintenance_keeps_the_mirror_edges_of_held_fields(tmp_path):
     assert "HAS_SKILLS" in left and "HAS_TEST_COLOUR" not in left
 
 
-@pytest.mark.parametrize("rid, gone", [("req-1", True), ("probe-1", False)])
+@pytest.mark.parametrize("rid, gone", [("req-1", True), ("", False)])
 def test_deleting_a_field_takes_or_marks_its_own_auto_rows(tmp_path, rid, gone):
     """Battery M26: a removed value supersedes the `auto` rows written with that field. §5BI: in the owner's own request
     they are removed: a marked one came back as "a past value"."""
