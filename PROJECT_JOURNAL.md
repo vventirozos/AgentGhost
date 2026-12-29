@@ -64559,3 +64559,43 @@ Rerun by me: e2e_mark (stream refuted), led2 (20/54 false, 16/16 caught). (copie
 - **Its first real trial missed a deliberate mistake.** An edited voice test file (472 s) took the whole time, and the imports of a new file (`json`, `Path`) made 1,443 test files related. Edited test files now run on top of the limit; a new file's names count for nothing; a name counts only where the module is used or mentioned.
 - **Measured.** A replay of 32 past commits, from their code change alone: 58 of the 68 test files they touched are picked in two minutes, at least one for 31. Six deliberate mistakes (a function that returns nothing): five made tests fail, in 11 to 147 s. The sixth made a test loop and the quick run waited without end; it now stops the run with its workers after a limit (5 min and more, by the slowest file) and counts that as a failure. Subtler mistakes were not tried.
 - **Switched off:** `test_interface_bargein_page` `test_a_press_mid_sentence_sends_what_was_said`: failed in 2 of the last 4 full runs, passes alone; the cause is not proven, so a press in the middle of a sentence has no test at the moment.
+
+## §5AZ — Work done while the owner is away, reviewed (operator 12-28: "proceed with unattended work, usual verification protocol" → "proceed unattended, push and deploy when ready")
+
+**R0 scope.** Scheduled tasks and watches; background jobs, follow-ups and notifications; autopilot; the idle cycle with backups. Property: only what the owner asked, as the owner; its real outcome told once; gives way to a live turn; stops when told; survives a restart; ends; loses nothing of the owner's; and really runs. Standing decisions kept (§4NR, §4UM, §4YB, §4LQ).
+
+**Round 1: four readers, 12 MAJOR + 22 MINOR, all fixed.**
+- **Tasks and watches.** A watch's check ran without a shell: `$(…)`, pipes and `&&` never fired or fired wrongly. A sandbox fault read as "condition false". Two tasks in one minute lost a fire mark (unlocked read-modify-write). A run cut by a kill and a run over 5 minutes late vanished without a word. An unwritable store made a watch fire at every poll. New: `at:<ISO time>` one-time tasks (operator yes).
+- **Jobs.** A follow-up cut by a process death began again at every boot, without limit. Vanished rows were lost in silence; the sweep stood still during a follow-up; a capped notice called a failure a success.
+- **Autopilot.** Since tasks run as agent turns (§4UL) their ends reached neither the digest nor a push; a task waiting for the owner stood in silence. An unattended turn that added a task took a PAUSED project back to ACTIVE. A task that can never finish was tried every day for ever: now FAILED after three attempts without progress (operator yes).
+- **Idle.** A background call put off for a live request dropped the owner's fact. One failing journal item ended every idle tick: no backup, no maintenance. Backups left out hidden files: `.git` and `.env` are in now (operator yes), readable by the account only; 50 MB per file and 7 copies stay.
+
+**Round 2: three fresh readers, 6 MAJOR inside the fixes.** A path over 1,024 bytes failed every backup; the new "item failed while the worker was up" rule dropped good items on a loaded machine (rule removed, do not rebuild); a turn that only waited behind the owner counted as an attempt; a failed subtask blocked its siblings and paused autopilot; a shutdown booked the abort text as a job's result; tasks of the same second queued on the turn lock, delaying the owner and being called "interrupted" without having begun.
+
+**Round 3.** Two fresh readers, 3 MAJOR, all fixed. A follow-up that was stopped was started again. Autopilot could wait for a job without end (now three waits, then FAILED and the job is cancelled), and any aborted turn counted as a dead model server (now the server is asked for one token before a broken turn is excused). Also: a project file that does not fit no longer costs the stores their backup. Then the real server was started on empty homes with a stand-in model, killed, stopped, restored and run old → new → old: nothing lost or run twice. It showed three small faults, fixed: a watch put off behind another run starved (tried again after 20 s), a hard-stopped follow-up ended in silence, `snapshot_stores.py --restore` did not name what it leaves out.
+
+**Lessons.** (1) Two brakes that meet were again where the MAJORs were. (2) Three helpers testing at once beside the live model crashed the Mac (kernel panic 21:46, 49 Python processes). One test job at a time over all helpers, worktrees outside `/tmp`, commit early; the uncommitted part was replayed from the helper's transcript.
+
+**Rollback.** The previous version drops `at:` records as malformed and saves the store without them: copy `scheduled_tasks.json` first. Other new fields are ignored by it.
+
+**Known limits.** A project whose `.git` holds a file over 50 MB has an incomplete history in the backup (named in the manifest). Nothing bounds `autonomous_activity.jsonl`; its readers keep byte offsets, so it cannot simply be cut. A nearly full disk gets no backup until space is freed (logged as an error). A model server that is healthy but busy for over 30 s reads as down (15 minutes of waiting). A project restored to another path keeps the old `workspace_dir`.
+
+**Verification.** @@V@@
+
+## §5BA — Mechanical faults found in the logs of a second machine (operator 12-28: "yes to both, fix them all, push and deploy when ready"; 12-29: "double check everything")
+
+Only faults that do not depend on the model were taken.
+
+- **Backups failed for ever.** A NUL character in the text of a PDF makes chroma's full-text index fail SQLite's `integrity_check`; every snapshot was refused, logged as "info". Text is cleaned where it enters a store, an existing store repairs itself (same ids and vectors, index rebuilt, in one transaction), and the owner is told once when backups keep failing and once when they work again. The first repair (an UPDATE through the FTS table) failed on young stores: write the content table and rebuild.
+- **"Delete this conversation" erased everything.** There was no action for one conversation. `delete_conversation` is new; a full erase is now a MOVE, undoable for 7 days (`erased_copies/`, `scripts/undo_erase.py`), no confirmation asked (operator yes). Rule: nothing is deleted that is not in the copy, except `for_good`. What cannot be moved is named as not erased yet. The final deletion waits for an hour of running, against a wrong clock.
+- **The owner's own saves were refused** (28 in 13 requests) once a file had been read. Files the owner uploaded, by content hash and with the members of their archives, no longer block a save. A value the owner's message does not state is only ADDED, never replaces, and the code names it under the reply (operator yes). F9 (§4WM) stays closed.
+- **Pictures lost from large batches.** The wait for a place was a fixed 90 s; it now grows with the line (at most 780 s), a live turn goes first, unread pictures are named, busy is not called offline.
+- **Uploads** 100 MB → 1 GB, streamed on both servers (+5 MB of memory for 1 GB). A workspace save leaves the largest files out when over its limit and names them; a load does not delete those.
+- **Quiet calculations** that use the processor go on as a background job instead of being killed at 600 s.
+- **Also:** a scanned PDF names the action that reads it; the profile in the prompt is bounded at 12,000 characters (the store is untouched); a merge of graph entries is no longer undone and redone at each cleanup; the guard against another embedding model works again (off since d6c59071).
+- **Project calls left their database file open** (found by the full run, older than this round). From Python 3.13 on a connection sits in a reference cycle, so `with self._connect()` stayed open until the collector ran: 263 open files after 600 calls beside a large heap, limit 256. Closed at the end of its `with` now, as the other stores since §5AS; 4 files. `fact_ledger` and `lab_inventory` still do it, a few calls per request. The same in the test workers (over 1,024 files) made `select()` fail and the terminal tests spin: the likely cause of the Ctrl-C test switched off in §5AW.
+- **Left:** words missing where the model put a value inside a source marker: no structural rule tells such a sentence from a complete one.
+
+**Review.** Four fresh readers and one confirming reader: 4 + 2 + 1 MAJOR inside the fixes, all closed. @@V@@
+
+**Rollback.** The older version never deletes `erased_copies/`. Do not roll back between an erase request and the next start: the older version then deletes without a copy.

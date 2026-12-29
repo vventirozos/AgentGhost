@@ -133,6 +133,7 @@ PHASE_EXPECTATION = {
     # probe itself is `youtube_route.last_run` on /api/health.
     "youtube_canary": EXPECT_ON_OUTPUT,
     "erase_all": EXPECT_ON_DEMAND,    # §4ZY: the first message after an erase
+    "backup": EXPECT_ON_OUTPUT,       # §5BA: backups keep failing, or work again
     "scratchpad": EXPECT_ON_DEMAND,   # §5AS: project notes that did not fit a full pad (`tools/projects.py`)
 }
 

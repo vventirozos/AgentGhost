@@ -1857,6 +1857,17 @@ def _set_flags_at(dfd: int, name: str, flags: int) -> None:
         os.close(fd)
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """Closed at the end of its ``with``. From Python 3.13 on a connection is part of a reference cycle, so one that is
+    only dropped stays open until the collector runs: hundreds of calls reached the limit of 256 open files (§5BA)."""
+
+    def __exit__(self, *exc):
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.close()
+
+
 class ProjectStore:
     """SQLite-backed store for projects, tasks, artifacts, and events.
 
@@ -1926,7 +1937,7 @@ class ProjectStore:
             )
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, factory=_ClosingConnection)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         # WAL + a busy timeout so the cross-process readers/writers the

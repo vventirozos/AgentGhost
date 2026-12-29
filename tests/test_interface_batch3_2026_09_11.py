@@ -588,5 +588,5 @@ def test_touched_modules_bumped():
     app = (_STATIC / "app.js").read_text()
     ws = (_STATIC / "workspace.js").read_text()
     assert "app.js?v=19.48" in index
-    assert "workspace.js?v=9.18" in app and "matrix_graph.js?v=19.47" in app
+    assert "workspace.js?v=9.18" in app and "matrix_graph.js?v=19.48" in app
     assert "sessions.js?v=7.15" in ws and "status.js?v=8.4" in ws

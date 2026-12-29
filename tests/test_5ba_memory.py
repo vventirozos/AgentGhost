@@ -1145,3 +1145,26 @@ def test_bytes_written_while_an_upload_waits_are_not_the_owners(box, slow_reader
     asyncio.run(P.uploads_read())
     assert P.is_owner_file(_file(box, "a.txt", b"a", owner=False), box)
     assert not P.is_owner_file(box / "letter.txt", box)
+
+
+def test_project_calls_leave_no_file_open(tmp_path):
+    """Fails where a call's connection stays open until the garbage collector runs: under Python 3.13 a few hundred
+    calls reach the limit of 256 open files a service starts with."""
+    import gc
+    from ghost_agent.memory.projects import ProjectStore
+    store = ProjectStore(tmp_path)
+    gc.collect()
+    before, seen = len(os.listdir("/dev/fd")), []
+    gc.disable()
+    try:
+        for _ in range(40):
+            store.list_projects()
+        seen = len(os.listdir("/dev/fd"))
+        with pytest.raises(RuntimeError), store._connect() as conn:
+            conn.execute("SELECT 1")
+            raise RuntimeError("a call that fails")
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+    finally:
+        gc.enable()
+    assert seen <= before + 1
