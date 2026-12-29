@@ -127,6 +127,33 @@ def test_new_lines_get_the_ending_of_the_place(box, op):
     assert p.read_bytes() == b"one\r\ntwo\r\nthree\r\nfour"
 
 
+def test_the_ending_is_that_of_the_place_not_of_the_file(box):
+    """Fails where a file with both endings gives every new line the ending of its first line."""
+    p = box / "f.txt"
+    p.write_bytes(b"c1\r\nc2\r\nn1\nn2\n")
+    _do(box, "replace", path="f.txt", content=_block("n1", "n1\nadded"))
+    _do(box, "edit", path="f.txt", old_string="c2", new_string="c2\nmore")
+    assert p.read_bytes() == b"c1\r\nc2\r\nmore\r\nn1\nadded\nn2\n"
+
+
+def test_a_block_with_two_overlapping_places_is_refused(box):
+    """Fails where `}` + `}` in three closing lines counts as one place and the first is changed."""
+    p = box / "f.txt"
+    p.write_text("a\n}\n}\n}\n")
+    r = _do(box, "replace", path="f.txt", content=_block("}\n}", "}\n]"))
+    assert not str(r).startswith("SUCCESS") and p.read_text() == "a\n}\n}\n}\n"
+
+
+def test_a_fuzzy_match_typed_at_another_depth_keeps_the_depth_of_the_file(box):
+    """Fails where the new text lands at the indentation the model happened to type."""
+    p = box / "a.txt"
+    p.write_text("top:\n        total_amount = compute_the_sum(values)\n        done\n")
+    r = _do(box, "replace", path="a.txt", content="total_amount = compute_the_sum(value)",
+            replace_with="if values:\n    total_amount = 0")
+    assert "Fuzzy" in str(r)
+    assert p.read_text() == "top:\n        if values:\n            total_amount = 0\n        done\n"
+
+
 _LINES = ["a = 1", "x = a", "foo(bar)", "if x:", "    foo(bar)", "\tfoo(bar)", "    return x", "}", "{", "", "  ",
           "data = 1", "The end.", "naïve é", "b\udcff", "a  =  1", "function go() {", "timeout_one = 30 # seconds",
           "timeout_two = 30 # seconds", "one two three four five", "one two three four six"]
@@ -284,6 +311,14 @@ def test_one_fence_around_the_whole_text_is_left_out_and_said(box):
     r = _do(box, "replace", path="a.py", content="```python\nx = 1\n```", replace_with="```python\nx = 2\n```")
     assert str(r).startswith("SUCCESS") and "fence" in str(r)
     assert (box / "a.py").read_text().strip() == "x = 2"
+
+
+def test_a_fence_that_is_the_files_own_text_stays(box):
+    """Fails where a fence that stands in the file is taken for the model's wrapper, and its lines stay behind."""
+    p = box / "a.yaml"
+    p.write_text("a: |\n```sh\nls\n```\nb: 1\n")
+    r = _do(box, "replace", path="a.yaml", content="```sh\nls\n```", replace_with="```sh\npwd\n```")
+    assert str(r).startswith("SUCCESS") and p.read_text() == "a: |\n```sh\npwd\n```\nb: 1\n"
 
 
 @pytest.mark.parametrize("text,body", [
