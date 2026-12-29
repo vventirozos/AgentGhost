@@ -503,11 +503,11 @@ def test_the_link_walk_agrees_with_the_real_one(tmp_path):
             rel = "/".join(rnd.choice(names_) for _ in range(rnd.randint(1, 2)))
             kind = rnd.random()
             tail = "/".join(rnd.choice(names_ + ["..", "."]) for _ in range(rnd.randint(1, 3)))
-            if real not in Path(os.path.realpath(real / rel)).parents or not Path(
-                    os.path.realpath((real / rel).parent)).is_relative_to(real):
+            at = Path(os.path.realpath((real / rel).parent))
+            if not at.is_relative_to(real):
                 continue                 # nothing is made beside the box: the container has no such place
             for root in (ours, real):
-                p = root / rel
+                p = root / at.relative_to(real) / rel.rsplit("/", 1)[-1]      # (this machine cannot walk `ours`)
                 try:
                     if kind < 0.35:
                         p.mkdir()

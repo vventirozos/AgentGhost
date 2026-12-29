@@ -76,7 +76,7 @@
   <h2 id="what">What it does</h2>
   <ul>
     <li><strong>execute</strong> runs Python or shell in the sandbox and reads back the output, errors, exit code and any files written. Python can run in a stateful Jupyter session.</li>
-    <li><strong>file_system</strong> lists, reads, searches, writes and edits files in the workspace. Large files are written in parts.</li>
+    <li><strong>file_system</strong> lists, reads, searches, writes and edits files in the workspace. Large files are written in parts. A search finds text exactly as it stands in the code, brackets and all; when a search or listing leaves something out (ignored files, <code>node_modules</code>, a stopped command), it says so.</li>
     <li><strong>Jobs</strong>: a run that is still working after about 90 seconds is not killed. It becomes a background job, and Ghost is woken when it finishes.</li>
     <li><strong>Services</strong>: a web app or API can be started as a named service that outlives the turn and even an agent restart. Ports 8100 to 8104 are reachable from outside the sandbox.</li>
     <li><strong>PostgreSQL 18 client</strong>: <code>psql</code> is installed in the sandbox.</li>

@@ -70,7 +70,9 @@ def test_every_missing_file_branch_uses_the_one_helper():
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         for c in ast.walk(fn):
-            if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "_missing_file_message":
+            # called, or handed to a thread (§5BB)
+            if isinstance(c, ast.Call) and "_missing_file_message" in [
+                    getattr(x, "id", "") for x in (c.func, *c.args)]:
                 callers.add(fn.name)
     assert "tool_read_file" in callers
     assert len(callers) >= 3
