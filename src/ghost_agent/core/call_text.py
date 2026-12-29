@@ -231,7 +231,7 @@ class CallText:
     def _code(self, final: bool) -> Optional[int]:
         """The length of the code the buffer starts in, 0 = not known yet, None = not code."""
         if self.fence:
-            m = re.compile(r"\n[ \t]*" + re.escape(self.fence) + r"[ \t]*(?=\n" + (r"|\Z)" if final else ")")).search(self.buf)
+            m = re.compile(r"\n[ \t]*" + re.escape(self.fence) + self.fence[0] + r"*[ \t]*(?=\n" + (r"|\Z)" if final else ")")).search(self.buf)
             if m:
                 return m.end()
             if not final:
@@ -321,10 +321,10 @@ class CallText:
     def _quotation(self, final: bool) -> Optional[int]:
         """The length of the call the buffer starts with when it is a quotation, 0 = it is not, None = not known yet."""
         start = _CALLS_RE.match(self.buf)
-        at = start.end() if start else 0
-        m = _INVOKE_RE.match(self.buf, at + len(self.buf[at:]) - len(self.buf[at:].lstrip()))
-        if not m:
-            return 0
+        rest = self.buf[start.end() if start else 0:].lstrip()
+        m = _INVOKE_RE.match(self.buf, len(self.buf) - len(rest))
+        if not m:                            # (behind the wrapper the opening may still be on its way)
+            return None if start and not final and ("<atem:".startswith(rest) or _TAG_OPEN_RE.match(rest)) else 0
         end = re.compile(r"</atem:invoke\s*>|(?=<atem:invoke\b)").search(self.buf, m.end())
         if not (end and end.group(0)):       # not closed: what counts is its values
             if not (end or final):
@@ -403,7 +403,7 @@ class CallText:
         elif value:
             self._begin("", True)
         else:
-            self._begin(html.unescape((call.group(1) or call.group(2) or call.group(3) or "") if call else ""), False)
+            self._begin((call.group(1) or call.group(2) or call.group(3) or "") if call else "", False)
             self._take(m.end())
         return True
 
@@ -513,7 +513,7 @@ class CallText:
             return at > 0
         m = _PARAM_RE.match(buf)
         if m:
-            name = re.sub(r"[^\w.$-]", "", html.unescape(m.group(1) or m.group(2) or m.group(3) or ""))
+            name = re.sub(r"[^\w.$-]", "", m.group(1) or m.group(2) or m.group(3) or "")
             self._put(f"{name}: " if self.headless else f'<parameter name="{name}">{_CDATA}')
             self._take(m.end())
             self.state, self.depth = "value", 0
