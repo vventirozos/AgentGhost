@@ -304,13 +304,65 @@ def test_a_value_that_is_a_common_word(w):
     assert "send the letter" not in out and "1 other text" in out, out
 
 
-def test_the_sentence_is_found_when_the_value_is_put_in_other_words(w):
-    """Fails where a value the message does not say word for word took the whole message, or a wrong sentence."""
-    said = "I was born on the fifth of May 1980. Danae likes jazz."
-    request(w, "req-1", said, (("root", "birthdate"), "1980-05-05"))
+def test_a_value_the_message_puts_in_other_words(w):
+    """Fails where the message took the whole message along, or stayed without a word to the owner."""
+    said = "One metre eighty-two from head to toe. Danae likes jazz."
+    request(w, "req-1", said, (("health", "height"), "1.82 m"))
+    turn_rows(w, "req-1", said, "Noted.", "c1")
+    out = request(w, "req-3", "Forget how tall I am.", (("health", "height"), "", True))
+    assert stores(w)["talks"][0] == said and "says it in other words" in out and "eighty-two" in out, out
+
+
+def test_the_readers_quote_finds_the_sentence(w):
+    """Fails where the owner's clause that the reader kept with a value is not used: the message has the date in words."""
+    said = "Danae likes jazz. I was born on the fifth of May 1980."
+    token = O.message_read.set(("req-1", said, 1.0))
+    try:
+        w.pm.add_only("root", "birthdate", "1980-05-05",
+                      source={"req_id": "req-1", "said": "I was born on the fifth of May 1980", "via": "extractor"})
+    finally:
+        O.message_read.reset(token)
     turn_rows(w, "req-1", said, "Noted.", "c1")
     request(w, "req-3", "Forget my birth date.", (("root", "birthdate"), "", True))
-    assert "Danae likes jazz." in stores(w)["talks"][0]
+    assert stores(w)["talks"][0] == "Danae likes jazz."
+
+
+def test_a_value_is_whole_words():
+    """Fails where "41" is found in "411" or "Vesper" in "Vespers", or a value of two words in either half."""
+    for value, text, there in (("41", "Room 411.", False), ("Vesper", "The Vespers begin.", False), ("Dr Rose", "Rose, Dr Kos", False),
+                               ("Dr Rose", "ask dr. ROSE now", True), ("A", "a boat", False), ("A", "type A", True), ("–", "a – b", False)):
+        assert O.holds(text, [O.value_fp(value)]) is there, (value, text)
+
+
+def test_a_value_said_twice(w):
+    """Fails where the second message wrote nothing ("already has it") and so was not known as an origin."""
+    for rid, said in (("req-1", "I live in Paris."), ("req-2", "As I said, Paris is my home.")):
+        request(w, rid, said, (("root", "city"), "Paris"))
+        turn_rows(w, rid, said, "Noted.", "c1")
+    request(w, "req-3", "Forget the city.", (("root", "city"), "", True))
+    assert _with(w, "Paris") == {}
+
+
+def test_the_relation_of_a_replaced_value_goes_too(w):
+    """Fails where the graph dropped the current relation and kept the expired one with the berth before it."""
+    request(w, "req-1", "The boat lies in berth 41.", (BERTH, "41"))
+    with sqlite3.connect(w.gm.db_path) as c:
+        c.execute("INSERT INTO triplets (subject, predicate, object, valid_until) VALUES "
+                  "('user', 'HAS_RELATIONSHIPS_SISTER_BOAT_BERTH', '7', '2026-01-01 00:00:00')")
+    request(w, "req-3", FORGET, (BERTH, "", True))
+    assert stores(w)["graph"] == []
+
+
+def test_another_entrys_history_does_not_quote_it(w):
+    """Fails where the row of the berth still quoted the sentence with the boat's name."""
+    request(w, "req-1", SAID, (NAME, "Vesper"))
+    token = O.message_read.set(("req-1", SAID, 1.0))
+    w.pm.add_only(*BERTH, "41", source={"req_id": "req-1", "said": SAID, "via": "extractor"})
+    O.message_read.reset(token)
+    assert "Vesper" in " ".join(r["said"] for r in w.led.history(*BERTH, limit=9))
+    request(w, "req-3", "Forget the boat's name.", (NAME, "", True))
+    rows = w.led.history(*BERTH, limit=9)
+    assert rows and "Vesper" not in " ".join(r["said"] for r in rows) and rows[0]["value"] == "41"
 
 
 # ── changes and moves ────────────────────────────────────────────────────────

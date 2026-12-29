@@ -300,6 +300,16 @@ def _elsewhere(d: dict, values, stores: dict, said: dict) -> tuple:
     return near, len(found) - len(near)
 
 
+def _in_other_words(d: dict, stores: dict) -> List[str]:
+    """The messages the entry came from in which no sentence was found that says its value ("the fifth of May" for a date)."""
+    from ..core.agent import _holds_hidden_value
+    rids = {m["rid"] for m in d["msgs"] if not m.get("asks") and not m["sents"]}
+    em = stores.get("episodic_memory")
+    rows = em.every_row() if rids and hasattr(em, "every_row") else ()
+    return [r["trigger"] for r in rows if str(r.get("req_id") or "") in rids
+            and not _holds_hidden_value(stores["profile_memory"], r["trigger"])]
+
+
 def _quote(text) -> str:
     text = " ".join(str(text or "").split())
     return f'"{text if len(text) <= _QUOTE else text[:_QUOTE - 1] + "…"}"'
@@ -307,9 +317,12 @@ def _quote(text) -> str:
 
 def _still_stored(gone, stores, said, rid) -> List[str]:
     """``gone``: ``(deletion, values, private)``. The lines that name what else holds the values."""
-    merged, others = {}, 0
+    merged, others, out = {}, 0, []
     try:
         for d, values, private in gone:
+            for text in _in_other_words(d, stores):
+                out.append("Kept: the message it was told in, which says it in other words" + (
+                    "" if private else f": {_quote(text)}") + ". Tell the owner; deleting that conversation removes it.")
             near, more = _elsewhere(d, values, stores, said)
             others += more
             for it in near:
@@ -326,7 +339,6 @@ def _still_stored(gone, stores, said, rid) -> List[str]:
             ref["vals"] = [v for it in same for v in it["ref"]["vals"]]
         near.append({**same[0], "ref": ref, "default": True, "n": len(same)})
     near.sort(key=lambda it: -it.pop("n"))
-    out = []
     if near:
         out.append(offer(near, rid))
     if others:
