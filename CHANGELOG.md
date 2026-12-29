@@ -8,6 +8,15 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-29 — Voice and pictures, reviewed
+
+- **Nothing you say is lost without a word.** When writing down your speech fails, Ghost keeps the recording, tries again and sends it if that works within two minutes. Later than that it is not sent by itself. Esc, Stop or closing the talk drops it for good.
+- **Read aloud is what is on the screen**, including "less than 4", `max_load` and prices. A table is announced, a web address is read as the name of the site.
+- **More to hear.** "How is it going?" gets a spoken answer, a request that fails has its own short tone, and reading goes on after a lost connection.
+- **Recordings.** Ghost says when a file is cut off, and where.
+- **Scans** are read to the end, not only the first ten pages. Very tall screenshots are read whole, small print can be looked at as a part of the picture, and several pictures can be compared in one look. A picture that cannot be read is refused with the reason.
+- **Making pictures.** Text for a picture stays as you wrote it, with times and brackets. "Add the dog from my photo", "put this logo on the shirt" and "make it wider" change the picture and keep the rest. Photos up to 50 MB work. Whether a pose is followed ("sitting") is still partly luck. (§5BG)
+
 ## 2026-12-29 — Web access, reviewed: pages are read as they stand, logins last, clicks tell what they did
 
 - **Tables, code and PDFs.** Empty columns stay in place, so a number belongs to the right year. Code keeps its lines. A PDF is read beyond page 20, and Ghost says how many pages it read.
