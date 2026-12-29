@@ -15,7 +15,7 @@ import httpx
 from ..utils.logging import Icons, pretty_log, request_id_context
 from ..utils.helpers import get_utc_timestamp, env_positive
 from ..utils.aio import parked, wait_for as _wait_for_cancel_safe
-from .server_wait import ServerWait, event_as_error, read_frame, sse_lines
+from .server_wait import ServerWait, event_as_error, let_go, read_frame, sse_lines
 
 logger = logging.getLogger("GhostAgent")
 
@@ -3395,7 +3395,7 @@ class LLMClient:
                                         f"POSTing a request that cannot finish")
                                 if _t is not None:
                                     kwargs["timeout"] = _t
-                                resp = await self._post_look(node, body_bytes, kwargs, is_background)
+                                resp = await self._post_node(node, body_bytes, kwargs, is_background, again=True)
                                 # ⚠ READ IT INSIDE THE PERMIT. `_on_node_success`
                                 # runs after this block, by which point the gate's
                                 # `finally` has already discarded the bookkeeping —
@@ -3516,7 +3516,7 @@ class LLMClient:
                                 f"POSTing a request that cannot finish")
                             if _t is not None:
                                 kwargs["timeout"] = _t
-                            resp = await node["client"].post("/v1/chat/completions", content=body_bytes, headers={"Content-Type": "application/json", "Connection": "close"}, **kwargs)
+                            resp = await self._post_node(node, body_bytes, kwargs, is_background)
                             # ⚠ READ IT INSIDE THE PERMIT. `_on_node_success`
                             # runs after this block, by which point the gate's
                             # `finally` has already discarded the bookkeeping —
@@ -3646,7 +3646,7 @@ class LLMClient:
                                 f"POSTing a request that cannot finish")
                             if _t is not None:
                                 kwargs["timeout"] = _t
-                            resp = await node["client"].post("/v1/chat/completions", content=body_bytes, headers={"Content-Type": "application/json", "Connection": "close"}, **kwargs)
+                            resp = await self._post_node(node, body_bytes, kwargs, is_background)
                             # ⚠ READ IT INSIDE THE PERMIT. `_on_node_success`
                             # runs after this block, by which point the gate's
                             # `finally` has already discarded the bookkeeping —
@@ -3743,7 +3743,7 @@ class LLMClient:
                                 f"POSTing a request that cannot finish")
                             if _t is not None:
                                 kwargs["timeout"] = _t
-                            resp = await node["client"].post("/v1/chat/completions", content=body_bytes, headers={"Content-Type": "application/json", "Connection": "close"}, **kwargs)
+                            resp = await self._post_node(node, body_bytes, kwargs, is_background)
                             # ⚠ READ IT INSIDE THE PERMIT. `_on_node_success`
                             # runs after this block, by which point the gate's
                             # `finally` has already discarded the bookkeeping —
@@ -3887,22 +3887,28 @@ class LLMClient:
         finally:
             _away.close()
 
-    async def _post_look(self, node, body: bytes, kwargs: Dict[str, Any], is_background: bool):
-        """One picture for a vision node. A look is a step of the request, not a helper with a fallback: where the node
-        is the main server, it waits for a restart as the request's own calls do (§5BI)."""
+    async def _post_node(self, node, body: bytes, kwargs: Dict[str, Any], is_background: bool, again: bool = False):
+        """One request to a helper node. Where the node is the main server (§5BI), its silence while it restarts is
+        waited for and counted as the request's own calls do; ``again``: so is a refusal. A picture look asks for that:
+        it is a step of the request, not a helper with a fallback."""
+        def post():
+            return node["client"].post("/v1/chat/completions", content=body, headers={"Content-Type": "application/json", "Connection": "close"}, **kwargs)
+        if _node_key(node.get("url")) != _node_key(getattr(self, "upstream_url", "")):
+            return await post()
         timeout = kwargs.get("timeout")
         away = ServerWait(self, request_id_context.get() or "", background=is_background,
                           deadline=None if timeout is None else time.monotonic() + float(timeout))
         try:
             while True:
                 try:
-                    resp = await node["client"].post("/v1/chat/completions", content=body, headers={"Content-Type": "application/json", "Connection": "close"}, **kwargs)
-                    if resp.status_code == 503:
+                    resp = await away.answer(post())
+                    if resp.status_code == 503 and again:
                         resp.raise_for_status()
+                    if away.tries and resp.status_code < 400:
+                        away.answered()
                     return resp
                 except (httpx.TransportError, httpx.HTTPStatusError) as e:
-                    main = _node_key(node.get("url")) == _node_key(getattr(self, "upstream_url", ""))
-                    pause = away.pause(e) if main else None
+                    pause = away.pause(e) if again else None
                     if pause is None:
                         raise
                     await away.sleep(pause, "look")
@@ -3919,7 +3925,7 @@ class LLMClient:
                 if timeout() is not None:
                     kwargs["timeout"] = timeout()
                 async with self._main_node_lock:
-                    resp = await self.http_client.post("/v1/chat/completions", json=_mp.shape_main(with_probe_effort(payload)), **kwargs)
+                    resp = await away.answer(self.http_client.post("/v1/chat/completions", json=_mp.shape_main(with_probe_effort(payload)), **kwargs))
                 resp.raise_for_status()
                 # A 200 with an empty / non-JSON body crashed here as
                 # `json.JSONDecodeError: Expecting value: line 1 column 1 (char
@@ -5060,17 +5066,24 @@ class LLMClient:
                     _stack.callback(self._inflight_dec, _base)
                     _conc_at_send = self._own_inflight(_base)
                     # §5BI: the wait for the headers is part of the wait for the first byte — on Splash, which
-                    # sends them (and a keep-alive) after 2 s at the latest. llama-server holds them back until the
-                    # prompt is read, minutes for a long one: there the client's own timeout stays the limit.
+                    # sends them (and a keep-alive) 2 s after it took the request. llama-server sends them when it
+                    # BEGINS to read the prompt, and that is after every answer queued before it, minutes: there the
+                    # client's own timeout stays the limit. A server that answers nothing at all is away: `answers`.
                     _first_by = time.monotonic() + _STREAM_FIRST_BYTE_TIMEOUT if node is None and _engine.is_splash() else None
+                    resp, _sent = None, asyncio.ensure_future(client_to_use.send(req, stream=True))
                     try:
-                        resp = await _wait_for_cancel_safe(
-                            client_to_use.send(req, stream=True),
-                            timeout=None if _first_by is None else _STREAM_FIRST_BYTE_TIMEOUT)
+                        if node is None:
+                            async with _contextlib.aclosing(_away.answers(_sent, _first_by)) as _lines:
+                                async for _line in _lines:
+                                    yield _line
+                        resp = await _sent
                     except asyncio.TimeoutError:
                         yield self._stall_frame(_base, _conc_at_send, "no response headers", _STREAM_FIRST_BYTE_TIMEOUT)
                         yield b"data: [DONE]\n\n"
                         return
+                    finally:
+                        if resp is None:
+                            let_go(_sent)
                     # The aclose() MUST cover raise_for_status() too — otherwise a
                     # 4xx/5xx leaks the streamed connection (the `except` handlers
                     # never closed it), and repeated upstream errors exhaust the

@@ -90,6 +90,14 @@ class Down:
         self.secs, self.step = secs, step
 
 
+class Loading:
+    """This request takes the server down and it is loading again: from now on it takes connections (as Splash does,
+    which listens before it loads) and answers nothing for ``secs`` (None: never)."""
+
+    def __init__(self, secs, step):
+        self.secs, self.step = secs, step
+
+
 class Server:
     """``streams`` answer the streamed requests in order, ``plain`` the others; then ``rest``."""
 
@@ -97,6 +105,9 @@ class Server:
         self.streams, self.plain = list(streams), list(plain)
         self.rest = rest or [ROLE, think("d\n"), text("All done."), end()]
         self.asked = []             # (streamed, body)
+        self.pinged, self.loaded = 0, asyncio.Event()
+        self.loaded.set()
+        self.health = Status(200, {"status": "ok"})
 
     async def start(self):
         self.srv = await asyncio.start_server(self._serve, "127.0.0.1", 0)
@@ -113,11 +124,17 @@ class Server:
 
     async def _serve(self, r, w):
         try:
+            await self.loaded.wait()
             head = (await r.readuntil(b"\r\n\r\n")).decode()
             size = [int(x.split(":")[1]) for x in head.split("\r\n") if x.lower().startswith("content-length")]
             body = json.loads(await r.readexactly(size[0])) if size and size[0] else {}
-            if "chat/completions" not in head.split()[1]:
+            if head.split()[1] not in ("/v1/chat/completions", "/health"):
                 w.write(b"HTTP/1.1 404 x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                await w.drain()
+                return
+            if head.startswith("GET /health "):
+                self.pinged += 1
+                w.write(f"HTTP/1.1 {self.health.code} x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode())
                 await w.drain()
                 return
             streamed = bool(body.get("stream"))
@@ -128,6 +145,11 @@ class Server:
                 self.stop()
                 if step.secs is not None:
                     self._task = asyncio.ensure_future(self._up(step.secs))
+                step = step.step
+            if isinstance(step, Loading):
+                self.loaded.clear()
+                if step.secs is not None:
+                    asyncio.get_running_loop().call_later(step.secs, self.loaded.set)
                 step = step.step
             if isinstance(step, Pause):
                 await asyncio.sleep(step.s)

@@ -109,7 +109,9 @@ enum VoiceWire {
             if g["retract"] as? Bool == true { return out + [.retract] }
             if g["reasoning_unparsed"] != nil { return out + [.unparsed] }
             if g["usage"] != nil { return out }
-            if let p = g["progress"] as? [String: Any] { return out + ((p["label"] as? String).map { [.step($0)] } ?? []) }
+            if let p = g["progress"] as? [String: Any] {
+                return out + (p["gone"] as? Bool == true ? [.step("")] : (p["label"] as? String).map { [.step($0)] } ?? [])
+            }
         }
         let t = ((o["choices"] as? [[String: Any]])?.first?["delta"] as? [String: Any])?["content"] as? String ?? (o["message"] as? [String: Any])?["content"] as? String
         if (t ?? "").isEmpty, let e = o["error"], !(e is NSNull) { return out + [.failed((e as? [String: Any])?["message"] as? String ?? "\(e)")] }

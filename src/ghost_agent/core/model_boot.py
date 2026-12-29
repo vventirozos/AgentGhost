@@ -184,6 +184,12 @@ def _load_counting(profile, model_path: str, sysdir: Optional[Path], base: str, 
     return "profile" if loaded is not None else "none"
 
 
+def ask_again_now() -> None:
+    """§5BI: the server was away: the next re-sync does not wait out its minute."""
+    with _lock:
+        _state["asked_at"] = float("-inf")
+
+
 def sync(args, system_dir: Optional[Path] = None, *, boot: bool = False, timeout: float = 3.0,
          now: Optional[float] = None) -> Dict[str, Any]:
     """Run the steps above. ``boot=True`` is the first call: it records the

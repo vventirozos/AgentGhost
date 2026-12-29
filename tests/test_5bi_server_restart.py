@@ -15,8 +15,8 @@ from ghost_agent.api import routes as R
 from ghost_agent.core.llm import LLMClient
 from ghost_agent.utils.logging import request_id_context
 from tests._5ao_app import OWNER
-from tests._5bi_server import (DONE, KEEPALIVE, LOADING, ROLE, Chunked, Down, Pause, Reset, Server, Status, answer, call,
-                               ch, end, error, refused, text, think, tool)
+from tests._5bi_server import (DONE, KEEPALIVE, LOADING, ROLE, Chunked, Down, Loading, Pause, Reset, Server, Status, answer,
+                               call, ch, end, error, refused, text, think, tool)
 from tests.test_5au_ending import REPORT_TURNS, Env, shown
 
 HALF = "You must NOT delete the backup unless the"
@@ -121,6 +121,7 @@ async def test_a_stream_without_its_end_is_a_break(name):
 @pytest.mark.parametrize("step", [[KEEPALIVE, KEEPALIVE], [KEEPALIVE, ROLE], [], [Reset()], [KEEPALIVE, Reset()],
                                   [KEEPALIVE, error("the inference engine stopped unexpectedly. Retry the request")],
                                   [ROLE, error("engine is recovering", code="engine_recovering")],
+                                  [ROLE, error("server is shutting down", "unavailable_error", 503)],      # llama-server
                                   refused("engine is recovering; retry shortly", "engine_recovering"), LOADING])
 async def test_nothing_of_the_answer_yet_is_asked_again(step):
     """Fails where a keep-alive or the role chunk counts as the answer having begun, or where a refusal that comes as
@@ -369,8 +370,10 @@ def steps_shown(r):
     return out
 
 
-async def ask(tmp_path, streams, plain=(), final=False, during=None, stream=True, steps=True):
+async def ask(tmp_path, streams, plain=(), final=False, during=None, stream=True, steps=True, tools=None, ctx=None):
     e, ran = Env(tmp_path, []), []
+    if ctx:
+        ctx(e)
 
     async def run(**k):
         ran.append(k)
@@ -378,7 +381,7 @@ async def ask(tmp_path, streams, plain=(), final=False, during=None, stream=True
 
     async def look(**k):
         return f"result {k.get('query')}"
-    e.agent.available_tools = {"execute": run, "web_search": look}
+    e.agent.available_tools = {"execute": run, "web_search": look, **(tools or {})}
     e.agent._rebuild_available_tools = lambda: None
     pre = []
     if final:
@@ -568,3 +571,346 @@ async def test_the_rate_uses_the_servers_count(tmp_path, monkeypatch):
     await ask(tmp_path, [[ROLE] + [think("w " * 10)] * 40 + [think("\n"), text("Lima."), end(out=400, thought=390)]])
     assert seen == [400]
     assert any("reasoning: 390 tokens / 801 chars" in x and "content: 10 tokens / 5 chars" in x for x in lines)
+
+
+# ── a server that takes the connection and answers nothing (Splash while it loads its model) ────────────────────
+@pytest.fixture
+def fast(monkeypatch):
+    monkeypatch.setattr(SW, "SILENT_S", 0.15)
+    monkeypatch.setattr(SW, "PING_S", 0.1)
+
+
+async def test_a_restart_that_takes_connections_is_said_and_waited_for(tmp_path, fast):
+    """Fails where a loading Splash is a request that hangs without a word."""
+    e, r, s, ran = await ask(tmp_path, [Loading(0.9, MAKE)])
+    assert shown(r)[0] == "All done." and len(ran) == 1 and len(s.asked) == 2
+    assert steps_shown(r)[-2:] == [SW.RESTARTING, "gone"]
+
+
+@pytest.mark.parametrize("final", [False, True])
+async def test_a_server_that_only_takes_connections_ends_like_one_that_is_gone(tmp_path, monkeypatch, fast, final):
+    """Fails where the silence is not part of the minute (two first-byte limits, 6 minutes), or where the reply says
+    that an answer "broke off" that never began."""
+    monkeypatch.setattr(SW, "WAIT_MAX_S", 1.5)
+    t = time.monotonic()
+    e, r, s, ran = await ask(tmp_path, [Loading(None, MAKE)] if not final else [Loading(None, [ROLE, think("a")])],
+                             final=final)
+    x = shown(r)[0].strip()
+    assert time.monotonic() - t < 5 and "broke off" not in x and "ok" in x
+    assert x.startswith("CRITICAL: The final answer was not written" if final
+                        else "CRITICAL: The upstream LLM server is unreachable")
+    assert steps_shown(r)[-2:] == [SW.RESTARTING, "gone"] and e.rows()[-1]["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("splash", [True, False])
+@pytest.mark.parametrize("way", ["stream", "plain", "look", "helper"])
+async def test_a_working_server_may_be_silent_for_longer(monkeypatch, fast, way, splash):
+    """Fails where a queue, a long prompt, a picture or an answer that is not streamed is taken for a restart."""
+    monkeypatch.setattr(SW, "WAIT_MAX_S", 0.3)
+    monkeypatch.setattr(EN, "is_splash", lambda: splash)
+    s = await Server([[Pause(1.2), ROLE, text("late"), end()]]).start()
+    c = LLMClient(s.url, visual_nodes=[{"url": s.url, "model": "m"}], worker_nodes=[{"url": s.url, "model": "m"}])
+    if way == "stream":
+        got = await read(c)
+        assert (got["t"], got["lines"], got["exc"]) == ("late", [], None)
+    else:
+        real = s._serve
+
+        async def slow(r, w):
+            head = await r.readuntil(b"\r\n\r\n")
+            if head.startswith(b"POST"):
+                await asyncio.sleep(1.2)
+            q = asyncio.StreamReader()
+            q.feed_data(head + (await r.readexactly(int(head.lower().split(b"content-length:")[1].split()[0]))
+                                if head.startswith(b"POST") else b""))
+            await real(q, w)
+        s.stop()
+        s.srv = await asyncio.start_server(slow, "127.0.0.1", s.port)
+        k = {"plain": {}, "look": {"use_vision": True}, "helper": {"use_worker": True}}[way]
+        assert (await c.chat_completion({"messages": []}, **k))["choices"][0]["message"]["content"] == "helper"
+    assert s.pinged == 1 and len(s.asked) == 1 and not SW.known(c).since
+    await c.close()
+    s.stop()
+
+
+async def test_a_server_that_says_it_is_loading_is_away(monkeypatch, fast):
+    """Fails where the 503 of a loading server is read as "it answers": the request then waits without an end."""
+    monkeypatch.setattr(SW, "WAIT_MAX_S", 0.6)
+    s = await Server([[Pause(6), ROLE]]).start()
+    s.health = Status(503, {})
+    c = LLMClient(s.url)
+    t = time.monotonic()
+    got = await read(c)
+    assert isinstance(got["exc"], httpx.ConnectTimeout) and time.monotonic() - t < 3 and got["lines"]
+    await c.close()
+    s.stop()
+
+
+async def test_a_question_that_could_not_be_asked_says_nothing(monkeypatch, fast):
+    """Fails where our own full connection pool is read as a server that is away."""
+    monkeypatch.setattr(SW, "WAIT_MAX_S", 0.3)
+    s = await Server([[Pause(1.0), ROLE, text("late"), end()]]).start()
+    c = LLMClient(s.url)
+
+    async def full(*a, **k):
+        raise httpx.PoolTimeout("")
+    monkeypatch.setattr(c.http_client, "get", full)
+    got = await read(c)
+    assert (got["t"], got["lines"], got["exc"]) == ("late", [], None)
+    await c.close()
+    s.stop()
+
+
+async def test_a_helper_on_the_loading_server_uses_the_same_minute(monkeypatch, fast):
+    """Fails where a helper pool on the main server hangs until its own timeout, and the request's minute begins after."""
+    monkeypatch.setattr(SW, "WAIT_MAX_S", 1.0)
+    s = await Server().start()
+    s.loaded.clear()
+    c = LLMClient(s.url, worker_nodes=[{"url": s.url, "model": "m"}])
+    c._node_slot_caps[s.url] = 1
+    t = time.monotonic()
+    with pytest.raises(httpx.ConnectTimeout):
+        await c.chat_completion({"messages": []}, use_worker=True, timeout=30)
+    assert time.monotonic() - t < 2.5
+    await c.close()
+    s.stop()
+
+
+async def test_the_minute_begins_at_the_send(monkeypatch, fast):
+    """Fails where the seconds before the first question are waited on top of the minute."""
+    monkeypatch.setattr(SW, "SILENT_S", 1.0)
+    monkeypatch.setattr(SW, "WAIT_MAX_S", 1.05)
+    s = await Server().start()
+    s.loaded.clear()
+    c = LLMClient(s.url)
+    t = time.monotonic()
+    assert isinstance((await read(c))["exc"], httpx.ConnectTimeout) and time.monotonic() - t < 1.9
+    await c.close()
+    s.stop()
+
+
+async def test_a_refused_helper_still_falls_back_at_once():
+    """Fails where a helper waits for the main server although its caller has a way without it."""
+    c = LLMClient("http://127.0.0.1:9", worker_nodes=[{"url": "http://127.0.0.1:9", "model": "m"}])
+    c._node_slot_caps["http://127.0.0.1:9"] = 1
+    t = time.monotonic()
+    with pytest.raises(Exception):
+        await c.chat_completion({"messages": []}, use_worker=True, off_main_only=True)
+    assert time.monotonic() - t < 1.0
+    await c.close()
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_a_request_nobody_waits_for_is_closed(fast, stream):
+    """Fails where giving up, or a Stop, leaves the sent request open: the server would answer it to nobody."""
+    s = await Server().start()
+    s.loaded.clear()
+    c = LLMClient(s.url)
+    t = asyncio.ensure_future(read(c) if stream else c.chat_completion({"messages": []}))
+    await asyncio.sleep(0.4)
+    t.cancel()
+    await asyncio.wait({t})
+    await asyncio.sleep(0.05)
+    assert not c.http_client._transport._pool.connections
+    await c.close()
+    s.stop()
+
+
+async def test_the_server_may_come_back_with_another_model(monkeypatch):
+    """Fails where the waiting request goes out in the form of the model that is gone: Splash answers a request that
+    names another model with a 404."""
+    monkeypatch.setitem(EN._main, "engine", "llama")
+    s = await Server([Down(0.2, [])]).start()
+    c = LLMClient(s.url)
+    asked = []
+
+    async def back():
+        asked.append(s.pinged)
+        EN.set_main("splash")
+    c.on_server_back = back
+    async for _ in c.stream_chat_completion({"model": "old", "messages": [{"role": "user", "content": "q"}]}):
+        pass
+    assert [b.get("model") for _, b in s.asked] == ["old", None] and asked == [1]
+    await c.close()
+    s.stop()
+
+
+async def test_a_request_held_by_the_loading_server_is_sent_again_for_another_model(monkeypatch, fast):
+    """Fails where the request that waited inside the loading server keeps the form of the model that is gone."""
+    monkeypatch.setitem(EN._main, "engine", "llama")
+    s = await Server([[Pause(9), ROLE], [ROLE, text("new"), end()]]).start()
+    s.loaded.clear()
+    asyncio.get_running_loop().call_later(0.6, s.loaded.set)
+    c = LLMClient(s.url)
+
+    async def back():
+        old = not EN.is_splash()
+        EN.set_main("splash")
+        return old
+    c.on_server_back = back
+    got, t = [], time.monotonic()
+    async for x in c.stream_chat_completion({"model": "old", "messages": [{"role": "user", "content": "q"}]}):
+        got.append(x)
+    assert time.monotonic() - t < 4 and b"new" in b"".join(got) and [b.get("model") for _, b in s.asked] == ["old", None]
+    await c.close()
+    s.stop()
+
+
+async def test_the_agent_asks_which_model_it_is_at_once(tmp_path, monkeypatch):
+    """Fails where the re-sync after an outage waits out its minute, or where nobody asks."""
+    from ghost_agent.core import model_boot as MB
+    e, synced = Env(tmp_path, []), []
+    monkeypatch.setitem(MB._state, "booted", True)
+    monkeypatch.setitem(MB._state, "asked_at", time.monotonic())
+    monkeypatch.setattr(MB, "_sync", lambda *a: synced.append(1) or {})
+    a = A.GhostAgent(e.ctx)
+    assert e.ctx.llm_client.on_server_back == a._model_after_outage
+    await a._model_resync()
+    assert not synced
+    await a._model_after_outage()
+    assert synced == [1]
+
+
+async def test_stop_while_a_tool_runs(tmp_path):
+    """Fails where a Stop during a tool starts another generation, or loses that it was a Stop."""
+    async def slow(**k):
+        await asyncio.sleep(0.6)
+        return "EXIT CODE: 0\nok"
+
+    async def during(e, r, s):
+        while "Running execute…" not in steps_shown(r):
+            await asyncio.sleep(0.02)
+        await e.stop()
+        await asyncio.wait({r.task}, timeout=8)
+    e, r, s, ran = await ask(tmp_path, [MAKE], during=during, tools={"execute": slow})
+    assert "cancelled by user" in shown(r)[0] and len(s.asked) == 1
+
+
+# ── what a cut answer leaves behind ─────────────────────────────────────────
+async def test_the_final_asked_again_says_its_cut_too(tmp_path):
+    """Fails where the second try ends at the output limit and is shown and booked as complete."""
+    e, r, s, ran = await ask(tmp_path, [[ROLE, think("a")]], [answer("Elena, the disk is full because the", "length")],
+                             final=True)
+    assert shown(r)[0].strip().startswith("Elena, the disk is full because the\n\n" + A.TRUNCATED_ANSWER_NOTE)
+    assert e.rows()[-1]["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("cut", [True, False])
+async def test_a_cut_answer_is_no_memory(tmp_path, cut):
+    """Fails where half an answer and its note are journalled for the memory, or a whole answer is not."""
+    kept = []
+
+    def ctx(e):
+        e.ctx.args.smart_memory, e.ctx.journal = 0.5, object()
+
+        async def keep(kind, d, *a, **k):
+            kept.append(kind)
+        e.agent._journal_append_safe = keep
+    e, r, s, ran = await ask(tmp_path, [[ROLE, think("a\n"), text(HALF)] + ([] if cut else [end()])], ctx=ctx)
+    assert (A.TRUNCATED_ANSWER_NOTE in shown(r)[0]) is cut and ("smart_memory" in kept) is not cut
+
+
+async def test_no_half_frame_reaches_the_client(tmp_path):
+    """Fails where a streamed final killed inside a chunk hands the broken frame on."""
+    e, r, s, ran = await ask(tmp_path, [[ROLE, think("a\n"), text(HALF), text("world")[:-20]]], final=True)
+    for x in b"".join(r.sent).decode().split("\n"):
+        if x.startswith("data: ") and x != "data: [DONE]":
+            json.loads(x[6:])
+    assert shown(r)[0].startswith(HALF)
+
+
+@pytest.mark.parametrize("cut", [
+    [ROLE, think("t\n"), tool(0, "execute", "", "c1"), tool(0, None, '{"command":"rm -r')],
+    [ROLE, think("t\n"), tool(0, "execute", "", "c1"), tool(0, None, '{"command":"' + "echo one; " * 40)],
+    [ROLE, think("t\n"), text('I run it.\n<tool_call>\n<function name="execute">\n<parameter name="command">rm -r')]])
+async def test_a_call_the_server_cut_is_not_the_models_mistake(tmp_path, cut):
+    """Fails where the model is told that its JSON, its XML or the length was wrong."""
+    e, r, s, ran = await ask(tmp_path, [cut])
+    told = json.dumps(s.asked[-1][1]["messages"], ensure_ascii=False)
+    assert not ran and "the model server broke off while your" in told
+    told = told[told.index("the model server broke off while your") - 200:]
+    assert not any(w in told for w in ("Invalid JSON", "output limit", "shorten"))
+
+
+async def test_a_write_the_server_cut_is_kept_and_no_limit_is_blamed(tmp_path):
+    """Fails where the model is told of an output limit it never reached."""
+    from ghost_agent.tools.file_system import tool_file_system
+    box = tmp_path / "box"
+    box.mkdir()
+
+    async def fs(**k):
+        return await tool_file_system(sandbox_dir=box, **k)
+    args = json.dumps({"operation": "write", "path": "kos.txt", "content": "a line of the guide to Kos\n" * 60})
+    e, r, s, ran = await ask(tmp_path, [[ROLE, think("t\n"), tool(0, "file_system", "", "c1"),
+                                         tool(0, None, args[:-90])]], tools={"file_system": fs})
+    told = json.dumps(s.asked[-1][1]["messages"])
+    assert "was CUT OFF" in told and "output limit" not in told[told.index("was CUT OFF") - 200:]
+    assert (box / "kos.txt").read_text().startswith("a line of the guide")
+
+
+# ── pins for wrong versions a reader made ───────────────────────────────────
+async def test_an_answer_that_ends_in_an_error_gives_no_minute_back():
+    """Fails where a server that fails in every answer is waited for a minute each time."""
+    s = await Server([[ROLE, text(HALF), error("engine died")]]).start()
+    c = LLMClient(s.url)
+    SW.known(c).request("r-test")["used"] = 40.0
+    await read(c)
+    assert SW.known(c).request("r-test")["used"] == 40.0
+    await read(c)
+    assert SW.known(c).request("r-test")["used"] == 0.0
+    await c.close()
+    s.stop()
+
+
+def test_the_line_stays_until_the_last_waiting_call_is_done():
+    """Fails where the first of two waiting calls takes the line away."""
+    from ghost_agent.core import progress as PG
+    n = PG.ProgressNarrator.__new__(PG.ProgressNarrator)
+    n._waits, n._wait_seq, n.seq = 0, 0, 4
+    first = n.wait_frame(SW.RESTARTING)
+    assert first["seq"] == 5 and n.wait_frame(SW.RESTARTING) is None
+    assert n.wait_frame("") is None and n.wait_frame("") == {"seq": 5, "gone": True} and n.wait_frame("") is None
+
+
+async def test_the_next_try_has_only_what_is_left_of_the_calls_time():
+    """Fails where a call with 20 seconds waits for the server and then has its 20 seconds again."""
+    s = await Server(plain=[refused("x", "engine_recovering"), answer("back")]).start()
+    c = LLMClient(s.url)
+    seen, real = [], c.http_client.post
+
+    async def post(*a, **k):
+        seen.append(k["timeout"])
+        return await real(*a, **k)
+    c.http_client.post = post
+    await c.chat_completion({"messages": []}, timeout=20)
+    assert len(seen) == 2 and seen[1] <= seen[0] - 0.04
+    await c.close()
+    s.stop()
+
+
+async def test_what_had_arrived_before_a_stop_is_kept():
+    """Fails where the chunk that lay ready when the Stop came is dropped."""
+    stop = []
+
+    async def source():
+        yield "a"
+        yield "b"
+        stop.append(1)
+        await asyncio.sleep(5)
+        yield "late"
+    assert [x async for x in A._until_stopped(source(), lambda: bool(stop))] == ["a", "b"]
+
+
+async def test_a_background_stream_shares_the_outage():
+    """Fails where a background stream has a minute of its own while the server has been away for longer."""
+    c = LLMClient("http://127.0.0.1:9")
+    SW.known(c).since, SW.known(c).last = time.monotonic() - 61, time.monotonic()
+    t = time.monotonic()
+    got = {"exc": None}
+    try:
+        async for _ in c.stream_chat_completion({"messages": []}, is_background=True):
+            pass
+    except httpx.ConnectError as e:
+        got["exc"] = e
+    assert got["exc"] and time.monotonic() - t < 0.8
+    await c.close()

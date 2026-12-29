@@ -2,7 +2,8 @@
 
 Owner's rule: up to ``WAIT_MAX_S`` in all, said in one progress line, ended by a Stop at once (the wait is an ordinary
 ``await``: whoever cancels the call cancels it). What counts as "away" is a connection refused or lost before any part
-of the answer, an HTTP 503, and the same said as the first event of a stream (`event_as_error`).
+of the answer, an HTTP 503, the same said as the first event of a stream (`event_as_error`), and a server that takes
+the connection but answers nothing (`ServerWait.answers`): Splash listens before it loads its model.
 
 Who may wait how long is one piece of knowledge per client (`_Known`), not one per call:
   * the calls of one request share that request's 60 seconds, until one of its answers is complete;
@@ -11,6 +12,7 @@ Who may wait how long is one piece of knowledge per client (`_Known`), not one p
   * a call with a deadline of its own never waits past it.
 """
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -24,6 +26,9 @@ from ..utils.logging import Icons, pretty_log
 
 logger = logging.getLogger("GhostAgent")
 
+#: a sent request without an answer for this long: the server is asked a small question, answered within PING_S or not
+SILENT_S = 2.5
+PING_S = 1.5
 WAIT_MAX_S = 60.0
 #: an outage nobody saw for this long is over: the next failure is a new one
 OUTAGE_FORGOTTEN_S = 600.0
@@ -56,9 +61,14 @@ def away_line(exc: BaseException) -> str:
     return BUSY if isinstance(code, str) and code not in _GONE_CODES else RESTARTING
 
 
+def _gone(code: Any) -> bool:
+    """Splash's codes; 503 is llama-server's, also as an event: "server is shutting down" ends its open streams."""
+    return code == 503 or code in _GONE_CODES
+
+
 def server_gone(frame: Any) -> bool:
     """Does this error frame of a stream say that the server went away in the middle (ours or Splash's own)?"""
-    return isinstance(frame, dict) and (frame.get("server_gone") is True or _error_of(frame).get("code") in _GONE_CODES)
+    return isinstance(frame, dict) and (frame.get("server_gone") is True or _gone(_error_of(frame).get("code")))
 
 
 def read_frame(line: Any) -> Tuple[bool, bool, Optional[Dict[str, Any]]]:
@@ -96,7 +106,7 @@ def event_as_error(frame: Dict[str, Any], request: httpx.Request) -> Optional[ht
     err = _error_of(frame)
     if err.get("type") == "invalid_request_error":
         status = 400
-    elif err.get("code") in _GONE_CODES or err.get("code") == 503:
+    elif _gone(err.get("code")):
         status = 503
     else:
         return None
@@ -122,6 +132,14 @@ async def sse_lines(resp: Any):
             held.append(rest)
     if held:
         yield b"".join(held).rstrip(b"\r").decode("utf-8", "replace")
+
+
+def let_go(task: "asyncio.Future") -> None:
+    """End a sent request nobody waits for any more; an answer that came in the same moment is closed."""
+    if not task.done():
+        task.cancel()
+    elif not task.cancelled() and task.exception() is None and hasattr(task.result(), "aclose"):
+        asyncio.ensure_future(task.result().aclose())
 
 
 class _Known:
@@ -165,9 +183,10 @@ class ServerWait:
         self.background, self.deadline = background, deadline
         self.tries, self._t0, self._slept = 0, 0.0, 0.0
         self._rec: Optional[Dict[str, float]] = None
-        self._shown, self.line = False, ""
+        self._shown, self.line, self._over = False, "", False
 
-    def pause(self, exc: BaseException) -> Optional[float]:
+    def pause(self, exc: BaseException, since: Optional[float] = None) -> Optional[float]:
+        """``since``: the call has been silent from then on (else: it failed now). Silence is said at once."""
         line = away_line(exc)
         if not line:
             return None
@@ -175,7 +194,7 @@ class ServerWait:
         if line == RESTARTING:
             self.known.failed(now)
         if not self.tries:
-            self._t0 = now
+            self._t0 = now if since is None else since
             if self.rid:
                 self._rec = self.known.request(self.rid)
                 if not self._rec["open"]:
@@ -190,7 +209,8 @@ class ServerWait:
         if self.deadline is not None:
             left = min(left, self.deadline - now)
         if left <= 0:
-            if self.tries:
+            if self.tries and not self._over:
+                self._over = True
                 pretty_log("Model Server", f"still away after {spent:.0f} s — giving up", level="ERROR", icon=Icons.FAIL)
             return None
         self.tries += 1
@@ -199,7 +219,8 @@ class ServerWait:
         if self.tries == 1:
             pretty_log("Model Server", f"{line} ({type(exc).__name__}; at most {left:.0f} s)", level="WARNING",
                        icon=Icons.RETRY)
-        elif not self._shown:                           # one lost connection is not a restart: said from the second on
+        # one lost connection is not a restart: said from the second on
+        if (self.tries > 1 or since is not None) and not self._shown:
             self._shown = True
             from .progress import server_wait_line
             if not server_wait_line(line):
@@ -208,8 +229,79 @@ class ServerWait:
 
     async def sleep(self, seconds: float, label: str = "") -> None:
         await asyncio.sleep(seconds)
+        if await self._pinged():
+            await self._other_model()
         if self.background:                             # the owner's request asks the returning server first
             await self.client._wait_for_foreground_clear(label)
+
+    async def _other_model(self) -> bool:
+        """The server is back: does it run another model now? (The agent asks, and lines itself up with it.)"""
+        back = getattr(self.client, "on_server_back", None)
+        return bool(await back()) if inspect.iscoroutinefunction(back) else False
+
+    async def _pinged(self) -> Optional[bool]:
+        """Does the server answer anything now? ``/health`` is answered beside running work by both engines, and by
+        Splash only once it is loaded. None: cannot be told from here."""
+        try:
+            resp = await self.client.http_client.get("/health", timeout=PING_S)
+            return resp.status_code != 503
+        except httpx.PoolTimeout:                       # our own connections are all in use
+            return None
+        except httpx.TransportError:
+            return False
+        except Exception:  # noqa: BLE001 — a client that cannot ask
+            return None
+
+    async def answers(self, sent: "asyncio.Future", until: Optional[float] = None):
+        """Wait for a request just sent. A long silence can be right (a queue, a long prompt, an answer that is not
+        streamed), so the server is ASKED: while it answers nothing at all, the silence is the wait for a restart, from
+        the send on. Yields the frames of `take_line` / `hide`; raises ConnectTimeout when the time is over, and
+        asyncio.TimeoutError at ``until``."""
+        begun, step, alive = time.monotonic(), SILENT_S, False
+        while True:
+            left = None if until is None else max(0.0, until - time.monotonic())
+            waits = [w for w in (None if alive else step, left) if w is not None]
+            await asyncio.wait({sent}, timeout=min(waits) if waits else None)
+            if sent.done():
+                return
+            if left is not None and time.monotonic() >= until:
+                raise asyncio.TimeoutError()
+            if alive:
+                continue
+            ping = asyncio.ensure_future(self._pinged())
+            try:
+                await asyncio.wait({sent, ping}, return_when=asyncio.FIRST_COMPLETED)
+                if sent.done():
+                    return
+                said = ping.result()
+            finally:
+                ping.cancel()
+            if said is not False:
+                alive = said is True
+                frame = self.hide()
+                if alive and self.tries and await self._other_model() and not sent.done():
+                    # this request still has the form of the model that is gone: `pause` sends it again
+                    raise httpx.ConnectTimeout("the model server came back with another model")
+            else:
+                exc = httpx.ConnectTimeout("the model server takes the connection but does not answer")
+                step = self.pause(exc, since=begun)
+                if step is None:
+                    raise exc
+                step = max(0.0, step - PING_S)          # the question takes the rest of the pause
+                frame = self.take_line()
+            if frame:
+                yield frame
+
+    async def answer(self, call: Any) -> Any:
+        """`answers` for a call that shows nothing itself: its result."""
+        sent = asyncio.ensure_future(call)
+        try:
+            async for _ in self.answers(sent):
+                pass
+            return sent.result()
+        finally:
+            if not sent.done():
+                let_go(sent)
 
     def take_line(self) -> Optional[bytes]:
         """The frame a stream yields for its reader to show (`wait_text`), once per change."""

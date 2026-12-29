@@ -113,7 +113,9 @@ enum Wire {
         if let e = o["error"], !(e is NSNull) { return .failed((e as? [String: Any])?["message"] as? String ?? "\(e)") }
         if let g = o["ghost"] as? [String: Any] {
             if g["retract"] as? Bool == true { return .retract }     // what was shown is dropped, the whole reply follows
-            if let p = g["progress"] as? [String: Any] { return (p["label"] as? String).map { .step($0) } }
+            if let p = g["progress"] as? [String: Any] {
+                return p["gone"] as? Bool == true ? .step("") : (p["label"] as? String).map { .step($0) }    // a step taken back
+            }
         }
         let delta = ((o["choices"] as? [[String: Any]])?.first?["delta"] as? [String: Any])?["content"] as? String
         return (delta?.isEmpty ?? true) ? nil : .text(delta!)

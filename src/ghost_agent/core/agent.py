@@ -6654,9 +6654,8 @@ def _in_open_fence(text: str) -> bool:
 #: ~23 tok/s a continuation of a few thousand tokens plus its prefill did not
 #: fit 180 s, so the cut answer shipped with the "could not finish" note.
 TRUNCATION_CONTINUATION_TIMEOUT_S = 480.0
-#: the visible note on an answer the model server cut and the agent could not finish (§4MD M1)
-TRUNCATED_ANSWER_NOTE = ("⚠️ This answer was cut off — the model server stopped in the middle of "
-                         "the reply, so it is incomplete.")
+#: the visible note on an answer that was cut (by the model server, or at the output limit) and the agent could not finish (§4MD M1)
+TRUNCATED_ANSWER_NOTE = "⚠️ This answer was cut off before its end, so it is incomplete."
 #: the marker an upstream failure leaves on a reply: the outcome rules book it
 #: FAILED; like every abort marker it is stripped from a channel MEMBER's
 #: copy (the owner's reply and the trajectory keep it)
@@ -7956,6 +7955,13 @@ def cut_off_call_message(tool_name: str, raw_len: int) -> str:
         f"after {raw_len:,} characters of arguments, so the call never finished and NOTHING ran "
         "or was written. This is a LENGTH problem, not a syntax problem: re-sending the same call "
         "will be cut off again. " + BIG_FILE_GUIDANCE)
+
+
+def server_cut_call_message(tool_name: str) -> str:
+    """§5BI: … and when the server broke off while the model wrote the call."""
+    return (f"SYSTEM ERROR: the model server broke off while your '{tool_name}' call was being written, so the call "
+            "never finished and NOTHING of it ran. This is not a mistake in the call and not a length problem. "
+            "Send the same call again, complete.")
 
 
 def cut_in_thinking_message(draft: str, note: str = "") -> str:
@@ -14822,6 +14828,8 @@ class GhostAgent:
 
     def __init__(self, context: GhostContext):
         self.context = context
+        if getattr(context, "llm_client", None) is not None:
+            context.llm_client.on_server_back = self._model_after_outage
         self.disabled_tools = set()
         #: §4KJ: images generated / files uploaded on MEMBERS' turns (name →
         #: {first seen, owning member ids} — §4QG), loaded lazily from
@@ -18617,6 +18625,15 @@ class GhostAgent:
                     cm.max_tokens = budget              # it read the budget once, at first use
         except Exception as exc:  # noqa: BLE001 — a warm-up never fails on this
             logger.debug("model re-sync skipped: %s", exc)
+
+    async def _model_after_outage(self) -> bool:
+        """§5BI: the main server is back after it was away. It may run another model (`switch-model`): the waiting
+        request goes on in that model's form, not a minute later. True: it is another one."""
+        from . import engine as _engine, model_boot as _model_boot
+        before = (_mp.main(), _engine.is_splash())
+        _model_boot.ask_again_now()
+        await self._model_resync()
+        return (_mp.main(), _engine.is_splash()) != before
 
     async def warm_up_main_prefix(self, *, quiet: bool = False, displaced_by: str = "") -> None:
         """Warm the head of the live tool schema (§4NN: one variant — the
@@ -26366,6 +26383,8 @@ class GhostAgent:
 
                     if native_history_on(self.context):
                         err_msg_content = native_parse_error(parse_failure_reason, consecutive_parse_errors)   # §4VP: not Qwen's XML advice
+                    if parse_failure_reason == "server_cut":
+                        err_msg_content = server_cut_call_message("tool")
                     err_msg = {
                         "role": "tool",
                         "tool_call_id": tool["id"],
@@ -26472,7 +26491,9 @@ class GhostAgent:
                     a_hash = f"{_cname}:{json.dumps(t_args, sort_keys=True)}"
                 except Exception as e:
                     _raw_args = (tool.get("function") or {}).get("arguments")
-                    if _json_args_cut_off(_raw_args, e):
+                    if parse_failure_reason == "server_cut":
+                        _bad_args_text, _bad_args_code = server_cut_call_message(fname), "server_cut_call"
+                    elif _json_args_cut_off(_raw_args, e):
                         pretty_log("Output Cut Off",
                                    f"{fname} call cut off at {len(str(_raw_args)):,} chars of "
                                    f"arguments — told the model to write in parts",
@@ -31261,6 +31282,8 @@ class GhostAgent:
             # #5 step 2: the tool guard/dispatch/result pipeline lives in
             # _dispatch_and_process_tool_batch (verbatim extraction against
             # TurnState). The try/finally copy-back mirrors the method's own
+            if _server_cut:
+                parse_failure_reason = "server_cut"    # §5BI: a call that does not parse now was cut by the server
             return "proceed"
         finally:
             rs._forced_final_retry_used = _forced_final_retry_used
@@ -33339,7 +33362,7 @@ class GhostAgent:
                 # rationale as the streaming-path gate above).
                 from .autonomous_activity import (
                     is_internal_request as _is_int_req_m2)
-                if self.context.args.smart_memory > 0.0 and last_user_content and not forget_was_called and not last_was_failure and not _is_int_req_m2(req_id) and not requester_is_member() and not is_screen_turn():
+                if self.context.args.smart_memory > 0.0 and last_user_content and not forget_was_called and not last_was_failure and not _is_int_req_m2(req_id) and not requester_is_member() and not is_screen_turn() and UPSTREAM_ABORT_MARKER not in str(final_ai_content or ""):     # §5BI: a cut answer is no memory
                     recent_arc = _build_memory_arc(
                         messages, final_ai_content,
                         tools_run=tools_run_this_turn, user_text=last_user_content)
@@ -37724,6 +37747,8 @@ class GhostAgent:
                                         yield reasoning_unparsed_frame(req_id, created_time, stream_model)
                                 full_content += _new_text
                                 _model_text += _new_text
+                except json.JSONDecodeError:
+                    continue                   # §5BI: half a frame, of a server killed in the middle of it
                 except Exception as e:
                     logger.debug(f"Stream chunk decode error: {type(e).__name__}")
 
@@ -38343,6 +38368,10 @@ class GhostAgent:
                         _model_text += _ff_candidate      # §4SB r6: the retry ANSWERED — model text, not the system's
                         if _ask_again:
                             stream_aborted = _ask_again = False
+                        if ((_ff_data or {}).get("choices") or [{}])[0].get("finish_reason") == "length":
+                            stream_aborted = True          # §5BI: cut at the output limit, said as above
+                            _ff_retry_text += (("\n```" if _in_open_fence(_ff_retry_text) else "") + "\n\n"
+                                               + TRUNCATED_ANSWER_NOTE + " " + UPSTREAM_ABORT_MARKER)
                     elif not _drain_flags["cut"]:
                         pretty_log(
                             "Forced Final",   # §4VV: was "Turn Budget" whatever forced it
