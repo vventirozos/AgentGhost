@@ -4237,6 +4237,8 @@ def _forget_conversation(context, session_id: str) -> None:
     forget_checklist(context, key)
     clear_state_of_work(getattr(context, "scratchpad", None), session_id)
     forget_last_work(session_id)
+    from ..core.tail_notes import forget as forget_carried_notes
+    forget_carried_notes(context, session_id)       # §5BI: the state notes of its earlier questions
     from ..tools.memory import forget_conversation_marks
     forget_conversation_marks(session_id, key)      # §5AO: holds, handed-back marks, open previews
     forget_mood_heard(session_id, key)              # §5BH: "you already let this mood show here"

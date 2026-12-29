@@ -1123,6 +1123,7 @@ async def isolated_replay_context(
                       "_census_ctx",          # §4PL: per-request prompt stash
                       "_po_carries",          # §4PO: per-request carried answers
                       "_state_anchors",       # §4RC: anchored state blocks
+                      "_carried_notes",       # §5BI: the notes of a conversation's earlier questions
                       "_prompt_prints"):      # §4VW: the previous call's prompt prints
             try:
                 setattr(iso, _ring, _OD())

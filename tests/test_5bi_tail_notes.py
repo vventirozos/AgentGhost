@@ -1,0 +1,467 @@
+"""§5BI: the state notes at the end of a prompt stay where they were sent (core/tail_notes.py).
+
+The model server resumes from the end of an earlier prompt, so what counts is: the messages of one call are the first
+messages of the next one, inside a request and from one question to the next. Everyone here is invented."""
+import asyncio
+import hashlib
+import json
+import types
+
+import pytest
+
+from ghost_agent.core import agent as A
+from ghost_agent.core import queued_messages as QM
+from ghost_agent.core import tail_notes as T
+from ghost_agent.core.agent import GhostAgent
+from ghost_agent.utils.logging import request_id_context
+from tests._5ao_app import MEMBER
+from tests.test_5au_ending import Env, call, text
+
+OPEN = "<system_state_update>"
+CLOCK = "### DYNAMIC SYSTEM STATE\nCURRENT TIME: 10:{:02d}\n\n"
+
+
+def secs(**over):
+    s = {"cwd_pin": "SHELL CWD IS /workspace\nuse relative paths\n\n", "time": CLOCK.format(0),
+         "scrapbook": "SCRAPBOOK:\nempty\n\n", "owner_rules": "### OWNER RULES\n1. be brief\n\n"}
+    s.update(over)
+    return s
+
+
+class Talk:
+    """The messages of a conversation and the calls made from them."""
+
+    def __init__(self, room=3_500_000):
+        self.rows = [{"role": "system", "content": "SYS"}]
+        self.ctx, self.anchor, self.room, self.pending = types.SimpleNamespace(), {}, room, ""
+
+    def ask(self, words, sid="s"):
+        self.rows.append({"role": "user", "content": words})
+        self.anchor, self.pending, self.start = {"room": self.room}, words, len(self.rows)
+        T.carry_in(self.ctx, sid, self.anchor)
+        self.sid = sid
+        return self
+
+    def step(self, **over):
+        s = secs(**over)
+        rows = [dict(m) for m in self.rows]
+        whole = A._render_volatile_block("".join(s.values()), self.pending)
+        out = T.place(rows, s, self.pending, self.anchor, whole)
+        T.carry_out(self.ctx, self.sid, self.anchor)
+        return out
+
+    def ran(self, result="result"):
+        self.rows += [{"role": "assistant", "content": "a call"}, {"role": "tool", "content": result}]
+
+    def answer(self, words="the answer"):
+        """The request ends: its steps leave the conversation."""
+        self.rows = self.rows[:self.start] + [{"role": "assistant", "content": words}]
+
+
+def notes(rows):
+    return [m["content"] for m in rows if str(m["content"]).startswith(OPEN)]
+
+
+# ── inside a request ──────────────────────────────────────────────────────── #
+
+def test_a_step_begins_with_the_whole_call_before_it():
+    """Fails where a note is replaced or moved between two calls: the server then has no state to go on from."""
+    t = Talk().ask("find the slow disk")
+    prev = t.step()
+    for n in range(1, 9):
+        t.ran(f"result {n}")
+        cur = t.step(scrapbook=f"SCRAPBOOK:\nnote {n // 2}\n\n", time=CLOCK.format(n),
+                     task_state=f"### TASK STATE\nTool calls so far: {n} over {n} turn(s).\nDeleted this request: `f{n // 3}`\n\n")
+        assert cur[:len(prev)] == prev
+        prev = cur
+
+
+def test_nothing_new_sends_nothing():
+    """Fails where a note is repeated word for word, or a counter alone is worth one."""
+    t = Talk().ask("find the slow disk")
+    t.step()
+    for n in range(1, 5):
+        t.ran()
+        out = t.step(time=CLOCK.format(n),
+                     task_state=f"### TASK STATE\nTool calls so far: {n} over {n} turn(s).\nRan: execute ×{n}\n\n")
+        assert out[-1]["role"] == "tool" and len(notes(out)) == 1
+        assert t.anchor["sent_chars"] == 0
+
+
+def test_a_failure_count_alone_is_not_news_and_a_new_failure_is():
+    """Fails where the counters are cut together with what they count."""
+    line = "### TASK STATE\nTool calls so far: {0}\nLast failure ({0} so far): `execute`: {1}\n\n"
+    t = Talk().ask("q")
+    t.step(task_state=line.format(1, "no such table"))
+    t.ran()
+    assert t.step(task_state=line.format(2, "no such table"))[-1]["role"] == "tool"
+    t.ran()
+    assert "disk is full" in t.step(task_state=line.format(3, "disk is full"))[-1]["content"]
+
+
+def test_the_clock_alone_waits_and_goes_with_other_news(monkeypatch):
+    """Fails where every new minute costs a note, or where the shown time never moves in a long request."""
+    now = [1000.0]
+    monkeypatch.setattr(T.time, "monotonic", lambda: now[0])
+    t = Talk().ask("q")
+    t.step()
+    t.ran()
+    now[0] += 60
+    assert t.step(time=CLOCK.format(1))[-1]["role"] == "tool"
+    t.ran()
+    out = t.step(time=CLOCK.format(2), scrapbook="SCRAPBOOK:\nx\n\n")
+    assert "10:02" in out[-1]["content"]
+    t.ran()
+    now[0] += T.TIME_ALONE_S - 1
+    assert t.step(time=CLOCK.format(7), scrapbook="SCRAPBOOK:\nx\n\n")[-1]["role"] == "tool"
+    now[0] += 2
+    assert "10:08" in t.step(time=CLOCK.format(8), scrapbook="SCRAPBOOK:\nx\n\n")[-1]["content"]
+
+
+def test_a_changed_section_names_what_it_replaces():
+    """Fails where the old working folder and the new one stand side by side with nothing between them."""
+    t = Talk().ask("open the shop project")
+    t.step()
+    t.ran()
+    last = t.step(cwd_pin="SHELL CWD IS /workspace/projects/shop\nuse relative paths\n\n", owner_rules="")[-1]["content"]
+    assert '(This replaces "SHELL CWD IS /workspace":)\nSHELL CWD IS /workspace/projects/shop' in last
+    assert '(The earlier "### OWNER RULES" section no longer applies.)' in last
+    assert "replaces the earlier copy" in last and "SCRAPBOOK" not in last
+    t.ran()
+    again = t.step(cwd_pin="SHELL CWD IS /workspace/projects/shop\nuse relative paths\n\n", owner_rules="")
+    assert again[-1]["role"] == "tool", "said once"
+
+
+def test_a_long_section_goes_as_its_lines_against_the_copy_shown_last():
+    """Fails where changed lines are counted from the first copy: a line that came and went is never taken back."""
+    base = "### CURRENT PROJECT\nTITLE: shop\n" + "".join(f"file {i}.py — a module of the shop\n" for i in range(80))
+    t = Talk().ask("q")
+    t.step(**{"briefing:p": base})
+    t.ran()
+    one = t.step(**{"briefing:p": base + "BLOCKED: no key\n"})[-1]["content"]
+    assert "+ BLOCKED: no key" in one and "file 3.py" not in one and len(one) < 900
+    t.ran()
+    two = t.step(**{"briefing:p": base})[-1]["content"]
+    assert "− BLOCKED: no key" in two
+
+
+def test_a_capped_listing_goes_as_lines_too():
+    """Fails where a listing past its 200 entries is kept whole again after every write."""
+    def listing(n):
+        return ("CURRENT SANDBOX STATE:\n900 entries under /workspace\n" + "".join(f"  dir/file{i}.txt\n" for i in range(200))
+                + "  ... 700 more files NOT shown\n" + f"  new{n}.py\n\n")
+    t = Talk().ask("q")
+    t.step(**{"sandbox_state:": listing(0)})
+    t.ran()
+    out = t.step(**{"sandbox_state:": listing(1)})[-1]["content"]
+    assert "+   new1.py" in out and "−   new0.py" in out and len(out) < 1000
+
+
+def test_after_a_condensing_what_still_fits_stays():
+    """Fails where one changed old result throws away every note before it, or where a note stays behind a text that
+    is no longer the one it was written after."""
+    t = Talk().ask("q")
+    first = t.step()
+    t.ran("a long result")
+    t.step(scrapbook="SCRAPBOOK:\none\n\n")
+    t.ran("another")
+    t.step(scrapbook="SCRAPBOOK:\ntwo\n\n")
+    t.rows[3] = {"role": "tool", "content": "(shortened)"}
+    out = t.step(scrapbook="SCRAPBOOK:\ntwo\n\n")
+    assert out[:len(first)] == first
+    assert len(notes(out)) == 2 and "two" in notes(out)[-1] and "one" not in "".join(notes(out))
+    t.rows[1] = {"role": "user", "content": "another first message"}
+    out = t.step(scrapbook="SCRAPBOOK:\ntwo\n\n")
+    assert len(notes(out)) == 1 and "OWNER RULES" in out[-1]["content"] and t.anchor["last"].startswith("whole")
+
+
+def test_the_request_is_quoted_again_far_from_its_last_quote():
+    """Fails where a long request never names its task again after a hundred thousand characters of results."""
+    t = Talk().ask("find the slow disk")
+    t.step()
+    t.ran("x" * (T.REMIND_CHARS + 1))
+    assert 'The request is still "find the slow disk"' in t.step()[-1]["content"]
+    t.ran()
+    assert t.step()[-1]["role"] == "tool"
+
+
+def test_kept_notes_have_a_limit():
+    """Fails where a section that changes whole at every step fills the window with its old copies."""
+    t = Talk(room=100_000).ask("q")
+    for n in range(80):
+        out = t.step(scrapbook="SCRAPBOOK:\n" + f"{n} words " * 90 + "\n\n")
+        t.ran()
+        assert sum(map(len, notes(out))) < 32_000
+    assert t.anchor["over_chars"] == max(0, sum(map(len, notes(out))) - len(
+        A._render_volatile_block("".join(secs(scrapbook="SCRAPBOOK:\n" + "79 words " * 90 + "\n\n").values()), "q")))
+
+
+def test_a_message_sent_while_the_work_runs_is_named_at_once():
+    """Fails where the note still says that nothing new was sent."""
+    tok = QM.begin_request()
+    try:
+        t = Talk().ask("write the report")
+        t.step()
+        t.ran()
+        QM.note_delivered("in English please")
+        t.rows.append({"role": "user", "content": QM.QUEUED_LABEL + " in English please"})
+        last = t.step()[-1]["content"]
+        assert 'PENDING REQUEST: "write the report"' in last and "while you worked" in last
+        assert "are over" not in last, "it is still the same request"
+        t.ran()
+        assert t.step()[-1]["role"] == "tool"
+    finally:
+        QM.end_request(tok)
+
+
+# ── from one question to the next ─────────────────────────────────────────── #
+
+def test_the_next_question_begins_with_the_first_call_of_the_one_before():
+    """Fails where the note leaves the conversation with its question, or where a later step's note stays behind."""
+    t = Talk().ask("which disk is slow?")
+    first = t.step()
+    t.ran()
+    t.step(scrapbook="SCRAPBOOK:\nonly this request\n\n")
+    t.answer("sdb")
+    second = t.ask("and the network?").step()
+    assert second[:len(first)] == first
+    assert not any("only this request" in x for x in notes(second))
+    last = second[-1]["content"]
+    assert 'PENDING REQUEST: "and the network?"' in last and "earlier updates are over" in last
+    assert "still in force as shown last" in last and "OWNER RULES" in last and "be brief" not in last
+    t.answer()
+    assert t.ask("thanks").step()[:len(second)] == second
+
+
+def test_the_same_words_twice_are_two_requests():
+    """Fails where a second "ok" gets no note and the model reads the first one as pending."""
+    t = Talk().ask("ok")
+    t.step()
+    t.answer()
+    assert 'PENDING REQUEST: "ok"' in t.ask("ok").step()[-1]["content"]
+
+
+def test_recalled_memory_of_a_new_question_keeps_its_heading_and_replaces_the_old():
+    """Fails where recalled text of other conversations stands under no heading, or the last question's stays in force."""
+    t = Talk().ask("one")
+    ctx = {"request_context": A._REQUEST_CONTEXT_HEAD + "\n\n"}
+    t.step(**ctx, rc_memory="### MEMORY\nMarkos sails\n\n")
+    t.answer()
+    last = t.ask("two").step(**ctx, rc_memory="### MEMORY\nKosmas cooks\n\n")[-1]["content"]
+    assert last.index(A._REQUEST_CONTEXT_HEAD) < last.index("Kosmas cooks") and "Markos" not in last
+    t.answer()
+    last = t.ask("three").step(request_context="", rc_memory="")[-1]["content"]
+    assert '(The earlier "### MEMORY" section no longer applies.)' in last
+
+
+def test_a_long_conversation_shows_the_whole_state_again_without_moving_anything():
+    """Fails where the owner's rules were last said a hundred thousand characters ago."""
+    t = Talk().ask("one")
+    t.step()
+    t.answer("x" * (T.WHOLE_AGAIN_CHARS + 1))
+    prev = t.ask("two").step()
+    assert "be brief" in prev[-1]["content"] and T.WHOLE_AGAIN.strip() in prev[-1]["content"]
+    t.answer()
+    third = t.ask("three").step()
+    assert third[:len(prev)] == prev and "be brief" not in third[-1]["content"]
+
+
+def test_an_edited_or_shortened_conversation_starts_whole():
+    """Fails where a note of a question that is no longer there is shown."""
+    t = Talk().ask("a secret question")
+    t.step(scrapbook="SCRAPBOOK:\nof the secret question\n\n")
+    t.answer()
+    t.rows = t.rows[:1]
+    out = t.ask("something else").step()
+    assert len(notes(out)) == 1 and "be brief" in out[-1]["content"] and "secret" not in out[-1]["content"]
+
+
+def test_forget_and_clear_drop_what_is_carried():
+    """Fails where a forgotten fact, or a cleared conversation, comes back out of an old note."""
+    for drop in (lambda t: T.forget(t.ctx, "s"), lambda t: T.forget_all()):
+        t = Talk().ask("one")
+        t.step(rc_memory="### MEMORY\nMarkos sails\n\n")
+        t.answer()
+        drop(t)
+        assert "Markos" not in json.dumps(t.ask("two").step())
+
+
+def test_a_request_that_forgets_does_not_carry_its_own_note_on():
+    """Fails where a later step of the same request puts the note back into the store."""
+    t = Talk().ask("forget Markos")
+    t.step(rc_memory="### MEMORY\nMarkos sails\n\n")
+    T.forget_all()
+    t.ran()
+    t.step(rc_memory="### MEMORY\nMarkos sails\n\n")
+    t.answer()
+    assert "Markos sails" not in json.dumps(t.ask("two").step())
+
+
+def test_the_forget_tool_drops_them(tmp_path):
+    """Fails where a forget by the tool leaves the carried notes (recalled memory) as they were."""
+    from ghost_agent.memory.profile import ProfileMemory
+    from ghost_agent.tools import memory as M
+    pm = ProfileMemory(tmp_path)
+    pm.update("hobbies", "sport", "sailing")
+    before, token = T._FORGOTTEN[0], request_id_context.set("req-1")
+    try:
+        out = asyncio.run(M.tool_knowledge_base(action="forget", target="sailing", sandbox_dir=tmp_path,
+                                                memory_system=_NoVectors(), profile_memory=pm, graph_memory=None))
+    finally:
+        request_id_context.reset(token)
+    assert T._FORGOTTEN[0] > before, out
+
+
+class _NoVectors:
+    collection = None
+
+    def __getattr__(self, name):
+        return lambda *a, **k: []
+
+
+def test_other_conversations_do_not_share_and_the_store_is_bounded():
+    """Fails where a note crosses into another conversation, or the store grows without end."""
+    t = Talk().ask("one", sid="a")
+    t.step(scrapbook="SCRAPBOOK:\nof a\n\n")
+    b = Talk()
+    b.ctx = t.ctx
+    assert "of a" not in json.dumps(b.ask("one", sid="b").step())
+    for n in range(T.CARRIED_SESSIONS + 5):
+        T.carry_out(t.ctx, f"x{n}", {"placed": True, "blocks": []})
+    assert len(t.ctx._carried_notes) == T.CARRIED_SESSIONS
+
+
+# ── the switch ────────────────────────────────────────────────────────────── #
+
+@pytest.mark.parametrize("v,want", [(None, True), ("", True), ("1", True), ("0", False), ("off", False)])
+def test_the_switch(monkeypatch, v, want):
+    """Fails where the notes stay although the owner set 0."""
+    monkeypatch.delenv(T.KEEP_ENV, raising=False)
+    if v is not None:
+        monkeypatch.setenv(T.KEEP_ENV, v)
+    assert T.keep_on() is want
+
+
+def test_switched_off_the_messages_are_the_bytes_of_before():
+    """Fails where the old layout changed by one byte. The digest is of commit 42ea4cba (2026-12-29), five steps."""
+    h = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "an earlier question"},
+         {"role": "assistant", "content": "an answer"}, {"role": "user", "content": "make the report"}]
+    a, out = {}, []
+    for n in range(1, 6):
+        s = {"request_context": "CONTEXT:\n\n", "rc_memory": "### MEMORY\nfact\n\n", "time": CLOCK.format(n),
+             "scrapbook": "SCRAPBOOK:\n" + ("note\n" * (n // 3)),
+             "task_state": f"### TASK STATE\nTool calls so far: {n}\n\n" if n > 1 else ""}
+        if n > 3:
+            s["briefing:p"] = "### CURRENT PROJECT\n" + "line\n" * 600 + f"DONE {n}\n"
+        out.append(GhostAgent._compose_injection([dict(m) for m in h], "STABLE", "".join(s.values()), True,
+                                                 pending_request="make the report", sections=s, anchor=a,
+                                                 stable_label=True))
+        h += [{"role": "assistant", "content": f"call {n}"}, {"role": "tool", "content": f"result {n}"}]
+    assert hashlib.sha256(json.dumps(out, ensure_ascii=False).encode()).hexdigest() == \
+        "e38fe3450c020f5b43d30865a0f3230fc881e554ebc7f87689b12c525d3148a7"
+
+
+# ── through the real route ────────────────────────────────────────────────── #
+
+@pytest.fixture
+def live(monkeypatch):
+    for k in ("GHOST_PIN_TOOL_SCHEMAS", "GHOST_STATE_ANCHOR", "GHOST_CONV_KEEP", "GHOST_HEAD_SAVES", "GHOST_KEEP_THINKING"):
+        monkeypatch.setenv(k, "1")
+    monkeypatch.setenv("GHOST_QUEUED_MESSAGES", "1")
+    monkeypatch.delenv(T.KEEP_ENV, raising=False)
+
+
+async def _ask(E, words, rid, script, headers=None, sid="sx"):
+    n = len(E.llm.payloads)
+    E.llm.script = script
+    await E.req(rid=rid, headers=headers,
+                body={"messages": [{"role": "user", "content": words}], "stream": True, "session_id": sid}).task
+    await E.settled()
+    return [p["messages"] for p in E.llm.payloads[n:]]
+
+
+def _env(tmp_path):
+    E = Env(tmp_path, [])
+
+    async def ran(**k):
+        return "EXIT CODE: 0\nsda 3 ms, sdb 90 ms"
+    E.agent.available_tools = {"execute": ran}
+    E.agent._rebuild_available_tools = lambda: None
+    return E
+
+
+def _steps(n):
+    return [call("execute", {"command": f"iostat -x {i}"}, f"c{i}") for i in range(n)] + [text("sdb is the slow one.")]
+
+
+def test_through_the_route_every_call_begins_with_the_one_before(tmp_path, live):
+    """Fails where the loop hands the notes a text that changes between two calls (a label, a row, a stamp)."""
+    async def go():
+        E = _env(tmp_path)
+        one = await _ask(E, "which disk is slow?", "r1", _steps(3))
+        two = await _ask(E, "and how slow is it?", "r2", _steps(2))
+        three = await _ask(E, "thanks", "r3", [text("Glad to help.")])
+        assert (len(one), len(two), len(three)) == (4, 3, 1)
+        for calls in (one, two):
+            for a, b in zip(calls, calls[1:]):
+                assert b[:len(a)] == a
+        assert two[0][:len(one[0])] == one[0] and three[0][:len(two[0])] == two[0]
+        assert 'PENDING REQUEST: "thanks"' in three[0][-1]["content"]
+        # nothing of it is in what is stored, or in the record of the turn
+        assert OPEN not in json.dumps(E.store()) and OPEN not in json.dumps(E.rows())
+        assert [r for r, _c in E.store()] == ["user", "assistant"] * 3
+    asyncio.run(go())
+
+
+def test_through_the_route_switched_off_only_the_first_note_is_kept(tmp_path, live, monkeypatch):
+    """Fails where 0 still carries a note, or leaves the last message off."""
+    monkeypatch.setenv(T.KEEP_ENV, "0")
+
+    async def go():
+        E = _env(tmp_path)
+        one = await _ask(E, "which disk is slow?", "r1", _steps(3))
+        two = await _ask(E, "thanks", "r2", [text("Glad to help.")])
+        assert all(m[-1]["content"].startswith(OPEN) for m in one + two)
+        assert len(notes(one[-1])) <= 3 and len(notes(two[0])) == 1
+        assert A._CONVERSATION_START_LABEL in one[0][1]["content"]
+    asyncio.run(go())
+
+
+def test_a_member_in_the_same_conversation_sees_no_note_of_the_owner(tmp_path, live):
+    """Fails where the owner's notes (memory, rules, mood) are put back into a member's prompt, or a member's into
+    the owner's."""
+    async def go():
+        E = _env(tmp_path)
+        E.ctx.scratchpad.set("pin", "the owner's private note")
+        first = await _ask(E, "which disk is slow?", "r1", [text("sdb")])
+        assert "the owner's private note" in json.dumps(first)
+        member = await _ask(E, "which disk is slow?", "r2", [text("sdb")], headers=MEMBER)
+        assert member and "the owner's private note" not in json.dumps(member)
+        assert set(E.ctx._carried_notes) == {"sx"}
+        again = E.ctx._carried_notes["sx"][1]
+        assert [n[2] for n in again] == [first[0][-1]["content"]]
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("what", ["member", "public", "screen", "simulated"])
+def test_who_is_never_carried(monkeypatch, what):
+    """Fails where a member, a channel, a screen question or a simulated run leaves notes in a conversation."""
+    ag = GhostAgent.__new__(GhostAgent)
+    ag.context = types.SimpleNamespace()
+    assert ag._carried_notes_session({"session_id": "s"}) == "s" and ag._carried_notes_session(None) == ""
+    if what == "simulated":
+        from ghost_agent.core.isolation import SIMULATED_ATTR
+        setattr(ag.context, SIMULATED_ATTR, True)
+    else:
+        monkeypatch.setattr(A, {"member": "requester_is_member", "public": "reply_is_public",
+                                "screen": "is_screen_turn"}[what], lambda: True)
+    assert ag._carried_notes_session({"session_id": "s"}) == ""
+
+
+def test_a_deleted_conversation_leaves_no_notes(tmp_path):
+    """Fails where /clear or a delete goes on under the same id with the notes of before."""
+    from ghost_agent.api.routes import _forget_conversation
+    E = Env(tmp_path, [])
+    T.carry_out(E.ctx, "sx", {"placed": True, "blocks": [(1, "x", "a note", {})]})
+    _forget_conversation(E.ctx, "sx")
+    assert "sx" not in E.ctx._carried_notes
