@@ -281,7 +281,8 @@ def peak(fn):
 
 
 @pytest.mark.parametrize("kw", [
-    {"op": "read", "start_line": 1, "end_line": 1}, {"op": "inspect", "lines": 1}, {"op": "inspect", "lines": 10 ** 6},
+    {"op": "read", "start_line": 1, "end_line": 1}, {"op": "read", "start_line": 1},
+    {"op": "inspect", "lines": 1}, {"op": "inspect", "lines": 10 ** 6},
     {"op": "read_chunked", "page": 3}])
 def test_no_read_holds_a_long_line(tmp_path, kw):
     """Fails where one 200 MB line comes into memory, or into the answer, whole."""

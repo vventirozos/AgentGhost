@@ -161,4 +161,5 @@ class LineSource:
             if not self._fill(1 << 20):
                 self.line += 1
                 return n, True
+        self._buf, self._pos, self._eof = b"", 0, True      # inside a line: no next line is known to exist
         return n, False
