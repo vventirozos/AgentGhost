@@ -56,7 +56,8 @@ The register's clauses and their second witnesses (functional run 11-21 against 
   bad news). Register only — no mood event. Refused under doubt.
 * joke — top label banter with a laugh in the words or an amused emotion, and the owner's humour dial above −1.
   Refused under doubt.
-* brief — top label instruction, not a question, no distress; never beside another clause. Doubt-free.
+* brief — top label instruction, not a question, no distress, and neither a text (a report, a story, a letter) nor
+  length ("detailed", "all the details") asked for (``_asks_for_words``, §5BH); never beside another clause. Doubt-free.
 
 COMBINING (``register``, the one place clauses are put together, ``_admits``): "brief" is never said beside
 another clause; and "acknowledge it before anything else" is never said beside "answer first, then anything
@@ -208,7 +209,7 @@ HUMOUR_NO_JOKE = -1
 # ── the second witnesses (English) ──────────────────────────────────────────
 #: a laugh in the text, or a laughing / winking emoji. Not "kidding" / "joking" ("I'm not kidding")
 _LAUGH = re.compile(
-    r"(?:\b(?:l+o+l+z?|lmf?ao+|rofl|ha(?:ha)+h?|he(?:he)+|jk|j/k)\b|χα(?:χα)+|"
+    r"(?:\b(?:l+o+l+z?|lmf?ao+|rofl|ha(?:[ -]?ha)+h?|he(?:he)+|jk|j/k)\b|χα(?:χα)+|"
     r"[😂🤣😄😆😅😜😉😛😝😁]|(?:^|\s)[:;]-?[)DPp](?=\s|$))", re.IGNORECASE)
 _LAUGH_EMOTIONS = frozenset(("amusement", "joy"))
 #: review 11-21: the emotion that says a negative message LAUGHS at itself (the bad-news route's exception) — only
@@ -256,7 +257,7 @@ _UNSURE = re.compile(
 #: the owner as the SUBJECT ("I", "I'm", "me") — a possessive alone ("send my report") is an instruction's
 _FIRST_PERSON = re.compile(r"\b(?:i|i'm|im|i've|i'd|i'll|me|myself)\b", re.IGNORECASE)
 #: hurry in the words — whole words only ("quick question", "quicksort", "nowhere" are not hurry)
-_HURRY = re.compile(r"\b(?:asap|urgent|urgently|immediately|right now|right away|hurry|emergency)\b|\bnow!+",
+_HURRY = re.compile(r"\b(?:asap|urgent|urgently|immediately|right now|right away|straight away|as soon as possible|hurry|emergency)\b|\bnow!+",
                     re.IGNORECASE)
 #: review 11-21 (``_hurried``): a negator among the last ``_NEGATION_WORDS`` words before a hurry word, in its own
 #: clause ("no hurry", "not urgent", "nothing urgent", "this isn't an emergency", "no need to hurry")
@@ -553,11 +554,46 @@ def mood_event(reading, text: str = "", *, after_trouble: bool = False) -> Tuple
 #: contradicted each of them ("explain why … in 300 words", "Which replica lagged? Use the logs below.")
 _WORDS_WANTED = re.compile(
     r"\?(?=[\s\"'”’)\]]|$)|\b(?:explain|describe|compare|elaborate|walk me through|in (?:detail|depth))\b"
-    r"|\b\d+(?:\s*[-–]\s*\d+)?[\s-](?:words?|sentences?|paragraphs?|lines?|pages?)\b", re.I)
+    r"|\b\d+(?:\s*[-–]\s*\d+)?[\s-](?:words?|sentences?|paragraphs?|lines?|pages?)\b"
+    r"|\b(?:tell|show|teach) (?:me|us) (?:how|why|what|about|everything|more|all)\b|\bstep[- ]by[- ]step\b", re.I)
+
+#: §5BH: "write a long essay on …", "a complete guide", "I want all the details" got "keep the prose brief" as well.
+#: Two rules, both about what is asked FOR: a text that is to be written, or length. A text or a length that is only
+#: named ("delete the old report", "run the complete test suite") is a task like any other and keeps the clause.
+_TEXTS = (r"(?:report|essay|stor(?:y|ies)|guide|tutorial|chapter|article|letter|e-?mail|speech|toast|eulogy|poem|lyrics|"
+          r"song|blog post|newsletter|review|analysis|write-?up|documentation|manual|proposal|paper|book|novel|screenplay|"
+          r"biography|description|section|paragraph|introduction|conclusion|scene|dialogue|monologue|fairy tale|tale|obituary)s?")
+#: … which it is not when the word only says what kind of thing is made ("a report generator", "a letter template")
+_NOT_THE_TEXT = (r"(?![-\w])(?! (?:generator|template|parser|script|page|file|folder|table|button|class|function|app|tool|"
+                 r"reader|viewer|filter|address|account|rule|rail|line|list|title|id|number|status)s?\b)")
+#: words between the article and the text: no preposition or article ("create a folder for the report")
+_GAP = r"(?:(?!(?:for|with|of|from|to|in|on|into|about|that|which|and|or|called|named|the|my|a|an)\b)[\w'’-]{1,24} ){0,4}"
+_FOR_WHOM = r"(?:(?:me|us|him|her|them) )?"
+_TEXT_WANTED = re.compile(
+    # "write (me) (a|the|my) … letter": writing is always asked for the text
+    rf"\b(?:write|draft|compose|rewrite|continue|finish|extend|expand|translate|revise)(?: up)? {_FOR_WHOM}"
+    rf"(?:(?:a|an|the|my|this|that|another|some|one|two|three) )?{_GAP}{_TEXTS}{_NOT_THE_TEXT}"
+    # "make / give me / I need a … guide": only a new one ("make the report smaller" is a task)
+    rf"|\b(?:make|create|prepare|produce|generate|compile|put together|do|add|give|tell|need|want|like|have) {_FOR_WHOM}"
+    rf"(?:(?:a|an|another|some|one|two|three) {_GAP}{_TEXTS}{_NOT_THE_TEXT}|documentation\b)"
+    r"|\bwrite (?:(?:me|us) )?(?:(?:something|a bit|a few words|more) )?(?:about|on)\b|\bwrite (?:it |this |that )?up\b", re.I)
+_LONG = r"(?:detailed|long|longer|lengthy|thorough|comprehensive|exhaustive|extensive|in-depth|full|full-length|complete)"
+_ABOUT_IT = (rf"(?:{_TEXTS}|answer|reply|explanation|description|summary|breakdown|account|version|picture|walkthrough|"
+             r"overview|comparison|list|notes|instructions|text|research|look at|history|plan)")
+_LENGTH_WANTED = re.compile(
+    # "a detailed breakdown"; "give me the full history" — not "delete the full report"
+    rf"(?:\b(?:an?|some|more|write|give|need|want)|\b(?:give|tell|send|show|write) (?:me |us )?(?:the|your|every)) "
+    rf"(?:(?:very|really|much|more|nice|good) )?{_LONG},? (?:[\w-]{{1,24}} ){{0,2}}{_ABOUT_IT}\b"
+    r"|\bbe (?:as |very |more |really )?(?:detailed|thorough|comprehensive|exhaustive|specific)\b"
+    rf"|\bmake (?:it|this|that|them|the {_TEXTS}) (?:a (?:bit|little|lot) |much )?(?:longer|more detailed|more thorough)\b"
+    r"|\b(?:all|every|more|with|plenty of|lots of) (?:of )?(?:the )?details?\b|\bat length\b|\bexpand on\b"
+    r"|\bleave (?:nothing|no detail) out\b|\b(?:don['’]?t|do not) leave anything out\b|\bdeep dive\b", re.I)
 
 
 def _asks_for_words(text: str) -> bool:
-    return bool(M._is_question(text) or _WORDS_WANTED.search(text or ""))
+    text = text or ""
+    return bool(M._is_question(text) or _WORDS_WANTED.search(text) or _TEXT_WANTED.search(text)
+                or _LENGTH_WANTED.search(text))
 
 
 def _past_doubt(key: str, reading, lab: str, text: str, after_trouble: bool) -> bool:
