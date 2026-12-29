@@ -385,6 +385,7 @@ STATES = {
     "tired 1 + sarcastic": lambda st: (st.set_owner_mood("tired", M.ANCHOR_DIRECTION["tired"], 1),
                                        st.set_manner("sarcastic", 2)),
     "manner only": lambda st: (st.reset_mood(), st.set_manner("formal", 3)),
+    "a manner with lines of its own": lambda st: st.set_manner("warm", 2),              # §5BH
 }
 LINES = {
     "neutral": "",
@@ -392,6 +393,7 @@ LINES = {
     "cheerful 3": M.tone_line("cheerful", 3),
     "tired 1 + sarcastic": M.tone_line("tired", 1, "sarcastic", 2),
     "manner only": M.tone_line("neutral", 0, "formal", 3),
+    "a manner with lines of its own": M.tone_line("neutral", 0, "warm", 2),
 }
 
 
@@ -399,7 +401,7 @@ LINES = {
 @pytest.mark.parametrize("native", [True, False])
 @pytest.mark.parametrize("pin", ["0", "1"])
 async def test_the_head_is_the_same_bytes_under_every_mood(tmp_path, monkeypatch, native, pin):
-    """THE requirement. One agent, five mood states, the request sent through
+    """THE requirement. One agent, six mood states, the request sent through
     the real loop each time: the system slot and the tool definitions do not
     move by a byte; the line is in the trailing state block and nowhere else."""
     monkeypatch.setenv("GHOST_PIN_TOOL_SCHEMAS", pin)

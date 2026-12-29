@@ -1420,27 +1420,28 @@ class SelfStateThread:
                         "kind": str(d.get("kind") or ""), "note": str(d.get("note") or "")})
         return out[-limit:]
 
-    def forget_notes(self, which: Callable[[str, str], bool]) -> int:
-        """§5BH: take the ``note`` — the sentence on why the owner set a mood, in which the owner's news can stand —
-        out of every journal row ``which(note, at)`` is true for. The row itself stays: the mood it dates was real.
-        Returns how many. Raises when the journal cannot be rewritten (a forget says so)."""
+    #: what a journal row can hold in words: why the owner set the mood ("evidence" before §4TC)
+    _NOTE_FIELDS = ("note", "evidence")
+
+    def forget_notes(self, which: Callable[[str, str], bool], *, dry: bool = False) -> int:
+        """§5BH: take the sentence on why the owner set a mood — the owner's news can stand in it — out of every
+        journal row ``which(sentence, at)`` is true for; the row stays, the mood it dates was real. Returns how
+        many (``dry``: only counts). Raises when the journal cannot be read or rewritten: a forget says so."""
         with self._lock:
-            if not self.mood_history_path.exists():
+            try:
+                os.close(os.open(self.mood_history_path, os.O_RDONLY))    # the reader answers [] for a closed file
+            except FileNotFoundError:
                 return 0
-            kept, n = [], 0
-            for line in self.mood_history_path.read_bytes().splitlines(keepends=True):
-                try:
-                    row = json.loads(line)
-                    note = row.get("note") if isinstance(row, dict) else None
-                except ValueError:
-                    note = None                      # a torn line is carried as it is
-                if isinstance(note, str) and note and which(note, str(row.get("at") or "")):
-                    del row["note"]
-                    line, n = json.dumps(row, ensure_ascii=False).encode("utf-8") + b"\n", n + 1
-                kept.append(line)
-            if n:
+            rows, n = read_jsonl_rows(self.mood_history_path, what="mood journal"), 0
+            for row in rows:
+                for k in self._NOTE_FIELDS:
+                    if row.get(k) and which(str(row[k]), str(row.get("at") or row.get("set_at") or "")):
+                        n += 1
+                        if not dry:
+                            del row[k]
+            if n and not dry:
                 tmp = self.mood_history_path.with_suffix(".jsonl.tmp")
-                tmp.write_bytes(b"".join(kept))
+                tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
                 tmp.replace(self.mood_history_path)
             return n
 
@@ -1523,14 +1524,14 @@ def forget_mood_notes(self_model, m, target: str, *, ask: str = "", sure: bool =
     state = getattr(self_model, "state", None)
     if state is None:
         return []
+    def named() -> int:
+        return state.forget_notes(lambda note, _at: m.names(note), dry=True)
     out: List[str] = []
-    notes = [str(r["note"]) for r in state.mood_history(limit=MOOD_HISTORY_MAX_ROWS) if r["note"]]
-    named = sum(1 for x in notes if m.names(x))
-    why = ask or ("" if sure or named <= at_once else f"more than {at_once} name it")
+    why = ask or ("" if sure or named() <= at_once else f"more than {at_once} name it")
     n = state.forget_notes(lambda note, at: m.same_turn(at) or m.retells(note) or (not why and m.names(note)))
     if n:
         out.append(f"✅ Mood journal: removed {n} note(s) on why a mood was set; the mood itself stays.")
-    kept = sum(1 for r in state.mood_history(limit=MOOD_HISTORY_MAX_ROWS) if why and m.names(r["note"]))
+    kept = named() if why else 0
     if kept:
         out.append(f"ℹ️ Mood journal: {kept} note(s) on why a mood was set name {target!r} — kept: {why}.{how}")
     return out

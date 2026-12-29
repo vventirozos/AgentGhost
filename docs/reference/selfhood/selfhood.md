@@ -149,7 +149,7 @@ src/ghost_agent/selfhood/
                          + summarise_turn_first_person() template
     state.py             SelfStateThread (open Qs, mood, unfinished)
                          JSON-persisted, atomic write via .tmp + rename
-    recognition.py       build_wakeup_prefix() + strip_wakeup_prefix()
+    recognition.py       build_wakeup_prefix()
                          Renders past as first-person continuity material
     narrative.py         NarrativeSummariser (LLM-driven diary)
                          narrative.md (latest) + narrative.history.jsonl
@@ -235,7 +235,7 @@ tool trace.
 3. **Recent experiences** (most-recent N first-person summaries)
 
 Wrapped by `<!-- SELFHOOD:BEGIN -->` / `<!-- SELFHOOD:END -->`
-markers so evaluators (and `strip_wakeup_prefix()`) can remove the
+markers so evaluators can remove the
 block to A/B against the un-augmented agent.
 
 Empty when there's nothing to remember — the system prompt is left

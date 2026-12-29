@@ -457,7 +457,8 @@ def test_each_reaction_has_its_sign_size_and_cause(tmp_path, kind, move, cause):
     assert (ev.dp, ev.de, ev.cause, ev.kind, ev.novelty) == (*move, cause, kind, False)
     sm = SelfModel(root=tmp_path)
     after = sm.note_owner_reaction(kind, now=T0)
-    assert (after.p, after.e) == move and after.recent[-1] == {"at": "2026-11-06T09:00:00Z", "cause": cause, "kind": kind}
+    assert (after.p, after.e) == move and after.recent[-1] == {
+        "at": "2026-11-06T09:00:00Z", "cause": cause, "kind": kind, "dp": move[0], "de": move[1]}   # §5BH: its push
 
 
 def test_the_owners_reactions_move_the_pleasantness_only():
@@ -978,7 +979,8 @@ def test_a_pure_read_reports_the_wearing_off_without_writing_it(tmp_path):
     s = SelfStateThread(tmp_path)
     _put(s, -0.9, 0.45)
     v = s.mood(now=_at(hours=3))
-    assert (v.label, v.intensity, v.cause) == ("irritable", 1, "it wore off")
+    # §5BH: a mood that is still on keeps the reason it began with (this pinned "it wore off")
+    assert (v.label, v.intensity, v.cause) == ("irritable", 1, "seed")
     assert v.set_at.startswith("2026-11-06T11:16:")                 # when it came down to 1
     assert len(_rows(s)) == 1 and s.mood(now=_at(hours=8)).cause == ""      # neutral: no cause to name
 
@@ -1149,7 +1151,8 @@ def test_any_other_word_is_no_mood(word):
 
 def test_the_clear_words_and_the_manners_are_closed_lists():
     assert M.CLEAR_WORDS == frozenset({"clear", "none", "neutral"})
-    assert M.MANNERS == ("sarcastic", "playful", "formal", "terse", "gentle", "dramatic", "evil")
+    assert M.MANNERS == ("sarcastic", "playful", "formal", "terse", "gentle", "dramatic", "evil",
+                         "warm", "blunt", "funny", "dry")               # §5BH
     assert [M.resolve_manner(w) for w in ("Sarcastic", " terse ", "rude", "", None, "neutral")] == [
         "sarcastic", "terse", "", "", "", ""]
     assert not set(M.MANNERS) & set(M.LABELS) and not set(M.SYNONYMS) & set(M.LABELS)
