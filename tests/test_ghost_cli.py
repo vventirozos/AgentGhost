@@ -1095,9 +1095,11 @@ class TestInterrupts:
         yield b'data: {"choices":[{"delta":{"content":"partial"}}]}'
         raise KeyboardInterrupt
 
-    @pytest.mark.skip(reason="operator 2026-12-28: it spun at full CPU and held up a whole suite run; passes alone, cause unknown")
     def test_idle_ctrl_c_clears_the_line_and_ctrl_d_exits(self, monkeypatch):
         """Driven through real prompt_toolkit key handling, not a stub."""
+        # its event loop uses select(), which takes no file number over 1023 and then spins for ever (proven 2026-12-29)
+        with open(os.devnull) as probe:
+            assert probe.fileno() < 1000, "an earlier test left about a thousand files open"
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
         from prompt_toolkit.application import create_app_session

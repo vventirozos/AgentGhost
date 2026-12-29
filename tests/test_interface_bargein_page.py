@@ -631,12 +631,12 @@ def test_a_second_press_keeps_the_words_of_the_first(run):
     page.mouse.up()
 
 
-@pytest.mark.skip(reason="2026-12-28: failed in 2 of the last 4 full runs, passes alone; real-time audio on a busy machine, cause not proven")
 def test_a_press_mid_sentence_sends_what_was_said(run):
     backend = Backend(["first question", "half a thought"])
     page = run(backend, mic=[(2, 0.0005), (6, 0.3), (2, 0.0005)])
     _hold_mic(page)
     _wait(page, lambda: _heard(page), what="speech to be heard")
+    page.wait_for_timeout(1000)        # what is shorter than `minVoicedMs` is dropped by design: say more than that
     box = page.locator("#mic-btn").bounding_box()
     page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
     page.mouse.down()
