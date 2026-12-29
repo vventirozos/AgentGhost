@@ -8,6 +8,39 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-29 — Slack, reviewed: finished answers arrive, direct messages have a memory, files come through
+
+- **Answers.** When Slack says "too many requests", Ghost waits and sends the answer; before, a finished answer was thrown away. If it cannot be delivered, the thread says so. Very long answers come in parts.
+- **Direct messages to Ghost (owner).** A follow-up knows what was said before it: the last 20 messages of the past six hours. `/clear` starts afresh; type a space before the slash, or Slack takes it as its own command.
+- **Files you send.** A direct message with a file is read (it was ignored). Every pasted picture is called `image.png` by Slack; Ghost now tells them apart, never puts the original over a copy it has edited, and does not bring back one you had it delete.
+- **Files Ghost sends.** A PDF or another file arrives as an attachment, not as a dead link. Members get pictures only. A picture that could not be sent is named.
+- **Threads.** Two people asking in one thread each get their own answer, and the second request knows the first answer. Forwarded messages are read, as another person's words. A stopped request is not taken up again later.
+- **Notifications** are not repeated when only their confirmation failed. (§5BE)
+
+## 2026-12-29 — No more missing words in lists
+
+- "It contains 3 files, listed as,, and." Ghost sometimes put the names themselves into its hidden source notes, which are removed before you read the answer. Such names are shown now. A single name after a verb can still be missing. (§5BC)
+
+## 2026-12-29 — The sandbox and the file tools, reviewed
+
+- **Commands run exactly as written.** The old block on short inline programs is gone, and a command is tried a second time only when the first try changed nothing.
+- **Files.** Every way of changing or deleting a file keeps the version before it, scripts stay executable when brought back, and searching finds text with special characters such as `total(items)`.
+- **Services.** The log of a service keeps its newest 200 MB. A service started before this update gets the limit when it is restarted. (§5BB)
+
+## 2026-12-29 — Backups that work, "delete this conversation", and a week to undo an erase
+
+- **Backups** no longer fail because of an odd character in a PDF, and Ghost tells you once when backups keep failing.
+- **"Delete this conversation"** deletes that one only. "Erase everything" can be undone for 7 days, unless you ask for it to be for good.
+- **Saving facts.** Ghost no longer refuses what you ask it to keep because it had read a file. What comes from a file is added and never replaces what you said.
+- **Uploads** up to 1 GB, and large batches of pictures are looked at completely. (§5BA)
+
+## 2026-12-29 — Work done while you are away, reviewed
+
+- **Reminders for one moment.** "Tomorrow at 9" is a task that runs once.
+- **Watches and tasks** fire when they should, also two in the same minute, and a run cut by a restart is made up for.
+- **Projects.** A task that makes no progress is given up after three attempts, and you are told. A paused project stays paused.
+- **Backups** include hidden files such as `.git` and `.env`. (§5AZ)
+
 ## 2026-12-28 — The answer checker, reviewed: good answers are left alone, and a finished answer is never lost
 
 - **Fewer false alarms.** Before an answer goes out, Ghost checks it against what was really done. Those checks often objected to good answers and made Ghost write them again. On 47 new good answers the wrong objections went from 9 to 1. Of 32 bad ones 24 are caught; it was 26.

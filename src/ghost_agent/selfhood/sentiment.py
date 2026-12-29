@@ -228,7 +228,11 @@ _CLIENT_NOTES = (
     re.compile(r"\[SYSTEM NOTE: The user attached a file named .{0,700}?(?:"
                r"to interact with it\.\]|vision_analysis \(target='.{0,300}?'\)\.\]|"
                r"could NOT be ingested \(too large or the fetch failed\)\.\]|found inside it\.\]|"
-               r"as if you had read it\.\])", re.DOTALL),
+               r"as if you had read it\.\]|no longer there: deleted, moved or renamed\.\])", re.DOTALL),
+    # §5BE: a file inside a message the owner forwarded, and what the bot could not read or had to leave out
+    re.compile(r"\[SYSTEM NOTE: Another channel member \(not the requester\) attached a file named .{0,700}?"
+               r"found inside it\.\]", re.DOTALL),
+    re.compile(r"\[SYSTEM NOTE: Earlier messages of this conversation [^\]\n]{0,300}\]"),
     re.compile(r"\(File just uploaded to the sandbox: [^\n]{0,700}\)"),
     re.compile(r"<@[A-Z0-9]{1,40}(?:\|[^>\n]{0,200})?>"),
 )

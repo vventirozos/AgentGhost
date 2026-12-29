@@ -126,6 +126,37 @@ async def test_ordinary_names_still_work_on_both_routes(world):
     assert (sandbox / "keep.txt").read_text() == "the owner's file"
 
 
+async def test_a_forwarded_persons_file_is_not_noted_as_the_owners(world, monkeypatch):
+    """§5BE B7. Fails where a file the owner only handed on counts as the owner's own words."""
+    from ghost_agent.utils import provenance
+    own, foreign = [], []
+    monkeypatch.setattr(provenance, "note_owner_upload", lambda root, p: own.append(p.name))
+    monkeypatch.setattr(provenance, "note_outside_file", lambda p, why="": foreign.append(p.name))
+    agent, _sandbox, _pid = world
+    await _up(agent, "mine.txt")
+    await _up(agent, "keep.txt", query={"on_conflict": "rename", "foreign": "1"})
+    assert own == ["mine.txt"] and foreign == ["keep-2.txt"]
+
+
+async def test_the_place_of_an_upload_is_told(world, monkeypatch):
+    """§5BE. Fails where the bot cannot learn that a file is gone, or that the conversation moved to another project
+    whose file of the same name is a different one."""
+    from starlette.datastructures import Headers, QueryParams
+    agent, sandbox, pid = world
+
+    async def ask(names, **h):
+        req = _Req(Headers(h), QueryParams([("name", n) for n in names]))
+        with patch.object(R, "get_agent", return_value=agent):
+            return await R.upload_place(req)
+    names = ["keep.txt", "gone.txt", "../secret.txt", "projects"]
+    (sandbox.parent / "secret.txt").write_text("x")
+    assert await ask(names) == {"project": "", "there": ["keep.txt"]}
+    monkeypatch.setattr(R, "_session_focus_pid", lambda a, r: pid)
+    assert await ask(names) == {"project": pid, "there": []}
+    from ghost_agent.api import callers
+    assert callers.POLICY["GET", "/api/upload"].member is False
+
+
 # ── (b) the project id ───────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("pid", ["../../x", "/abs", "..", "a/b", "x\x00y", "../../../esc"])
