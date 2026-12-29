@@ -328,15 +328,22 @@ def _still_stored(gone, stores, said, rid) -> List[str]:
     near.sort(key=lambda it: -it.pop("n"))
     out = []
     if near:
-        from .memory import _store_plan
-        token = _store_plan({"target": "", "items": near, "rid": rid, "ts": time.time(), "kind": "forget"})
-        more = f" … and {len(near) - _SHOWN} more" if len(near) > _SHOWN else ""
-        out.append("STILL STORED, may be about it: " + "; ".join(f"{n}. {it['label']}" for n, it in enumerate(near[:_SHOWN], 1))
-                   + f"{more}. If the owner's words cover these, remove them now: knowledge_base(action='forget', "
-                   f"confirm='{token}', items='1,…' or 'all'). If not, tell the owner.")
+        out.append(offer(near, rid))
     if others:
         out.append(f"{others} other text(s) hold the same word and nothing else of this entry: kept.")
     return out
+
+
+def offer(items: list, rid: str) -> str:
+    """The first few of ``items`` and the call that removes them. Only those shown are behind its token; the next ones are
+    offered when it is used (`forget_execute`), so "all" never takes a text nobody has seen."""
+    from .memory import _store_plan
+    shown, rest = items[:_SHOWN], items[_SHOWN:]
+    token = _store_plan({"target": "", "items": shown, "rest": rest, "rid": rid, "ts": time.time(), "kind": "forget"})
+    return ("STILL STORED, may be about it: " + "; ".join(f"{n}. {it['label']}" for n, it in enumerate(shown, 1))
+            + (f" (and {len(rest)} more, shown after these)" if rest else "")
+            + f". Remove those the owner's words cover: knowledge_base(action='forget', confirm='{token}', "
+            f"items='<their numbers>'). Tell the owner about the others.")
 
 
 async def remove_said(ref: dict, stores: dict, said: dict) -> tuple:

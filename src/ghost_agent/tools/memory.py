@@ -4860,13 +4860,13 @@ async def forget_preview(target, sandbox_dir=None, memory_system=None, profile_m
         # nothing is the same thing by name: delete nothing, list what was found
         _words = await _forget_words(target, [], said, profile_memory)
         _held = "; ".join(it["label"] for it in plan.items if str(it["kind"]).startswith("profile_"))[:300]
-        out = [f"forget {target!r}: nothing removed yet; nothing matches it by name. Stored, related to it"
+        out = [f"forget {target!r}: nothing was deleted yet; nothing matches it by name. Stored, related to it"
                + (f": {_held}. " if _held else " — ") + f"To remove some, call knowledge_base(action='forget', confirm='{token}', items='<their numbers>'):"]
         if any(ln.startswith("✅") for ln in _words):
-            out[0] = out[0].replace("nothing removed yet; nothing matches it by name.",
+            out[0] = out[0].replace("nothing was deleted yet; nothing matches it by name.",
                                     "no stored fact matches it by name, but its words were removed (below).")
         if len(str(target).strip()) < 3:
-            out[0] = out[0].replace("nothing removed yet; nothing matches it by name. Stored, related to it",
+            out[0] = out[0].replace("nothing was deleted yet; nothing matches it by name. Stored, related to it",
                                     "nothing was deleted. Stored values with exactly this name")
         out += extra + _words + (["Notes from the search:"] + warn if warn else [])
         _text = "\n".join(out)
@@ -5255,8 +5255,10 @@ async def forget_execute(token, selection="all", sandbox_dir=None, memory_system
     _whole = str(selection if selection is not None else "all").strip().lower() in ("all", "*", "yes", "")
     report += await _forget_words(str(plan.get("target") or "") if _whole else "", _gone, said, profile_memory,
                                   document=any(it["kind"] in ("file", "document") for it in chosen))
-    if _entries and _member_block() is None and not _confirm_allowed({"rid": _current_rid()}):
+    if _entries and _member_block() is None:
         report += await _FE.forget_now(_entries, _stores, said or {}, _current_rid())       # §5BI
+    if plan.get("rest"):
+        report.append("ℹ️ " + _FE.offer(plan["rest"], _current_rid()))
     # §4PE (K4): declared — a report of ❌/⚠️ lines was booked OK, and the
     # model was never told the token is spent
     _bad = [r for r in report if r.lstrip().startswith(("❌", "⚠️", "⚠"))]

@@ -107,8 +107,8 @@ def _forget(w, target=None, message=FORGET, rid="req-3", **kw):
 
 def _take_the_offer(w, out, rid="req-3"):
     """The model removes what the result named as still stored."""
-    for token in re.findall(r"confirm='(\w+)', items='1,…'", out):
-        _forget(w, confirm=token, items="all", rid=rid)
+    for token in re.findall(r"STILL STORED.*confirm='(\w+)'", out):
+        _take_the_offer(w, _forget(w, confirm=token, items="all", rid=rid), rid)
 
 
 def _recall(w, query):
@@ -179,7 +179,7 @@ def test_forget_with_nothing_picked_does_not_say_done(w):
     """Fails where "forget 'boat' — done:" stood over a profile that still held the boat."""
     request(w, "req-1", SAID, (NAME, "Vesper"), (BERTH, "41"))
     head = _forget(w, "boat").splitlines()[0]
-    assert "done:" not in head and "nothing removed yet" in head and "Vesper" in head and "41" in head, head
+    assert "done:" not in head and "nothing was deleted yet" in head and "Vesper" in head and "41" in head, head
 
 
 # ── only what was written for it ─────────────────────────────────────────────
@@ -194,7 +194,7 @@ def test_other_texts_with_the_same_words_stay_and_are_named(w):
     assert _with(w, "Paris") == {"notes": [other], "talks": [other],
                                  "episodes": [t for t in stores(w)["episodes"] if other in t],
                                  "diary": [t for t in stores(w)["diary"] if other in t]}
-    assert other in out and "tell the owner" in out, out
+    assert other in out and "Tell the owner" in out, out
 
 
 TOLD = {("root", "city"): ("I live in Paris.", "Paris"), ("relationships", "daughter_name"): ("My daughter is Paris.", "Paris"),
@@ -229,6 +229,19 @@ def test_forty_words_in_common_and_nothing_else_is_lost(w):
         for store in ("notes", "twins", "episodes", "diary", "talks"):
             near = [t for t in before[store] if any(x in t for x in NEAR)]
             assert len(near) == len(NEAR) and set(near) <= set(got[store]), (entry, store)
+
+
+def test_nothing_unseen_goes_with_all(w):
+    """Fails where the result shows three texts and "all" removes the other two unread."""
+    request(w, "req-1", SAID, (BERTH, "41"))
+    for n in range(5):
+        w.vm.add(f"Note {n}: a boat was seen at berth 41.", {"type": "auto", "timestamp": "2026-12-01T10:00:00Z", "req_id": f"n{n}"})
+    out = request(w, "req-3", FORGET, (BERTH, "", True))
+    assert out.count("Note ") == 3 and "2 more" in out, out
+    out = _forget(w, confirm=re.search(r"STILL STORED.*confirm='(\w+)'", out).group(1), items="all")
+    assert len(_with(w, "41")["notes"]) == 2 and out.count("a boat was seen") >= 2 and "STILL STORED" in out, out
+    _take_the_offer(w, out)
+    assert _with(w, "41") == {}
 
 
 def test_a_relation_between_others_stays_and_is_named(w):
