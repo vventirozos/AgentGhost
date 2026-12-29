@@ -21,7 +21,7 @@ REMOVED (§4XO, operator 2026-12-12: "remove the automatic escalation to
 x-high, i'm not sure it helps"): a request thinks at the level the owner
 picked, or the server's default, from its first turn to its last.
 
-§4VM: what is Qwen's own — the level sentence, the xhigh sentence, the end of
+§4VM: what is Qwen's own — the level sentence, the end of
 the system block, the template variable — lives in the main model's profile
 (`core/model_profile.py`, `ModelProfile.effort`). A main model whose profile
 has no effort is the switch off; the levels here are the agent's own scale,
@@ -107,10 +107,6 @@ def apply(payload, level: str, *, think_off_too: bool = False):
     kw.setdefault(_mp.EFFORT_KEY, level)
     return {**payload, "chat_template_kwargs": kw}
 
-
-#: The 27B template's own xhigh sentence, verbatim — what the template writes
-#: when the owner picks xhigh (the built-in Qwen profile's).
-XHIGH_SENTENCE = _mp.QWEN38.effort.escalation
 
 #: How long a looked-up server default is trusted: a llama restart can
 #: change it without the agent restarting.
@@ -278,11 +274,12 @@ def thinking_off_level() -> Optional[str]:
     level's, the server re-reads from that line on, and the saved head — keyed
     on the rendered text — is never served for the wrong text. (§4VW: Inkling 2
     has no off switch in its profile — a main thinking-off turn carries the
-    request's level and its template writes that level.) None when the model
+    request's level and its template writes that level. §5BI: the same for every
+    model on Splash, where the budget of 0 is the switch.) None when the model
     has no switch to turn thinking off — the call then renders whatever level
     it carries."""
     spec, profile = _spec(), _mp.main()
-    if profile.think_off is None:
+    if profile.off_switch is None:
         return None
     return spec.unmarked if spec is not None else "medium"
 

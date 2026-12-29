@@ -320,6 +320,8 @@ async def _main_node_request(llm, *, hold_lock: bool):
     older clients) — a missing attribute is skipped, never raised on.
     """
     base = str(getattr(llm, "upstream_url", "") or "")
+    from ..core import engine as _engine
+    hold_lock = hold_lock and not _engine.is_splash()     # §5BI: it runs several and orders them (`LLMClient._main_call`)
     # isinstance, not truthiness: a MagicMock client (the API tests) answers
     # every getattr with a MagicMock, which is neither a lock nor a counter
     fg_lock = getattr(llm, "_foreground_lock", None)

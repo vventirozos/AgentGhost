@@ -20,6 +20,9 @@ these, measured 2026-12-21 (Muse Glimmer 1.5 + LoRA):
   what it read; the rest is ``cache_n``), so what was read was ``prompt_n -
   cache_n``. Since 1.9.2 it counts what was read, as llama's does. A reply says
   which it is: ``usage.prompt_tokens`` is the whole prompt in both (§5AN);
+- it runs `RUNS_AT_ONCE` requests together, takes `ADMITS` in all (one more is a
+  503) and orders them by ``priority`` (§5BI, `with_priority`); llama-server
+  runs one per slot, first come first served, and is never sent the field;
 - no ``/props`` (model, window) and no ``/slots`` (save and restore): the model
   and window come from ``/v1/models`` and ``/status``, and the head saves are
   off — Splash keeps prompts itself, in memory and on disk, across restarts.
@@ -38,6 +41,18 @@ from typing import Any, Dict, Optional
 
 LLAMA = "llama"
 SPLASH = "splash"
+
+#: §5BI: what Splash does with several requests, as our launchers start it (neither ``--max-concurrent-requests`` nor
+#: ``--queue-size`` is given: 1.9.3's defaults). `RUNS_AT_ONCE` are read and written together, the rest up to `ADMITS`
+#: wait, one more is refused with 503.
+RUNS_AT_ONCE = 4
+ADMITS = 32
+
+#: §5BI: a request's ``priority``. Splash reads prompts and gives free places in this order; a request that finds no
+#: place makes a running one of a LOWER priority stand aside, which goes on later from where it was. One that got
+#: nothing for 10 s moves up a step, so background work is late, never lost. No field = "normal".
+FOREGROUND, NORMAL, BACKGROUND = "foreground", "normal", "background"
+PRIORITY_KEY = "priority"
 
 _lock = threading.Lock()
 #: the main server's engine, set by ``model_boot.sync`` from what the server
@@ -131,13 +146,45 @@ def probe_splash(base_url: str, timeout: float = 3.0) -> Dict[str, Any]:
     return {"model_path": path or first["id"], "n_ctx": n, "engine": SPLASH}
 
 
+def with_priority(payload: Any, priority: str) -> Any:
+    """§5BI: ``payload`` carrying ``priority`` when the main server is Splash; the same object otherwise, for
+    "normal" (the server's own default), and when the caller set one."""
+    if not is_splash() or priority == NORMAL or not isinstance(payload, dict) or PRIORITY_KEY in payload:
+        return payload
+    return {**payload, PRIORITY_KEY: priority}
+
+
+def without_priority(payload: Any) -> Any:
+    """``payload`` for a server that is not Splash (it may have been one when the call was made)."""
+    if not isinstance(payload, dict) or PRIORITY_KEY not in payload:
+        return payload
+    return {k: v for k, v in payload.items() if k != PRIORITY_KEY}
+
+
+def without_date(payload: Any) -> Any:
+    """§5BI: a main call as Splash should render it: no "Current date" line. Muse's template writes the day into the
+    first tokens of the prompt, so at midnight nothing kept of any conversation fitted any more (39 of 31,643 tokens
+    shared). A turn has the time in its state block. Only for calls built like a turn (tools, or a system text): a
+    bare question sent straight through has nothing else that tells the day. Qwen4's template takes the variable and
+    writes nothing for it."""
+    if not is_splash() or not isinstance(payload, dict):
+        return payload
+    msgs = payload.get("messages")
+    first = msgs[0] if isinstance(msgs, list) and msgs else None
+    if not payload.get("tools") and not (isinstance(first, dict) and first.get("role") == "system"):
+        return payload
+    kw = payload.get("chat_template_kwargs")
+    kw = kw if isinstance(kw, dict) else {}
+    return payload if "current_date" in kw else {**payload, "chat_template_kwargs": {**kw, "current_date": ""}}
+
+
 def shape(payload: Any) -> Any:
     """``payload`` as the main server's engine must receive it. The SAME
     object for llama (and an unknown engine); for Splash a copy which names no
     model and whose tools say ``strict``: true for a tool with at most one
     optional field, false for the others (``_order_matters``)."""
     if not is_splash() or not isinstance(payload, dict):
-        return payload
+        return without_priority(payload)
     out = {k: v for k, v in payload.items() if k != "model"}
     tools = payload.get("tools")
     if isinstance(tools, list) and tools:

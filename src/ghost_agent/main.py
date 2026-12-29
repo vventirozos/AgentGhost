@@ -1307,6 +1307,17 @@ def _spawn_main_prefix_rewarm(agent, spawn):
         return None
     return spawn(agent.rewarm_main_prefix_loop(period), name="main-prefix-rewarm")
 
+
+def _spawn_model_watch(agent):
+    """§5BI: the check for another model on the main server, on its own timer (`watch_model_loop`): not part of the
+    head re-warm, which may be off and stands still while a request is live. None without a real client (tests)."""
+    url = getattr(getattr(agent.context, "llm_client", None), "upstream_url", None)
+    if not isinstance(url, str) or not url:
+        return None
+    from .utils.logging import spawn_bg
+    return spawn_bg(agent.watch_model_loop(), name="model-watch", service=True)
+
+
 #: §4IC — set at boot; read by the shutdown line.
 _BOOT_MONO = None
 
@@ -2780,6 +2791,8 @@ async def lifespan(app):
         _warmup_task = _spawn_bg_main(agent.warm_up_main_prefix(),
                                       name="main-prefix-warmup", service=True)
         context._rewarm_task = _spawn_main_prefix_rewarm(agent, _spawn_bg_main)   # §4SA r2: cancelled before the shutdown save
+
+    _spawn_model_watch(agent)      # §5BI: another model on the main server is seen whatever runs
 
     # Metacognition bundle: the validator-block counter (§4PT). None unless
     # --enable-metacog; the shutdown below emits its summary line.
