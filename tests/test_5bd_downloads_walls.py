@@ -309,39 +309,44 @@ def test_upload_it_means_the_only_file_and_an_earlier_message_means_none(tmp_pat
     assert refused("Go there and don't forget to upload it")
 
 
-def test_the_file_made_for_the_message_and_a_short_yes(tmp_path, monkeypatch):
-    """Fails where "make a chart and upload it" or "yes, try again" costs one more question, or where such an answer
-    opens another file or stands beside a new address."""
+def test_the_file_made_for_the_message_and_a_retry(tmp_path, monkeypatch):
+    """Fails where "make a chart and upload it" or "yes, try again" costs one more question, or where a later message
+    lets the file go to another site."""
     import os
     from types import SimpleNamespace
-    from ghost_agent.memory.egress import content_egress_refusal
+    from ghost_agent.memory import egress as EG
     from ghost_agent.utils import provenance as PV
     for name in ("taxes.pdf", "chart.png"):
         (tmp_path / name).write_text("x")
-    came, before = {"at": 0.0}, []
-    monkeypatch.setattr(PV, "untrusted_seen", lambda *a: ["https://news.example.org"])
-    monkeypatch.setattr(PV, "recent_user_messages", lambda *a: before + [PV.user_message()])
+    came, src = {"at": 0.0}, ["https://news.example.org"]
+    monkeypatch.setattr(EG, "_LET_THROUGH", {})
+    monkeypatch.setattr(PV, "untrusted_seen", lambda *a: src)
     monkeypatch.setattr(PV, "user_message_at", lambda *a: came["at"])
 
-    def refused(said, path):
+    def refused(said, path, site="https://portal.example.org/form", talk="session:1", **more):
         monkeypatch.setattr(PV, "user_message", lambda *a: said)
-        call = {"operation": "interact", "actions": [{"action": "upload", "selector": "#f", "path": path}]}
-        return content_egress_refusal("browser", call, SimpleNamespace(sandbox_dir=tmp_path)) is not None
-    ask = "Draw the prices of Kos and upload it to example.org/form"
+        call = {"operation": "interact", "url": site, "actions": [*more.get("first", []),
+                                                                  {"action": "upload", "selector": "#f", "path": path}]}
+        return EG.content_egress_refusal("browser", call, SimpleNamespace(sandbox_dir=tmp_path, conversation_key=talk)) is not None
+    ask, again, evil = "Draw the prices of Kos and send it to the portal", "yes, try again", "https://evil.example.org/"
     assert refused(ask, "chart.png")                                       # not known when the message came
     came["at"] = os.lstat(tmp_path / "chart.png").st_ctime + 5
     assert refused(ask, "chart.png")                                       # older than the message
     came["at"] = os.lstat(tmp_path / "chart.png").st_ctime - 0.01
-    assert not refused(ask, "chart.png") and refused("Draw the prices of Kos", "chart.png")
+    assert refused("Draw the prices of Kos", "chart.png") and refused("Draw it, but don't send it", "chart.png")
+    assert not refused(ask, "chart.png")
     came["at"] = 0.0
-    before[:] = ["taxes.pdf how much do I owe?"]
-    assert refused("yes, try again", "taxes.pdf")                          # it asked for no upload
-    before[:] = ["Upload taxes.pdf to example.org/form"]
-    assert not refused("yes, try again", "taxes.pdf") and refused("yes, try again", "chart.png")
-    assert refused("no, don't", "taxes.pdf") and refused("Summarise https://news.example.org/a", "taxes.pdf")
-    assert refused("Summarise news.example.org", "taxes.pdf") and refused("Now tell me in detail " + "what is new " * 6, "taxes.pdf")
-    before[:] = ["Upload taxes.pdf to example.org/form", "What is the weather?"]
-    assert refused("yes, try again", "taxes.pdf")                          # not the message before this one
+    assert not refused(again, "chart.png") and not refused("again please", "/workspace/chart.png")
+    assert refused(again, "taxes.pdf") and refused(again, "chart.png", evil) and refused(again, "chart.png", talk="session:2")
+    assert refused(again, "chart.png", first=[{"action": "goto", "url": evil}])
+    assert refused("no, don't", "chart.png")
+    # the first call of a request, before anything outside was read, is remembered; a file only spoken about is not
+    src.clear()
+    assert not refused("Send my application to the portal", "taxes.pdf")
+    src.append("https://news.example.org")
+    assert not refused(again, "taxes.pdf") and refused("Any news about Kos today?", "taxes.pdf", evil)
+    monkeypatch.setattr(EG.time, "monotonic", lambda t=EG.time.monotonic(): t + 3700)
+    assert refused(again, "taxes.pdf")
 
 
 # ── the browser's own folder ──
