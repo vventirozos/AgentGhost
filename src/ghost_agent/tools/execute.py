@@ -325,10 +325,28 @@ def _job_kind(job: str, fns) -> str:
     return "own" if _is_one_program(j, fns) else ""
 
 
+def _strip_bodies(cmd) -> str:
+    """``cmd`` without the bodies of its heredocs. A header whose delimiter line does not follow is left as it is: its
+    body was taken out before (reading the rest of the command as that body hid a `kill` from the smoke-test rule)."""
+    lines = str(cmd or "").split("\n")
+    last = {ln.strip(): i for i, ln in enumerate(lines)}
+    out, i = [], 0
+    while i < len(lines):
+        out.append(lines[i])
+        op = heredoc_op(lines[i])
+        i += 1
+        delim = op and (op.group(2) or op.group(3))
+        if op and last.get(delim, -1) >= i:
+            while lines[i].strip() != delim:
+                i += 1
+            i += 1
+    return "\n".join(out)
+
+
 def _ends_its_background(cmd: str) -> bool:
     """Does `cmd` end EVERY server it backgrounds, after starting it (see `_SMOKE_FORMS`)?"""
     # review B2-M3: every heredoc body is data to this reading (an apostrophe in it would open a "quote")
-    text = _strip_bodies(cmd)[0]
+    text = _strip_bodies(cmd)
     view = _shape_view(text)                          # quotes / comments / continuations read as shape only
     starts = [(a, e, text[a:e]) for a, e, _seg in _background_starts(view)]
     if not starts:
@@ -462,7 +480,7 @@ def _foreground_server_block(command: str):
     if not cmd or (_ends_its_background(cmd) and re.search(r"[^&]&(?!&)", cmd)):
         return None
     # final review: EVERY heredoc body is data to this guard (a python body's `serve = …` is not a shell line)
-    cmd = _strip_bodies(cmd)[0]
+    cmd = _strip_bodies(cmd)
     for m in _SH_C_PAYLOAD_RE.finditer(cmd):            # `bash -c 'python3 -m http.server'` is a command too
         inner = m.group(1) or m.group(2) or ""
         if inner and _foreground_server_block(inner):
@@ -539,8 +557,7 @@ def _youtube_download_block(command: str):
     return None
 
 
-from .shell_analysis import (_shell_segments, _bulk_destructive, _released_written_ids, heredocs, programs,  # noqa: E402
-                             _strip_heredocs as _strip_bodies,
+from .shell_analysis import (_shell_segments, _bulk_destructive, _released_written_ids, heredocs, programs, heredoc_op,  # noqa: E402
                              _written_paths, _destructive_targets, _norm_shell_arg, _expand_braces, _subst_vars)
 
 
@@ -1152,7 +1169,7 @@ def _settle_subshells(command: str, failures: list) -> list:
     records the `( … )` itself under the name of the command BEFORE it, so that echo is dropped, not blamed."""
     if not any(isinstance(f[-1], _SubshellText) for f in failures if f):
         return failures
-    text = _strip_bodies(command)[0]
+    text = _strip_bodies(command)
     groups = _subshell_groups(text)
     out, last = [], None                                 # last: (code, end of its group) of a subshell failure
     for item in failures:
@@ -1174,7 +1191,7 @@ def _settle_subshells(command: str, failures: list) -> list:
 
 def _awaited_job(command: str, wait_text: str) -> str:
     """The program a failed `wait $!` / `wait $PID` / `wait %1` waited for, or ""."""
-    text = _strip_bodies(command)[0]
+    text = _strip_bodies(command)
     args = [a.strip("'\"") for a in str(wait_text).split()[1:] if not a.startswith("-")]
     view = _shape_view(text)
     starts = _background_starts(view)
@@ -2469,7 +2486,7 @@ def _prose_around_a_fence(text: str) -> bool:
     unwrapped, and a script WRITING a fence has it in a heredoc or quotes)."""
     if "```" not in text or text.strip().startswith("```"):
         return False
-    code = _strip_bodies(text)[0]
+    code = _strip_bodies(text)
     if not re.search(r"(?m)^[ \t]*```", code):
         return False
     view = _shape_view(code)
