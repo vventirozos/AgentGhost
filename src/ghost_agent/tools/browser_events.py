@@ -76,6 +76,7 @@ async def _land(ev: dict, sandbox_dir, page_url: str) -> None:
         if too_big:
             ev["state"] = "too_big"
             return
+        FS.note_project_write_hook(sandbox_dir, target)             # in a project's folder: a change of that project
         unpacked = FS._as_sent(name) and total and head[:2] != b"\x1f\x8b"     # Chromium does it when the server says gzip
         inner = Path(name).stem if unpacked else ""               # data.csv.gz: judged as the .csv it now is
         if "." not in inner or (head.lstrip()[:14].lower().startswith((b"<!doctype html", b"<html"))

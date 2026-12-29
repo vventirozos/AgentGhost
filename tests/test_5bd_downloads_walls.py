@@ -340,6 +340,13 @@ def test_the_file_made_for_the_message_and_a_retry(tmp_path, monkeypatch):
     assert refused(again, "taxes.pdf") and refused(again, "chart.png", evil) and refused(again, "chart.png", talk="session:2")
     assert refused(again, "chart.png", first=[{"action": "goto", "url": evil}])
     assert refused("no, don't", "chart.png")
+    # a browser goes to evil.example.org with each of these
+    for odd in ("https://evil.example.org\\@portal.example.org/", "https://portal.example.org\n.evil.example.org/",
+                "https://portal.example.org\t.evil.example.org/", "https://portal.example.org@evil.example.org/",
+                "https://evil.example.org#@portal.example.org/", "https://evil.example.org?@portal.example.org/",
+                "https:/\\evil.example.org/@portal.example.org", "https:///evil.example.org/", ""):
+        assert refused(again, "chart.png", odd), odd
+    assert not refused(again, "chart.png", "HTTPS://Portal.example.org/other?x=1")
     # the first call of a request, before anything outside was read, is remembered; a file only spoken about is not
     src.clear()
     assert not refused("Send my application to the portal", "taxes.pdf")
@@ -347,6 +354,24 @@ def test_the_file_made_for_the_message_and_a_retry(tmp_path, monkeypatch):
     assert not refused(again, "taxes.pdf") and refused("Any news about Kos today?", "taxes.pdf", evil)
     monkeypatch.setattr(EG.time, "monotonic", lambda t=EG.time.monotonic(): t + 3700)
     assert refused(again, "taxes.pdf")
+
+
+@pytest.mark.asyncio
+async def test_a_file_a_click_put_into_a_project_is_noted(tmp_path, monkeypatch):
+    """Fails where the file is missing from the project's change log; a refused one is no change."""
+    from ghost_agent.tools import browser_events as EV, file_system as FS
+    noted, seen = [], []
+    monkeypatch.setattr(FS, "note_project_write_hook", lambda box, path, *a: noted.append((str(box), str(path))) or "")
+    folder = tmp_path / ".browser_profile" / ".downloads"
+    folder.mkdir(parents=True)
+    for n, url in (("1", "https://example.org/a.csv"), ("2", "http://" + "a" * 56 + ".onion/b.csv")):
+        (folder / n).write_text("a,b\n1,2\n")
+        ev = {"kind": "file", "state": "here", "staged": f"/workspace/.browser_profile/.downloads/{n}", "url": url,
+              "name": f"file{n}.csv"}
+        await EV._land(ev, tmp_path, "https://example.org/")
+        seen.append(ev["state"])
+    assert seen == ["saved", "darkweb"]
+    assert noted == [(str(tmp_path), str(tmp_path / "file1.csv"))]
 
 
 # ── the browser's own folder ──

@@ -218,6 +218,7 @@ DECLARED_FAILURE_CLASS: "dict[str, Optional[FailureClass]]" = {
     # one code, many causes (a runner timeout, a crash, per-action errors): declared as "the message decides"
     # (None) — the runner's message, never the page's text (stripped below)
     "browser_error": None,
+    "browser_partial": FailureClass.UNKNOWN,                  # §5BD: the page is there, a file of the click is not
     "browser_interact_failed": None,
     "browser_interact_partial": None,
     "quarantine_bad_id": FailureClass.FATAL,

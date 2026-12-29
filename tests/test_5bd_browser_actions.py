@@ -65,6 +65,9 @@ page("/app", "<title>App</title><button id=b>go</button><p id=out></p><img src=/
 page("/pic", "x", ctype="image/png", delay=1.0)
 page("/tracker", "<title>Tr</title><button id=b onclick=\"fetch('/hangs')\">b</button>")
 page("/hangs", stream=_no_answer)
+page("/tracked", "<title>Tk</title><button id=b onclick=\"fetch('http://count-example.org/hangs',{mode:'no-cors'})"
+     "\">b</button>")
+page("/boxless", "<title>Bx</title><button id=b style='display:contents' onclick=\"document.title='HIT'\">b</button>")
 page("/both", "<title>B</title><script>confirm('Go on?')</script><button id=b onclick=\"document.title='answer '+"
      "confirm('Go on?')\">b</button>")
 page("/frames", "<title>F</title>text" + "".join(
@@ -297,6 +300,20 @@ def test_a_request_that_hangs_does_not_slow_every_click(web):  # noqa: F811
     t = time.monotonic()
     r = str(web.steps("/tracker", *[click("#b")] * 6, READ))
     assert "7 OK, 0 errors" in r and time.monotonic() - t < 11
+
+
+def test_a_trackers_hanging_request_does_not_hold_the_last_click(web):  # noqa: F811
+    """Fails where a single click waits 10 s for a request to another site; the page's own site may be making a file."""
+    t = time.monotonic()
+    r = str(web("click", "/tracked", selector="#b", timeout_ms=15000))
+    assert "ERR" not in r and any("/hangs" in str(h) for h in W.HITS) and time.monotonic() - t < 8
+
+
+def test_an_element_without_a_box_is_clicked_at_once(web):  # noqa: F811
+    """Fails where `display: contents` reads as "not shown" until the time is up."""
+    t = time.monotonic()
+    r = str(web.steps("/boxless", click("#b"), READ, timeout_ms=15000))
+    assert "HIT" in r and time.monotonic() - t < 8
 
 
 def test_frames_are_read_together_and_a_silent_one_is_named(web):  # noqa: F811

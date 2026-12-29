@@ -1145,7 +1145,10 @@ class _Watch:
             now = time.monotonic()
             if st["nav"] in ("asked", "there", "file", "failed") or st["tabs"] or st["tab_asked"] or st["files"]:
                 return True
-            waits = pending and least and (st["busy"] or now - st["quiet"] <= _QUIET_S)
+            busy = st["busy"]
+            if now - t0 >= _PENDING_S:          # an export is made by the page's own site, not by a tracker
+                busy = [q for q in busy if _same_site(q.url, self.page.url)]
+            waits = pending and least and (busy or now - st["quiet"] <= _QUIET_S)
             if now - t0 >= least and (not waits or now - t0 >= most):
                 return False
             await asyncio.sleep(0.02)
@@ -1233,6 +1236,12 @@ class _Watch:
         return came
 
 
+def _same_site(a, b):
+    """Same host, or hosts with the same last two labels (api.example.org for www.example.org)."""
+    a, b = ((urlparse(str(u or "")).hostname or "").lower().split(".")[-2:] for u in (a, b))
+    return bool(a[0]) and a == b
+
+
 #: the watch of the call that runs (one call per runner process); None where no browser was started
 _WATCH = None
 
@@ -1260,6 +1269,7 @@ def _acting(index, name, step=None):
 #: mouse: its `trial` sends the page real events, and a page that listens on `window` counted every click twice.
 #: "wait" or anything else; ``turn`` moves an element that lies under a fixed bar.
 _CLICKABLE_JS = """async (e, turn) => {
+  if (getComputedStyle(e).display === 'contents') return 'ready';      // it has no box of its own to look at
   const own = e.closest('button,a,[role=button],[role=link]') || e;
   const box = () => Array.from(e.getClientRects()).find(r => r.width && r.height);
   if (!box() || getComputedStyle(e).visibility !== 'visible' || own.matches(':disabled') ||
