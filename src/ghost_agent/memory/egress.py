@@ -1019,8 +1019,13 @@ def _uploaded_without_a_word(call, said: str, context=None, outside: bool = True
 
 
 def _site_of(url) -> str:
-    m = re.match(r"\s*(?:https?://)?([^/?#\s]+)", str(url or ""), re.IGNORECASE)
-    return m[1].rsplit("@", 1)[-1].lower() if m else ""
+    """host[:port] of a plain http(s) address, else "". A browser reads a backslash, a line break or a control character
+    in an address its own way (https://a.example\\@b.example is a.example), so such an address has no site."""
+    text = str(url or "").strip(" ")
+    if re.search(r"[\\\s\x00-\x1f\x7f]", text):
+        return ""
+    m = re.match(r"(?:https?://)?(?:[^/?#@]*@)?([a-z0-9.-]+(?::\d+)?)(?=[/?#]|$)", text, re.IGNORECASE)
+    return m[1].lower() if m else ""
 
 
 def _names_the_file(name: str, said: str) -> tuple:

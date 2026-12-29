@@ -340,6 +340,13 @@ def test_the_file_made_for_the_message_and_a_retry(tmp_path, monkeypatch):
     assert refused(again, "taxes.pdf") and refused(again, "chart.png", evil) and refused(again, "chart.png", talk="session:2")
     assert refused(again, "chart.png", first=[{"action": "goto", "url": evil}])
     assert refused("no, don't", "chart.png")
+    # a browser goes to evil.example.org with each of these
+    for odd in ("https://evil.example.org\\@portal.example.org/", "https://portal.example.org\n.evil.example.org/",
+                "https://portal.example.org\t.evil.example.org/", "https://portal.example.org@evil.example.org/",
+                "https://evil.example.org#@portal.example.org/", "https://evil.example.org?@portal.example.org/",
+                "https:/\\evil.example.org/@portal.example.org", "https:///evil.example.org/", ""):
+        assert refused(again, "chart.png", odd), odd
+    assert not refused(again, "chart.png", "HTTPS://Portal.example.org/other?x=1")
     # the first call of a request, before anything outside was read, is remembered; a file only spoken about is not
     src.clear()
     assert not refused("Send my application to the portal", "taxes.pdf")
