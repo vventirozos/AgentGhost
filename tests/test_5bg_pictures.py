@@ -692,6 +692,9 @@ async def test_a_range_of_pages_and_a_number_that_is_none(tmp_path):
     for args in ({"pages": "6-10"}, {"page": "6-10"}, {"page": 6, "pages": "6 to 10"}, {"page": "6", "pages": "5"}):
         _out, node = await _look(tmp_path, "scan.pdf", action="extract_text_pdf", **args)
         assert node.texts()[1:] == [f"[Page {n}]" for n in range(6, 11)], args
+    for zero in ("0.0", "00"):
+        _out, node = await _look(tmp_path, "scan.pdf", action="extract_text_pdf", page=zero, pages=zero)
+        assert node.texts()[1:] == [f"[Page {n}]" for n in range(1, 6)], zero
     for bad in ("inf", "nan", "-3", "ten", "9-6"):
         out, node = await _look(tmp_path, "scan.pdf", action="extract_text_pdf", page=bad)
         assert out.startswith("Error") and not node.payloads, bad
