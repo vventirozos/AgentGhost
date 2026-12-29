@@ -28,7 +28,7 @@ import speech  # noqa: E402
 
 _SPEECH_FUNCS = ("_stripSourcesList", "_speechStrip", "_speechProse", "_speechProsePass", "_speechUnits",
                  "_speechTake", "_speechLive", "_speechChunks", "_speechTables", "_speechTableHead", "_speechTableOpen", "_speechInline", "_speechSite",
-                 "_speechCode", "_speechPlain")
+                 "_speechPower", "_speechCode", "_speechPlain")
 FNS = ""
 
 

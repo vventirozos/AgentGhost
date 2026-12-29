@@ -204,6 +204,7 @@ class AudioIngestStats:
     gaps: List[str] = field(default_factory=list)          # "12:00–24:00 (cause)"
     transcript: List[Tuple[float, float, str]] = field(default_factory=list)
     aborted: str = ""               # why the loop stopped early ("" = it did not)
+    note: str = ""                  # something to say about a complete recording
 
 
 def format_timestamp(seconds: float) -> str:
@@ -311,6 +312,25 @@ def probe_duration_seconds(file_path: Path) -> float:
             f"(a recording cut mid-write or a raw stream). Remux it first, e.g. "
             f"ffmpeg -i in -c copy out.m4a.")
     return max(candidates) if candidates else max(fmt_d)
+
+
+def _sound_only_ends(file_path: Path, at: float) -> bool:
+    """The sound ends at ``at``, before the stated length. True when that is no sign of a cut file: the
+    picture goes on after it (some containers state only the longer of the two), or the stated length was
+    only estimated from the first part (an MP3 without a length in its header)."""
+    def probe(*args):
+        return _run(["ffprobe", *args, str(file_path)], timeout=60,
+                    **({"src": file_path} if getattr(file_path, "pass_fds", None) else {}))
+    try:
+        if b"Estimating duration from bitrate" in (probe("-v", "warning", "-show_entries", "format=duration").stderr or b""):
+            return True
+        # a cover picture is a video stream too, with one packet at 0
+        later = probe("-v", "error", "-select_streams", "v:0", "-read_intervals", f"{at + 1:.1f}%+30",
+                      "-show_entries", "packet=pts_time", "-of", "csv=p=0").stdout or b""
+        times = [t.strip().strip(",") for t in later.decode("utf-8", "replace").splitlines()]
+        return any(float(t) > at + 1 for t in times if t.replace(".", "", 1).isdigit())
+    except Exception:  # noqa: BLE001 — not known: then it is said as it looks
+        return False
 
 
 def extract_window_wav(file_path: Path, start: float, duration: float) -> bytes:
@@ -692,6 +712,9 @@ def iter_audio_chunks(
     ends_at: Optional[float] = None
 
     def _file_ends(at: float) -> None:
+        if _sound_only_ends(file_path, at):
+            st.note = f"The sound ends at {format_timestamp(at)}."
+            return
         st.errors.append(f"{format_timestamp(at)}: the sound of the file ends here")
         st.gaps.append(f"{format_timestamp(at)}–{format_timestamp(total)} (the file ends at {format_timestamp(at)}, "
                        f"though it states {format_timestamp(total)}: it may be incomplete)")

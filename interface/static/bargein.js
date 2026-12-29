@@ -237,7 +237,7 @@ export const KEPT = {
     freshMs: 120000,    // sent by themselves until this long after they were said
     goneMs: 600000,     // until then they are written down for the owner to send; after it they are given up
     laterMs: 15000,     // asked about again after 1, 2, 4 … seconds, at most this many
-    alone: 3,           // so often it failed while the service wrote down others: the sound itself is the reason
+    alone: 3,           // a recording that failed so often while the service wrote down others is broken itself
 };
 /** The one age limit of everything that is sent by itself. By the clock on the wall: a hidden page and a sleeping computer count no steps. */
 export const tooLate = (at) => Date.now() - at > KEPT.freshMs;
@@ -245,7 +245,7 @@ export const tooLate = (at) => Date.now() - at > KEPT.freshMs;
 const _CLIP_REFUSED = [400, 413, 415, 422];
 
 /** Everything that was said and is not sent yet, oldest first: sentences of a conversation and recordings of the held button.
- *  One list, one way out (flush), one way to drop it (forget). An entry: {at: when it was said, text | hear() -> Promise<text>, place, quiet: so many failures before it is told, over(): it is not asked about any more}.
+ *  One list, one way out (flush), one way to drop it (forget). An entry: {at: when it was said, text | hear() -> Promise<text>, place, quiet: a recording, so many failures before it is told, over(): it is not asked about any more}.
  *  on = {send(text, entry), tray?(text, entry): too old to be sent by itself (without it such words are given up),
  *        kept(entry, error, first): it failed and is asked about again; first: of this outage, gone(entry, error): given up,
  *        stops(text): it ends what was said before it, hold(): somebody is talking, which may be such a word} */
@@ -260,7 +260,7 @@ export function createKept(on) {
         k.n++; k.error = e;
         if (worked > k.seen && k.n > 1) k.alone++;
         k.seen = worked;
-        if (_CLIP_REFUSED.includes(e?.status) || k.alone >= KEPT.alone) { giveUp(k, e); return flush(); }
+        if (_CLIP_REFUSED.includes(e?.status) || k.quiet && k.alone >= KEPT.alone) { giveUp(k, e); return flush(); }
         k.next = Date.now() + Math.min(KEPT.laterMs, 1000 * 2 ** (k.n - 1));
         if (k.n < (k.quiet || 1)) return;
         const first = !outage && !k.told; outage = k.told = true; on.kept(k, e, first);
@@ -289,7 +289,7 @@ export function createKept(on) {
         add(k, error) {
             Object.assign(k, { n: 0, alone: 0, seen: worked, next: 0, busy: false, late: !!error }); list.push(k);
             if (error) return failed(k, error);
-            if (k.text === undefined) return ask(k);
+            if (k.text === undefined) { flush(); return has(k) ? ask(k) : undefined; }      // it may be too old already
             written(k, k.text); flush(); return k.result;
         },
         works,

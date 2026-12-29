@@ -112,9 +112,9 @@ function createVoice(host) {
     /** Esc while Ghost reads through loudspeakers, where words cannot: the reading ends and Ghost listens for what is
      *  wanted instead, as after "stop" said over it. Whatever the agent works on goes on. */
     interrupt() { if (!host.speaking()) return; if (C.asleep()) cutIn = true; chat = false; host.silence(); host.hush(); host.changed(); },
-    /** Stop listening without sending. all: also what waits to be written down (Esc, the bar's button). */
+    /** Stop listening without sending. all: also what waits to be written down. */
     drop(all) { if (all) C.drop(); if (C.on()) C.close(false); },
-    /** A new conversation: nothing said before it goes into it. The listening goes on. */
+    /** Esc, the bar's button, a new conversation: nothing said until now is sent. The listening goes on. */
     forget() { C.drop(); },
     /** 'off', 'waiting' (for the phrase), 'listening', 'hearing' */
     state: () => C.capturing() ? 'hearing' : C.live() ? 'listening' : C.asleep() ? 'waiting' : 'off',

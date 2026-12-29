@@ -50,45 +50,91 @@ def test_one_failure_is_not_the_end_of_a_recording(run):
     assert "kept" not in page.text_content("#chat-log") and backend.errors == []
 
 
-def test_a_recording_that_failed_twice_goes_out_before_the_next_one(run):
-    """Fails where it is lost, or comes after what was said later."""
+KEPT = "The recording is kept and tried again."
+JUMP = "() => { const real = Date.now.bind(Date); window.__jump = 0; Date.now = () => real() + window.__jump; }"
+
+
+def _log(page):
+    return page.text_content("#chat-log")
+
+
+def _tray(page):
+    return page.evaluate("() => Object.keys(localStorage).filter(n => n.includes('restore')).map(n => localStorage.getItem(n)).join(' ')")
+
+
+def test_recordings_go_out_by_themselves_in_order_and_apart(run):
+    """Fails where the first is lost, waits for the owner's next press, or comes after or together with what was said later."""
     backend = Backend([])
     page = run(backend, mic=SILENT)
-    asked = _stt(page, [503, 503, "buy milk", "and bread"])
+    asked = _stt(page, [503, 503, 503, 503, "buy milk", "and bread"])
     _hold_mic(page)
-    _wait(page, lambda: "goes out with your next one" in page.text_content("#chat-log"), what="the note")
-    assert backend.chat == [] and len(asked) == 2
+    _wait(page, lambda: KEPT in _log(page), what="the note")
+    assert backend.chat == []
     _hold_mic(page)
-    _wait(page, lambda: backend.chat, what="both")
-    assert backend.chat == ["buy milk and bread"]
+    _wait(page, lambda: len(backend.chat + backend.inbox) == 2, what="both")
+    assert sorted(backend.chat + backend.inbox) == ["and bread", "buy milk"] and len(asked) == 6      # (their order: the table below)
+    assert _log(page).count(KEPT) == 1, "told once per outage"
 
 
-@pytest.mark.parametrize("first, tries", [(413, 1), (502, 4)])
-def test_a_recording_that_can_never_be_written_down_does_not_hold_up_the_next(run, first, tries):
+def test_a_recording_that_can_never_be_written_down_does_not_hold_up_the_next(run):
     """Fails where one unreadable or too long clip is asked about for ever and nothing said after it arrives."""
     backend = Backend([])
     page = run(backend, mic=SILENT)
-    _stt(page, [first] * tries + ["and bread", "and butter"])
+    asked = _stt(page, [413, "and bread"])
     _hold_mic(page)
-    _wait(page, lambda: "cannot be reached" in page.text_content("#chat-log"), what="the note")
-    assert ("goes out with your next one" in page.text_content("#chat-log")) is (first != 413)
+    _wait(page, lambda: "That recording was not sent." in _log(page), what="the note")
     _hold_mic(page)
     _wait(page, lambda: backend.chat, what="the second")
-    assert backend.chat == ["and bread"]
+    assert backend.chat == ["and bread"] and len(asked) == 2 and KEPT not in _log(page)
 
 
-def test_a_recording_of_another_chat_is_not_sent_into_the_new_one(run):
+def test_a_recording_of_another_chat_is_not_sent_into_this_one(run):
     """Fails where it lands in the chat that is open now."""
     backend = Backend([])
     page = run(backend, mic=SILENT)
-    _stt(page, [503, 503, "buy milk", "and bread"])
+    _stt(page, [503, 503, "buy milk"])
     _hold_mic(page)
-    _wait(page, lambda: "goes out with your next one" in page.text_content("#chat-log"), what="the note")
+    _wait(page, lambda: KEPT in _log(page), what="the note")
     page.evaluate("window.__ghostSessionId = 'another-session'")
+    _wait(page, lambda: "buy milk" in _tray(page), what="the tray")
+    assert backend.chat == []
+
+
+@pytest.mark.parametrize("minutes, tray", [(3, True), (180, False)])
+def test_a_recording_from_before_the_computer_slept_is_not_sent(run, minutes, tray):
+    """Fails where "delete the old backups" runs hours later: the page counted its own steps, and there were none."""
+    backend = Backend([])
+    page = run(backend, mic=SILENT)
+    page.evaluate(JUMP)
+    _stt(page, [503, 503, "buy milk"])
     _hold_mic(page)
-    _wait(page, lambda: backend.chat, what="the second")
-    assert backend.chat == ["and bread"]
-    _wait(page, lambda: "buy milk" in page.evaluate("() => Object.keys(localStorage).map(n => localStorage.getItem(n)).join(' ') + document.body.innerText"), what="the first to be kept")
+    _wait(page, lambda: KEPT in _log(page), what="the note")
+    page.evaluate("ms => { window.__jump = ms; }", minutes * 60000)
+    if tray:
+        _wait(page, lambda: "buy milk" in _tray(page), what="the tray")
+    else:
+        _wait(page, lambda: "That recording was not sent." in _log(page), what="the note that it is gone")
+        assert "buy milk" not in _tray(page)
+    page.wait_for_timeout(500)
+    assert backend.chat == []
+
+
+@pytest.mark.parametrize("how", ["Escape", "new chat"])
+def test_what_the_owner_took_back_is_not_sent(run, how):
+    """Fails where Esc, or a new chat, leaves the recording in the list, also with its answer on the way."""
+    backend = Backend([])
+    page = run(backend, mic=SILENT)
+    held = []
+    page.route("**/api/stt", lambda r: held.append(r))
+    _hold_mic(page)
+    _wait(page, lambda: held, what="the question")
+    if how == "Escape":
+        page.keyboard.press("Escape")
+    else:
+        page.evaluate("document.getElementById('new-chat-btn').click()")
+    held[0].fulfill(body='{"text": "buy milk"}', content_type="application/json")
+    page.wait_for_timeout(1500)
+    assert backend.chat == [] and "buy milk" not in _tray(page) and len(held) == 1
 
 
 @pytest.mark.parametrize("fails, whole", [(1, True), (9, False)])
@@ -120,24 +166,29 @@ def test_a_sound_that_is_no_word_does_not_stop_the_reading(run):
 
 
 @pytest.mark.parametrize("answers, want", [
-    # one clip per letter; a number is a status, asked for again in the same press
-    ([["a"]], [["a"], [], []]),
-    ([[503, "a"]], [["a"], [], []]),
-    ([[503, 503]], [[], ["?"], []]),
-    ([[413]], [[], [], ["?"]]),
-    ([["a"], [503, 503]], [[], ["a", "?"], []]),              # in order: "a" waits for what was said after it
-    ([[503, 503], ["b"]], [["b"], [], ["?"]]),
-    ([["a"], [413]], [["a"], [], ["?"]]),
-    ([[400], [503, 503], [503, 503]], [[], ["?", "?"], ["?"]]),
+    # one recording per list, all said at once (more than three: 20 seconds apart); a number is a status, asked about again after it
+    ([["a"]], ["send a"]),
+    ([[503, "a"]], ["send a"]),
+    ([[503, 503, "a"]], ["kept", "send a"]),
+    ([[413]], ["gone"]),
+    ([[503, 503, "a"], ["b"]], ["kept", "send a", "send b"]),         # in order: "b" waits for what was said before it
+    ([["a"], [503, "stop"]], ["send stop"]),                          # and "a" for what was said after it: it may be "stop"
+    ([["a"], [413]], ["gone", "send a"]),
+    ([[503] * 99, ["b"], ["c"], ["d"]], ["kept", "gone", "send b", "send c", "send d"]),      # broken itself: the others work
+    ([[503] * 99], ["kept", "gone"]),
 ])
 def test_what_happens_to_each_recording(answers, want):
     """Fails where a refused clip is asked for again, or an order is lost."""
-    script = """import { writeDownClips } from '%s';
-const answers = %s, clips = answers.map((_, i) => ({ i })), asked = answers.map(() => 0);
-const r = await writeDownClips(clips, async (c) => { const a = answers[c.i][asked[c.i]++]; if (typeof a !== 'string') throw Object.assign(new Error('x'), { status: a }); return a; }, 1);
-const names = (l) => l.map((c) => c.text ?? '?');
-console.log(JSON.stringify([[names(r.ready), names(r.wait), names(r.gone)], asked, !!r.error]));""" % (STATIC / "bargein.js", json.dumps(answers))
+    script = """import { createKept } from '%s';
+let clock = 1e12; Date.now = () => clock;
+const answers = %s, asked = answers.map(() => 0), log = [], once = (w) => { if (!log.includes(w)) log.push(w); };
+const K = createKept({ send: (t) => log.push('send ' + t), tray: (t) => log.push('tray ' + t), kept: () => once('kept'), gone: () => log.push('gone'), stops: (t) => t === 'stop' });
+const wait = async (n) => { for (let t = 0; t < n; t++) { clock += 100; K.tick(); await null; await null; await null; await null; await null; await null; } };
+for (const [i, list] of answers.entries()) { if (i && answers.length > 3) await wait(200); K.add({ at: clock, quiet: 2, hear: async () => { const a = list[asked[i]++]; if (typeof a !== 'string') throw Object.assign(new Error('x'), { status: a }); return a; } }); }
+await wait(7000);
+console.log(JSON.stringify([log, asked, K.size()]));""" % (STATIC / "bargein.js", json.dumps(answers))
     done = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr[-800:]
-    got, asked, error = json.loads(done.stdout)
-    assert got == want and asked == [len(a) for a in answers] and error is any(not isinstance(a[-1], str) for a in answers)
+    log, asked, left = json.loads(done.stdout)
+    assert log == want and left == 0 and max(asked) < 60
+    assert all(n <= len(a) for n, a in zip(asked, answers))

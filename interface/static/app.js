@@ -1563,15 +1563,20 @@ function _speechSite(text) {
 }
 
 // `code` inside a sentence: its words, without the signs between them.
+// "2 ** 8": two stars between two values are the sign for a power. Bold text hugs its stars.
+function _speechPower(text) {
+    return text.replace(/(\S)\s+\*\*\s+(?=\S)|(\d)\*\*(?=\d)/g, (m, a, b) => (a || b) + " to the power of ");
+}
+
 function _speechCode(text) {
-    return _speechSite(text)
+    return _speechPower(_speechSite(text))
         .replace(/(?<=[\d\s])\*(?=[\d\s])/g, " times ")
         .replace(/[*_<>\[\]{}|]+/g, " ");
 }
 
 function _speechPlain(text) {
     const number = "(?=[-+~$€£]{0,2}\\.?\\d)";
-    return _speechSite(text.replace(_SPEECH_TAG, (m, shut, open) => _SPEECH_TAG_IN_WORD.test(shut || open || "") ? "" : " "))
+    return _speechPower(_speechSite(text.replace(_SPEECH_TAG, (m, shut, open) => _SPEECH_TAG_IN_WORD.test(shut || open || "") ? "" : " ")))
         .replace(/&(lt|gt|amp|quot|nbsp|#39);/g, (m, n) => ({ lt: "<", gt: ">", amp: "&", quot: '"', nbsp: " ", "#39": "'" })[n])
         .replace(/\\([!-\/:-@\[-`\x7b-~])/g, "$1")                                  // "\*" shows a star
         // comparisons and arrows

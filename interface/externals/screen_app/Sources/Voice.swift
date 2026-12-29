@@ -258,8 +258,8 @@ final class Voice: ObservableObject {
     /// through loudspeakers does Ghost listen afterwards, as before: there Esc is the way to say something else.
     func esc() {
         let busy = working
-        if state == .listening || state == .hearing { dictate = nil; dictating = false }
-        rules?.call("drop", true); failTone = false       // also when nothing listens any more: words may still wait to be written down
+        rules?.call("forget"); failTone = false       // also when nothing listens any more: words may still wait to be written down
+        if state == .listening || state == .hearing { dictate = nil; dictating = false; rules?.call("drop") }
         interrupt()
         if busy, working { cancel() }
         refresh()
@@ -407,9 +407,9 @@ final class Voice: ObservableObject {
     func stopNow() {
         let was = idle, listened = state == .listening || state == .hearing
         dictate = nil; dictating = false; failTone = false
-        rules?.call("drop", true)
+        rules?.call("forget")
         if was { recent = false; note = ""; open = false; refresh(); return }      // only the bar is left: it goes
-        if speaking { voiced = false; hush() } else if !listened, working { cancel() }
+        if speaking { voiced = false; hush() } else if listened { rules?.call("drop") } else if working { cancel() }
         note = ""; refresh()
     }
     func newConversation() { rules?.call("forget"); failTone = false; cancel(); hush(); history = []; session = UUID().uuidString; said = ""; reply = ""; lastReply = ""; answer = ""; past = []; open = false; recent = false }
@@ -459,7 +459,7 @@ final class Voice: ObservableObject {
             "wasRead": flag { [weak self] in self?.read ?? false },
             "aloud": word { [weak self] in self?.speaker.aloud.joined(separator: " ") ?? "" },
             "lastReply": word { [weak self] in self?.lastReply ?? "" },
-            "began": moment, "send": take { [weak self] t in self?.send(t) }, "add": take { [weak self] t in self?.add(t) },
+            "began": moment, "send": take { [weak self] t in self?.send(t) }, "add": take { [weak self] t in self?.byVoice = true; self?.add(t) },
             "note": take { [weak self] t in self?.say(t) },
             "cancel": on { [weak self] in self?.cancel() }, "hush": on { [weak self] in self?.hush() },
             "mute": on { [weak self] in guard let self, self.working, self.speaker.busy || self.fetching > 0 || !self.text.isEmpty else { return }; self.cut = true; self.pending = "" },
@@ -566,13 +566,13 @@ final class Voice: ObservableObject {
         if !failure.isEmpty { say(failure) } else if answer.isEmpty && !Task.isCancelled { say("The agent sent no answer.") }
         working = false; step = ""; job = nil; task = ""; turnID = ""
         let unread = added > 0; added = 0
-        if !later.isEmpty { let t = later.joined(separator: "\n"); later = []; send(t, follow: true) }
+        if !later.isEmpty { let t = later.joined(separator: "\n"); later = []; send(t, follow: true, spoken: byVoice) }
         if unread, let base = Settings.interfaceURL {              // said meanwhile, accepted, and never read by the agent
             let id = session, turn = voiceTurn
             Task {
                 let left = await VoiceWire.leftovers(session: id, base: base, key: Settings.key)
                 guard !left.isEmpty, session == id, voiceTurn == turn else { return }
-                if working { later += left } else { send(left.joined(separator: "\n"), follow: true) }
+                if working { later += left } else { send(left.joined(separator: "\n"), follow: true, spoken: byVoice) }
             }
         }
         refresh()

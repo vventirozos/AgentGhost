@@ -953,6 +953,8 @@ def _audio_success_message(filename: str, stats, passages, gaps) -> str:
     if getattr(stats, "truncated_windows", 0):
         note += f" ({_plural(stats.truncated_windows, 'window')} cut short at the token budget)"
     gap_note = f" NOT transcribed: {'; '.join(gaps)}." if gaps else ""
+    if getattr(stats, "note", ""):
+        gap_note += f" {stats.note}"
     stopped = str(getattr(stats, "aborted", "") or "")
     if stopped:
         gap_note += (f" STOPPED EARLY: {stopped}. What was transcribed is kept; to redo the whole "

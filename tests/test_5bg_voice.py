@@ -17,7 +17,7 @@ from interface import voice
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_dash_converse import (  # noqa: E402,F401
-    OPEN, RECORDER, SHORT, STREAM, TONES, WAITS, WAKE, _asked, _page, _reading, _say, _start, _until, _wake_on, browser, node, page)
+    OPEN, RECORDER, SHORT, STREAM, TONES, WAITS, WAKE, _asked, _elsewhere, _page, _reading, _say, _start, _until, _wake_on, _words_after, browser, node, page)
 from test_interface_dash_sessions import STATIC  # noqa: E402
 from test_ghost_ai_voice import run as app  # noqa: E402
 from test_ghost_ai_voice import WAKE as APP_WAKE  # noqa: E402
@@ -43,19 +43,19 @@ def test_a_pause_that_failed_is_asked_about_at_the_next_one():
     assert out["log"] == ["speech", "words:hello there."] and out["asked"][1] > 1800
 
 
-CLOCK = "const later = async (ms) => { for (let t = 0; t < ms; t += 100) { c.tick(.1); await tick(); await tick(); } }; "
+CLOCK = "const later = async (ms) => { for (let t = 0; t < ms; t += 100) { clock += 100; c.tick(.1); await tick(); await tick(); } }; "
 
 
 def test_what_was_put_aside_is_sent_when_the_transcriber_is_back_also_after_the_microphone_closed():
     """Fails where the last words before the button was pressed die with one failed call."""
     out = node(CLOCK + "failing = 3; await talk(900); c.close(true); await tick(); await later(12000);")
-    assert out["log"] == ["speech", "closed:owner", "kept:down!", "words:hello there."]
+    assert [x for x in out["log"] if x != "kept:down"] == ["speech", "closed:owner", "kept:down!", "words:hello there."]
 
 
 def test_an_outage_is_told_once_and_the_next_one_again():
     """Fails where every failed try brings a note, or where only the first outage of a day does."""
     out = node(CLOCK + "failing = 9; await talk(900); await quiet(2500); c.close(true); await later(60000); await c.open(); await quiet(400); failing = 3; await talk(900); await quiet(2500);")
-    assert [x for x in out["log"] if x.startswith(("kept", "words"))] == ["kept:down!", "words:hello there.", "kept:down!"]
+    assert [x for x in out["log"] if x.startswith(("kept:down!", "words"))] == ["kept:down!", "words:hello there.", "kept:down!"]
 
 
 def test_escape_gives_up_what_waits():
@@ -67,14 +67,101 @@ def test_escape_gives_up_what_waits():
 def test_after_ten_minutes_it_is_given_up_and_said():
     """Fails where a sentence goes to the agent hours later, or vanishes without a word."""
     out = node(CLOCK + "failing = 1e9; await talk(900); await quiet(2500); c.close(true); await later(620000); failing = 0; await later(60000);")
-    assert [x for x in out["log"] if x.startswith(("error", "words"))] == ["error:down"]
+    assert [x for x in out["log"] if x.startswith(("error", "words", "tray"))] == ["error:down"]
 
 
-def test_words_of_another_conversation_are_not_joined():
-    """Fails where a sentence kept from the last conversation becomes the start of a request in this one."""
+OUT = ("words", "tray", "error")
+
+
+def _out(log):
+    return [x for x in log if x.startswith(OUT)]
+
+
+@pytest.mark.parametrize("sleep, want", [(60, "words:"), (150, "tray:"), (3 * 3600, "error:")])
+@pytest.mark.parametrize("step", ["asleep", "hidden"])
+def test_age_is_time_and_not_the_steps_of_a_clock(step, sleep, want):
+    """Fails where a sleeping laptop (no steps) or a hidden page (one a minute) makes ten minutes of nine hours."""
+    nap = f"clock += {sleep * 1000};" if step == "asleep" else f"for (let s = 0; s < {sleep}; s += 60) {{ clock += 60000; c.tick(1); await tick(); await tick(); }}"
+    out = node(CLOCK + "failing = 3; await talk(900); await quiet(2500); c.close(true); failing = %s; %s failing = 0; await later(20000);" % (99 if step == "hidden" and sleep > 60 else 0, nap))
+    assert len(_out(out["log"])) == 1 and _out(out["log"])[0].startswith(want), out["log"]
+
+
+def test_the_computer_sleeps_in_the_middle_of_a_sentence():
+    """Fails where the half said before the lid was closed is sent, hours later, with the first words after it."""
+    out = node(CLOCK + "answers = [{text: 'And today.', ended: true}]; await talk(900); clock += 3600e3; await quiet(200); await talk(900); await quiet(1500); await later(3000);")
+    assert "words:And today." in out["log"] and len([x for x in out["log"] if x.startswith("words")]) == 1
+    assert max(out["asked"]) < 1900
+
+
+def test_an_answer_that_comes_after_two_minutes_is_not_sent():
+    """Fails where the age is looked at only before the question: the computer slept while it was asked."""
+    out = node(CLOCK + "pending = {}; await talk(900); c.close(true); await tick(); clock += 150000; pending.y({ text: 'Delete it.' }); await tick(); await tick(); await later(500);")
+    assert _out(out["log"]) == ["tray:Delete it."]
+
+
+def test_stop_said_after_a_kept_sentence_stops_it():
+    """Fails where the two are joined, or the first goes out before the second is written down."""
+    out = node(CLOCK + "failing = 9; await talk(900); await quiet(2500); await talk(400); await quiet(2500); c.close(true); answers = { length: 1, shift: () => ({ text: asked.at(-1) > 2700 ? 'Delete the old backups.' : 'Stop.' }) }; failing = 0; await later(20000);")
+    assert _out(out["log"]) == ["words:Stop."], out["log"]
+
+
+@pytest.mark.parametrize("when", ["waiting", "asked"])
+def test_what_is_given_up_stays_given_up(when):
+    """Fails where the answer to a question that was already on its way is sent after Esc."""
+    ask = "pending = {}; await later(1200); c.forget(); pending.y({ text: 'Delete it.' });" if when == "asked" else "c.forget();"
+    out = node(CLOCK + "failing = 3; await talk(900); await quiet(2500); c.close(true); " + ask + " pending = null; await later(60000);")
+    assert _out(out["log"]) == [] and out["log"].count("kept:down!") == 1
+
+
+def test_nothing_is_asked_or_sent_while_somebody_talks():
+    """Fails where an old sentence goes to the agent in the middle of the next one, which may be "stop"."""
+    out = node(CLOCK + "failing = 3; await talk(900); await quiet(2500); const n = asked.length, m = log.length; await talk(20000); log.push(asked.length - n, log.slice(m).filter((x) => String(x).startsWith('words')).length); await quiet(3000);")
+    assert out["log"][-4:][0] != "words" and [x for x in out["log"] if isinstance(x, int)] == [0, 0]
+    assert len(_out([x for x in out["log"] if isinstance(x, str)])) == 2
+
+
+def test_the_words_for_the_question_box_are_no_part_of_a_request():
+    """Fails where a dictation that failed is put before the next thing said to Ghost."""
+    down = "const real = host.hear; let failing = 0; host.hear = (w) => failing-- > 0 ? Promise.reject(new Error('Voice is busy.')) : real(w); "
+    out = app(down + "H.dictating = true; V.talk(); await quiet(400); failing = 4; await say('Buy milk.'); await quiet(1500); V.drop(); H.dictating = false; V.talk(); await quiet(400); await say('What time is it?'); await quiet(1500);")
+    # (which of the two texts the fake gives to which sound does not matter)
+    assert len([x for x in out["log"] if x.startswith(("send:", "add:"))]) == 1 == len([x for x in out["log"] if x.startswith("note:For the question box")]), out["log"]
+    assert not [x for x in out["log"] if "milk" in x and "time" in x]
+
+
+def test_the_mac_app_drops_and_ages_too():
+    """Fails where a new conversation, Esc or the bar's button leaves the old words in the app, or a late "stop" cancels a newer request."""
+    down = "const real = host.hear; let failing = 0; host.hear = (w) => failing-- > 0 ? Promise.reject(new Error('Voice is busy.')) : real(w); const later = async (ms) => { for (let t = 0; t < ms; t += 100) { clock += 100; V.tick(.1); await tick(); } }; "
+    lost = down + "V.talk(); await quiet(400); failing = 3; answers.push({ text: 'TEXT' }); await sound(900, .1); await quiet(2600); V.drop(); "
+    sent = lambda out: [x for x in out["log"] if x.startswith(("send", "add"))]  # noqa: E731
+    assert sent(app(lost + "await later(5000);")) == ["send:TEXT"]
+    for how in ("V.forget();", "V.drop(true);", "V.talk(); await tick(); V.talk();"):
+        assert sent(app(lost + how + " await later(60000);")) == [], how
+    out = app(lost + "clock += 180000; await later(1000);")
+    assert sent(out) == [] and [x for x in out["log"] if "TEXT" in x or "could not be written down: " in x], "there is no tray: it is said"
+    out = app(lost.replace("TEXT", "Stop.") + "H.working = true; H.began = clock; await later(5000);")
+    assert "cancel" not in out["log"] and "hush" not in out["log"]
+    out = app(lost.replace("TEXT", "Stop.") + "H.working = true; H.began = 1; await later(5000);")
+    assert "cancel" in out["log"], "it is for the request that ran when it was said"
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_nothing_late_dropped_doubled_or_lost_however_the_clock_jumps(seed):
+    """Fails where a sentence is sent more than two minutes after it was said, after Esc or Stop, twice, out of order, or disappears unsaid.
+    Random talks with outages, sleep, a hidden page, and Esc, Stop, "Stop." and the closing button at any moment."""
+    done = subprocess.run(["node", str(Path(__file__).with_name("voice_fuzz.mjs")), str(STATIC / "dash" / "converse.js"), "80", str(seed), "jumps"],
+                          capture_output=True, text=True, timeout=100)
+    assert done.returncode == 0, done.stderr[-1500:]
+    got = json.loads(done.stdout)
+    assert got["bad"] == 0, json.dumps(got["some"], indent=1)
+    assert got["count"]["sent"] > 300 and got["count"]["tray"] and got["count"]["dropped"] and got["count"]["lost"], got["count"]
+
+
+def test_two_sentences_are_two_messages():
+    """Fails where a sentence kept from before is joined to the next one: "Delete the old backups. Stop." is no stop."""
     script = CLOCK + "failing = 3; await talk(900); await quiet(2500); c.close(true); await c.open(); await quiet(400); await talk(600); await quiet(900); await later(3000);"
     out = node(script)
-    assert [x for x in out["log"] if x.startswith("words")] == ["words:hello there."], "one conversation: one message"
+    assert [x for x in out["log"] if x.startswith("words")] == ["words:hello there."] * 2
     import test_dash_converse as T
     assert "return ++tag;" in T.HARNESS
     was, T.HARNESS = T.HARNESS, T.HARNESS.replace("return ++tag;", "return { room: ++tag };")
@@ -118,10 +205,10 @@ def test_the_mac_app_keeps_and_tells_too():
     down = "const real = host.hear; let failing = 0; host.hear = (w) => failing-- > 0 ? Promise.reject(new Error('Voice is busy.')) : real(w); host.fell = () => log.push('fell'); "
     out = app(down + "V.talk(); await quiet(400); failing = 3; await say('First half,'); await quiet(2500); await say('The whole of it.');")
     assert [x for x in out["log"] if x.startswith(("send", "note"))] == [
-        "note:That could not be written down yet: Voice is busy. Ghost keeps it and sends it when it can.", "send:First half,"], out["log"]
+        "note:That could not be written down yet: Voice is busy. Ghost keeps it and sends it when it can.", "send:First half,"] and out["log"][-1] == "add:The whole of it.", out["log"]
     out = app(down + APP_WAKE + "failing = 99; for (let i = 0; i < 4; i++) { await say('Hey Ghost.'); await quiet(2500); }")
     assert [x for x in out["log"] if x == "fell"] == ["fell"] and len([x for x in out["log"] if "does not work now" in x]) == 1
-    box = down + "H.dictating = true; V.talk(); await quiet(400); failing = 4; await say('Buy milk.'); await quiet(1500); V.drop(END); H.dictating = false; for (let i = 0; i < 40; i++) { V.tick(.1); await tick(); }"
+    box = down + "H.dictating = true; V.talk(); await quiet(400); failing = 4; await say('Buy milk.'); await quiet(1500); V.drop(END); H.dictating = false; for (let i = 0; i < 80; i++) { clock += 100; V.tick(.1); await tick(); }"
     out = app(box.replace("END", ""))
     assert "send:Buy milk." not in out["log"] and "note:For the question box, heard late: “Buy milk.”" in out["log"], out["log"]
     out = app(box.replace("END", "true"))
@@ -270,6 +357,24 @@ def test_after_a_lost_connection_the_reading_goes_on_where_it_was(page):
     assert " ".join(page.agent.spoken) == "First sentence here. Second sentence is begun and ended. Third one is the result: 42."
 
 
+def test_a_second_loss_while_it_catches_up_keeps_the_first_place(page):
+    """Fails where the place is taken anew in the middle of the repeated text: sentence one is read twice, or the rest never."""
+    _dropped(page)
+    n = []
+
+    def r(route):
+        if "/state" in route.request.url:
+            return route.fulfill(body='{"exists":true,"done":false}', content_type="application/json")
+        n.append(1)
+        text = "First sen" if len(n) == 1 else "First sentence here. Second sentence is begun and ended. Third one is the result: 42."
+        route.fulfill(body="data: " + json.dumps({"choices": [{"delta": {"content": text}}]}) + "\n\n" + ("" if len(n) == 1 else "data: [DONE]\n\n"), content_type="text/event-stream")
+    page.route("**/api/chat/task/**", r)
+    page.route("**/api/chat/resume/**", r)
+    page.evaluate("__cut()")
+    _until(page, lambda: "42" in " ".join(page.agent.spoken), 500)
+    assert len(n) == 2 and " ".join(page.agent.spoken) == "First sentence here. Second sentence is begun and ended. Third one is the result: 42."
+
+
 def test_after_a_lost_connection_a_reading_that_was_ended_stays_ended(page):
     """Fails where Esc, and then a short loss of the line, brings the voice back."""
     _dropped(page)
@@ -349,44 +454,165 @@ def test_a_held_recording_survives_one_failure(page):
     assert _sent(page) == ["Buy milk."]
 
 
-@pytest.mark.parametrize("press", ["click", "hold"])
-def test_a_held_recording_that_failed_goes_out_with_the_next_press(page, press):
-    """Fails where it is lost, or needs a button that is not there."""
-    page.evaluate(RECORDER)
-    _down(page, 2, "Buy milk.")
-    _hold(page)
-    page.wait_for_function("document.querySelector('#note').textContent.includes('press the microphone to try again')")
-    assert page.agent.chats == []
-    if press == "click":
-        page.click("#mic")
-    else:
-        _hold(page)
-    _until(page, lambda: page.agent.chats)
-    assert _sent(page) == ["Buy milk." if press == "click" else "Buy milk. Buy milk."] and not page.evaluate("!!window.__mic")
+JUMP = "() => { const real = Date.now.bind(Date); window.__jump = 0; Date.now = () => real() + window.__jump; }"
 
 
-def test_a_kept_recording_does_not_close_the_way_to_a_conversation(page):
-    """Fails where every click asks a dead service for the old recording and never opens the microphone."""
+def _note(p, text):
+    p.wait_for_function("t => document.querySelector('#note').textContent.includes(t)", arg=text)
+
+
+def _hang(p):
+    """The transcriber takes its time: the answers are given by the test."""
+    held = []
+    p.unroute("**/api/stt")
+    p.route("**/api/stt", lambda r: held.append(r))
+    return held
+
+
+def _give(r, text):
+    r.fulfill(body=json.dumps({"text": text, "ended": True}), content_type="application/json")
+
+
+def _lost(p, text="Delete the old backups.", times=3):
+    """The last words before the button closed the conversation, while the transcriber fails `times` times."""
+    _down(p, times, text)
+    _start(p)
+    p.evaluate("__sound(900, .1)")
+    p.click("#mic")
+    p.wait_for_function("!window.__mic.open")
+    _note(p, "Ghost keeps it")
+
+
+def test_a_held_recording_that_failed_goes_out_by_itself(page):
+    """Fails where it is lost, or waits for a press nobody makes; and where it keeps a conversation from being opened."""
     page.evaluate(RECORDER)
-    _down(page, 99, "")
+    _down(page, 3, "Buy milk.")
     _hold(page)
-    page.wait_for_function("document.querySelector('#note').textContent.includes('press the microphone to try again')")
-    page.click("#mic")
-    page.wait_for_function("document.querySelector('#note').textContent.includes('goes out with your next recording')")
+    _note(page, "Ghost keeps it")
     page.click("#mic")
     page.wait_for_function("window.__mic?.open")
+    _until(page, lambda: page.agent.chats, 500)
+    assert _sent(page) == ["Buy milk."]
 
 
-def test_a_held_recording_of_another_conversation_is_not_sent_into_this_one(page):
+@pytest.mark.parametrize("how", ["new", "switch"])
+def test_a_held_recording_of_another_conversation_is_not_sent_into_this_one(page, how):
     """Fails where it lands in the chat that is open now."""
     page.evaluate(RECORDER)
-    _down(page, 2, "Buy milk.")
+    _down(page, 3, "Buy milk.")
     _hold(page)
-    page.wait_for_function("document.querySelector('#note').textContent.includes('press the microphone to try again')")
-    page.click("#new")
-    page.click("#mic")
-    page.wait_for_function("document.querySelector('#queue').textContent.includes('Buy milk.')")
+    _note(page, "Ghost keeps it")
+    _elsewhere(page, how)
+    if how == "new":
+        page.wait_for_timeout(5000)
+    _words_after(page, how, "Buy milk.")
+
+
+@pytest.mark.parametrize("minutes", [3, 180])
+@pytest.mark.parametrize("by", ["talk", "button"])
+def test_what_was_said_before_the_computer_slept_is_not_sent(page, by, minutes):
+    """Fails where "delete the old backups" runs hours after it was said: the page counted its own steps, and there were none."""
+    page.evaluate(JUMP)
+    if by == "talk":
+        _lost(page)
+    else:
+        page.evaluate(RECORDER)
+        _down(page, 3, "Delete the old backups.")
+        _hold(page)
+        _note(page, "Ghost keeps it")
+    page.evaluate("ms => { window.__jump = ms; }", minutes * 60000)
+    if minutes == 3:
+        page.wait_for_function("document.querySelector('#queue').textContent.includes('some minutes ago')")
+    else:
+        _note(page, "could not be written down")
+        page.wait_for_timeout(1000)
+        assert page.text_content("#queue") == ""
     assert page.agent.chats == []
+
+
+@pytest.mark.parametrize("by", ["talk", "button"])
+@pytest.mark.parametrize("how", ["escape", "new"])
+def test_what_is_taken_back_is_not_sent_also_with_its_answer_on_the_way(page, by, how):
+    """Fails where Esc drops only what an open conversation holds: after the button closed it, nothing looked at the list."""
+    if by == "talk":
+        _lost(page, times=99)
+    else:
+        page.evaluate(RECORDER)
+        _down(page, 99, "")
+        _hold(page)
+        _note(page, "Ghost keeps it")
+    held = _hang(page)
+    _until(page, lambda: held, 400)
+    if how == "escape":
+        page.keyboard.press("Escape")
+        _note(page, "What you said was dropped.")
+    else:
+        page.click("#new")
+    _give(held[0], "Delete the old backups.")
+    page.wait_for_timeout(1500)
+    assert page.agent.chats == [] and page.text_content("#queue") == "" and len(held) == 1
+
+
+def test_the_stop_button_drops_what_waits(page):
+    """Fails where the request ends and the sentence kept before it goes out as the next one."""
+    _lost(page, times=4)
+    page.fill("#ask", "Plan a trip.")
+    page.press("#ask", "Enter")
+    _until(page, lambda: page.agent.chats)
+    page.click("#go")
+    page.wait_for_timeout(6000)
+    assert _sent(page) == ["Plan a trip."] and page.agent.inbox == [] and page.text_content("#queue") == ""
+
+
+def test_a_late_stop_does_not_end_what_was_asked_after_it(page):
+    """Fails where "Stop." waits for the transcriber and then cancels a request that did not exist when it was said."""
+    page.unroute("**/api/stt")
+    _lost(page, "Stop.", times=4)
+    page.fill("#ask", "Plan a trip.")
+    page.press("#ask", "Enter")
+    _until(page, lambda: page.agent.chats)
+    n = len(page.agent.heard)
+    _until(page, lambda: len(page.agent.heard) > n, 500)
+    page.wait_for_timeout(800)
+    assert "Stopping" not in page.text_content("#note") and page.agent.inbox == []
+    page.agent.answer("By train.")
+    page.wait_for_function("document.querySelector('#log').textContent.includes('By train.')")
+
+
+@pytest.mark.parametrize("escape", [True, False])
+def test_the_tone_of_a_failure_waits_for_the_end_of_the_voice(page, escape):
+    """Fails where it plays over the sentence that is still read."""
+    page.evaluate(TONES)
+    page.evaluate(STREAM.replace("window.__end =", "window.__break = () => { c.enqueue(enc.encode('data: {\"error\": {\"message\": \"agent down\"}}\\n\\n')); window.__end(); }; window.__end ="))
+    _start(page)
+    _say(page, "Tell me.")
+    page.wait_for_function("window.__chats === 1")
+    page.evaluate("t => __write(t)", "The first sentence is here. ")
+    page.wait_for_function("document.querySelector('#go').title.startsWith('Stop')")
+    _until(page, lambda: page.agent.spoken)
+    page.wait_for_timeout(300)
+    page.evaluate("__break()")
+    page.wait_for_function("document.querySelector('#log').textContent.includes('agent down')")
+    page.wait_for_timeout(500)
+    assert not set(FELL[1:]) & set(page.evaluate("__tones")), "the clip is six seconds long"
+    if escape:
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(500)
+        assert not set(FELL[1:]) & set(page.evaluate("__tones")), "Esc is the end of it"
+    else:
+        _until(page, lambda: page.evaluate("__tones")[-3:] == FELL, 500)
+
+
+def test_a_request_the_owner_stopped_did_not_fail(page):
+    """Fails where Stop answers with the tone of a failure."""
+    page.evaluate(TONES)
+    _start(page)
+    _say(page, "Check the disks.")
+    _until(page, lambda: page.agent.chats)
+    page.evaluate("window.__tones.length = 0")
+    page.click("#go")
+    page.wait_for_timeout(3000)
+    assert not set(FELL[1:]) & set(page.evaluate("__tones"))
 
 
 # ── the interface server ───────────────────────────────────────────────────────────────────────────────────
@@ -508,6 +734,28 @@ def test_real_files_cut_at_a_third(monkeypatch, tmp_path):
             st = ai.AudioIngestStats()
             list(ai.iter_audio_chunks(path, name, stats=st, post_fn=lambda *a: {"text": "words"}, sleep=lambda s: 0, window_seconds=120, window_overlap=5))
             assert bool(st.gaps) is cut and (st.seconds < 110 if cut else st.seconds > 295), (path.name, st.gaps, st.seconds)
+
+
+@pytest.mark.skipif(not (ai.resolve_binary("ffmpeg") and ai.resolve_binary("ffprobe")), reason="needs ffmpeg")
+def test_a_complete_file_whose_sound_ends_early_is_not_called_cut(monkeypatch, tmp_path):
+    """Fails where a film with a silent end, or an MP3 whose length was only estimated, "may be incomplete"; and where a cut film is not."""
+    monkeypatch.setattr(ai, "STT_URL", "http://127.0.0.1:1")
+
+    def make(name, *args):
+        subprocess.run([ai.resolve_binary("ffmpeg"), "-loglevel", "error", "-y", *args, str(tmp_path / name)], check=True)
+        return tmp_path / name
+    film = make("film.mkv", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=5:d=206", "-f", "lavfi", "-i", "sine=frequency=300:duration=200", "-c:v", "mpeg4", "-c:a", "aac")
+    tune = make("tune.mp3", "-f", "lavfi", "-i", "aevalsrc='if(gt(t,340),0.4*random(0),0)':s=44100:d=400", "-q:a", "4", "-write_xing", "0")
+    cut = tmp_path / "cut.mkv"
+    cut.write_bytes(film.read_bytes()[:film.stat().st_size // 2])
+    for path, end, whole in ((film, "3:20", True), (tune, "6:40", True), (cut, "", False)):
+        st = ai.AudioIngestStats()
+        list(ai.iter_audio_chunks(path, path.name, stats=st, post_fn=lambda *a: {"text": "words"}, sleep=lambda s: 0, window_seconds=120, window_overlap=5))
+        text = mem._audio_success_message(path.name, st, st.transcript, st.gaps)
+        assert (st.gaps == [] and st.errors == []) is whole, (path.name, st.gaps)
+        assert ("incomplete" in text or "partial" in text) is not whole
+        if whole:
+            assert f"The sound ends at {end}." in text or f"The sound ends at {end[:-1]}" in text, text
 
 
 def test_a_ts_file_is_a_recording_only_when_it_holds_one(tmp_path):
