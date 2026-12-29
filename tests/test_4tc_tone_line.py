@@ -618,8 +618,8 @@ async def test_a_mood_set_at_the_third_call_of_a_five_call_turn_replaces_the_anc
                 out.append("updated" if (A.MOOD_LINE_UPDATED + new) in t else "new, unmarked")
         return out
     assert [lines(p) for p in agent.sent] == [["old"], ["old"], ["old"], ["old", "updated"], ["old", "updated"]]
-    for p in agent.sent[3:]:
-        assert A.MOOD_LINE_UPDATED in p["messages"][-1]["content"]            # in the TRAILING block
+    assert A.MOOD_LINE_UPDATED in agent.sent[3]["messages"][-1]["content"]     # in the TRAILING block, and it stays (§5BI)
+    assert agent.sent[4]["messages"][:len(agent.sent[3]["messages"])] == agent.sent[3]["messages"]
     assert len({hashlib.sha256(_head_bytes(p)).hexdigest() for p in agent.sent}) == 1
     P._reset_for_tests()
 

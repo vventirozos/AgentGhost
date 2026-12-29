@@ -67,6 +67,13 @@ def _chars(rows: List[dict]) -> int:
     return sum(len(c) if isinstance(c, str) else len(str(c or "")) for c in (m.get("content") for m in rows))
 
 
+def _ends_in_alert(rows: List[dict]) -> bool:
+    """The newest row is one of the agent's own alerts: a user-role message, which must not be the last thing read
+    without the request's name (req 2422eb25: the model answered the alert)."""
+    last = rows[-1] if rows else {}
+    return last.get("role") == "user" and not str(last.get("content") or "").lstrip().startswith("<tool_response")
+
+
 def _limits(anchor: dict) -> tuple:
     """(kept characters a new question may start with, … a running request may reach) for this window."""
     room = int(anchor.get("room") or 0)
@@ -87,7 +94,9 @@ def _facts(task_state: str) -> str:
 
 def _as_change(key: str, old: str, new: str) -> str:
     """A changed section as the model gets it; "" = no line of it changed."""
-    from .agent import _first_line, _listing_changes, _section_label, _section_line_changes
+    from .agent import MOOD_LINE_UPDATED, _first_line, _listing_changes, _section_label, _section_line_changes
+    if key == "mood_tone":
+        return MOOD_LINE_UPDATED + new
     if len(old) >= DIFF_MIN_CHARS:
         d = _listing_changes(old, new, brief=True) if key.startswith("sandbox_state") else ""
         if not d:
@@ -132,14 +141,9 @@ def _changes(shown: dict, sections: Dict[str, str], new_ask: bool) -> tuple:
 def _in_force(shown: dict, sections: Dict[str, str], sent: set) -> str:
     """The names of what a new question's note does not repeat."""
     from .agent import _first_line
-    names = [_first_line(t, k)[:60].rstrip(" :") for k, t in sections.items()
+    names = [re.split(r": | \(", _first_line(t, k))[0][:60].rstrip(" :") for k, t in sections.items()
              if t and t == shown.get(k) and k not in sent and k not in ("time", "request_context")]
     return f"(Not repeated here, still in force as shown last: {'; '.join(names)}.)\n" if names else ""
-
-
-def _render(opening: str, body: str) -> str:
-    from .agent import _VOLATILE_BLOCK_CLOSE, _VOLATILE_BLOCK_OPEN
-    return f"{_VOLATILE_BLOCK_OPEN}\n{opening}\n{body.strip()}".rstrip() + f"\n{_VOLATILE_BLOCK_CLOSE}"
 
 
 def _opening(head: str, added: str, new_ask: bool, remind: bool, same_request: bool = False) -> str:
@@ -191,13 +195,14 @@ def place(rows: List[dict], sections: Dict[str, str], pending: Any, anchor: dict
             anchor["last"] = "whole again"
         else:
             parts, now = _changes(shown, sections, new_ask)
-            remind = not new_ask and _chars(rows[int(shown.get(_ASK_AT) or 0):]) > REMIND_CHARS
+            since = rows[int(shown.get(_ASK_AT) or 0):]
+            remind = not new_ask and (_chars(since) > REMIND_CHARS or _ends_in_alert(since))
             text = ""
             if parts or new_ask or remind:
                 body = "\n".join(d.rstrip("\n") + "\n" for _k, d in parts)
                 if new_ask and not same:
                     body += _in_force(shown, sections, {k for k, _d in parts})
-                text = _render(_opening(head, added, new_ask, remind, same), body)
+                text = _render_volatile_block(body, opening=_opening(head, added, new_ask, remind, same))
             if new_ask or remind:
                 now[_ASK_AT] = n
             anchor["last"] = "changes" if text else "nothing new"

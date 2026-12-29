@@ -3137,7 +3137,7 @@ def _which_request_line(pending_request) -> str:
                  "one (unchanged).")
 
 
-def _render_volatile_block(dynamic_state: str, pending_request="", *, kept: bool = False) -> str:
+def _render_volatile_block(dynamic_state: str, pending_request="", *, kept: bool = False, opening: str = "") -> str:
     """The ONLY assembler of a ``<system_state_update>`` block.
 
     ``dynamic_state`` is the per-turn state (CURRENT TIME, scrapbook, plan
@@ -3148,8 +3148,13 @@ def _render_volatile_block(dynamic_state: str, pending_request="", *, kept: bool
     so it is the first thing read on the message the model would otherwise
     mistake for a human turn. §4VW ``kept``: state that first appeared
     mid-request, kept where it appeared — no pending-request line (a later
-    queued message would leave it stale above the trailing block).
+    queued message would leave it stale above the trailing block). §5BI
+    ``opening``: a later note of a request (``core/tail_notes.py``) — its own
+    first line, which says whose text it is, and no closing line.
     """
+    if opening:
+        body = str(dynamic_state or "").strip()
+        return f"{_VOLATILE_BLOCK_OPEN}\n{opening}\n" + (body + "\n" if body else "") + _VOLATILE_BLOCK_CLOSE
     from .queued_messages import added_line as _added
     head = _pending_request_head(pending_request)
     added = "" if kept else _added()

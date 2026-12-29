@@ -247,10 +247,11 @@ async def test_a_long_conversation_is_not_read_again_on_every_message(loop, tmp_
         assert "question" in first[-len(pad) - 30:] or "follow" in first[-len(pad) - 30:]     # it starts with the owner
         assert "answer" not in first[-len(pad) - 12:]
         assert sent[-2]["content"].strip() == new["content"].strip()
-        assert "its oldest messages are not shown" in str(sent[-1]["content"])
+        # §5BI: said when the cut begins; the note stays in the prompt, the next questions name it as in force
+        assert "its oldest messages are not shown" in "".join(str(m["content"]) for m in sent[1:])
         starts.add(first)
         if before:
-            same = next(i for i, (x, y) in enumerate(zip(before, sent)) if x != y)
+            same = next((i for i, (x, y) in enumerate(zip(before, sent)) if x != y), len(before))      # §5BI: all of it
             again += tokens(sent[same:]) > tokens(sent) / 2
         before = sent
     assert len(starts) <= 4 and again <= 3

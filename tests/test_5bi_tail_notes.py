@@ -157,6 +157,18 @@ def test_a_capped_listing_goes_as_lines_too():
     assert "+   new1.py" in out and "−   new0.py" in out and len(out) < 1000
 
 
+def test_a_whole_listing_goes_as_files_added_and_removed():
+    """Fails where a listing that can be read entry by entry is given as loose lines among their neighbours."""
+    def listing(names):
+        return f"CURRENT SANDBOX STATE:\n{len(names)} entries under /workspace\n" + "".join(f"  {x}\n" for x in names) + "\n"
+    names = [f"dir/file{i}.txt" for i in range(60)]
+    t = Talk().ask("q")
+    t.step(**{"sandbox_state:": listing(names)})
+    t.ran()
+    out = t.step(**{"sandbox_state:": listing(names[1:] + ["new.py"])})[-1]["content"]
+    assert "Added:\n  new.py\nRemoved: `dir/file0.txt`" in out and "file30" not in out
+
+
 def test_after_a_condensing_what_still_fits_stays():
     """Fails where one changed old result throws away every note before it, or where a note stays behind a text that
     is no longer the one it was written after."""
@@ -181,6 +193,20 @@ def test_the_request_is_quoted_again_far_from_its_last_quote():
     t.step()
     t.ran("x" * (T.REMIND_CHARS + 1))
     assert 'The request is still "find the slow disk"' in t.step()[-1]["content"]
+    t.ran()
+    assert t.step()[-1]["role"] == "tool"
+
+
+@pytest.mark.parametrize("row,named", [("SYSTEM ALERT: the last call was cut off.", True),
+                                       ("<tool_response>\nresult\n</tool_response>", False)])
+def test_an_alert_is_not_the_last_thing_read(row, named):
+    """Fails where the prompt ends in the agent's own alert, a user-role message, and nothing names the request."""
+    t = Talk().ask("find the slow disk")
+    t.step()
+    t.ran()
+    t.rows.append({"role": "user", "content": row})
+    out = t.step()
+    assert ('still "find the slow disk"' in out[-1]["content"]) is named
     t.ran()
     assert t.step()[-1]["role"] == "tool"
 
