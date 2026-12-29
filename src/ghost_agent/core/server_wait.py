@@ -26,9 +26,13 @@ from ..utils.logging import Icons, pretty_log
 
 logger = logging.getLogger("GhostAgent")
 
-#: a sent request without an answer for this long: the server is asked a small question, answered within PING_S or not
+#: a sent request without an answer for SILENT_S: the server is asked a small question. No answer to it after SAY_S: the
+#: line is shown. None after PING_S: it counts as "no".
 SILENT_S = 2.5
-PING_S = 1.5
+SAY_S = 1.5
+PING_S = 5.0
+#: how often a request is sent again to a server that had begun to work on it and was lost once more
+LOST_AGAIN_MAX = 1
 WAIT_MAX_S = 60.0
 #: an outage nobody saw for this long is over: the next failure is a new one
 OUTAGE_FORGOTTEN_S = 600.0
@@ -181,7 +185,8 @@ class ServerWait:
         self.client, self.known = client, known(client)
         self.rid = "" if background or rid in ("", "SYSTEM") else rid
         self.background, self.deadline = background, deadline
-        self.tries, self._t0, self._slept = 0, 0.0, 0.0
+        self.tries, self._t0, self._kept = 0, 0.0, 0.0     # _t0: the clock runs from then on (0 = it stands)
+        self._back, self._lost_again, self._renamed = 0.0, 0, False
         self._rec: Optional[Dict[str, float]] = None
         self._shown, self.line, self._over = False, "", False
 
@@ -191,31 +196,30 @@ class ServerWait:
         if not line:
             return None
         now = time.monotonic()
+        if since is None and self._back and now - self._back > SILENT_S:
+            # it had worked on this request and is gone again: a request that brings the server down is not sent for ever
+            self._lost_again += 1
+            if self._lost_again > LOST_AGAIN_MAX:
+                return None
+        self._back = 0.0
         if line == RESTARTING:
             self.known.failed(now)
-        if not self.tries:
+        if not self._t0:
             self._t0 = now if since is None else since
             if self.rid:
                 self._rec = self.known.request(self.rid)
                 if not self._rec["open"]:
                     self._rec["base"] = self._rec["used"]
                 self._rec["open"] += 1
-        spent = max(now - self._t0, self._slept)
-        if self._rec is not None:
-            self._rec["used"] = max(self._rec["used"], self._rec["base"] + spent)
-            left = WAIT_MAX_S - self._rec["used"]
-        else:
-            left = WAIT_MAX_S - max(spent, now - self.known.since if self.known.since else 0.0)
-        if self.deadline is not None:
-            left = min(left, self.deadline - now)
+        left = self._left(now)
         if left <= 0:
             if self.tries and not self._over:
                 self._over = True
-                pretty_log("Model Server", f"still away after {spent:.0f} s — giving up", level="ERROR", icon=Icons.FAIL)
+                pretty_log("Model Server", "still away and the time for it is over — giving up", level="ERROR",
+                           icon=Icons.FAIL)
             return None
         self.tries += 1
         wait = min(3.0, max(1.0, float(self.tries), _retry_after(exc)), left)
-        self._slept += wait
         if self.tries == 1:
             pretty_log("Model Server", f"{line} ({type(exc).__name__}; at most {left:.0f} s)", level="WARNING",
                        icon=Icons.RETRY)
@@ -227,23 +231,60 @@ class ServerWait:
                 self.line = line
         return wait
 
+    def _left(self, now: float) -> float:
+        """What is left of the minute; counts what the clock shows until now."""
+        spent = now - self._t0 if self._t0 else 0.0
+        if self._rec is not None:
+            self._rec["used"] = max(self._rec["used"], self._rec["base"] + spent)
+            left = WAIT_MAX_S - self._rec["used"]
+        else:
+            left = WAIT_MAX_S - max(self._kept + spent, now - self.known.since if self.known.since else 0.0)
+        return left if self.deadline is None else min(left, self.deadline - now)
+
+    def _is_back(self) -> None:
+        """The server answers: the outage is over and the clock stands; the seconds waited stay counted."""
+        now = time.monotonic()
+        if self._t0:
+            self._left(now)
+            if self._rec is None:
+                self._kept += now - self._t0
+            self._stand()
+            self._back = now
+        self.known.since = self.known.last = 0.0
+
+    def _stand(self) -> None:
+        self._t0 = 0.0
+        if self._rec is not None:
+            self._rec["open"] = max(0, self._rec["open"] - 1)
+            self._rec = None
+
     async def sleep(self, seconds: float, label: str = "") -> None:
         await asyncio.sleep(seconds)
-        if await self._pinged():
+        if await self._pinged(max(0.1, self._left(time.monotonic()))):
             await self._other_model()
         if self.background:                             # the owner's request asks the returning server first
             await self.client._wait_for_foreground_clear(label)
+
+    async def refused_the_name(self, exc: httpx.HTTPStatusError, body: str) -> bool:
+        """A 404 for the model's name: another model came while no call was waiting (during a tool). The agent lines
+        itself up with it, and the request may go out once more."""
+        if (self._renamed or exc.response.status_code != 404 or "model" not in body.lower()
+                or not inspect.iscoroutinefunction(getattr(self.client, "on_server_back", None))):
+            return False
+        self._renamed = True
+        await self._other_model()
+        return True
 
     async def _other_model(self) -> bool:
         """The server is back: does it run another model now? (The agent asks, and lines itself up with it.)"""
         back = getattr(self.client, "on_server_back", None)
         return bool(await back()) if inspect.iscoroutinefunction(back) else False
 
-    async def _pinged(self) -> Optional[bool]:
+    async def _pinged(self, limit: float = float("inf")) -> Optional[bool]:
         """Does the server answer anything now? ``/health`` is answered beside running work by both engines, and by
         Splash only once it is loaded. None: cannot be told from here."""
         try:
-            resp = await self.client.http_client.get("/health", timeout=PING_S)
+            resp = await self.client.http_client.get("/health", timeout=min(PING_S, limit))
             return resp.status_code != 503
         except httpx.PoolTimeout:                       # our own connections are all in use
             return None
@@ -252,43 +293,55 @@ class ServerWait:
         except Exception:  # noqa: BLE001 — a client that cannot ask
             return None
 
-    async def answers(self, sent: "asyncio.Future", until: Optional[float] = None):
+    async def answers(self, sent: "asyncio.Future", within: Optional[float] = None):
         """Wait for a request just sent. A long silence can be right (a queue, a long prompt, an answer that is not
         streamed), so the server is ASKED: while it answers nothing at all, the silence is the wait for a restart, from
         the send on. Yields the frames of `take_line` / `hide`; raises ConnectTimeout when the time is over, and
-        asyncio.TimeoutError at ``until``."""
-        begun, step, alive = time.monotonic(), SILENT_S, False
-        while True:
-            left = None if until is None else max(0.0, until - time.monotonic())
-            waits = [w for w in (None if alive else step, left) if w is not None]
-            await asyncio.wait({sent}, timeout=min(waits) if waits else None)
-            if sent.done():
-                return
-            if left is not None and time.monotonic() >= until:
+        asyncio.TimeoutError after ``within`` seconds."""
+        begun, alive = time.monotonic(), False
+        step = min(SILENT_S, max(0.1, self._left(begun))) if self._t0 else SILENT_S
+
+        async def wait(what: set, limit: Optional[float]) -> bool:
+            """Is the request answered? ``limit`` ends the waiting, ``within`` the request."""
+            rest = None if within is None else max(0.0, begun + within - time.monotonic())
+            limits = [x for x in (limit, rest) if x is not None]
+            await asyncio.wait(what, timeout=min(limits) if limits else None, return_when=asyncio.FIRST_COMPLETED)
+            if not sent.done() and rest is not None and time.monotonic() >= begun + within:
                 raise asyncio.TimeoutError()
+            return sent.done()
+
+        while not await wait({sent}, None if alive else step):
             if alive:
                 continue
+            exc = httpx.ConnectTimeout("the model server takes the connection but does not answer")
             ping = asyncio.ensure_future(self._pinged())
             try:
-                await asyncio.wait({sent, ping}, return_when=asyncio.FIRST_COMPLETED)
-                if sent.done():
+                if await wait({sent, ping}, SAY_S):
                     return
-                said = ping.result()
+                if not ping.done():                     # said now, and taken back if the answer still comes
+                    if self.pause(exc, since=begun) is None:
+                        raise exc
+                    frame = self.take_line()
+                    if frame:
+                        yield frame
+                    if await wait({sent, ping}, max(0.0, self._left(time.monotonic()))):
+                        return
+                said = ping.result() if ping.done() else False
             finally:
                 ping.cancel()
-            if said is not False:
+            if said is False:
+                step = self.pause(exc, since=begun)
+                if step is None:
+                    raise exc
+                frame = self.take_line()
+            else:
                 alive = said is True
+                if alive:
+                    self._is_back()
                 frame = self.hide()
                 if alive and self.tries and await self._other_model() and not sent.done():
                     # this request still has the form of the model that is gone: `pause` sends it again
                     raise httpx.ConnectTimeout("the model server came back with another model")
-            else:
-                exc = httpx.ConnectTimeout("the model server takes the connection but does not answer")
-                step = self.pause(exc, since=begun)
-                if step is None:
-                    raise exc
-                step = max(0.0, step - PING_S)          # the question takes the rest of the pause
-                frame = self.take_line()
             if frame:
                 yield frame
 
@@ -319,9 +372,7 @@ class ServerWait:
 
     def close(self) -> None:
         """The call is over, however it ended."""
-        if self._rec is not None:
-            self._rec["open"] = max(0, self._rec["open"] - 1)
-            self._rec = None
+        self._stand()
         self.hide()
 
     def answered(self) -> None:
