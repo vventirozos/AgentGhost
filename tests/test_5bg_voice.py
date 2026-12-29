@@ -93,6 +93,31 @@ def test_the_computer_sleeps_in_the_middle_of_a_sentence():
     assert max(out["asked"]) < 1900
 
 
+def test_a_sound_after_a_short_sleep_does_not_make_the_sentence_younger():
+    """Fails where the lid is closed for 119 seconds in a sentence, and a quiet sound afterwards starts its two minutes again."""
+    out = node(CLOCK + "failing = 3; await talk(900); clock += 119000; await sound(64, .1); await quiet(6000); await later(20000);")
+    assert _out(out["log"]) == ["tray:hello there."], out["log"]
+    out = node(CLOCK + "answers = [{ text: 'One.', ended: true }, { text: 'Two.', ended: true }]; await talk(900); clock += 30000; await talk(900); await quiet(2500);")
+    assert _out(out["log"]) == ["words:One.", "words:Two."], "a short sleep: both are sent, apart"
+
+
+def test_a_short_sound_before_the_sleep_leaves_nothing_paused():
+    """Fails where the reply was paused for a sound that the sleep cut off, and nobody says that it was nothing."""
+    out = node(CLOCK + "await sound(224, .1); clock += 3600e3; await quiet(1500);", {"minVoicedMs": 280})
+    assert out["log"] == ["speech", "nothing"]
+
+
+@pytest.mark.parametrize("failing, first, want", [
+    (3, "Delete the old backups.", ["words:Stop."]),                                   # it failed: the two stay two, and "stop" stops the first
+    (0, "Delete the old backups.", ["words:Delete the old backups.", "words:Stop."]),  # no failure: the first was sent long before
+])
+def test_what_is_said_two_seconds_after_a_failure_is_the_next_message(failing, first, want):
+    """Fails where a failure keeps the first sentence open, so that "Stop." becomes its last word."""
+    out = node(CLOCK + "failing = %d; lag = 250; answers = { length: 1, shift: () => ({ text: asked.at(-1) > 3800 ? 'Delete the old backups. Stop.' : asked.at(-1) > 1700 ? %s : 'Stop.', ended: true }) };"
+               "await talk(1500); await quiet(2000); await talk(400); await quiet(2500); await later(20000);" % (failing, json.dumps(first)))
+    assert _out(out["log"]) == want, (out["log"], out["asked"])
+
+
 def test_an_answer_that_comes_after_two_minutes_is_not_sent():
     """Fails where the age is looked at only before the question: the computer slept while it was asked."""
     out = node(CLOCK + "pending = {}; await talk(900); c.close(true); await tick(); clock += 150000; pending.y({ text: 'Delete it.' }); await tick(); await tick(); await later(500);")
@@ -127,6 +152,16 @@ def test_the_words_for_the_question_box_are_no_part_of_a_request():
     # (which of the two texts the fake gives to which sound does not matter)
     assert len([x for x in out["log"] if x.startswith(("send:", "add:"))]) == 1 == len([x for x in out["log"] if x.startswith("note:For the question box")]), out["log"]
     assert not [x for x in out["log"] if "milk" in x and "time" in x]
+
+
+def test_the_mac_app_goes_on_reading_and_takes_its_note_back():
+    """Fails where the app stays paused after a sleep in a sentence, or says "Ghost keeps it" about words that were dropped."""
+    down = "const real = host.hear; let failing = 0; host.hear = (w) => failing-- > 0 ? Promise.reject(new Error('Voice is busy.')) : real(w); host.pause = (v) => log.push(v ? 'pause' : 'go'); "
+    out = app(down + "V.talk(); await quiet(400); await sound(900, .1); clock += 3600e3; await quiet(64);")
+    assert [x for x in out["log"] if x in ("pause", "go")] == ["pause", "go"], out["log"]
+    for how in ("V.talk();", "V.forget();", "V.drop(true);"):
+        out = app(down + "V.talk(); await quiet(400); failing = 99; await sound(900, .1); await quiet(3000); " + how)
+        assert [x for x in out["log"] if x.startswith("note")][-1] == "note:What you said was dropped.", how
 
 
 def test_the_mac_app_drops_and_ages_too():
@@ -481,6 +516,49 @@ def _lost(p, text="Delete the old backups.", times=3):
     p.click("#mic")
     p.wait_for_function("!window.__mic.open")
     _note(p, "Ghost keeps it")
+
+
+def _kept(p):
+    """A sentence that failed, in a conversation that is still open."""
+    _down(p, 99, "")
+    _start(p)
+    p.evaluate("__sound(900, .1)")
+    for _ in range(12):
+        p.evaluate("__sound(320, .001)")
+        p.wait_for_timeout(40)
+    _note(p, "Ghost keeps it")
+
+
+@pytest.mark.parametrize("how", ["#mic", "#new", "Escape"])
+def test_the_note_that_it_is_kept_goes_with_the_words(page, how):
+    """Fails where "Ghost keeps it and sends it when it can" stands there after the owner dropped the words."""
+    _kept(page)
+    page.keyboard.press(how) if how == "Escape" else page.click(how)
+    page.wait_for_function("!document.querySelector('#note').textContent.includes('Ghost keeps it')", timeout=2000)
+
+
+@pytest.mark.parametrize("minutes", [3, 180])
+def test_the_voice_goes_on_after_a_sleep_in_the_middle_of_a_sentence(page, minutes):
+    """Fails where the reply was paused for a sentence that is too old now, and stays silent."""
+    page.evaluate(JUMP)
+    _start(page)
+    page.evaluate("__audio.length = 0; __sound(900, .1)")
+    assert page.evaluate("__audio") == ["pause"]
+    page.evaluate("ms => { window.__jump = ms; }", minutes * 60000)
+    page.agent.stt.append({"text": "Delete it.", "ended": True})
+    page.evaluate("__sound(64, .001)")
+    page.wait_for_function("__audio.at(-1) === 'go'", timeout=3000)
+    assert page.agent.chats == []
+
+
+def test_an_old_sentence_that_is_given_up_does_not_start_the_voice_under_a_speaker(page):
+    """Fails where the reply goes on while somebody talks over it, because of something said ten minutes ago."""
+    page.evaluate(JUMP)
+    _kept(page)
+    page.evaluate("__audio.length = 0; __sound(600, .1)")
+    page.evaluate("for (let i = 0; i < 80; i++) { window.__jump += 9000; __sound(32, .1); }")
+    page.wait_for_timeout(600)
+    assert "go" not in page.evaluate("__audio")
 
 
 def test_a_held_recording_that_failed_goes_out_by_itself(page):

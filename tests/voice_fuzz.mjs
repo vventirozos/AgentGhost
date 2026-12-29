@@ -58,7 +58,7 @@ for (let r = 0; r < N; r++) {
   const W = await world({ wake, lat: () => 100 + R() * (r % 5 === 0 ? 3000 : 500), fail: (t) => t > from && t < till || R() < p, ended: () => R() < .6 });
   await W.quiet(500); const said = [], after = new Set(), n = 5 + Math.floor(R() * (r % 6 === 0 ? 220 : 50)); let gap = 0;
   if (wake) { let tries = 0; while (W.c.asleep() && tries++ < 30) { await W.word(0); await W.quiet(4000); } if (W.c.asleep()) continue; }
-  for (let i = 1; i <= n; i++) { const id = 1 + (i * 7) % 97; said.push('w' + id); await W.word(id, 224 + Math.floor(R() * 300)      /* shorter alone is a click */); const g = r % 6 && R() < .15 ? R() * 2500 : 0; if (g) await W.quiet(g); if (g >= 600) after.add(i); if (wake && !W.c.live() && g) break; }
+  for (let i = 1; i <= n; i++) { const id = 1 + (i * 7) % 97; said.push('w' + id); await W.word(id, 224 + Math.floor(R() * 300)      /* shorter alone is a click */); const g = r % 6 && R() < .15 ? R() * 2500 : 0; if (g) await W.quiet(g); if (Math.ceil(g / 32) * 32 >= 600)      /* the sound comes in steps of 32 ms */ after.add(i); if (wake && !W.c.live() && g) break; }
   if (stop) { W.c.close(true); await W.idle(500000); } else { for (let i = 0; i < 8 && W.sent.reduce((k, x) => k + x.t.split(' ').length, 0) < said.length; i++) { await W.quiet(6000); await W.idle(55000); } }
   const got = W.sent.map((x) => x.t).join(' ').toLowerCase(), cuts = []; let at = 0; for (const x of W.sent.slice(0, -1)) { at += x.t.split(' ').length; cuts.push(at); }
   // with the phrase one message is all: what was sent is the start of what was said
