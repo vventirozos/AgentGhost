@@ -515,7 +515,7 @@ def _from_history(entry, values, stores, said, rids) -> List[dict]:
 
 def _said_that_day(at: float, said: dict) -> List[str]:
     """The owner's messages of the conversations that were open then, and of the diary's day."""
-    import datetime
+    from ..memory.fact_ledger import _epoch
     out: list = []
     talks, autobio = said.get("session_store"), getattr(said.get("self_model"), "autobio", None)
     if hasattr(talks, "list"):
@@ -524,12 +524,8 @@ def _said_that_day(at: float, said: dict) -> List[str]:
                 out += [m["content"] for m in getattr(talks.get(meta["id"]), "messages", None) or ()
                         if m.get("role") == "user" and isinstance(m.get("content"), str)]
     for e in autobio.iter_experiences() if autobio is not None else ():
-        try:
-            when = datetime.datetime.fromisoformat(str(e.timestamp).replace("Z", "+00:00"))
-            when = when.timestamp() if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc).timestamp()
-        except ValueError:
-            continue
-        if abs(when - at) <= _DAY and e.user_first_words:
+        when = _epoch(e.timestamp)
+        if when is not None and abs(when - at) <= _DAY and e.user_first_words:
             out.append(e.user_first_words)
     return out
 
