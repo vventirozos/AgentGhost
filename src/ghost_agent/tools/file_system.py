@@ -3335,7 +3335,8 @@ class _InPlaceWriter:
                 now_len = None
             back = bool(getattr(_we, "_ghost_rolled_back", False)) or now_len == before
             raise _ReplaceWriteFailed(
-                f"the write to '{filename}' failed after the replace was computed ({_we}); "
+                _in_place_refusal(_we, back, self.real, filename, self.sandbox_dir)
+                or f"Error: the write to '{filename}' failed after the replace was computed ({_os_reason(_we)}); "
                 + _failed_write_state(filename, _we, back, now_len, before), changed=not back) from _we
 
 
@@ -3451,6 +3452,18 @@ async def tool_edit_text(filename: str, old_string: Any, new_string: Any,
         from .outcome import with_text as _with_text  # replaces on one file were misbindable
         result = _with_text(result, _txt.rstrip() + f" (This call's old_string {_old_tag(old_string)}.)")
     return result
+
+
+def _os_reason(err: OSError) -> str:
+    """The system's reason alone: `str(err)` carries the path on the host."""
+    return f"[Errno {err.errno}] {err.strerror}" if err.errno and err.strerror else type(err).__name__
+
+
+def _in_place_refusal(err: OSError, intact: bool, real: Path, filename: str, sandbox_dir) -> str:
+    """The text of `_read_only_refusal` when an in-place write failed because the file may not be written, else ""."""
+    if not intact or err.errno not in (_errno.EACCES, _errno.EPERM):
+        return ""
+    return _read_only_refusal(_pin_root(sandbox_dir), real, filename, sandbox_dir)
 
 
 class _LfView:
@@ -3711,10 +3724,7 @@ async def _edit_text_impl(filename: str, old_string: Any, new_string: Any,
             f"is no longer its end — the text after it was most likely already saved. Read the file's "
             f"last lines and add only what is missing, with operation='write' and append=true. "
             f"Nothing was changed.", reason_code="file_in_progress")
-    # §5BB: "adds after the end" means on a line of its own. `timeout = 3` → `timeout = 30` also starts with
-    # old_string, and the last of two such lines was changed under that note.
-    _eof_add = (not _one_place and _adds and _at_eof
-                and (old.endswith("\n") or new[len(old):].startswith(("\n", "\r\n"))))
+    _eof_add = not _one_place and not replace_all and _adds_after_end(seen, old, new)
     if not _one_place and not replace_all and not _eof_add:
         _where = ", ".join(str(x) for x in _lines)
         _more = "" if n <= len(_lines) else f" — first {len(_lines)} shown"
@@ -3723,7 +3733,7 @@ async def _edit_text_impl(filename: str, old_string: Any, new_string: Any,
             f"line(s) {_where}{_more} — so 'edit' cannot know which one you "
             f"mean; nothing was changed. Include more surrounding lines in "
             f"old_string so it is unique, or pass replace_all=true to "
-            f"change every occurrence." + _append_instead_hint(seen, old, new),
+            f"change every occurrence.",
             reason_code="old_string_ambiguous")
 
     _count = n if replace_all else 1
@@ -3776,8 +3786,9 @@ async def _edit_text_impl(filename: str, old_string: Any, new_string: Any,
             _now = None
         _intact = _now == _orig_bytes
         return ToolOutcome.failed(
-            f"Error: the write to '{filename}' failed after the edit was "
-            f"computed ({_we}); "
+            _in_place_refusal(_we, _intact, real, filename, sandbox_dir)
+            or f"Error: the write to '{filename}' failed after the edit was "
+            f"computed ({_os_reason(_we)}); "
             + _failed_write_state(filename, _we, _intact, len(_now) if _now is not None else None,
                                   len(_orig_bytes)),
             world_changed=not _intact, reason_code="edit_write_failed")
@@ -4434,7 +4445,7 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
         
     except ValueError as ve: return str(ve)
     except _ReplaceWriteFailed as wf:
-        return ToolOutcome.failed(f"Error: {wf}", world_changed=wf.changed, reason_code="edit_write_failed")
+        return ToolOutcome.failed(str(wf), world_changed=wf.changed, reason_code="edit_write_failed")
     except Exception as e: return f"Error: {e}"
 
 _FENCE_LINE_RE = re.compile(r"[ \t]{0,3}(`{3,})[ \t]*([\w.+#-]*)[ \t]*\r?")
@@ -4459,6 +4470,32 @@ def _fence_body(text) -> Optional[str]:
             body = "".join(x + "\n" for x in lines[1:i])
             return body if i == len(lines) - 1 and body.strip() else None
     return None
+
+
+#: files in which a fence line at the start or the end is the text's own
+_MARKDOWN_EXTS = frozenset({"md", "markdown", "mdx", "rmd", "qmd", "txt", "rst", "adoc", ""})
+
+
+def _is_markdown(filename) -> bool:
+    name = Path(str(filename)).name
+    return (name.rsplit(".", 1)[1].lower() if "." in name.lstrip(".") else "") in _MARKDOWN_EXTS
+
+
+def _stray_fence_note(filename, text: str, before: str = "") -> str:
+    """§5BB: a fence line that opens or ends a file which is no Markdown stays (only a text that is ONE fenced block
+    is unwrapped) and is told. ``before``: what the file held: a fence it already had there is not this call's."""
+    if _is_markdown(filename):
+        return ""
+
+    def _at(t: str) -> list:
+        lines = [ln.strip() for ln in t.strip().split("\n")]
+        return [w for w, ln in (("begins", lines[0]), ("ends", lines[-1])) if ln.startswith(("```", "~~~"))]
+    now = [w for w in _at(text) if w not in _at(before)]
+    if not now:
+        return ""
+    return (f"\nNOTE: '{filename}' {' and '.join(now)} with a code fence line, and it was written that way. If the "
+            f"fence (or a sentence around it) belongs to your message and not to the file, remove those lines with "
+            f"operation='edit'.")
 
 
 _FENCE_NOTE = " (The ``` fence around the text was left out.)"
@@ -4972,26 +5009,32 @@ def _remap_node_diag(diag: str, start_line: int) -> str:
     return head + (f"\n    {src_line[:160]}" if src_line else "")
 
 
-#: a placeholder of a template language (Jinja, ERB, PHP) — the checked text is not the text that is loaded
-_TEMPLATE_MARK_RE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}|<%.*?%>|<\?(?:php|=)")
-#: a JSX tag; the tags of a whole page are not one (HTML pasted into a script)
-_JSX_TAG_RE = re.compile(r"<(?!/?(?:script|html|head|body|style)\b)[A-Za-z>]")
+#: a placeholder of a template language (Jinja, ERB, PHP) — the checked text is not the text that is loaded.
+#: `{{` counts when an expression is in it: `foo({{a: 1}})` is an object with a brace too many.
+_TEMPLATE_MARK_RE = re.compile(r"\{\{[-~]?\s*[A-Za-z_](?:'[^'\n]*'|\"[^\"\n]*\"|[^'\"{}:;\n])*\}\}"
+                               r"|\{%[-+]?\s*\w[^\n]*?%\}|<%.*?%>|<\?(?:php|=)")
+#: a JSX tag where a value stands (`return <p`, `= <p`, `(<p`, `=> <>`)
+_JSX_OPEN_RE = re.compile(r"(?:\breturn|=>|[=(,?:\[{]|&&|\|\||\bdefault)\s*<([A-Za-z][\w.:-]*|(?=>))")
+#: the JSON files whose readers take comments; any other one with a comment is broken for its reader
+_JSONC_NAME_RE = re.compile(r"(?:ts|js)config(?:[.-][\w.-]+)?\.json|\.?devcontainer\.json|\.eslintrc\.json"
+                            r"|\.babelrc\.json|babel\.config\.json|deno\.json|turbo\.json"
+                            r"|api-extractor\.json", re.I)
+_JSONC_FOLDERS = frozenset({".vscode", ".zed", ".devcontainer"})
 _JSONC_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
 
 
 def _is_jsonc(text: str, filename: str) -> bool:
-    """JSON with comments (tsconfig.json, editor settings): it parses once they, and trailing commas, are out. A
-    trailing comma alone is a mistake, except in the two files whose reader takes it."""
-    comments = []
+    """JSON with comments in a file whose reader takes them (tsconfig.json, editor settings): it parses once they,
+    and trailing commas, are out."""
+    p = Path(str(filename))
+    if not (_JSONC_NAME_RE.fullmatch(p.name) or p.parent.name in _JSONC_FOLDERS):
+        return False
 
     def _drop(m):
         if m.group(0)[0] == '"':
             return m.group(0)
-        comments.append(1)
         return " "
     bare = _JSONC_TOKEN_RE.sub(_drop, text.lstrip("\ufeff"))
-    if not comments and not re.match(r"(?:ts|js)config\b", Path(str(filename)).name.lower()):
-        return False
     bare = re.sub(r'("(?:\\.|[^"\\\n])*")|,(?=\s*[}\]])', lambda m: m.group(1) or "", bare)
     try:
         json.loads(bare)
@@ -5001,23 +5044,34 @@ def _is_jsonc(text: str, filename: str) -> bool:
 
 
 def _dialect_of(filename, text: str, message: str = "", line: str = "") -> str:
-    """§5BB: why the checker cannot judge this text — what the file seems to be instead — or "" when it can. Its
-    finding is then told and never refuses an edit: the first JSX of a React file, the first comment in
-    tsconfig.json and the first `{{ … }}` of a template could not be written at all. ``message`` and ``line``:
-    the checker's error and the source line it points at."""
+    """§5BB: what the file is when the checker's finding is no mistake, or "" when the finding stands. Its finding is
+    then told and never refuses an edit: the first JSX of a React file, the first comment in tsconfig.json and the
+    first `{{ … }}` of a template could not be written at all. ``message`` and ``line``: the checker's error and the
+    source line it points at. Evidence in the text is needed: broken code is not excused."""
     ext = _ext_of(filename)
     if ext == "json" and _is_jsonc(text, filename):
-        return "JSON with comments: tsconfig.json and editor settings take it, a strict reader (JSON.parse, " \
-               "json.loads, package.json) does not"
+        return "JSON with comments, which the usual reader of this file takes and a strict one does not"
     mark = _TEMPLATE_MARK_RE.search(line)
     if mark and not (ext == "py" and mark.group(0).startswith("{{")):      # `{{` is ordinary in an f-string
-        return "a template: right if it is rendered before it is used, broken if it is used as it is"
+        return "a template that is rendered before it is used"
     if ext in _NODE_EXTS:
-        if "Unexpected token '<'" in message and _JSX_TAG_RE.search(line):
-            return "JSX: right for a React build, broken if a page or node loads this file directly"
+        if "Unexpected token '<'" in message and _has_jsx(text):
+            return "JSX for a React build, not a file that a page or node loads directly"
         if "@flow" in text[:500]:
-            return "Flow types: right with a build that removes them, broken if it is loaded directly"
+            return "Flow, with a build that removes the types"
     return ""
+
+
+def _has_jsx(text: str) -> bool:
+    """A JSX element where a value stands, and closed: `return <p>…</p>`, `= <App />`. `<T>2` is a type
+    assertion, and a file that begins with a tag is markup, not a script."""
+    if text.lstrip().startswith("<"):
+        return False
+    for m in _JSX_OPEN_RE.finditer(text):
+        rest = text[m.end():]
+        if (f"</{m.group(1)}" + ">" if m.group(1) else "</>") in rest or re.match(r"[^<>]*(?:=>[^<>]*)*/>", rest):
+            return True
+    return False
 
 
 def _line_of(text: str, number) -> str:
@@ -5453,7 +5507,8 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
         _found = " ".join(err.split())[:200]
         pretty_log("syntax check", f"{filename}: not judged ({dialect.split(':')[0]}): {_found}", icon=Icons.WARN)
         if advice is not None:
-            advice.append(f"\nNOTE: the syntax check does not read '{filename}' ({_found}). It looks like {dialect}.")
+            advice.append(f"\nNOTE: '{filename}' does not parse ({_found}). That is right only if it is {dialect}. "
+                          f"If not, fix it.")
         return ""
     # §4RD: node/bash name the file by the HOST path they were given; the model
     # only knows the sandbox, so it ran `cd /Users/…/sandbox/webos` ("No such
@@ -5933,7 +5988,8 @@ async def _write_replace_guarded(path: Path, prev_content: str, new_content: str
     _syn = await _syntax_feedback(path, filename, in_progress=_open, advice=_advice)
     _text = (success_msg + _vnote
              + _orphaned_symbol_warning(prev_content, new_content, new_content)
-             + (_PARTS_PENDING_NOTE if (_open and _syn) else _syn) + "".join(_advice))
+             + (_PARTS_PENDING_NOTE if (_open and _syn) else _syn) + "".join(_advice)
+             + _stray_fence_note(filename, new_content, prev_content))
     if _end:
         _text += _finished_by_end_note(filename, _end)
     elif _open:
@@ -6072,9 +6128,17 @@ async def tool_write_file(filename: str, content: Any, sandbox_dir: Path, more_p
             try:
                 _held = _lstat_pinned(_root, path).st_size
             except (OSError, ValueError):
-                _held = 0
+                _held = -1
             _cpath = shlex.quote(_to_container_path(sandbox_dir, path))
-            if _held:
+            if _held == 0 and content == "" and not more_parts:
+                if path.name.lower() in _EMPTY_OK_NAMES:
+                    return ToolOutcome.ok(f"NOTE: '{filename}' is there and empty already; nothing was changed.",
+                                          world_changed=False)
+                return ToolOutcome.rejected(
+                    f"SYSTEM INSTRUCTION: '{filename}' is there and empty already, so nothing was changed. If it "
+                    f"should hold text, your text did not arrive. {_other_ways(_cpath)}.", world_changed=False,
+                    reason_code="already_empty")
+            if _held > 0:
                 return ToolOutcome.rejected(
                     f"SYSTEM INSTRUCTION: '{filename}' holds {_held:,} bytes and this write has no text, so it was "
                     f"NOT emptied and nothing was changed. If it should get new text, send that text in 'content'. "
@@ -6150,7 +6214,8 @@ async def tool_write_file(filename: str, content: Any, sandbox_dir: Path, more_p
         _advice: list = []
         syntax_note = await _syntax_feedback(path, filename, in_progress=bool(more_parts), root=_root,
                                              advice=_advice)
-        _stray_note = _fence_note + _empty_note + "".join(_advice) + _stray_note
+        _stray_note = (_fence_note + _empty_note + "".join(_advice)
+                       + ("" if more_parts else _stray_fence_note(filename, content)) + _stray_note)
         rewrite_note = note_full_rewrite(request_id_context.get() or "", rel_str, _prev_bytes) if _prev_bytes >= 0 else ""
         _text = (
             f"SUCCESS: Wrote {len(content)} chars to '{filename}'. "
@@ -6832,7 +6897,7 @@ def keep_before_replace(path: Path, filename: str, sandbox_dir, *, delete: bool 
                   if delete else bool(unread_rewrite_refusal(path, filename)))
         from .file_versions import keep_previous, versions_note
         # §4UY r1: the store is OUTSIDE the sandbox (GHOST_HOME); ids are relative to the workspace root
-        kept, skipped = keep_previous([path], _outer_root(sandbox_dir))
+        kept, skipped = keep_previous([path], _outer_root(sandbox_dir), removes=delete)
         if unseen and not kept and not skipped and not path.is_dir():
             # §5AT r2 F1: nothing new was kept (an append or edit of this request kept the file already) — the
             # note still says where the content the request had not read is
@@ -6920,22 +6985,14 @@ APPEND_MAX_FILE_BYTES = 64 * 1024 * 1024
 APPEND_DUP_MIN_CHARS = 200
 
 
-def _append_instead_hint(file_content: str, old: str, new: str) -> str:
-    """§4NU r6 (probe-4nu-story2): the model grew a story with `edit` —
-    old_string = the closing line, new_string = that line + the next chapter
-    — and story text repeats lines ("The end."), so the anchor was never
-    unique; it detoured into a second file and then a script. An edit that
-    only ADDS after text that ENDS the file is an append."""
-    try:
-        if (new.startswith(old) and len(new) > len(old)
-                and (old.endswith("\n") or new[len(old):].lstrip(" \t\r").startswith("\n"))   # new lines, not a longer value (§5BB)
-                and file_content.rstrip().endswith(old.rstrip())):
-            return (" This edit only ADDS text after the file's last lines — use "
-                    "operation='write' with append=true and content = just the new text "
-                    "(no anchor needed).")
-    except Exception:  # noqa: BLE001
-        pass
-    return ""
+def _adds_after_end(text: str, old: str, new: str) -> bool:
+    """THE condition for "this edit adds after the file's last lines" (§4NZ): ``new`` is ``old`` and more, the last
+    ``old`` ends ``text``, and what is added begins on a line of its own. `timeout = 3` → `timeout = 30` also starts
+    with ``old``: that is a longer value, not an addition (§5BB)."""
+    more = new[len(old):]
+    return (new.startswith(old) and len(new.strip()) > len(old.strip())
+            and (old.endswith("\n") or more.lstrip(" \t\r").startswith("\n"))
+            and not text[text.rfind(old) + len(old):].strip())
 
 
 class _AppendCut(Exception):
@@ -8872,7 +8929,7 @@ async def tool_file_versions(operation: str, filename: str, sandbox_dir: Path, v
     """§4UY C6/C21 r1: the versions a tool kept before overwriting or deleting ``filename`` (`versions`), and
     putting one back (`restore`, the newest unless ``version`` names a stamp). The store is outside the
     sandbox, so this is the model's only way to it."""
-    from .file_versions import folder_deletes, list_versions, restore_folder, restore_version, versions_below
+    from .file_versions import at_delete, folder_deletes, list_versions, restore_folder, restore_version, versions_below
     if not filename:
         return ToolOutcome.rejected("SYSTEM INSTRUCTION: 'path' is MANDATORY for versions/restore (the file "
                                     "whose earlier version you want).", reason_code="missing_path")
@@ -8893,7 +8950,8 @@ async def tool_file_versions(operation: str, filename: str, sandbox_dir: Path, v
             return ToolOutcome.ok(
                 f"'{filename}' is a folder; {len(below)} file(s) below it have kept versions"
                 + (f". Deletes of the whole folder: {', '.join(deletes)} — file_system(operation='restore', "
-                   f"path='{filename}') brings back what the last one took (version='<stamp>' for another)" if deletes
+                   f"path='{filename}') brings back what the last one took and is not there now; with "
+                   f"version='<stamp>' all that this delete took" if deletes
                    else f" — file_system(operation='restore', path='{filename}') brings back those that are not there now")
                 + ". One file: restore with its own path, as listed from the workspace root:\n" + "\n".join(shown)
                 + (f"\n  … and {more} more (name a folder below it to see them)" if more > 0 else ""),
@@ -8908,7 +8966,8 @@ async def tool_file_versions(operation: str, filename: str, sandbox_dir: Path, v
                                   world_changed=False)
         return ToolOutcome.ok(f"Kept versions of '{filename}' (oldest first; restore one with "
                               f"file_system(operation='restore', path='{filename}', version='<stamp>')):\n"
-                              + "\n".join(f"  {v.rsplit('@', 1)[1]}" for v in vs), world_changed=False)
+                              + "\n".join(f"  {v.rsplit('@', 1)[1]}" + (" (as it was when it was deleted)"
+                                          if at_delete(v) else "") for v in vs), world_changed=False)
     if below or deletes:
         try:
             _all = tuple(_fold(p) for p in path.resolve().relative_to(Path(root).resolve()).parts) == ("projects",)
@@ -8920,7 +8979,8 @@ async def tool_file_versions(operation: str, filename: str, sandbox_dir: Path, v
         done, failed, msg = await asyncio.to_thread(restore_folder, path, root, version)
         real_root = Path(os.path.realpath(root))
         for f in done:
-            _mark_written(real_root / f)
+            if not f.endswith("/"):
+                _mark_written(real_root / f)
         note = note_project_writes_hook(sandbox_dir, [str(real_root / f) for f in done]) if done else ""
         note = ("\n" + note) if note else ""
         if failed and done:
@@ -9491,14 +9551,18 @@ def write_text_lost(args: dict) -> bool:
     return isinstance(text, str) and not text.strip() and _on(args.get("more_parts")) and not _on(args.get("append"))
 
 
+def _other_ways(shell_path: str) -> str:
+    """Two ways to send a text that did not arrive in 'content' (§4ZB)."""
+    return ("Put 'content' DIRECTLY after 'path', and 'append' / 'more_parts' after it, and send a shorter part "
+            "(under ~5KB). Or write the file with execute, where the text is part of the one field: "
+            f"command=\"cat > {shell_path} <<'EOF'\\n<the text>\\nEOF\" (`cat >>` adds to its end)")
+
+
 def empty_write_message(path: str, finish_hint: str = "", miss: int = 1) -> str:
     """What the model is told about a write without its text (§4ZB). From the second one in a row it is given two
     other ways: the same sentence five times changed nothing (req 96653946)."""
     way = ("Send the call again with the file's text in 'content'" if miss < 2 else
-           f"This is number {miss} in a row: write the call differently. Put 'content' DIRECTLY after 'path', and "
-           "'append' / 'more_parts' after it, and send a shorter part (under ~5KB). Or write the file with execute, "
-           f"where the text is part of the one field: command=\"cat > {shlex.quote(str(path))} <<'EOF'\\n<the text>"
-           "\\nEOF\" (`cat >>` adds to its end)")
+           f"This is number {miss} in a row: write the call differently. {_other_ways(shlex.quote(str(path)))}")
     return (f"SYSTEM BLOCK: file_system operation='write' on path={path!r} was not run: empty or missing 'content' "
             f"argument, so nothing was written. {way}{finish_hint}. (An EMPTY new file on purpose: content='' and no "
             "more_parts.)")

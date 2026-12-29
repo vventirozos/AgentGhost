@@ -625,7 +625,10 @@ def _keep_versions_before_run(command: str, sandbox_dir, container_workdir: str 
                                                  if not a.startswith("-") and a != t) if n and (hp / n).is_file()]
         if not removed and not written:
             return 0
-        kept, skipped = keep_previous(removed + written, root)
+        kept, skipped = keep_previous(removed, root, removes=True) if removed else ([], [])
+        if written:
+            _k, _s = keep_previous(written, root)
+            kept, skipped = kept + _k, skipped + _s
         if kept or skipped:
             # §4UY r1: a spent budget says "kept N of M"; the store is outside the sandbox (file_versions)
             pretty_log("File versions", f"{len(kept)} kept before the command ran"

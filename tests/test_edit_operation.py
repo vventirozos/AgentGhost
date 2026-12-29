@@ -442,7 +442,7 @@ async def test_a_failed_write_is_not_recorded_as_applied(ws, home):
         assert _rc(res) == "edit_write_failed", res
         assert not getattr(res, "is_rejection", False), res
         assert getattr(res, "world_changed", None) is False, res
-        assert "unchanged on disk" in str(res)
+        assert "nothing was written" in str(res)
         assert f.read_text() == "VALUE = 1\n"
         (row,) = read_ledger(home=home)
         assert row["applied"] is False

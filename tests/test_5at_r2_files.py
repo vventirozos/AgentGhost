@@ -163,7 +163,8 @@ async def test_every_keeper_keeps_one_version_per_request_the_content_from_befor
         for n in range(7):
             await step(ws, name, n)
             assert f.read_bytes() != before, (keeper, n)
-    assert _contents(f, ws) == [before], keeper
+    # §5BB: a delete also keeps what the request had made of the file, one per request
+    assert _contents(f, ws) == [before] + ([b"again 2\n"] if keeper == "delete_then_write" else []), keeper
     res = await fs(ws, operation="restore", path=name)
     assert str(res).startswith("SUCCESS") and f.read_bytes() == before
 
@@ -280,7 +281,8 @@ async def test_the_versions_of_every_file_follow_the_model(ws, monkeypatch, seed
     it and wrote it); an overwrite (or delete) of a file that exists and is not empty appends its content
     unless it is that request's own; a program or an upload that writes the file makes the content somebody
     else's; a failed edit, an edit that matches nothing, appends nothing; `restore` writes the newest
-    version. INVARIANT checked at the end of each request: the first version a request added to a file IS that
+    version. §5BB: a delete of a request's own content appends that content too, marked (one per kept "before"),
+    and `restore` over a file that stands never takes such a one. INVARIANT checked at the end of each request: the first version a request added to a file IS that
     file's content at the request's begin, and when nobody else touched the file it is the NEWEST version —
     what `restore` brings back."""
     from ghost_agent.api import routes
@@ -288,6 +290,8 @@ async def test_the_versions_of_every_file_follow_the_model(ws, monkeypatch, seed
     names = ["a.txt", "notes.md", "data.csv", "doc.pdf"]
     content = {n: None for n in names}             # the model's file content (None = no file)
     versions = {n: [] for n in names}
+    deleted = {n: [] for n in names}               # §5BB: what a request had made of a file it then deleted
+    slot = {n: False for n in names}               # the last of them belongs to the present "before"
     owner = {n: None for n in names}               # whose the present content is (None: nobody's we kept)
     counter = [0]
     left = _fail_writes(monkeypatch, 0)
@@ -300,7 +304,7 @@ async def test_the_versions_of_every_file_follow_the_model(ws, monkeypatch, seed
     def keep(n, scope):
         if content[n] and owner[n] != scope:
             versions[n].append(content[n])
-            owner[n] = scope
+            owner[n], slot[n] = scope, False
             return True
         return False
 
@@ -308,7 +312,9 @@ async def test_the_versions_of_every_file_follow_the_model(ws, monkeypatch, seed
         for n in names:
             on_disk = (ws / n).read_bytes() if (ws / n).exists() else None
             assert on_disk == content[n], (seed, step, n)
-            assert _contents(ws / n, ws) == versions[n], (seed, step, n)
+            ids = FV.list_versions(ws / n, ws)
+            held = [[FV.version_path(v, ws).read_bytes() for v in ids if FV.at_delete(v) is d] for d in (False, True)]
+            assert held == [versions[n], deleted[n]], (seed, step, n)
 
     for r in range(1, 9):
         _request(r)
@@ -358,6 +364,9 @@ async def test_the_versions_of_every_file_follow_the_model(ws, monkeypatch, seed
                 await fs(ws, operation="delete", path=n)
                 if keep(n, rid):
                     added.setdefault(n, cur)
+                elif cur != versions[n][-1]:
+                    deleted[n][len(deleted[n]) - slot[n]:] = [cur]
+                    slot[n] = True
                 content[n] = None
             elif op == "restore":
                 newest = versions[n][-1]

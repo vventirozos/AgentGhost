@@ -134,16 +134,36 @@ def continuation_messages(path: str, ask: str, head: str, tail: str, round_no: i
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
-def clean_round(text: str) -> tuple:
-    """(content, done) from a round's raw reply: thinking stripped, a fence
-    removed only when the WHOLE reply is wrapped in one (a fence line the
-    file itself needs is kept — §4NU's rule), the end marker consumed."""
+def _outer_fence_body(t: str) -> str | None:
+    """The text inside a fence round a whole reply that holds bare fences of its own (`<pre>` with ``` lines): its
+    first and last line are fences, and those between pair up without them. None = not that shape."""
+    from ..tools.file_system import _FENCE_LINE_RE
+    lines = t.strip().split("\n")
+    marks = [(i, m) for i, ln in enumerate(lines) if (m := _FENCE_LINE_RE.fullmatch(ln))]
+    if len(marks) < 2 or marks[0][0] != 0 or marks[-1][0] != len(lines) - 1 or marks[-1][1].group(2):
+        return None
+    inner = marks[1:-1]
+    if len(inner) % 2 or any(m.group(2) for _i, m in inner[1::2]):
+        return None
+    return "".join(x + "\n" for x in lines[1:-1])
+
+
+def clean_round(text: str, path: str = "") -> tuple:
+    """(content, done) from a round's raw reply: thinking stripped, the end marker consumed, and the fence round the
+    WHOLE reply left out (`file_system._fence_body`; a fence line the file itself needs is kept — §4NU's rule).
+    §5BB: in a file that is no Markdown (``path``) a reply that begins and ends with a fence is wrapped even when
+    bare fences stand inside: kept, the two lines would land in the middle of the file."""
+    from ..tools.file_system import _fence_body, _is_markdown
     t = _THINK_RE.sub("", str(text or ""))
-    from ..tools.file_system import _fence_body
-    body = _fence_body(t)               # §5BB: one rule for every text that goes into a file
-    t = t if body is None else body
     done = END_MARKER in t
-    if done:
+    for shown in ([t, t[:t.index(END_MARKER)]] if done else [t]):        # the marker inside the fence, or after it
+        body = _fence_body(shown)
+        if body is None and path and not _is_markdown(path):
+            body = _outer_fence_body(shown)
+        if body is not None:
+            t = body
+            break
+    if END_MARKER in t:
         t = t[:t.index(END_MARKER)]
     return t, done
 
@@ -501,7 +521,7 @@ async def continue_cut_write(context, path: str, inner, *, ask: str = "", llm=No
             choice = ((res or {}).get("choices") or [{}])[0]
             raw = ((choice.get("message") or {}).get("content") or "")
             finish = choice.get("finish_reason")
-            cont, done = clean_round(raw)
+            cont, done = clean_round(raw, path)
             _chatter = False
             _cut_tail = False
             if finish == "length" and not done:

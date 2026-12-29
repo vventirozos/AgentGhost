@@ -41,6 +41,10 @@ when that request first changed it.**
     forgets to note its write costs one version more, never a lost one.
     The request is its id AND its start (`sched-<task>` is the same id on every run); a caller with no
     request (the upload route) names its own ``scope`` and a ``window_s``.
+  * §5BB, a DELETE (``removes``): what this request had made of the file is kept too, as ``<stamp>d`` ("as it was
+    when it was deleted", one per request). Nothing else holds that text once the file is gone, and `delete`
+    promises that `restore` brings it back. It is what `restore` takes while the file is not there; once the file
+    stands again the invariant above holds: `restore` brings back the content from before the request.
   * a version younger than ``MIN_AGE_BEFORE_PRUNE_S`` is never pruned for the count; only the per-file byte
     cap (``MAX_BYTES_PER_FILE``) drops one, oldest first, and the result then says NOT kept.
   * ``discard_kept``: a write that failed and left the file whole takes its version back (it added nothing).
@@ -95,7 +99,14 @@ _last_sweep = 0.0
 #: §5AT M1: the store's own stamp shape (`_stamp`). A store entry is a version of the file whose name is
 #: EXACTLY what stands before its LAST `@<stamp>` — never a prefix test: `icon@2x@<stamp>` is a version of
 #: `icon@2x` and of nothing else (`name + "@"` made it one of `icon` too: pruned, listed and restored as icon's).
-_STAMP_RE = re.compile(r"\d{8}T\d{6}\.\d{6}Z")
+_STAMP_RE = re.compile(r"\d{8}T\d{6}\.\d{6}Zd?")
+#: §5BB: ends the stamp of a version that holds a file as it was when it was deleted
+_AT_DELETE = "d"
+
+
+def at_delete(version_id: str) -> bool:
+    """The version holds what a request had made of the file by the time it deleted it."""
+    return str(version_id).endswith("Z" + _AT_DELETE)
 
 
 def split_version(entry: str) -> Optional[Tuple[str, str]]:
@@ -311,9 +322,12 @@ def _prune(folder: Path, name: str) -> List[str]:
             except OSError:
                 return False
         left = []
-        over = len(olds) - KEEP_PER_FILE
-        for i, n in enumerate(olds):
-            if i < over and not _young(n) and _rm(n):
+        # §5BB: each kind has its own places: a version `at_delete` never pushes out a content from before a request
+        over = {kind: sum(at_delete(n) is kind for n in olds) - KEEP_PER_FILE for kind in (False, True)}
+        for n in olds:
+            kind = at_delete(n)
+            over[kind] -= 1
+            if over[kind] >= 0 and not _young(n) and _rm(n):
                 continue
             left.append(n)
         sizes = {}
@@ -339,8 +353,8 @@ def _prune(folder: Path, name: str) -> List[str]:
 
 #: §5AT r2 F1: (store key, workspace-relative file) -> [the scope that kept it last, when that scope FIRST kept
 #: it (monotonic), the file's real path, the stamp of what that scope left there (None = no file), when a keep
-#: last named the file (monotonic; r3), the kept version's stamp (§5BB)]. ONE entry
-#: per file: another scope's keep takes it over. This process only; bounded (oldest entries go first).
+#: last named the file (monotonic; r3), the kept version's stamp, that of its version at a delete ("" = none; §5BB)].
+#: ONE entry per file: another scope's keep takes it over. This process only; bounded (oldest entries go first).
 _FIRST_KEEP_MAX = 20000
 _first_keep: "dict" = {}
 
@@ -386,7 +400,7 @@ def _mark_kept(key, who: str, path: str, sig, stamp: str = "") -> None:
         for old in list(_first_keep)[: _FIRST_KEEP_MAX // 4]:
             _first_keep.pop(old, None)
     now = time.monotonic()
-    _first_keep[key] = [who, now, path, sig, now, stamp]
+    _first_keep[key] = [who, now, path, sig, now, stamp, ""]
 
 
 @contextlib.contextmanager
@@ -468,6 +482,17 @@ def discard_kept(kept: Iterable[str], root, *, scope: Optional[str] = None) -> i
     return n
 
 
+def _drop_version(store: Path, version_id: str) -> None:
+    """Remove one version of ``store``. Never raises."""
+    from ..utils.host_paths import unlink_under
+    try:
+        real = _real_store(store)
+        if real is not None:
+            unlink_under(Path(real), Path(real) / version_id)
+    except (OSError, ValueError):
+        pass
+
+
 def sweep(now: Optional[float] = None, force: bool = False) -> int:
     """Expire versions older than MAX_AGE_S and hold the store under MAX_STORE_BYTES (oldest first). Returns
     how many were removed. Runs at most once per SWEEP_EVERY_S unless ``force``."""
@@ -532,7 +557,7 @@ def _is_link_at(dfd: int, name: str) -> bool:
 
 def _stamp_time(name: str, default: float) -> float:
     try:
-        s = name.rsplit("@", 1)[1].rstrip("Z")
+        s = name.rsplit("@", 1)[1].rstrip("Zd")
         base, frac = (s.split(".", 1) + ["0"])[:2]
         import calendar
         return calendar.timegm(time.strptime(base, "%Y%m%dT%H%M%S")) + float("0." + frac)
@@ -569,7 +594,7 @@ def _walk_pinned(p: Path, root):
 
 
 def keep_previous(paths: Iterable, root, *, scope: Optional[str] = None,
-                  window_s: Optional[float] = None) -> Tuple[List[str], List[str]]:
+                  window_s: Optional[float] = None, removes: bool = False) -> Tuple[List[str], List[str]]:
     """Version each existing file in ``paths`` (a directory: its files, generated folders skipped) under the
     store. An item may be ``(path, match)``: a walk then keeps only the entries ``match(rel, is_dir)`` accepts
     (a matched folder: all of it) — a narrowed `find … -name '*.py' -delete` (§4UY r2 m4). Returns (kept, skipped): kept = version ids ("<rel>@<stamp>"); skipped = "<file>: why" lines, the
@@ -578,7 +603,10 @@ def keep_previous(paths: Iterable, root, *, scope: Optional[str] = None,
     §5AT r2 F1 (the module docstring's invariant): a file this request — or ``scope`` within ``window_s`` —
     has already kept a version of, and that still holds what that request left there, is NOT kept again: its
     kept version is the content from before the request, and that is what `restore` must find. Such a file is
-    in neither list (nothing new to say)."""
+    in neither list (nothing new to say).
+
+    §5BB ``removes``: the paths are about to be deleted. A file of the kind above that has changed since its kept
+    version is then kept once more, as it is now (`at_delete`)."""
     kept: List[str] = []
     skipped: List[str] = []
     try:
@@ -605,6 +633,8 @@ def keep_previous(paths: Iterable, root, *, scope: Optional[str] = None,
             rel = _rel_of(Path(folder), root)
             if rel is not None and len(generated) < 50:
                 generated.append(rel.as_posix() + "/")
+                if folder_took is not None:
+                    folder_took["generated"].append(rel.as_posix() + "/")
         except Exception:  # noqa: BLE001
             pass
 
@@ -623,40 +653,55 @@ def keep_previous(paths: Iterable, root, *, scope: Optional[str] = None,
                 folder_took["empty"].append([rel.as_posix(), stat.S_IMODE(st.st_mode) & 0o777])
             return                                    # an empty file loses nothing; a FIFO is never read
         mark = (store.name, rel.as_posix())
-        if who and _already_kept(mark, who, window_s):
-            if folder_took is not None and _first_keep[mark][5]:
-                folder_took["files"].append(f"{rel.as_posix()}@{_first_keep[mark][5]}")
+        mine = _first_keep[mark] if who and _already_kept(mark, who, window_s) else None
+        before = f"{rel.as_posix()}@{mine[5]}" if mine and mine[5] else ""
+        if mine and (not removes or (before and _holds_now(before, root))):
+            if folder_took is not None and before:
+                folder_took["files"].append(before)
             return                                    # §5AT r2 F1: this request's "before" is already kept
+
+        def _not_kept(why: str) -> None:
+            if before:
+                why += "; it is kept as it was before this request"
+                if folder_took is not None:
+                    folder_took["files"].append(before)
+            skipped.append(f"{rel.as_posix()}: {why}")
         seen += 1
         size = 0 if is_link else st.st_size
         if size > MAX_FILE_BYTES:
-            skipped.append(f"{rel.as_posix()}: {size:,} bytes, over the {MAX_FILE_BYTES // (1024 * 1024)} MB "
-                           "version limit")
+            _not_kept(f"{size:,} bytes, over the {MAX_FILE_BYTES // (1024 * 1024)} MB version limit")
             return
         if budget_files <= 0 or size > budget_bytes:
             spent = True
+            if before and folder_took is not None:
+                folder_took["files"].append(before)
             return
         folder = _safe_dir(store, rel.parent)
         if folder is None:
-            skipped.append(f"{rel.as_posix()}: the version folder is not safe to write")
+            _not_kept("the version folder is not safe to write")
             return
-        dest = folder / f"{rel.name}@{stamp}"
+        at = stamp + _AT_DELETE if mine else stamp
+        dest = folder / f"{rel.name}@{at}"
         real = _real_store(store)
         if real is None or not _inside(os.path.realpath(dest.parent), real):
-            skipped.append(f"{rel.as_posix()}: the version folder is not safe to write")
+            _not_kept("the version folder is not safe to write")
             return
         try:
             _copy_one(Path(os.path.realpath(root)) / rel, dest, src_root=Path(os.path.realpath(root)))
         except (OSError, ValueError) as e:
-            skipped.append(f"{rel.as_posix()}: {type(e).__name__}")
+            _not_kept(type(e).__name__)
             return
         _carry_outside_row(p, dest)                     # §4UY N6: a kept version of outside bytes is outside
         budget_files -= 1
         budget_bytes -= size
-        kept.append(f"{rel.as_posix()}@{stamp}")
+        kept.append(f"{rel.as_posix()}@{at}")
         if folder_took is not None:
             folder_took["files"].append(kept[-1])
-        if who:
+        if mine:
+            if mine[6]:                                 # one per request, or a delete-and-write loop fills the slots
+                _drop_version(store, f"{rel.as_posix()}@{mine[6]}")
+            mine[6] = at
+        elif who:
             _mark_kept(mark, who, os.path.join(os.path.realpath(root), str(rel)),
                        _file_sig(None, st), stamp)        # the stamp from BEFORE the copy
         forced = _prune(folder, rel.name)
@@ -679,7 +724,8 @@ def keep_previous(paths: Iterable, root, *, scope: Optional[str] = None,
                 if p.name in SKIP_DIRS:
                     _generated(p)
                     continue                          # `rm -rf node_modules build`: rebuilt, never written
-                folder_took = {"files": [], "empty": [], "not_kept": []} if match is None else None
+                folder_took = ({"files": [], "empty": [], "dirs": [], "generated": [], "not_kept": []}
+                               if match is None else None)
                 _skips = len(skipped)
                 taken: List[str] = []                 # folders the filter matched: everything under them goes
                 for d, dirs, names, _dfd in _walk_pinned(p, root):
@@ -689,6 +735,12 @@ def keep_previous(paths: Iterable, root, *, scope: Optional[str] = None,
                         except OSError:
                             return False
                     links = sorted(x for x in dirs if _is_link(x) and x not in names)
+                    _drel = _rel_of(Path(d), root) if folder_took is not None else None
+                    if _drel is not None:
+                        if not dirs and not names and len(folder_took["dirs"]) < _FOLDER_EMPTY_MAX:
+                            folder_took["dirs"].append(_drel.as_posix())
+                        if ".git" in dirs:
+                            skipped.append(f"{_drel.as_posix()}/.git/: version control data is not kept")
                     for x in sorted(dirs):
                         if x in SKIP_DIRS and not _is_link(x):
                             _generated(os.path.join(d, x))
@@ -729,7 +781,7 @@ def keep_previous(paths: Iterable, root, *, scope: Optional[str] = None,
 def _note_folder(store: Path, rel: Optional[Path], stamp: str, took: dict) -> None:
     """§5BB: write what the keep of the whole folder ``rel`` took (`_FOLDER_MARK`). Never raises."""
     try:
-        if rel is None or not (took["files"] or took["empty"]):
+        if rel is None or not any(took.values()):
             return
         folder = _safe_dir(store, rel)
         if folder is None:
@@ -913,6 +965,11 @@ def _restore_into(src: Path, real_root: Path, target: Path) -> str:
             raise
 
 
+def _newest(ids: List[str], stands: bool) -> str:
+    """The version `restore` takes by itself: the newest, but for a file that is there now not one `at_delete`."""
+    return next((v for v in reversed(ids) if not (stands and at_delete(v))), ids[-1])
+
+
 def restore_version(path, root, version: str = "") -> Tuple[bool, str]:
     """Put a kept version of ``path`` back (the newest, or ``version`` — a stamp or a full id). The file it
     replaces is kept as a version first. Returns (ok, message)."""
@@ -926,14 +983,21 @@ def restore_version(path, root, version: str = "") -> Tuple[bool, str]:
                        + (f" — versions are kept under another spelling of that name: {', '.join(_other[:3])} "
                           f"(restore with that path)" if _other else ""))
     want = str(version or "").strip()
-    pick = vs[-1] if not want else next((v for v in reversed(vs) if v == want or v.endswith("@" + want)
-                                         or v.rsplit("@", 1)[1].startswith(want)), None)
+    if want:
+        pick = next((v for v in reversed(vs) if v == want or v.endswith("@" + want)), None) or next(
+            (v for v in reversed(vs) if v.rsplit("@", 1)[1].startswith(want)), None)
+    else:
+        pick = _newest(vs, os.path.lexists(Path(os.path.realpath(root)) / split_version(vs[-1])[0]))
     if pick is None:
         return False, f"no version '{want}' of '{path}' — kept: " + ", ".join(v.rsplit("@", 1)[1] for v in vs)
     ok, kept, said = _put_version_back(pick, root)
     if not ok:
         return False, said
     rel = split_version(pick)[0]
+    if at_delete(pick):
+        _older = [v for v in vs if v < pick and not at_delete(v)]
+        said += " (as it was when it was deleted" + (
+            f"; as it was before that request: version='{_older[-1].rsplit('@', 1)[1]}'" if _older else "") + ")"
     return True, (f"restored '{rel}' from version {pick.rsplit('@', 1)[1]}"
                   + (f" (the content it replaced is kept as {kept})" if kept else "") + said)
 
@@ -1053,11 +1117,24 @@ def _make_empty(rel: str, bits: int, root: Path) -> bool:
     return True
 
 
+def _make_dir(rel: str, root: Path) -> bool:
+    """An empty folder of a deleted folder again. True when it was made."""
+    from ..utils.host_paths import pinned_parent
+    real_root = Path(os.path.realpath(root))
+    with pinned_parent(real_root, real_root / rel, create_dirs=True) as (dfd, name):
+        try:
+            os.mkdir(name, 0o755, dir_fd=dfd)
+            return True
+        except FileExistsError:
+            return False
+
+
 def restore_folder(path, root, version: str = "") -> Tuple[List[str], List[str], str]:
-    """§5BB: bring back what the latest delete of the folder ``path`` took (or the delete ``version`` names). A file
-    that stands there with other content is replaced, and that content is kept as a version first. Without a
-    recorded delete (one from before this was written, files deleted one by one): the newest version of each
-    file below it that is not there now. → (files written, reasons why others were not, the message)."""
+    """§5BB: bring back what the latest delete of the folder ``path`` took and is not there now. With ``version`` (the
+    stamp of a delete) all that this delete took: a file that stands there with other content is replaced, and
+    that content is kept as a version first. Without a recorded delete (one from before this was written, files
+    deleted one by one): the newest version of each file below it that is not there now.
+    → (files written and empty folders made (with a `/`), reasons why others were not, the message)."""
     root = Path(root)
     rel, folder = _folder_rel(path, root)
     shown = rel.as_posix() if rel is not None else Path(str(path)).name
@@ -1070,6 +1147,9 @@ def restore_folder(path, root, version: str = "") -> Tuple[List[str], List[str],
     ids: List[str] = []
     empty: List[list] = []
     failed: List[str] = []
+    dirs: List[str] = []
+    generated: List[str] = []
+    real_root = Path(os.path.realpath(root))
     if pick is not None:
         from ..utils.host_paths import read_capped
         try:
@@ -1078,21 +1158,26 @@ def restore_folder(path, root, version: str = "") -> Tuple[List[str], List[str],
             ids = [str(x) for x in took.get("files") or []]
             empty = [x for x in took.get("empty") or [] if isinstance(x, list) and len(x) == 2]
             failed = [f"{x} (not kept at the delete)" for x in took.get("not_kept") or []]
+            dirs = [str(x) for x in took.get("dirs") or []]
+            generated = [str(x) for x in took.get("generated") or []]
         except (OSError, ValueError, AttributeError) as e:
             return [], [], f"what the delete of '{shown}' took cannot be read ({type(e).__name__})"
     else:
-        real_root = Path(os.path.realpath(root))
         ids = [f"{f}@{st[-1]}" for f, st in versions_below(path, root).items() if not os.path.lexists(real_root / f)]
     # every id is a file below THIS folder, whatever the list says
     ids = [i for i in ids if split_version(i) and i.startswith(shown + "/") and ".." not in Path(i).parts]
     done: List[str] = []
     replaced: List[str] = []
     said: List[str] = []
+    left: List[str] = []
     same = 0
     for i in ids:
         f = split_version(i)[0]
         if _holds_now(i, root):
             same += 1
+            continue
+        if not want and os.path.lexists(real_root / f):
+            left.append(f)                            # only what is missing, unless the delete is named
             continue
         ok, kept, more = _put_version_back(i, root)
         if not ok:
@@ -1110,18 +1195,34 @@ def restore_folder(path, root, version: str = "") -> Tuple[List[str], List[str],
         except (OSError, ValueError, TypeError) as e:
             failed.append(f"{f}: {type(e).__name__}")
 
+    made: List[str] = []
+    for f in dirs:
+        try:
+            if (f == shown or f.startswith(shown + "/")) and ".." not in Path(f).parts:
+                if _make_dir(f, root):
+                    made.append(f + "/")
+        except (OSError, ValueError) as e:
+            failed.append(f"{f}/: {type(e).__name__}")
+
     def _some(items: List[str], n: int = 5) -> str:
         return ", ".join(items[:n]) + (f" (+{len(items) - n} more)" if len(items) > n else "")
-    if not done and not failed and not same:
+    if not done and not failed and not same and not left and not dirs and not generated:
         return [], [], f"nothing is kept below the folder '{shown}' that is not there now"
     msg = (f"{len(done)} file(s) of the folder '{shown}' " + (f"from its delete of {pick}" if pick else
            "that were not there, each in its newest version") + (f": {_some(done)}" if done else ""))
     if same:
         msg += f"; {same} already held that content"
+    if made:
+        msg += f"; {len(made)} empty folder(s): {_some(made)}"
+    if left:
+        msg += (f"; {len(left)} are there now with other content and were left as they are: {_some(left)} "
+                f"(version='{pick}' puts those of the delete in their place)")
+    if generated:
+        msg += f"; not in it: {_some(generated)} (generated folders are not kept)"
     if replaced:
         msg += f"; newer content was replaced and is kept: {_some(replaced)}"
     if said:
         msg += f"; {_some(said)}"
     if failed:
         msg += f"; NOT restored: {_some(failed)}"
-    return done, failed, msg
+    return done + made, failed, msg
