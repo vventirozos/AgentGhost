@@ -396,11 +396,22 @@ def apply_human_label(agent: Any, request_id: str, signal: str,
             # §4MI: a 👎 reaches the turn's EPISODE too (a late refute and
             # the owner's correction already did; the thumb did not, so the
             # episode kept saying SUCCESS and was handed out as how-to)
-            if not positive:
+            if positive:
+                # §5BH: and a 👍 takes back what a 👎 or a correction had set there (the turn record and the diary
+                # were set right, the episode said "wrong" for good)
+                try:
+                    _em = getattr(getattr(agent, "context", None), "episodic_memory", None)
+                    if callable(getattr(_em, "undo_owner_mark", None)):
+                        _em.undo_owner_mark(str(rid or ""), trigger=str(getattr(traj, "user_request", "") or ""),
+                                            profile_memory=getattr(agent.context, "profile_memory", None))
+                except Exception as _ree:  # noqa: BLE001
+                    logger.debug("episode mark not taken back: %s", _ree)
+            else:
                 try:
                     _rel = getattr(agent, "_relabel_episode", None)
                     if callable(_rel):
-                        _rel(rid, "the owner marked this answer wrong",
+                        from ..memory.episodes import MARK_THUMB
+                        _rel(rid, MARK_THUMB,
                              trigger=str(getattr(traj, "user_request", "") or ""))
                 except Exception as _ree:  # noqa: BLE001
                     logger.debug("episode relabel on thumb skipped: %s", _ree)

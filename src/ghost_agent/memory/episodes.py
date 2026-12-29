@@ -251,6 +251,15 @@ _CONTENT_FREE_TRIGGER_RE = re.compile(
     re.IGNORECASE)
 
 
+#: the notes that stand before the outcome of an episode proven wrong after it was recorded: the owner's own …
+OWNER_MARKS = MARK_THUMB, MARK_CORRECTION = "the owner marked this answer wrong", "the owner corrected this answer"
+#: … on an episode that was a failure already …
+_FAILED_BEFORE = "; it had failed before"
+_OWNER_NOTES = tuple(m + end for m in OWNER_MARKS for end in (_FAILED_BEFORE, ""))
+#: … and the late check's
+REFUTED_NOTE = "refuted after the reply"
+
+
 class EpisodicMemory:
     """SQLite-backed episodic memory with vector-searchable triggers.
 
@@ -1592,6 +1601,42 @@ class EpisodicMemory:
             conn.commit()
         return int(n or 0)
 
+    def _marked_ids(self, conn, rid: str, trg: str) -> list:
+        """The episode of request ``rid``; without one the most recent that records exactly the request ``trg``."""
+        if rid:
+            return [r[0] for r in conn.execute("SELECT id FROM episodes WHERE req_id = ?", (rid,))]
+        return [r[0] for r in conn.execute(
+            "SELECT id FROM episodes WHERE trigger = ? ORDER BY timestamp DESC LIMIT 1", (trg,))] if trg else []
+
+    def undo_owner_mark(self, req_id: str, trigger: str = "", profile_memory=None) -> int:
+        """§5BH: the owner's 👍 takes back what a 👎 or a correction of theirs had set (``OWNER_MARKS``): the note goes,
+        and the episode is a success again when it was one before the mark. A failure it had for another reason, or a
+        later "refuted", stays. Returns the rows changed."""
+        rid = str(req_id or "").strip()
+        trg = _redact((_hidden_scrubber(profile_memory) or (lambda s: s))(str(trigger or "")))[:500]
+        n = 0
+        with self._lock, closing(sqlite3.connect(self.db_path)) as conn:
+            for i in self._marked_ids(conn, rid, trg) or self._marked_ids(conn, "", trg):
+                row = conn.execute("SELECT outcome, req_id FROM episodes WHERE id = ?", (i,)).fetchone()
+                if rid and row[1] and row[1] != rid:
+                    continue                          # the same words in another request: its mark is not this one's
+                rest, others, was_good, mine = str(row[0] or ""), "", False, False
+                while True:
+                    note = next((x for x in (*_OWNER_NOTES, REFUTED_NOTE) if rest.startswith(f"[{x}] ")), None)
+                    if note is None:
+                        break
+                    rest = rest[len(note) + 3:]
+                    if note in _OWNER_NOTES:
+                        mine, was_good = True, was_good or not note.endswith(_FAILED_BEFORE)
+                    else:
+                        others += f"[{note}] "
+                if mine:
+                    conn.execute("UPDATE episodes SET outcome = ?, outcome_success = CASE WHEN ? THEN 1 ELSE "
+                                 "outcome_success END WHERE id = ?", (others + rest, was_good and not others, i))
+                    n += 1
+            conn.commit()
+        return n
+
     def mark_outcome(self, req_id: str, success: bool, note: str = "", trigger: str = "",
                      profile_memory=None) -> int:
         """Relabel the episode recorded for request ``req_id`` (§4LA: a late
@@ -1609,19 +1654,18 @@ class EpisodicMemory:
         if not rid and not trg:
             return 0
         with self._lock, closing(sqlite3.connect(self.db_path)) as conn:
-            if rid:
-                ids = [r[0] for r in conn.execute("SELECT id FROM episodes WHERE req_id = ?", (rid,))]
-            else:
-                # no request id (the correction path knows the TURN's text):
-                # the most recent episode recording exactly that request
-                ids = [r[0] for r in conn.execute(
-                    "SELECT id FROM episodes WHERE trigger = ? ORDER BY timestamp DESC LIMIT 1", (trg,))]
+            # no request id: the correction path knows the TURN's text
+            ids = self._marked_ids(conn, rid, trg)
             for i in ids:
+                own = note
+                if note in OWNER_MARKS and not success and conn.execute(
+                        "SELECT outcome_success FROM episodes WHERE id = ?", (i,)).fetchone()[0] == 0:
+                    own = note + _FAILED_BEFORE           # §5BH: what `undo_owner_mark` may not turn into a success
                 # §4WN (C3): the note is PREFIXED whole — a `substr(…, 1, 1000)`
                 # here cut the outcome's TAIL (its status) that the writer kept
                 conn.execute("UPDATE episodes SET outcome_success = ?, outcome = ? || outcome "
                              "WHERE id = ? AND outcome NOT LIKE ?",
-                             (1 if success else 0, (f"[{note}] " if note else ""), i, f"[{note}]%"))
+                             (1 if success else 0, (f"[{own}] " if note else ""), i, f"[{note}%"))
             conn.commit()
             return len(ids)
 

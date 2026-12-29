@@ -24446,7 +24446,8 @@ class GhostAgent:
             )
             # the episode of this turn stops saying SUCCESS (§4LA)
             try:
-                self._relabel_episode(str(request_id_context.get() or ""), "refuted after the reply")
+                from ..memory.episodes import REFUTED_NOTE as _REFUTED_NOTE
+                self._relabel_episode(str(request_id_context.get() or ""), _REFUTED_NOTE)
             except Exception:  # noqa: BLE001
                 pass
             # (§4TD: no lesson retraction — the lesson store is removed.)
@@ -37327,7 +37328,8 @@ class GhostAgent:
         # the corrected turn's episode stops saying SUCCESS (§4LA)
         try:
             # §4WN r7: the text exactly as the writer was given it (≤ 4000)
-            self._relabel_episode("", "the owner corrected this answer",
+            from ..memory.episodes import MARK_CORRECTION
+            self._relabel_episode("", MARK_CORRECTION,
                                   trigger=str(getattr(traj, "user_request", "") or "")[:4000])
         except Exception:  # noqa: BLE001
             pass
