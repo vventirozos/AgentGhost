@@ -9321,7 +9321,7 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
                 doc.close()
                 if not text.strip():
                     text = (f"[This page holds no text — it is a scan, a picture or blank. To read it: "
-                            f"vision_analysis(action='extract_text_pdf', target='{filename}').]")
+                            f"vision_analysis(action='extract_text_pdf', target='{filename}', page={page}).]")
                 if len(text) > chunk_size:                     # §4PF (F11): a page is bounded like a text chunk
                     _more = (f"raise chunk_size (up to {max_chunk:,}) for the rest" if chunk_size < max_chunk else
                              f"all of it: `pdftotext -f {page} -l {page} "

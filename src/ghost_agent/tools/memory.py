@@ -2072,13 +2072,15 @@ async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, langu
                 _scans = list(getattr(stats, "empty_pages", []) or [])
                 if not _scans:
                     return "Error: Extracted text is empty."
-                # §5BA: a scan. The vision tool reads the pages as pictures, ten at most (`tools/vision.py`)
+                # §5BA: a scan. The vision tool reads the pages as pictures, some in one call (`tools/vision.py`)
+                from .vision import PDF_PAGES_TEXT
                 _n = int(stats.pages_total or len(_scans))
                 return (f"Error: Extracted text is empty. '{filename}' is a scan: its {_n} page(s) are pictures with no "
                         f"text in them, so nothing was stored. To read it, call "
                         f"vision_analysis(action='extract_text_pdf', target='{filename}')"
-                        + (f" — it reads the first 10 of the {_n} pages; for the rest, split the file into parts of "
-                           f"10 pages with execute and call it on each part." if _n > 10 else "."))
+                        + (f" — one call reads {PDF_PAGES_TEXT} of the {_n} pages; for the next ones add "
+                           f"page={PDF_PAGES_TEXT + 1}, and so on: each answer names the next call."
+                           if _n > PDF_PAGES_TEXT else "."))
 
             # STRUCTURE, persisted (request e0f4a8bd): the TOC was computed
             # to build the breadcrumbs and then dropped, leaving no route to
