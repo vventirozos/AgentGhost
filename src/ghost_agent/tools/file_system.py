@@ -26,7 +26,7 @@ from ..utils.helpers import socks_url_with_identity
 from ..utils.helpers import request_new_tor_identity  # noqa: F401  pylint: disable=unused-import
 # §4XC: every host image decode refuses a decompression bomb (> 2×20M px)
 from ..utils.host_paths import cap_image_pixels as _cap_image_pixels
-from ..utils.text_lines import LineSource, decode_window, show_nuls, split_lines, utf16_encoding
+from ..utils.text_lines import LineSource, decode_window, show_nuls, utf16_encoding
 _cap_image_pixels()
 
 def _pin_root(sandbox_dir) -> Path:
