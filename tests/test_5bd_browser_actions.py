@@ -27,11 +27,26 @@ async def _drip(w):
         await w.drain()
         await asyncio.sleep(0.1)
 
+
+def _big(name):
+    """30 MB, of which the last byte takes its time: two of them are under way together."""
+    async def send(w):
+        w.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 30000000\r\n"
+                f"Content-Disposition: attachment; filename={name}\r\nConnection: close\r\n\r\n".encode())
+        w.write(b"z" * 29_999_999)
+        await w.drain()
+        await asyncio.sleep(1.2)
+        w.write(b"z")
+        await w.drain()
+    return send
+
+
 page("/timer", f"""<title>T</title><button id=b>b</button><p id=out>-</p><button id=slow disabled>s</button>
 <script>setTimeout(()=>{{{ASK};window.open('/other')}},1500);setTimeout(()=>slow.disabled=false,2500)</script>""")
 page("/orders", """<title>Orders</title><form method=post action=/deleted><button id=del
 onclick="return confirm('Delete order 7?')">Delete</button></form><button id=answered
-onclick="fetch('/saved').then(()=>alert('Saved.'))">Save</button>""")
+onclick="fetch('/saved').then(()=>document.title='answer '+confirm('Save it?'))">Save</button><button id=freeze
+onclick="fetch('/bought');setTimeout(()=>{const t=Date.now();while(Date.now()-t<12000);},100)">f</button>""")
 page("/deleted", stream=_no_answer)
 page("/saved", "{}", ctype="application/json", delay=1.2)
 page("/opener", "<title>O</title><button id=buy onclick=\"fetch('/bought');window.open('/self')\">Buy</button>order page")
@@ -58,8 +73,8 @@ page("/choice", "<title>C</title><select id=s onchange=\"document.title='chose '
      "<option value=0>1<option value=1>2</select>")
 page("/files", """<title>Files</title><button id=many onclick="for(let i=0;i<10;i++)save('/part'+i)">m</button>
 <button id=two onclick="save('/big0');setTimeout(()=>save('/big1'),150)">t</button>
-<button id=notes onclick="for(let i=0;i<10;i++)alert('note '+i);save('/part1')">n</button>
-<button id=drip onclick="save('/drip')">d</button><a id=gz href=/src.tar.gz>g</a><a id=login href=/data.gz>l</a>
+<button id=notes onclick="for(let i=0;i<10;i++)alert('note '+i);confirm('Go on?');save('/part1')">n</button>
+<button id=drip onclick="save('/drip')">d</button><a id=gz href=/table.csv.gz>g</a><a id=login href=/data.gz>l</a><a id=plain href=/data.dat.gz>p</a>
 <a id=away href=/part1 onclick="setTimeout(()=>location='/other',300)">a</a>
 <script>function save(u){const a=document.createElement('a');a.href=u;a.download='';document.body.append(a);a.click()}
 </script>""")
@@ -67,13 +82,14 @@ for _i in range(10):
     page(f"/part{_i}", f"a,b\n{_i},2\n", ctype="text/csv",
          headers={"Content-Disposition": f"attachment; filename=part{_i}.csv"})
 for _i in range(2):
-    page(f"/big{_i}", b"z" * 30_000_000, ctype="application/octet-stream",
-         headers={"Content-Disposition": f"attachment; filename=big{_i}.bin"})
+    page(f"/big{_i}", stream=_big(f"big{_i}.bin"))
 page("/drip", stream=_drip)
-page("/src.tar.gz", gzip.compress(b"\0" * 5000), ctype="application/x-gzip", headers={
-    "Content-Encoding": "gzip", "Content-Disposition": "attachment; filename=src.tar.gz"})
+page("/table.csv.gz", gzip.compress(b"id,name\n1,Elena\n"), ctype="text/csv", headers={
+    "Content-Encoding": "gzip", "Content-Disposition": "attachment; filename=table.csv.gz"})
 page("/data.gz", gzip.compress(b"<!doctype html><html>please sign in</html>"), ctype="application/octet-stream",
      headers={"Content-Disposition": "attachment; filename=data.gz"})
+page("/data.dat.gz", gzip.compress(b"<!doctype html><html>please sign in</html>"), headers={
+    "Content-Encoding": "gzip", "Content-Disposition": "attachment; filename=data.dat.gz"})
 
 
 def _asked(path):
@@ -94,9 +110,10 @@ def test_a_timers_question_is_no_consequence_of_a_step(web, steps):  # noqa: F81
     assert 'ASKED BY ITSELF: "Cancel your subscription?" and was answered: no' in r
 
 
-def test_a_message_after_the_steps_own_request_is_the_steps(web):  # noqa: F811
+def test_a_question_after_the_steps_own_request_is_the_steps(web):  # noqa: F811
+    """Fails where a question that comes with the answer to the click's request, after 1.2 s, is told no."""
     r = str(web.steps("/orders", click("#answered"), READ))
-    assert 'MESSAGE FROM THE PAGE: "Saved."' in r
+    assert "FINAL_TITLE: answer true" in r and 'THE PAGE ASKED: "Save it?" and was answered: yes' in r
 
 
 def test_the_clicks_question_is_answered_though_the_page_asked_the_same_before(web):  # noqa: F811
@@ -117,6 +134,14 @@ def test_a_click_that_was_sent_is_not_a_click_that_failed(web, how):  # noqa: F8
     assert _asked("/deleted") == 1 and "never became" not in str(r) and time.monotonic() - t < 25
     assert '"Delete order 7?" and was answered: yes' in str(r) and r.status.value == "partial"
     assert "WAS done" in str(r) and "twice" in str(r) and f"{S}/deleted" in str(r)
+    assert "only what followed failed" not in str(r)                  # what is missing is named: the answer
+
+
+def test_a_page_that_freezes_after_the_click_does_not_hide_the_click(web):  # noqa: F811
+    """Fails where the click was done, the page cannot be read any more, and the result reads as a failed click."""
+    r = web("click", "/orders", selector="#freeze", timeout_ms=5000)
+    assert _asked("/bought") == 1 and "THE CLICK WAS DONE, only what followed failed" in str(r)
+    assert r.status.value == "partial"
 
 
 def test_a_click_runs_once_though_its_page_closes_itself(web):  # noqa: F811
@@ -192,11 +217,12 @@ def test_a_request_that_hangs_does_not_slow_every_click(web):  # noqa: F811
 
 
 def test_frames_are_read_together_and_a_silent_one_is_named(web):  # noqa: F811
+    """Fails where one advert frame that never answers costs the reader the frames after it, or is not mentioned."""
     t = time.monotonic()
-    r = str(web("navigate", "/frames", wait_until="commit"))
     r = str(web.steps("/frames", {"action": "wait_for_selector", "selector": "iframe[name=f1]"}, READ,
-                      wait_until="commit")) or r
-    assert re.search(r"f1 \(\d+ characters\)", r) and time.monotonic() - t < 25
+                      wait_until="commit"))
+    assert re.search(r"f1 \(\d+ characters\)", r) and r.count("(not loaded yet, could not be read)") == 2
+    assert time.monotonic() - t < 15
 
 
 def test_a_list_takes_the_value_before_the_text(web):  # noqa: F811
@@ -236,9 +262,11 @@ def test_all_files_together_have_a_limit(web, monkeypatch):  # noqa: F811
     assert _here(web) == ["big0.bin"] and "together larger than 40 MB" in str(r) and r.status.value == "partial"
 
 
-def test_messages_do_not_hide_a_file(web):  # noqa: F811
+def test_messages_do_not_hide_a_file_or_a_question(web):  # noqa: F811
+    """Fails where the ninth thing that happened is only counted, whatever it is."""
     r = str(web("click", "/files", selector="#notes"))
     assert "FILE SAVED" in r and _here(web) == ["part1.csv"] and "and 2 more like it" in r
+    assert '"Go on?" and was answered: yes' in r
 
 
 def test_a_file_that_never_ends_is_said_to_be_slow(web):  # noqa: F811
@@ -254,14 +282,17 @@ def test_an_address_that_is_a_file_is_saved_as_asked(web, how):  # noqa: F811
 
 
 def test_a_gz_the_browser_unpacked_is_named_as_unpacked(web):  # noqa: F811
+    """Fails where a file that was packed only for the way is called packed, or "plain text, not a .gz file"."""
     r = str(web("click", "/files", selector="#gz"))
-    data = (web.ws / "src.tar.gz").read_bytes()
-    assert ("it is NOT packed" in r) is (data[:2] != b"\x1f\x8b") and "FILE SAVED: SUCCESS" in r
+    assert (web.ws / "table.csv.gz").read_bytes() == b"id,name\n1,Elena\n"
+    assert "it is NOT packed" in r and "FILE SAVED: SUCCESS" in r and "STATUS: OK" in r
 
 
 def test_a_packed_sign_in_page_is_not_the_file(web):  # noqa: F811
     r = web("click", "/files", selector="#login")
     assert "HTML page, packed" in str(r) and r.status.value == "partial"
+    r = web("click", "/files", selector="#plain")                     # packed only for the way
+    assert "HTML page" in str(r) and r.status.value == "partial"
 
 
 def test_a_dark_web_file_is_known_by_the_page_it_came_from(web, monkeypatch):  # noqa: F811

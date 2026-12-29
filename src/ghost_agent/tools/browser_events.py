@@ -76,8 +76,13 @@ async def _land(ev: dict, sandbox_dir, page_url: str) -> None:
         if too_big:
             ev["state"] = "too_big"
             return
-        receipt = FS._download_receipt(url, name, target, total, None, head)
-        if FS._as_sent(name) and total and head[:2] != b"\x1f\x8b":     # Chromium unpacks what a server packed twice over
+        unpacked = FS._as_sent(name) and total and head[:2] != b"\x1f\x8b"     # Chromium does it when the server says gzip
+        inner = Path(name).stem if unpacked else ""               # data.csv.gz: judged as the .csv it now is
+        if "." not in inner or (head.lstrip()[:14].lower().startswith((b"<!doctype html", b"<html"))
+                                and not inner.lower().endswith((".html", ".htm"))):
+            inner = ""                                                      # a sign-in page stays "not the file"
+        receipt = FS._download_receipt(url, name, target, total, None, head, holds=inner)
+        if unpacked:
             receipt = append_note(receipt, f" [The browser unpacked it on arrival: '{name}' holds the content itself, "
                                            "it is NOT packed. Use it as it is, without unpacking.]")
         ev.update(state="saved", saved_as=name, receipt=str(receipt),

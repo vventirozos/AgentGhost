@@ -806,7 +806,8 @@ class _Watch:
         if same and what.get("kind") != "file":
             same["times"] = same.get("times", 1) + 1
             return same
-        alike = [r for r in rows if r.get("kind") == what.get("kind")]      # nine messages do not hide a file
+        alike = [r for r in rows if (r.get("kind"), r.get("type"), r.get("answer")) ==      # nine messages hide
+                 (what.get("kind"), what.get("type"), what.get("answer"))]                  # no question that got a yes
         if len(alike) < _MAX_EVENTS:
             rows.append(what)
         else:
@@ -946,7 +947,7 @@ class _Watch:
                 yes = st["dialog"] != "dismiss"
             if yes and st["yes"] >= _MAX_YES:
                 yes = False
-            if yes:
+            if yes and kind != "alert":                 # a message is no question: five of them used up every yes
                 st["yes"] += 1
             self._note(st, kind="question", type=kind, text=text, answer="yes" if yes else "no",
                        **({"gave": _flat(give)} if yes and kind == "prompt" else {}))

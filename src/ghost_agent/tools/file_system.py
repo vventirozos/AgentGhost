@@ -7852,8 +7852,8 @@ def _redirected_to_a_page(url, final_url, suffix: str) -> bool:
 
 
 def _download_receipt(url, filename, target_path: Path, total: int, ctype, head: bytes,
-                      final_url: Optional[str] = None) -> str:
-    """§4PE (F6): what landed — size and type — and a warning when a 200
+                      final_url: Optional[str] = None, holds: str = "") -> str:
+    """``holds``: the name the content fits, when it is not ``filename`` (a .gz that came unpacked). §4PE (F6): what landed — size and type — and a warning when a 200
     carried an HTML page under a binary name (the §4LL "saved the error page
     as the photo" incident). The write is stamped as this request's, so a
     retry under the same name is not refused as an unread rewrite."""
@@ -7891,7 +7891,7 @@ def _download_receipt(url, filename, target_path: Path, total: int, ctype, head:
     # r5: only when the body is a page (HTML or text) — a real PDF behind a download gateway is the file
     if sniff_kind(head) in ("html/xml", "text") and _redirected_to_a_page(url, final_url, suffix):
         _why = "the link redirected to a page, not the file"
-    _why = _why or body_mismatch(filename, ctype, head, total) or _packed_mismatch(filename, head)
+    _why = _why or body_mismatch(holds or filename, ctype, head, total) or _packed_mismatch(filename, head)
     if _why:
         _code = ("download_html_body" if "HTML page" in _why else
                  "download_redirected_to_page" if "redirected" in _why else "download_wrong_type")
@@ -7904,7 +7904,7 @@ def _download_receipt(url, filename, target_path: Path, total: int, ctype, head:
             f"PARTIAL: {body} ⚠ {_why[:1].upper() + _why[1:]} — the site answered 200 with {_what}. "
             f"Do not use '{filename}' as the {suffix or 'file'}; try another source, and if none works, tell "
             f"the user.", world_changed=True, reason_code=_code)
-    _note = kind_note(filename, head)
+    _note = kind_note(holds or filename, head)
     return (f"SUCCESS: Downloaded '{_url_q}' to '{filename}' ({total:,} bytes, {ct}).{_via}"
             + (f" Note: {_note}." if _note else ""))
 
