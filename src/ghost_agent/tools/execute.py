@@ -2212,9 +2212,9 @@ def _only_looked(command: str, out) -> bool:
 
 
 def _named_paths(command: str, cwd: str, script: str = ""):
-    """(the container paths ``command`` names when it starts in ``cwd``, the folders it enters) with `cd` followed —
-    only the script when ``script`` is given; None when a folder is not known."""
-    paths, folders = [], []
+    """(the container paths ``command`` names when it starts in ``cwd``, the folders it enters, the paths as they are
+    written) with `cd` followed — only the script when ``script`` is given; None when a folder is not known."""
+    paths, folders, words = [], [], []
     for head, args, raw, _x in _shell_segments(command):
         if head in ("cd", "pushd", "popd"):
             to = next((a for a in args if not a.startswith("-")), "$")
@@ -2227,7 +2227,18 @@ def _named_paths(command: str, cwd: str, script: str = ""):
         for a in ([got[1]] if got else [] if script else args):
             if a and len(a) < 500 and not a.startswith("-") and not re.search(r"[$~*?<>\n]", a):
                 paths.append(os.path.normpath(os.path.join(cwd, a)))
-    return paths, folders
+                words.append(a)
+    return paths, folders, words
+
+
+_MISSING_RE = re.compile(r"No such file or directory|file or directory not found: ")
+
+
+def _said_missing(word: str, out) -> bool:
+    """A program of the command said that ``word`` is not there. A silent failure (`test -f x`, `ls | grep x`,
+    `cat x 2>/dev/null`) says nothing of the kind: it is the answer."""
+    rx = re.compile(r"(?<![\w./-])" + re.escape(word) + r"(?![\w/-]|\.\w)")
+    return any(_MISSING_RE.search(ln) and rx.search(ln) for ln in str(out or "")[-20000:].splitlines())
 
 
 def _found_elsewhere(command: str, out, sandbox_dir, cwd: str, retry: str, retry_cwd: str) -> str:
@@ -2235,8 +2246,9 @@ def _found_elsewhere(command: str, out, sandbox_dir, cwd: str, retry: str, retry
     the workspace on the host BEFORE anything runs again (§5BB review: `cd src && python3 game.py` was rerun from
     the root although game.py stood in the project's own top, and the rerun's `cd` error replaced the true one).
 
-    "" as well when the first run may have had an effect, when a folder the command enters does not exist there, or
-    when a file it did find would be missing there. Blocking file work: call it in a thread."""
+    "" as well when the first run may have had an effect or a folder the command enters does not exist there. A
+    command that only reads needs two things more: its own error names that file, and no other file it names stands
+    here (`ls | grep main.py` and `grep main.py README.md` answered with the files of the other folder). Blocking file work: call it in a thread."""
     from ..utils.host_paths import outer_root, stat_agent_path
     root = outer_root(sandbox_dir)
 
@@ -2257,9 +2269,11 @@ def _found_elsewhere(command: str, out, sandbox_dir, cwd: str, retry: str, retry
         if not now or not then or len(now[0]) != len(then[0]) or not all(_there(d) for d in then[1]):
             return ""
         pairs = [(_there(a), _there(b), b) for a, b in zip(now[0], then[0])]
-        if any(a and not b for a, b, _p in pairs):
+        if script:
+            return next((p for a, b, p in pairs if b and not a), "")
+        if any(a for a, _b, _p in pairs):
             return ""
-        return next((p for a, b, p in pairs if b and not a), "")
+        return next((p for (_a, b, p), w in zip(pairs, now[2]) if b and _said_missing(w, out)), "")
     except Exception:  # noqa: BLE001 — no evidence, no second run
         logging.getLogger("GhostAgent").debug("retry check skipped", exc_info=True)
         return ""
