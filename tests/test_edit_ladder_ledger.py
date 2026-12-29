@@ -206,6 +206,7 @@ RETURN_PATHS = [
     "path_escape",
     "file_not_found",
     "binary_file",
+    "utf16_file",
     "syntax_rollback",
     "big_file_success",
     "auto_promote_write",
@@ -300,6 +301,9 @@ async def _drive(label, sandbox):
         return await tool_replace_text("../../etc/passwd", "a", "b", sandbox)
     if label == "file_not_found":
         return await tool_replace_text("absent_file_xyz.txt", "a", "b", sandbox)
+    if label == "utf16_file":
+        (sandbox / "u.txt").write_bytes("alpha\nbeta\n".encode("utf-16"))
+        return await tool_replace_text("u.txt", "beta", "x", sandbox)
     if label == "binary_file":
         (sandbox / "b.bin").write_bytes(b"\x00\x01\x02binary\x00\xff" * 40)
         return await tool_replace_text("b.bin", "binary", "x", sandbox)
@@ -435,10 +439,10 @@ def test_the_return_path_table_is_not_a_sample():
     tree = ast.parse(inspect.getsource(fsmod._replace_text_impl))
     fn = tree.body[0]
     returns = [n for n in ast.walk(fn) if isinstance(n, ast.Return)]
-    # §5BB: 41 → 33, the branch for files over 1 MB is gone, two "already holds that" and one ambiguity are new
-    assert len(returns) == 33, (
+    # §5BB: 41 → 34, UTF-16 has its own answer, the branch for files over 1 MB is gone, two "already holds that" and one ambiguity are new
+    assert len(returns) == 34, (
         f"`_replace_text_impl` now has {len(returns)} return statements, not "
-        f"33. A new return is a new ledger path: give it a RETURN_PATHS label "
+        f"34. A new return is a new ledger path: give it a RETURN_PATHS label "
         f"and a `_drive` case, then update this number.")
 
 

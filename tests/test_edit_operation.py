@@ -553,6 +553,7 @@ RETURN_PATHS = {
     "too_large": "too_large",
     "read_failed": "read_failed",
     "binary": "binary",
+    "utf16": "utf16",                              # §5BB: read shows it, an edit would write UTF-8 into it
     "whole_file_on_edit": "whole_file_on_edit",
     "old_string_not_found": "old_string_not_found",
     "old_string_ambiguous": "old_string_ambiguous",
@@ -566,10 +567,10 @@ RETURN_PATHS = {
 
 
 def test_the_return_path_table_is_not_a_sample():
-    """25 `return` statements in `_edit_text_impl` today, one label each
+    """26 `return` statements in `_edit_text_impl` today, one label each
     (`file_changed_underneath` is the guarded writer's outcome, pinned
     separately). Grows → this fails until RETURN_PATHS covers the new one."""
-    assert _impl_return_count() == len(RETURN_PATHS) == 25, (
+    assert _impl_return_count() == len(RETURN_PATHS) == 26, (
         _impl_return_count(), len(RETURN_PATHS))
 
 
@@ -633,6 +634,9 @@ async def _drive(label, ws, monkeypatch):
             raise OSError(errno.EIO, "read boom")
         monkeypatch.setattr(fs, "_read_regular_nofollow", _boom)
         return await _edit(ws, "a.py", old, new)
+    if label == "utf16":
+        f.write_bytes(PY_SRC.encode("utf-16"))
+        return await _edit(ws, "a.py", old, new)
     if label == "binary":
         f.write_bytes(b"\x00\x01\x02" * 100)
         return await _edit(ws, "a.py", old, new)
@@ -694,6 +698,8 @@ async def test_every_refusal_leaves_the_file_untouched(label, ws, home, monkeypa
     target = ws / "a.py"
     if label == "binary":
         assert target.read_bytes() == b"\x00\x01\x02" * 100
+    elif label == "utf16":
+        assert target.read_bytes() == PY_SRC.encode("utf-16")
     elif label == "whole_file_on_edit":
         assert target.read_text() == "".join(f"line {i}\n" for i in range(40))
     elif label in ("unsafe_path", "unsafe_path_resolve", "file_not_found",
