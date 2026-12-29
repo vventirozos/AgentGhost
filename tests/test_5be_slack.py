@@ -836,8 +836,12 @@ def test_a_file_that_is_gone_does_not_come_back(tmp_path):
         await w.ask(OWNER, "this one", ch="D1", files=[a_file(w, "private.csv", "F2")])
         assert w.agent.disk == {("", "private.csv"): b"F2"} and "'private.csv'. It has been" in w.rows()[-1][1]
         await w.ask(OWNER, "the first?", ch="D1", thread=m["ts"])
-        assert "'private.csv'. It has been" not in w.rows()[0][1] and w.agent.disk["", "private.csv"] == b"F2"
-    run(tmp_path, s)
+        assert "It is no longer there" in w.rows()[0][1] and w.agent.disk == {("", "private.csv"): b"F2"}
+        w.bot._UPLOADED_FILE_IDS.clear()                                    # the bot is restarted
+        w.bot._UPLOADS_LOADED["path"] = ""
+        await w.ask(OWNER, "and now?", ch="D1")
+        assert w.agent.disk == {("", "private.csv"): b"F2"}
+    run(tmp_path, s, index=str(tmp_path / "index.json"))
 
 
 @pytest.mark.parametrize("record", ["", "{", "[1]", '{"a": 1}', '[[["F1", "owner", ""], []]]', '[[["F1", "owner", ""], ["", 1, "s"]]]',

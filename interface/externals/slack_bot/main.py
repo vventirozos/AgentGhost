@@ -1767,11 +1767,9 @@ def _save_uploads() -> None:
 
 
 def _note_upload(key: tuple, value: tuple) -> None:
-    """One name in one place is one file: a record that gave it to another
-    file, which is gone, goes too."""
+    """The newest record stands last: a name belongs to the last file that got it (`_owners_copy`)."""
     rows = _uploads()
-    for k in [k for k, v in rows.items() if k == key or (k[1:] == key[1:] and v[0] == value[0])]:
-        del rows[k]
+    rows.pop(key, None)
     while len(rows) >= _UPLOADED_FILE_IDS_MAX:
         rows.pop(next(iter(rows)))
     rows[key] = value
@@ -1792,7 +1790,12 @@ class _Gone(str):
 
 async def _owners_copy(client, file_id: str, headers: dict) -> tuple:
     """(the project the conversation is in, the name this file has there, does
-    it still lie there?). An agent that cannot say: the last name known."""
+    it still lie there?). A name that another file got since is that file's:
+    ours is gone. An agent that cannot say: the last name known."""
+    holder = {(k[2], v[0]): k[0] for k, v in _uploads().items() if k[1] == "owner"}
+
+    def is_ours(place):
+        return holder.get((place, known.get(place))) == file_id
     known = {k[2]: v[0] for k, v in _uploads().items() if file_id and k[:2] == (file_id, "owner")}
     try:
         r = await client.get(f"{GHOST_API_BASE}/api/upload?" + "&".join(
@@ -1802,8 +1805,8 @@ async def _owners_copy(client, file_id: str, headers: dict) -> tuple:
     except Exception as e:  # noqa: BLE001
         logger.warning("the agent did not say where its files are: %s: %s", type(e).__name__, e)
         folder = next(reversed(known), "")
-        return folder, known.get(folder), True
-    return folder, known.get(folder), known.get(folder) in there
+        return folder, known.get(folder), is_ours(folder)
+    return folder, known.get(folder), known.get(folder) in there and is_ours(folder)
 
 
 # One Slack message = one agent turn (2026-10-20). A member's "@Ghost dress
