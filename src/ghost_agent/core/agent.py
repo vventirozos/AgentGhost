@@ -11814,7 +11814,7 @@ def _unshown_image_note(text, tools_run_this_turn, sandbox_root=None) -> str:
                 if os.path.basename(g) not in shown | steps and os.path.basename(g) not in body]
         left = [x for x in left if _exists(x)]
         if left:
-            note += "\n\nℹ️ Also made in this request and not shown: " + ", ".join(left) + "."
+            note += "\n\nℹ️ Earlier versions or other pictures from this request: " + ", ".join(left) + "."
         return note
     except Exception:  # noqa: BLE001
         return ""
@@ -12301,8 +12301,11 @@ class _UrlProvenance:
 def _turn_edit_reference(tools_run_this_turn):
     """The file the LAST image generated this request was EDITED from, else
     None — the visual check then sees before AND after instead of judging
-    the result cold (§4PB)."""
-    last = None
+    the result cold (§4PB). §5BG: an edit of an edit made in this request is
+    followed back to the picture the FIRST of them started from: the owner
+    asked for all the changes together, the step between is not "before"."""
+    from urllib.parse import unquote
+    last, source = None, {}          # source: a render of this request -> what it was edited from
     for t in (tools_run_this_turn or []):
         try:
             if not isinstance(t, dict) or t.get("_synthetic"):
@@ -12312,8 +12315,14 @@ def _turn_edit_reference(tools_run_this_turn):
                 continue
             m = _EDIT_REFERENCE_RE.search(body)
             last = m.group(1).strip() if m else None
+            source.update({os.path.basename(g): last for g in _turn_generated_images([t])})
         except Exception:  # noqa: BLE001
             continue
+    for _ in source:                 # at most one step per render: a circle ends
+        step = source.get(os.path.basename(unquote(last or "")))
+        if not step:
+            break
+        last = step
     return last
 
 

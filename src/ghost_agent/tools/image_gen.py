@@ -834,8 +834,8 @@ def _new_space_words(data: bytes, width: int, height: int) -> str:
         return ""
     canvas, where = (("wider", "to its left and right") if want > have else ("taller", "above and below it"))
     return (f" The picture is placed in the middle of a {canvas} canvas: the white areas {where} are empty new "
-            "space. Continue the scene into that space, up to the edges, in the same style and light, and leave "
-            "no white border.")
+            "space. Unless the change asks for a border, a frame or a plain background there, continue the scene into "
+            "that space, up to the edges, in the same style and light.")
 
 
 async def _face_only_plan(face_only, photos, sandbox_dir=None):
@@ -1221,9 +1221,10 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             names = ["the picture to edit"] + [_join_label(u, i) for i, u in enumerate(_uploads[1:], 2)] + names
         else:
             # §4PA: a previously GENERATED picture (gen_*) is the SCENE to keep —
-            # it goes first ("turn one: X and Y hug; turn two: add Z"); a user's
-            # photo is one more person and goes last.
-            _scene_pic = next((u for u in _uploads if Path(u.name).name.startswith("gen_")), None)
+            # ("turn one: X and Y hug; turn two: add Z") when it is listed FIRST (§5BG: a
+            # generated logo after the photo of a shirt is what to add, not the scene); a
+            # user's photo is one more person and goes last.
+            _scene_pic = _uploads[0] if _uploads and _uploads[0].name.startswith("gen_") else None
             _scene = _scene_pic is not None
             _rest = [u for u in _uploads if u is not _scene_pic]
             photos.extend(_rest)
@@ -1387,17 +1388,20 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                 # "exactly as in the photo", which made it copy the photos side by side)
                 _strip_prompt = (lead + prompt)[:MAX_PROMPT_CHARS]
                 _more = "image 2" if len(names) == 2 else "images 2 and 3"
+                # An upload may be a thing, a place or a style: only the change says which.
                 # ("uploaded picture 1" beside "image 1" would be two numberings)
-                _shown = [re.sub(r"^(?:uploaded|(generated)) picture \d$",
-                                 lambda m: "the main subject of its photo" if not m[1] else "a generated picture", n)
-                          for n in names[1:]]
+                _shown = [f"shows {n}" if p not in _uploads else
+                          "is another generated picture" if p.name.startswith("gen_") else
+                          "is the uploaded photo" if len(_rest) == 1 else "is an uploaded photo"
+                          for n, p in zip(names[1:], photos[1:])]
                 lead = "Edit image 1. The change to image 1: "
                 _tail = (". Image 1 is the scene to keep: its framing, its background and everything in it that "
                          "the change does not name. "
-                         + ", ".join(f"image {i} shows {n}" for i, n in enumerate(_shown, 2)).replace("i", "I", 1)
-                         + f". Draw what {_more} show{'s' if len(names) == 2 else ''} inside image 1, still "
-                         "recognisable, in the light and scale of the scene: ONE continuous picture. Do not copy "
-                         f"the background, framing or borders of {_more}.")
+                         + ", ".join(f"image {i} {n}" for i, n in enumerate(_shown, 2)).replace("i", "I", 1)
+                         + f". Take from {_more} what the change asks for, be it a thing, a place or a style, and draw "
+                         "it inside image 1, still recognisable, in the light and scale of the scene: ONE continuous "
+                         "picture. When a thing is added, do not copy the background around it, nor the framing or "
+                         f"borders of {_more}.")
         elif _separate:
             # what the joined strip would be sent with, if the node refuses several references
             _strip_lead = (f"The reference image is {len(names)} separate photos side by side; left to right: "
@@ -1523,7 +1527,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             transparent = False
             _transparent_note = ("NOTE: `transparent` was ignored — a render from a reference or "
                                  "from photos keeps an opaque background on this node. ")
-        _edited = (_scene_pic if subject_note else ref_paths[0] if ref_paths else None)
+        _edited = (_scene_pic if subject_note and not _keep else ref_paths[0] if ref_paths else None)
         if (_edited is not None and not _transparent_note
                 and await asyncio.to_thread(_png_has_alpha, _ref_data.get(_edited, b""))):
             _transparent_note = ("NOTE: the picture this started from has a transparent background; the result "

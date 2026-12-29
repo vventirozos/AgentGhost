@@ -122,11 +122,11 @@ async def test_the_new_scene_result_keeps_the_record_the_visual_check_reads(tmp_
     assert "built from the joined reference pictures" in out
 
 
-async def test_a_generated_picture_among_uploads_is_the_scene_and_goes_first(tmp_path):
+async def test_a_generated_picture_listed_first_is_the_scene(tmp_path):
     (tmp_path / "me.jpg").write_bytes(_jpeg(colour=RED))
     (tmp_path / "gen_aa.jpg").write_bytes(_jpeg(colour=BLUE))
     llm = _llm()
-    await tool_generate_image(prompt="add them", reference_images=["me.jpg", "gen_aa.jpg"],
+    await tool_generate_image(prompt="add them", reference_images=["gen_aa.jpg", "me.jpg"],
                               llm_client=llm, sandbox_dir=tmp_path)
     ref, prompt = _sent_ref(llm), _sent(llm)["prompt"]
     assert _near(ref.getpixel((ref.width // 2 - 40, ref.height // 2)), BLUE)
@@ -276,7 +276,7 @@ async def test_a_second_generated_picture_is_not_called_a_persons_upload(tmp_pat
 async def test_a_scene_without_subjects_does_not_mention_subjects_photos(tmp_path):
     (tmp_path / "me.jpg").write_bytes(_jpeg(colour=RED))
     (tmp_path / "gen_a.jpg").write_bytes(_jpeg(colour=BLUE))
-    out = await tool_generate_image(prompt="add", reference_images=["me.jpg", "gen_a.jpg"],
+    out = await tool_generate_image(prompt="add", reference_images=["gen_a.jpg", "me.jpg"],
                                     llm_client=_llm(), sandbox_dir=tmp_path)
     assert "subjects' photos" not in out and "built from the joined reference pictures" in out
 

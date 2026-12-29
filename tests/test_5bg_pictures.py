@@ -101,13 +101,12 @@ async def test_an_addition_to_an_earlier_picture_goes_as_two_references(tmp_path
     three renders. (Until §5BG this was pinned as the strip.)"""
     (tmp_path / "gen_0a1b2c3d.png").write_bytes(_flat(600, 400, GREEN, "PNG"))
     (tmp_path / "dog.jpg").write_bytes(_flat(300, 400, RED))
-    # whatever the order of the files, the existing picture is image 1
-    out, sent = await _go(tmp_path, prompt="add the dog on the left.", reference_images=["dog.jpg", "gen_0a1b2c3d.png"])
+    out, sent = await _go(tmp_path, prompt="add the dog on the left.", reference_images=["gen_0a1b2c3d.png", "dog.jpg"])
     assert out.startswith("SUCCESS"), out
     assert [r.size for r in _refs(sent)] == [(600, 400), (300, 400)]
     p = sent["prompt"]
     assert p.startswith("Edit image 1. The change to image 1: add the dog on the left. Image 1 is the scene to keep")
-    assert "Image 2 shows the main subject of the uploaded photo." in p
+    assert "Image 2 is the uploaded photo. Take from image 2 what the change asks for" in p
     for bad in ("person", "same face", "exactly as in", "side by side", "image 3"):
         assert bad not in p, bad
     assert (sent["width"], sent["height"]) == (600, 400)            # the scene keeps its shape
@@ -125,8 +124,39 @@ async def test_a_looked_up_person_added_to_an_earlier_picture_keeps_the_name(tmp
     (tmp_path / "gen_0a1b2c3d.png").write_bytes(_flat(600, 400, GREEN, "PNG"))
     (tmp_path / "dog.jpg").write_bytes(_flat(300, 400, RED))
     _, sent = await _go(tmp_path, prompt="add them", reference_images=["gen_0a1b2c3d.png", "dog.jpg"], subjects=["Marie Curie"])
-    assert "Image 2 shows Marie Curie, image 3 shows the main subject of the uploaded photo. Draw what images 2 and 3 show inside" in sent["prompt"]
+    assert "Image 2 shows Marie Curie, image 3 is the uploaded photo. Take from images 2 and 3 what the change asks for" in sent["prompt"]
     assert len(sent["reference_images"]) == 3
+
+
+async def test_an_upload_can_be_a_place_or_a_style(tmp_path, nova):
+    """Fails where "move the scene to the beach in the uploaded photo" tells the model to draw the photo's
+    main subject and never to copy its background, which is the thing asked for."""
+    (tmp_path / "gen_0a1b2c3d.png").write_bytes(_flat(600, 400, GREEN, "PNG"))
+    (tmp_path / "beach.jpg").write_bytes(_flat(400, 300, BLUE))
+    _, sent = await _go(tmp_path, prompt="Move the scene to the beach in the uploaded photo",
+                        reference_images=["gen_0a1b2c3d.png", "beach.jpg"])
+    p = sent["prompt"]
+    assert "main subject" not in p and "be it a thing, a place or a style" in p
+    assert "When a thing is added, do not copy the background around it" in p and p.count("background") == 2
+    assert "everything in it that the change does not name" in p
+
+
+async def test_a_generated_picture_listed_second_is_not_the_scene(tmp_path, nova):
+    """Fails where a generated logo listed after the photo of a shirt becomes the scene, and the shirt the
+    thing to add to it."""
+    (tmp_path / "shirt.jpg").write_bytes(_flat(600, 400, RED))
+    (tmp_path / "gen_0a1b2c3d.png").write_bytes(_flat(300, 300, GREEN, "PNG"))
+    _, sent = await _go(tmp_path, prompt="print the logo on the shirt", reference_images=["shirt.jpg", "gen_0a1b2c3d.png"])
+    assert [r.size for r in _refs(sent)] == [(600, 400), (300, 300)] and "the scene to keep" not in sent["prompt"]
+
+
+def test_the_tool_text_says_that_the_existing_picture_is_listed_first():
+    """Fails where the order decides which picture is kept and the model is never told so."""
+    from types import SimpleNamespace
+    from ghost_agent.tools.registry import get_active_tool_definitions
+    ctx = SimpleNamespace(llm_client=SimpleNamespace(image_gen_clients=[{"model": "n"}]), args=SimpleNamespace())
+    tool = next(t["function"] for t in get_active_tool_definitions(ctx) if t["function"]["name"] == "image_generation")
+    assert "existing picture is listed FIRST" in tool["parameters"]["properties"]["reference_images"]["description"]
 
 
 async def test_two_uploads_added_at_once_are_not_numbered_twice(tmp_path, nova):
@@ -135,7 +165,7 @@ async def test_two_uploads_added_at_once_are_not_numbered_twice(tmp_path, nova):
     (tmp_path / "dog.jpg").write_bytes(_flat(300, 400, RED))
     (tmp_path / "kite.jpg").write_bytes(_flat(300, 400, BLUE))
     _, sent = await _go(tmp_path, prompt="add both", reference_images=["gen_0a1b2c3d.png", "dog.jpg", "kite.jpg"])
-    assert "Image 2 shows the main subject of its photo, image 3 shows the main subject of its photo. Draw" in sent["prompt"]
+    assert "Image 2 is an uploaded photo, image 3 is an uploaded photo. Take from" in sent["prompt"]
 
 
 async def test_a_node_that_refuses_them_gets_the_strip_with_its_own_wording(tmp_path, nova):
@@ -174,6 +204,28 @@ async def test_the_check_compares_with_the_file_that_was_edited(tmp_path, nova, 
     assert list(spent([out])[1]) == [_base(name)]                   # the render budget reads the same line
 
 
+def _edit_row(name, source=""):
+    head = f"EDITED FROM: {source}\n" if source else ""
+    return {"name": "image_generation", "content":
+            f"SUCCESS: Image generated and saved to sandbox. x\n{head}\n![generated image](/api/download/{name})\n"}
+
+
+@pytest.mark.parametrize("rows,before", [
+    ([("gen_1.png", "my%20photo.jpg"), ("gen_2.png", "gen_1.png")], "my photo.jpg"),
+    ([("projects/p/gen_1.png", "a.jpg"), ("gen_2.png", "gen_1.png"), ("gen_3.png", "projects/p/gen_2.png")], "a.jpg"),
+    ([("gen_1.png", ""), ("gen_2.png", "gen_1.png")], "gen_1.png"),            # drawn new, then changed
+    ([("gen_1.png", "a.jpg"), ("gen_2.png", "a.jpg")], "a.jpg"),               # a second try
+    ([("gen_1.png", "gen_2.png"), ("gen_2.png", "gen_1.png")], None)])         # a circle ends
+def test_two_edits_in_one_request_are_compared_with_the_picture_before_both(tmp_path, rows, before):
+    """Fails where "brighter, and remove the lamp" is made in two steps and the check compares the result
+    with the first step: the brightness then looks like a change that is missing."""
+    rows = [_edit_row(*r) for r in rows]
+    for n in ("my photo.jpg", "a.jpg", "gen_1.png"):
+        (tmp_path / n).write_bytes(_flat(8, 8))
+    got, _ = A.GhostAgent._likeness_evidence(rows, tmp_path, None)
+    assert before is None or Path(got).name == before
+
+
 # ── 4. a see-through picture ────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("fmt", ["PNG", "WEBP"])
@@ -187,6 +239,18 @@ async def test_an_edit_of_a_sticker_says_the_transparency_is_gone(tmp_path, nova
     (tmp_path / "plain.png").write_bytes(_flat(200, 200, fmt="PNG"))
     out, _ = await _go(tmp_path, prompt="make it blue", reference_images=["plain.png"])
     assert "transparent" not in out
+
+
+@pytest.mark.parametrize("files,k", [(["gen_0a1b2c3d.png", "dog.jpg"], {}),
+                                     (["sticker.png", "dog.jpg"], {"keep_first": True})])
+async def test_adding_to_a_sticker_says_the_transparency_is_gone(tmp_path, nova, files, k):
+    """Fails where only a one-picture edit says it, and "add the dog" to a transparent sticker does not."""
+    im = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+    im.paste((200, 30, 30, 255), (50, 50, 150, 150))
+    (tmp_path / files[0]).write_bytes(_bytes(im, "PNG"))
+    (tmp_path / "dog.jpg").write_bytes(_flat(300, 400))
+    out, _ = await _go(tmp_path, prompt="add the dog", reference_images=files, **k)
+    assert out.startswith("SUCCESS") and "has a transparent background; the result does not" in out
 
 
 # ── 5. large photos ─────────────────────────────────────────────────────────────────────────
@@ -352,6 +416,7 @@ def test_pictures_the_reply_leaves_out_are_named():
     rows = [_row("gen_00000001.png"), _row("projects/0123456789ab/gen_00000002.png"), _row("gen_00000003.png")]
     note = A._unshown_image_note("![x](/api/download/gen_00000003.png)", rows)
     assert "[gen_00000001.png](/api/download/gen_00000001.png), [gen_00000002.png](/api/download/projects/0123456789ab/gen_00000002.png)" in note
+    assert "Earlier versions or other pictures from this request: " in note
     assert "gen_00000003" not in note and "![" not in note
     everything = "".join(f"![x](/api/download/gen_0000000{i}.png)" for i in (1, 2, 3))
     assert A._unshown_image_note(everything, rows) == ""
@@ -376,7 +441,10 @@ async def test_a_wider_or_taller_edit_continues_the_scene(tmp_path, nova, w, h, 
     (tmp_path / "a.png").write_bytes(_flat(1152, 768, fmt="PNG"))
     _, sent = await _go(tmp_path, prompt="make it wider", reference_images=["a.png"], width=w, height=h)
     assert sent["prompt"].startswith("make it wider. The picture is placed in the middle of a ")
-    assert all(x in sent["prompt"] for x in words) and "Continue the scene into that space" in sent["prompt"]
+    assert all(x in sent["prompt"] for x in words) and "continue the scene into that space" in sent["prompt"]
+    # "a wide white border like a polaroid" is asked for with a new size too: it must stay possible
+    assert "Unless the change asks for a border, a frame or a plain background there," in sent["prompt"]
+    assert "no white border" not in sent["prompt"]
 
 
 async def test_no_word_about_new_space_when_no_bars_are_added(tmp_path, nova):
@@ -397,7 +465,7 @@ async def test_a_long_prompt_keeps_the_sentence_about_the_new_space(tmp_path, no
     """Fails where an 8000-character prompt plus the sentence is over the node's limit: HTTP 400."""
     (tmp_path / "a.png").write_bytes(_flat(1152, 768, fmt="PNG"))
     out, sent = await _go(tmp_path, prompt="word " * 1600, reference_images=["a.png"], width=1600, height=600)
-    assert len(sent["prompt"]) <= IG.MAX_PROMPT_CHARS and sent["prompt"].endswith("leave no white border.") and "truncated" in out
+    assert len(sent["prompt"]) <= IG.MAX_PROMPT_CHARS and sent["prompt"].endswith("in the same style and light.") and "truncated" in out
 
 
 HEIC = b"\0\0\0\x18ftypheic" + b"\0" * 400
