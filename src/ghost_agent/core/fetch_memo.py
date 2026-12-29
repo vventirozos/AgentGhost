@@ -148,10 +148,11 @@ def _search_key(cname: str, args: Dict[str, Any]) -> Optional[Key]:
     return (cname, q, "", extra) if q else None
 
 
-def search_target(call: Any) -> str:
+def search_target(call: Any, question: bool = True) -> str:
     """What a search or research call asks for, as one text — "" for any other call. ``call`` is the dispatch loop's
     ``name:json(arguments)``. The repeat guards compare this (§5BD): by the query alone, one query with other
-    ``urls`` was "this exact call" and was refused."""
+    ``urls`` was "this exact call" and was refused. ``question=False`` leaves the question out: the no-progress count
+    asks whether the same pages gave the same text again, and a reworded question is no other page."""
     name, _, blob = str(call or "").partition(":")
     if name not in _SEARCH_TOOLS:
         return ""
@@ -159,6 +160,8 @@ def search_target(call: Any) -> str:
         args = json.loads(blob)
     except (ValueError, RecursionError):
         return ""
+    if isinstance(args, dict) and not question:
+        args = {k: v for k, v in args.items() if k != "question"}
     key = _search_key(name, args) if isinstance(args, dict) else None
     return "|".join(x for x in key[1:] if x) if key else ""
 

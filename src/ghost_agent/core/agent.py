@@ -28277,7 +28277,7 @@ class GhostAgent:
                         _res_fp = _breaker_fingerprint(str_res)
                         from .fetch_memo import search_target as _search_target
                         _asig, _acnt, _atrip = strikes.note_action(
-                            fname, _search_target(a_hash) or ptarget, _res_fp, threshold=2,
+                            fname, _search_target(a_hash, question=False) or ptarget, _res_fp, threshold=2,
                         )
                         if _atrip and (_noprogress_trip is None or _acnt > _noprogress_trip[1]):
                             _noprogress_trip = (_asig, _acnt, fname, ptarget)

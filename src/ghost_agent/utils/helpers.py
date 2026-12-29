@@ -398,10 +398,11 @@ async def _drain(chunks, limit: int, until: float) -> tuple:
             if not buf:
                 raise
             return bytes(buf), False
-        if chunk:
-            buf.extend(chunk)
-            if time.monotonic() >= until:
-                return bytes(buf), False
+        buf.extend(chunk or b"")
+        if time.monotonic() >= until:              # also after an empty chunk: a stream of them never waits
+            if not buf:
+                raise asyncio.TimeoutError()
+            return bytes(buf), False
     return bytes(buf), True
 
 
@@ -796,8 +797,11 @@ def page_charset(content_type: Optional[str], raw: bytes) -> str:
 
     def _valid(cs: str) -> str:
         try:
-            name = codecs.lookup(cs).name.replace("-", "_")
-            return "utf-8" if name in _NOT_PAGE_CHARSETS else cs
+            codec = codecs.lookup(cs)
+            # bz2, zlib, hex … turn bytes into bytes (178 of them into 200 MB): Python marks them itself
+            if not getattr(codec, "_is_text_encoding", True) or codec.name.replace("-", "_") in _NOT_PAGE_CHARSETS:
+                return "utf-8"
+            return cs
         except LookupError:
             return ""
     m = re.search(r"""charset\s*=\s*["']?\s*([\w.:-]+)""", str(content_type or ""), re.I)
@@ -1060,6 +1064,23 @@ def recursive_split_text(text: str, chunk_size: int = 500, chunk_overlap: int = 
     return final_chunks
 
 
+def _fenced_parts(text: str) -> List[str]:
+    """``text`` cut at its fenced code blocks, in one pass: prose, "```" block, prose … A fence is a line that starts
+    with "```" (and, to open one, holds no second "```"); one that is never closed is prose."""
+    parts, lines, start = [], [], None                # start: where in ``lines`` the open block began
+    for ln in text.splitlines(keepends=True):
+        mark = ln.lstrip(" ")
+        if start is None and mark.startswith("```") and "```" not in mark.lstrip("`"):
+            start = len(lines)
+            lines.append(ln)
+        elif start is not None and mark.startswith("```"):
+            parts += ["".join(lines[:start]), "".join(lines[start:] + [ln]).strip(" ")]
+            lines, start = [], None
+        else:
+            lines.append(ln)
+    return [p for p in parts + ["".join(lines)] if p]
+
+
 def semantic_split_text(text: str, chunk_size: int = 600, chunk_overlap: int = 100) -> List[str]:
     """Structure-aware chunking that respects document semantics.
 
@@ -1136,7 +1157,7 @@ def semantic_split_text(text: str, chunk_size: int = 600, chunk_overlap: int = 1
 
         # For code blocks, try to keep them intact
         if has_code_blocks and '```' in section_text:
-            code_parts = re.split(r'(```[^\n]*\n.*?```)', section_text, flags=re.DOTALL)
+            code_parts = _fenced_parts(section_text)
             for part in code_parts:
                 if part.startswith('```'):
                     # Code block — keep intact up to 2x chunk_size

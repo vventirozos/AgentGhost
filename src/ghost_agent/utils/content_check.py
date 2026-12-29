@@ -517,6 +517,8 @@ _BLOCK_TAGS = frozenset("""
 _CELL_TAGS = ("td", "th")
 #: the text of a cell that spans rows or columns is repeated in each of them when it is at most this long
 _SPAN_REPEAT_CHARS = 60
+#: tables inside each other: the ones deeper than this are read as plain blocks (each level copies what is inside it)
+_TABLE_DEPTH = 50
 _WIDE_GAP_RE = re.compile(r"[ \t]{200,}")
 
 
@@ -730,7 +732,7 @@ def _layout_text(root, skip=frozenset()) -> str:
     written. The words are `_text_of`'s, each once and in page order."""
     page = cur = _Lines()
     tables: list = []
-    pre = 0
+    pre = deeper = 0                                  # deeper: open tables below _TABLE_DEPTH
     for what, node in _walk(root, skip):
         if what == "text":
             cur.add(str(node), pre > 0)
@@ -747,7 +749,13 @@ def _layout_text(root, skip=frozenset()) -> str:
             continue
         # a cell or a row starts a new one wherever it stands: "<td>a<td>b" is two cells, though the parser
         # puts the second inside the first
-        if name == "table":
+        if name == "table" and (deeper or (what == "start" and len(tables) >= _TABLE_DEPTH)):
+            deeper += 1 if what == "start" else -1
+            cur.end_line()
+            cur.has_table = True
+        elif deeper and name != "pre":
+            cur.new_raw_line() if pre else cur.end_line()
+        elif name == "table":
             cur.end_line()
             if what == "start":
                 tables.append(_Table(node, cur, pre))

@@ -4,6 +4,7 @@ Each test names the world where it fails. No network: responses are stand-ins.""
 from __future__ import annotations
 
 import asyncio
+import codecs
 import io
 import json
 import sys
@@ -167,6 +168,21 @@ async def test_one_query_over_several_pages_runs_to_the_end(tmp_path, failing):
     _, model = await drive(agent, *research_calls(pages), user="what does the harbour of Kos cost?")
     assert ran == pages and "SYSTEM BLOCK — " not in model.text() and "NO new information" not in model.text()
     assert len(model.seen) == 5 and model.seen[4]
+
+
+async def test_a_reworded_question_is_no_progress(tmp_path):
+    """Fails where the no-progress count takes the question for another call: the same page, the same words, for ever."""
+    ran = []
+
+    async def deep_research(query=None, urls=None, question=None, **kw):
+        ran.append(question)
+        return "The page is empty of facts."
+    steps = [{"calls": [call(i, "deep_research", query="harbour fee kos", urls=["https://a.example.org/x"],
+                             question=f"what does night {i} cost?")]} for i in range(12)]
+    _, model = await drive(make(tmp_path, deep_research=deep_research), *steps, user="what does the harbour of Kos cost?")
+    assert len(ran) <= 3 and len(model.seen) < 8
+    a, b = (json.dumps({"query": "k", "question": q}) for q in ("x", "y"))
+    assert FM.search_target("deep_research:" + a) != FM.search_target("deep_research:" + b)      # the other guards keep it
 
 
 async def test_the_same_page_again_and_again_still_stops(tmp_path):
@@ -578,12 +594,18 @@ GREEK = "Το λιμάνι της Κω"
     ("text/html; charset=windows-1253", GREEK.encode("cp1253") + b"\xd2\xff\xaa", GREEK + "\ufffd\ufffd"),
     ("text/html; charset=iso-2022-jp", "港の料金".encode("iso2022_jp"), "港の料金"),
     ("text/html; charset=utf-8", b"a\xffb", "a\ufffdb"),
+    *[(f"text/html; charset={cs}", codecs.encode(b"a" * 5000, cs), None)
+      for cs in ("bz2", "zlib", "hex", "base64", "quopri", "uu")],
+    ("text/html; charset=rot13", b"abc", "abc"),
     ("text/html; charset=punycode", b"a-b9", "a-b9"), ("text/html; charset=unicode_escape", b"\\u003c", "\\u003c"),
 ])
 def test_a_wrong_charset_does_not_cost_the_page(ct, raw, want):
     """Fails where the header is believed against the bytes, or names a codec that is no page charset (punycode takes
     quadratic time)."""
     got = H.decode_page(ct, raw)
+    assert isinstance(got, str)
+    if want is None:                                     # a codec that unpacks: the bytes are text, not a message
+        want = raw.decode("utf-8", "replace")
     assert got == want or (ct.endswith("1253") and got.startswith(GREEK) and "\ufffd" in got)
 
 
@@ -688,6 +710,25 @@ def test_a_body_that_never_stops_or_goes_quiet_ends(pause):
     assert got.startswith(b"first ") and not whole and time.monotonic() - t0 < 2
 
 
+@pytest.mark.parametrize("first", [b"", b"first "])
+def test_a_stream_of_empty_chunks_ends(first):
+    """Fails where the clock is read only beside bytes: empty chunks are always ready, and the loop never ends."""
+    n = []
+
+    async def chunks():
+        yield first
+        while len(n) < 400_000:                          # (so that the failing world ends as well)
+            n.append(1)
+            yield b""
+    t0 = time.monotonic()
+    if first:
+        assert asyncio.run(H._drain(chunks(), 1000, t0 + 0.2)) == (first, False)
+    else:
+        with pytest.raises(asyncio.TimeoutError):
+            asyncio.run(H._drain(chunks(), 1000, t0 + 0.2))
+    assert time.monotonic() - t0 < 1.5
+
+
 def test_a_failed_read_says_which_failure(monkeypatch):
     """Fails where a 403 and a captcha page are both "the fetch failed" (m8)."""
     answers = {u: fetch([r], u) for u, r in (
@@ -723,6 +764,28 @@ def test_nothing_found_while_engines_refused_is_a_weak_negative():
     FM.remember_failure(memo, key, str(out))
     assert "ALREADY FAILED" in FM.repeat_result(memo, key)
     assert S.engines_not_heard({"engines": {"yahoo": {"blocked": 1, "empty": 1}, "wikipedia": {"timeout": 1}}}) == []
+
+
+def test_tables_inside_tables_are_read_in_one_pass():
+    """Fails where every level copies what is inside it: 1 MB of nested tables held a thread for over 45 s."""
+    t0 = time.monotonic()
+    n = 12_000
+    t = text_of("<table><tr><td>a" * n + "<pre>x\n  y</pre>" + "</td><td>b</td></tr></table>" * n + "<p>after</p>")
+    assert time.monotonic() - t0 < 6
+    assert t.split().count("a") == t.split().count("b") == n and "\n  y\n" in t and t.endswith("after")
+    three = text_of("<table><tr><td>k</td><td>" * 3 + "v" + "</td></tr></table>" * 3)
+    assert three.endswith("k | v")
+
+
+def test_a_run_of_backticks_does_not_hold_the_splitter():
+    """Fails where every backtick is tried as the start of a block: 160 KB took over 4 s."""
+    t0 = time.monotonic()
+    for text in ("`" * 160_000 + "\n", "```a\n" * 40_000, "```x " * 40_000 + "\n"):
+        assert H.semantic_split_text("# h\n" + text, 600, 100)
+    assert time.monotonic() - t0 < 2
+    code = "```py\n" + "x = 1\n" * 20 + "```"
+    chunks = H.semantic_split_text(f"Use ```a``` here. {NOTE}\n{code}\nafter {NOTE}\n```\nnever closed", 600, 100)
+    assert code in [c.strip() for c in chunks] and "never closed" in chunks[-1]
 
 
 @pytest.mark.parametrize("opening,closing", [
