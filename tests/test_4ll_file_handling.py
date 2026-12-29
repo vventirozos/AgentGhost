@@ -133,7 +133,8 @@ def test_a_pattern_that_is_not_a_regex_is_searched_as_text(tmp_path):
     sm = _sm(("regex parse error: unclosed group", 2), ("a.py:3:print(x)", 0))
     out = str(_fs(operation="search", sandbox_dir=tmp_path, pattern="print(", sandbox_manager=sm))
     assert "a.py:3:print(x)" in out and "plain text" in out
-    assert " -F " in sm.execute.call_args_list[1].args[0]
+    second = sm.execute.call_args_list[1].args[0]
+    assert second.count(" -e ") == 1 and r"-e 'print\('" in second     # §5BB: the exact text alone, escaped (it was -F)
     cmd = sm.execute.call_args_list[0].args[0]
     assert "--hidden" in cmd and "--no-ignore-vcs" not in cmd          # whole workspace: .gitignore respected
 
