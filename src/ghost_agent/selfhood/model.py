@@ -943,6 +943,7 @@ class SelfModel:
             "last_mood_source": _mood.source,
             "last_mood_set_at": _mood.set_at,
             "last_mood_cause": _mood.cause,
+            "last_mood_cause_at": _mood.cause_at,
             "manner": _mood.manner,
             # the CURRENT, stepped level (0–3) — not the level it was set at
             "manner_intensity": _mood.manner_intensity,

@@ -13971,10 +13971,13 @@ def _mood_remarked(conv_key: str, signature: str, req_id: str) -> bool:
 
 def forget_mood_heard(*conv_keys: str) -> None:
     """§5BH: a conversation that was cleared or deleted has heard no mood: /clear goes on under the SAME id, and
-    its first reply was told "it already showed earlier in this conversation"."""
+    its first reply was told "it already showed earlier in this conversation". A member's own memo of it
+    (``member:<id>:<conversation>``, `_mood_conversation`) goes too."""
+    keys = {str(k) for k in conv_keys if k}
     with _MOOD_MEMO_LOCK:
-        for k in conv_keys:
-            _MOOD_HEARD_BY_CONV.pop(str(k or ""), None)
+        for held in list(_MOOD_HEARD_BY_CONV):
+            if held in keys or (held.startswith("member:") and any(held.endswith(":" + k) for k in keys)):
+                del _MOOD_HEARD_BY_CONV[held]
 
 
 def mood_tone_heard(req_id: str) -> Optional[Dict[str, Any]]:

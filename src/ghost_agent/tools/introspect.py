@@ -429,6 +429,7 @@ def _view_from_stats(stats: dict):
     return MoodView(label=(label if label and n else _M.NEUTRAL), intensity=(n if label else 0),
                     source=str(stats.get("last_mood_source") or _M.SOURCE_AUTO),
                     set_at=str(stats.get("last_mood_set_at") or ""), cause=str(stats.get("last_mood_cause") or ""),
+                    cause_at=str(stats.get("last_mood_cause_at") or ""),
                     manner=str(stats.get("manner") or ""), manner_intensity=mn, manner_steps=steps,
                     held_until=str(stats.get("held_until") or ""))
 
@@ -472,13 +473,15 @@ def mood_view_lines(view, *, head: str, manner_head: str, indent: str = "", publ
         out.append(f"{indent}{head}: {view.label}, {view.intensity} of 3"
                    + (f" — since {since}" if since else "") + f" ({who}).")
     else:
-        cause = MOOD_REASONS_PRIVATE if public else str(view.cause or "").strip()
+        cause = MOOD_REASONS_PRIVATE if public else _M.plain_cause(view.cause)
         # §4YL: since when — "the owner came back after 11 hours", undated, was told to the owner as news
-        # ("glad you're back, what did you do while away?") two hours and several requests later. ``set_at``
-        # dates the label and level, not the cause; a mood the owner set has its hold instead
-        age = "" if public or not cause or view.source == _M.SOURCE_OWNER else _exp_age(view.set_at)
+        # ("glad you're back, what did you do while away?") two hours and several requests later. §5BH: the
+        # age is the EVENT's; ``set_at`` dates the label and level (failures of this morning read "76m ago") and
+        # is said, as what it is, only when the event's time is not known. A held mood has its hold instead
+        dated = view.cause_at or ("" if view.source == _M.SOURCE_OWNER else view.set_at)
+        age = "" if public or not cause or held else _exp_age(dated)
         if age and age != "just now":
-            cause += f" (at this level since {age})"
+            cause += f" (that was {age})" if view.cause_at else f" (at this level since {age})"
         out.append(f"{indent}{head}: {view.label}, {view.intensity} of 3" + (f" — {cause}" if cause else "")
                    + (f" ({held})" if held else ""))
     if view.manner:
@@ -1821,7 +1824,10 @@ def _mood_step(row: dict, *, notes: bool) -> str:
     time, the label and the intensity — no cause, no owner's note."""
     n = int(row.get("intensity") or 0)
     what = f"{row.get('label')} {n}" if n else "neutral"
-    cause = str(row.get("cause") or "").strip() if notes else ""
+    cause = _M.plain_cause(row.get("cause")) if notes else ""
+    since = _local_stamp(str(row.get("why_at") or "")) if cause else ""     # §5BH: what it still comes from
+    if since:
+        cause += f" ({since})"
     note = str(row.get("note") or "").strip() if notes else ""
     return (f"{row.get('hhmm')} {what}" + (f" — {cause}" if cause else "")
             + (f" ({note})" if note else ""))
@@ -1891,7 +1897,8 @@ def _render_mood(self_model, days=None) -> str:
         steps = [_mood_step(r, notes=not public) for r in shown]
         last = shown[-1]
         if (str(last.get("label")), int(last.get("intensity") or 0)) != (view.label, view.intensity):
-            steps.append("now " + view.describe() + (f" — {view.cause}" if view.cause and not public else ""))
+            steps.append("now " + view.describe()
+                         + (f" — {_dated_cause(view.cause, view.cause_at)}" if view.cause and not public else ""))
         more = len(rows) - len(shown)
         lines.append("Today: " + (f"(+{more} earlier) " if more > 0 else "") + " → ".join(steps))
     elif not public:
@@ -1922,6 +1929,13 @@ def _render_mood(self_model, days=None) -> str:
     return "\n".join(lines)
 
 
+def _dated_cause(cause, at) -> str:
+    """A cause with the time it happened, "" for none."""
+    when = _local_stamp(str(at or ""))
+    text = _M.plain_cause(cause)
+    return text + (f" ({when})" if text and when else "")
+
+
 def _why_lines(view) -> List[str]:
     """§5BH: the events the mood comes from, the hardest push first — and apart from them, said to be no reason,
     recent ones that went another way. (It was "the last three": three good turns pushed the failure out and stood
@@ -1929,12 +1943,11 @@ def _why_lines(view) -> List[str]:
     now = datetime.datetime.now(datetime.timezone.utc)
 
     def dated(r) -> str:
-        when = _local_stamp(str(r.get("at") or ""))
-        return str(r.get("cause") or "").strip() + (f" ({when})" if when else "")
+        return _dated_cause(r.get("cause"), r.get("at"))
     made_it = [r for r in _M.reasons(view.label, view.recent, now) if str(r.get("cause") or "").strip()]
     why = [dated(r) for r in made_it[:_MOOD_WHY_MAX]]
     if view.cause and view.cause not in [str(r.get("cause") or "").strip() for r in made_it]:
-        why = ([view.cause] + why)[:_MOOD_WHY_MAX]
+        why = ([_dated_cause(view.cause, view.cause_at)] + why)[:_MOOD_WHY_MAX]
     lines = ["Why: " + ("; ".join(why) or "nothing on record") + "."]
     others = [dated(r) for r in view.recent if r not in made_it and str(r.get("cause") or "").strip()
               and max(map(abs, _M.push_of(r, now))) >= _M.PUSH_MIN]

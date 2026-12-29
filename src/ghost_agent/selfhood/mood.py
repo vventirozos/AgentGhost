@@ -822,10 +822,12 @@ CLEAR_WORDS = frozenset({"clear", "none", "neutral"})
 #: of that day (``manner_level``)
 MANNERS = ("sarcastic", "playful", "formal", "terse", "gentle", "dramatic", "evil", "warm", "blunt", "funny", "dry")
 #: §5BH: "be warmer" names the manner "warm" (the owner's own words are checked for it: ``introspect._owner_named``)
-MANNER_COMPARATIVES = {"warmer": "warm", "blunter": "blunt", "funnier": "funny", "drier": "dry", "dryer": "dry"}
+MANNER_COMPARATIVES = {"warmer": "warm", "friendlier": "warm", "more friendly": "warm", "blunter": "blunt",
+                       "more direct": "blunt", "funnier": "funny", "drier": "dry", "dryer": "dry"}
 #: words the owner may use for a manner (2026-11-08: "i'd like to have an evil tone")
 MANNER_SYNONYMS = {"villainous": "evil", "sinister": "evil", "wicked": "evil", "menacing": "evil",
-                   "friendly": "warm", "affectionate": "warm", "humorous": "funny", "witty": "funny",
+                   "friendly": "warm", "affectionate": "warm", "direct": "blunt", "frank": "blunt",
+                   "humorous": "funny", "witty": "funny",
                    "deadpan": "dry", **MANNER_COMPARATIVES}
 #: what a manner means, where its name alone could be misread: the tone line
 #: carries it. "evil" is a VOICE — the facts, the help and the refusals stay
@@ -871,6 +873,12 @@ def pushes_toward(label: str, push: Tuple[float, float]) -> float:
     """How much of ``push`` goes the way ``label`` lies; 0 or less: it did not make that mood."""
     d = ANCHOR_DIRECTION.get(label)
     return push[0] * d[0] + push[1] * d[1] if d else 0.0
+
+
+def plain_cause(cause) -> str:
+    """A cause as it is told later: an event is written down when its turn has ended, so "4 tool calls failed (of 5)
+    in this turn" is never about the turn that reads it. (The journals keep the words; ``days`` counts by them.)"""
+    return str(cause or "").replace(" in this turn", "").strip()
 
 
 def reasons(label: str, rows, now: datetime.datetime) -> List[dict]:

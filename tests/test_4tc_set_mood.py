@@ -295,7 +295,7 @@ async def test_the_mood_action_says_what_why_since_when_and_today(tmp_path):
     # §5BH: only what the mood comes from (this pinned the failure as a reason for "cheerful")
     assert lines[1] == f"Why: the owner said so (set_mood) ({_when(0, 3)})."
     assert lines[2] == (f"Today: {_hm(0, 1)} content 1 — a turn of 5 tool calls went through without a failure → "
-                        f"{_hm(0, 2)} irritable 2 — 4 tool calls failed in this turn → "
+                        f"{_hm(0, 2)} irritable 2 — 4 tool calls failed → "
                         f"{_hm(0, 3)} cheerful 2 — the owner said so (set_mood) (Elena said Bruno is home)")
     assert lines[3] == f'{I.TONE_SNAPSHOT}"{M.tone_line("cheerful", 2)}"'
     assert lines[4] == I.MOOD_HOW_IT_MOVES and len(lines) == 5
@@ -330,7 +330,7 @@ async def test_a_mood_that_wore_off_unseen_is_shown_as_it_is_now(tmp_path):
     assert len(_rows(sm)) == 3                                   # a read writes no row
 
 
-CAUSES = ("a turn of 5 tool calls went through without a failure", "4 tool calls failed in this turn",
+CAUSES = ("a turn of 5 tool calls went through without a failure", "4 tool calls failed",
           "the owner said so (set_mood)", "Bruno is home")
 
 
@@ -406,7 +406,7 @@ async def test_on_a_public_surface_overview_summary_and_stats_withhold_the_cause
     assert "set by the owner" not in over + stats + summ and "off at" not in over + stats + summ
     assert "tool calls failed" not in over + stats + summ
     private = await tool_introspect(action="stats", self_model=sm, context=ctx)
-    assert "Mood: irritable, 2 of 3 — 4 tool calls failed (of 6) in this turn\n" in private
+    assert "Mood: irritable, 2 of 3 — 4 tool calls failed (of 6)\n" in private
     I._LEARNING_CACHE.clear()
 
 
@@ -510,11 +510,11 @@ async def test_overview_summary_and_stats_show_the_mood_with_its_latest_cause(tm
     sm.note_owner_turn(M.TurnSignals(tool_calls=6, failures=4))
     sm.state.set_manner("gentle", 1)
     over = await tool_introspect(action="overview", self_model=sm, context=_ctx(tmp_path))
-    assert "  mood: irritable, 2 of 3 — 4 tool calls failed (of 6) in this turn\n" in over
+    assert "  mood: irritable, 2 of 3 — 4 tool calls failed (of 6)\n" in over
     assert re.search(r"\n  manner \(set by the owner\): gentle, 1 of 3 — off at (?:\w{3} \d\d )?\d\d:\d\d\n", over), over
     for action in ("summary", "stats"):
         out = await tool_introspect(action=action, self_model=sm, context=_ctx(tmp_path))
-        assert "Mood: irritable, 2 of 3 — 4 tool calls failed (of 6) in this turn\n" in out, action
+        assert "Mood: irritable, 2 of 3 — 4 tool calls failed (of 6)\n" in out, action
         assert re.search(r"Manner \(set by the owner\): gentle, 1 of 3 — off at (?:\w{3} \d\d )?\d\d:\d\d\n", out), action
     for gone in ("derived", "self-noted", "STALE", "Last noted mood", "no reading on file"):
         assert gone not in over + out, gone

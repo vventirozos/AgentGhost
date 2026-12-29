@@ -818,6 +818,14 @@ def _level(value) -> int:
     return max(0, min(3, value)) if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
+def _dated_cause(cause: str, at) -> str:
+    """§5BH: the mood's cause with how long ago it happened — a face shows it hours later. At most 200 characters."""
+    from ..tools.introspect import _exp_age
+    age = _exp_age(at) if cause and isinstance(at, str) else ""
+    tail = f" ({age})" if age and age != "just now" else ""
+    return cause[:200 - len(tail)] + tail
+
+
 def _health_mood(context) -> dict:
     """The ``mood`` block of ``/api/health`` (2026-09-11; §4TC: one shape, always
     an object): label ("neutral" when there is none), intensity 0–3, the manner
@@ -866,7 +874,7 @@ def _health_mood(context) -> dict:
             "set_at": str(getattr(_m, "set_at", "") or "") if _n else "",
             "source": "owner" if (_n and getattr(_m, "source", "") == "owner") else "auto",
             # §4TX: why, in the system's own words (never a message), and the owner's hold
-            "cause": str(getattr(_m, "cause", "") or "")[:200] if _n else "",
+            "cause": _dated_cause(_M.plain_cause(getattr(_m, "cause", "")), getattr(_m, "cause_at", "")) if _n else "",
             "held_until": (_held[:40] if isinstance(_held, str) else "") if _n else "",
             "face": _face,
         })
