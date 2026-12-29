@@ -95,6 +95,7 @@ TABLE = "| Disk | Used |\n|:---|---:|\n| data | 80% |\n| logs | 5% |"
 
 
 @pytest.mark.parametrize("text, said", [
+    ("It is 2 ** 8, not 2**7.", ["It is 2 to the power of 8, not 2 to the power of 7."]), ("Use `x ** 2` for the **2** disks.", ["Use x to the power of 2 for the 2 disks."]),
     ("Here are the disks:\n\n" + TABLE + "\n\nAll fine.", ["Here are the disks:", "The table is on the screen.", "All fine."]),
     ("Disk | Used\n---|---\ndata | 80%", ["The table is on the screen."]),
     ("Load is < 4 now, and memory is > 80% on Kos.", ["Load is less than 4 now, and memory is more than 80% on Kos."]),
