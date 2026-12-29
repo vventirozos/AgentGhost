@@ -22,7 +22,6 @@ from ghost_agent.utils.sanitizer import (
     extract_code_from_markdown,
     fix_python_syntax,
     sanitize_code,
-    _loose_fence_bodies,
 )
 from ghost_agent.utils.egress_guard import is_allowed_host
 from ghost_agent.utils.stylometry import scrub_query
@@ -52,30 +51,6 @@ class TestFenceScanLinear:
         out = extract_code_from_markdown(text)
         assert time.monotonic() - t0 < 2.0
         assert "x = 1" in out
-
-    def test_loose_scan_equivalent_to_old_regex_semantics(self):
-        # Must match the old lazy-body regex exactly (including the greedy
-        # language-tag run eating a first bare word — "inline"/"a" below).
-        import re
-        old = re.compile(r'```[ \t]*[a-zA-Z0-9_.+-]*[ \t\n]?(.*?)```', re.DOTALL)
-        cases = [
-            "``` inline body ```",
-            "```python\ncode\n```",
-            "```a``` mid ```b```",
-            "no fences here",
-            "```abc",
-            "```py\nx=1\n```\ntail ```\nrest\n```",
-            "```\n\ncode```",
-            "a```b```c```d```",
-        ]
-        for text in cases:
-            assert _loose_fence_bodies(text) == old.findall(text), text
-
-    def test_extraction_still_picks_longest_block(self):
-        text = "```\nshort\n``` prose ```python\nthe = 'real payload line'\nsecond = 2\n```"
-        out = extract_code_from_markdown(text)
-        assert "real payload" in out
-        assert "short" not in out
 
 
 # ──────────────────────────────────────────────────────────────────────

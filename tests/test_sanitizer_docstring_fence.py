@@ -19,10 +19,8 @@ constantly. Before the fix, submitting:
 execution. The agent then ran the stub, got exit 0, reported
 "success", and the actual logic was gone.
 
-Fix: when the target language is Python AND the input parses as
-valid Python, extract_code_from_markdown returns the input
-unchanged. The prose-wrapping-code path still works because
-prose + fences does NOT parse as valid Python.
+Fix (§5BB, wider): only a content that is ONE fenced block as a whole
+is unwrapped; a block inside a longer text is that text's own.
 """
 
 from ghost_agent.utils.sanitizer import extract_code_from_markdown, sanitize_code
@@ -88,26 +86,15 @@ def solve(x, mode="slow"):
 # Normal LLM patterns still work
 # ------------------------------------------------------------------
 
-def test_prose_wrapping_python_still_extracted():
-    md = "Here is the code:\n```python\ndef hello():\n    return 'hi'\n```\nDone."
-    out = extract_code_from_markdown(md, filename="foo.py")
-    assert out.strip() == "def hello():\n    return 'hi'"
+def test_a_wrapped_module_is_unwrapped():
+    md = "```python\ndef hello():\n    return 'hi'\n```\n"
+    assert extract_code_from_markdown(md, filename="foo.py") == "def hello():\n    return 'hi'"
+    assert extract_code_from_markdown(md) == "def hello():\n    return 'hi'"
 
 
-def test_prose_wrapping_still_extracted_without_filename():
-    """Backwards compatibility: existing callers that don't pass
-    filename get the old behaviour."""
-    md = "Here:\n```python\nprint(1)\n```"
-    out = extract_code_from_markdown(md)
-    assert out == "print(1)"
-
-
-def test_javascript_still_extracts_without_ast_gate():
-    """The ast-parse gate only applies to .py. Non-python files
-    extract fences as before."""
-    md = "// comment\n```js\nconsole.log(1)\n```"
-    out = extract_code_from_markdown(md, filename="foo.js")
-    assert out == "console.log(1)"
+def test_a_block_in_a_js_file_never_replaces_the_file():
+    md = "// comment\n// ```js\nconsole.log(1)\n// ```\nmain()"
+    assert extract_code_from_markdown(md, filename="foo.js") == md
 
 
 def test_unfenced_python_unchanged():
@@ -116,33 +103,13 @@ def test_unfenced_python_unchanged():
     assert out.strip() == "def f(x):\n    return x + 1"
 
 
-# ------------------------------------------------------------------
-# Syntax-broken python: the fence IS the intended payload → extract
-# ------------------------------------------------------------------
-
-def test_syntax_broken_python_falls_through_to_fence_extraction():
-    """When the outer text is NOT valid Python, the fenced content
-    is probably the real payload the caller meant. Keep extracting."""
-    broken = "def broken(\n```python\nfixed_code = 1\n```"
-    out = extract_code_from_markdown(broken, filename="foo.py")
-    assert out == "fixed_code = 1"
-
-
-def test_llm_style_prefix_and_single_fence():
-    """The canonical LLM output shape: a short preamble, then one
-    fenced code block. Must extract the fence."""
-    llm_out = (
-        "Here's the solution:\n\n"
-        "```python\n"
-        "def solve(n):\n"
-        "    return sum(range(n))\n"
-        "```\n\n"
-        "This is O(n)."
-    )
-    out = extract_code_from_markdown(llm_out, filename="foo.py")
-    assert "def solve(n)" in out
-    assert "Here's the solution" not in out
-    assert "This is O(n)" not in out
+def test_syntax_broken_python_is_not_replaced_by_its_sample():
+    """A module with a typo and a fenced sample in it ran as the sample alone (§5BB): it must stay whole, so
+    the syntax error is what the model reads."""
+    broken = '"""Use:\n```python\nx = 1\n```\n"""\ndef broken(:\n    pass'
+    assert extract_code_from_markdown(broken, filename="foo.py") == broken
+    _code, err = sanitize_code(broken, "foo.py")
+    assert err
 
 
 # ------------------------------------------------------------------
@@ -166,14 +133,6 @@ print(_DOC[:10])
     assert "_DOC =" in cleaned
 
 
-def test_non_python_extension_still_extracts_even_if_looks_like_py():
-    """A .sh / .md file that contains fence patterns must still extract.
-    The ast-parse gate is Python-only."""
-    src = '''# My shell script
-```bash
-echo "hello"
-```
-'''
-    out = extract_code_from_markdown(src, filename="foo.sh")
-    # No ast gate for .sh → extracts
-    assert 'echo "hello"' in out
+def test_a_shell_script_with_a_fence_in_it_stays_whole():
+    src = '# My shell script\n# ```bash\necho "hello"\n# ```'
+    assert extract_code_from_markdown(src, filename="foo.sh") == src

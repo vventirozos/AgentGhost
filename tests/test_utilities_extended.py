@@ -5,7 +5,7 @@ from ghost_agent.utils.token_counter import estimate_tokens
 # --- SANITIZER TESTS ---
 
 def test_extract_code_simple():
-    text = "Here is code:\n```python\nprint('hello')\n```"
+    text = "```python\nprint('hello')\n```"
     code = extract_code_from_markdown(text)
     assert code.strip() == "print('hello')"
 

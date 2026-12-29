@@ -5,7 +5,6 @@ from ghost_agent.utils.sanitizer import sanitize_code, extract_code_from_markdow
 def test_extract_code_from_markdown_basic():
     # Case 1: Standard Python block
     md = """
-Here is the code:
 ```python
 print("Hello")
 ```
@@ -18,7 +17,7 @@ def test_extract_code_from_markdown_no_lang():
     assert extract_code_from_markdown(md) == "x = 1"
 
 def test_extract_code_from_markdown_multiple_blocks():
-    # Case 3: Multiple blocks (should take the first one)
+    # Case 3: several blocks are not one wrapped code — the text stays (§5BB)
     md = """
 Block 1:
 ```python
@@ -29,7 +28,7 @@ Block 2:
 y = 2
 ```
 """
-    assert extract_code_from_markdown(md) == "x = 1"
+    assert extract_code_from_markdown(md) == md.strip()
 
 def test_extract_code_from_markdown_raw_text():
     # Case 4: No markdown, just code

@@ -45,12 +45,8 @@ class TestExtractCodeFromMarkdownEdges:
         assert out == "just plain text, no fences"
 
     def test_single_fence_extracted(self):
-        text = "Here is some code:\n```python\nprint('hi')\n```\n"
-        out = extract_code_from_markdown(text, filename="test.py")
-        # Either return the inner code or the whole text (if it parses).
-        # Whole text is invalid Python (has the prose), so it must extract.
-        assert "print('hi')" in out
-        assert "Here is" not in out
+        text = "\n```python\nprint('hi')\n```\n"
+        assert extract_code_from_markdown(text, filename="test.py") == "print('hi')"
 
     def test_multiple_fences_picks_longest(self):
         """When the model emits an example + the real implementation,
@@ -96,14 +92,10 @@ def example():
         assert "def example" in out
         assert "return 42" in out
 
-    def test_non_py_extension_falls_through_to_extraction(self):
-        """Non-Python extensions skip the AST gate — they always extract
-        from the longest fence."""
-        text = "Some prose ```js\nconsole.log('hi')\n``` more prose"
-        out = extract_code_from_markdown(text, filename="test.js")
-        assert "console.log" in out
-        # Prose stripped
-        assert "Some prose" not in out
+    def test_a_fence_inside_a_js_file_is_text(self):
+        """§5BB: a block in the middle of a content never stands for the whole."""
+        text = "// Some prose ```js\nconsole.log('hi')\n// ``` more prose"
+        assert extract_code_from_markdown(text, filename="test.js") == text
 
     def test_huge_input_doesnt_blow_regex(self):
         """Pathological input: 100K characters with no fence."""
@@ -273,11 +265,10 @@ class TestSanitizeCodeTopLevel:
         assert "return 42" in out
 
     def test_markdown_wrapped_python_extracted(self):
-        wrapped = "Here:\n```python\nprint('x')\n```"
+        wrapped = "```python\nprint('x')\n```"
         out, err = sanitize_code(wrapped, "test.py")
         assert err is None
-        assert "print('x')" in out
-        assert "Here:" not in out
+        assert out == "print('x')"
 
     def test_control_chars_scrubbed(self):
         """\\x00..\\x1f (except \\n \\r \\t) must be stripped."""
