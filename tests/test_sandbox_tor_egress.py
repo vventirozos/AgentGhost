@@ -326,7 +326,7 @@ def test_rules_that_are_not_the_entrypoints_cut_the_SIDECAR_off(tmp_path):
 
 def test_a_failed_rules_read_cuts_the_sidecar_off(tmp_path):
     sb = _stub(tmp_path)
-    _drive(sb, {"iptables-nft-save": (126, SAVE_OK)})
+    _drive(sb, {"iptables-nft-save": (1, SAVE_OK)})
     assert sb._egress_state == "blocked" and _disconnect(sb).called
 
 

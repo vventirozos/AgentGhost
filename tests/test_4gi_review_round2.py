@@ -88,6 +88,7 @@ def test_a_cut_off_container_is_recreated_with_a_backoff():
     sb = _bare("blocked")
     sb.container = _container({})
     sb._cut_off_at = 0.0
+    sb.container_name = "ghost-test"
     sb.client = MagicMock()                            # §5BB: only when a sidecar can be made (its image is there)
     assert sb._recreate_if_cut_off() is True           # pre-fix: no such path
     assert sb.container is None and sb._egress_state == ""
