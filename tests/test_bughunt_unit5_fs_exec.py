@@ -126,7 +126,7 @@ class TestContentGuardAndReplaceCount:
 
     async def test_python_none_repr_still_rejected(self, tmp_path):
         out = await tool_write_file("x.txt", "None", tmp_path)
-        assert "empty or 'None'" in out
+        assert "missing 'content'" in out and not (tmp_path / "x.txt").exists()
 
     async def test_empty_still_rejected(self, tmp_path):
         out = await tool_write_file("x.txt", "   ", tmp_path)

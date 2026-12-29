@@ -560,15 +560,16 @@ RETURN_PATHS = {
     "inode_denied": "hard_linked",
     "duplicate_append": "duplicate_append",        # §4NZ: a re-sent add-at-end edit
     "in_progress_add": "file_in_progress",         # §4NZ: an add-after edit mid-file while in parts
+    "nothing_to_change": "identical_edit",         # §5BB: only the line ending differs, and the file has that
     "applied": None,
 }
 
 
 def test_the_return_path_table_is_not_a_sample():
-    """24 `return` statements in `_edit_text_impl` today, one label each
+    """25 `return` statements in `_edit_text_impl` today, one label each
     (`file_changed_underneath` is the guarded writer's outcome, pinned
     separately). Grows → this fails until RETURN_PATHS covers the new one."""
-    assert _impl_return_count() == len(RETURN_PATHS) == 24, (
+    assert _impl_return_count() == len(RETURN_PATHS) == 25, (
         _impl_return_count(), len(RETURN_PATHS))
 
 
@@ -659,6 +660,9 @@ async def _drive(label, ws, monkeypatch):
         await tool_file_system(operation="write", path="a.py", sandbox_dir=ws, content=PY_SRC,
                                more_parts=True)
         return await _edit(ws, "a.py", "import os", "import os\nimport sys")
+    if label == "nothing_to_change":
+        f.write_bytes(PY_SRC.replace("\n", "\r\n").encode())
+        return await _edit(ws, "a.py", old, old.replace("\n", "\r\n"))
     if label == "applied":
         return await _edit(ws, "a.py", old, new)
     raise AssertionError(label)
@@ -947,9 +951,10 @@ async def test_diagnosis_round3_sentences_are_true(ws, home):
     assert "misremembered" not in str(res)
 
     f.write_bytes(b"def f():\r\n    return 1\ndef g():\n    pass\n")
-    res = await _edit(ws, "d.txt", "def f():\n    return 1\n", "x")
-    assert "mixes CRLF and LF" in str(res), res
-    assert "different indentation" not in str(res)
+    # §5BB: a file that mixes endings is edited at the place, its other bytes kept (it was refused)
+    res = await _edit(ws, "d.txt", "def f():\n    return 1\n", "x\n")
+    assert str(res).startswith("SUCCESS"), res
+    assert f.read_bytes() == b"x\r\ndef g():\n    pass\n"
 
     f.write_text("ab\n")
     res = await _edit(ws, "d.txt", "ab\ncd\nef\n", "x")
@@ -1012,49 +1017,17 @@ async def test_replace_binds_the_write_to_the_inode_the_guard_cleared(ws, home, 
     assert f.read_text() == PY_SRC and other.read_text() == PY_SRC
 
 
-async def test_streaming_replace_keeps_the_mode_and_checks_its_source_inode(ws, home):
-    """[R4] the streaming commit carried the tmp file's 0600 onto a 0644
-    script, and read whatever inode the name held."""
+async def test_big_replace_keeps_the_mode_and_the_inode(ws, home):
+    """[R4, §5BB] a >1 MB replace went through a temp file: its 0600 landed on a 0644 script, and a program that
+    held the file open wrote on into the removed one."""
     big = ws / "big.txt"
-    body = "HEAD\n" + ("pad\n" * 300_000) + "TARGET\n"      # > 1 MB, one-line old: streaming
-    big.write_text(body)
+    big.write_text("HEAD\n" + ("pad\n" * 300_000) + "TARGET\n")
     big.chmod(0o644)
+    ino = big.stat().st_ino
     res = await tool_replace_text("big.txt", "TARGET", "HIT", ws)
-    assert "Streaming" in str(res), res
-    assert stat.S_IMODE(os.stat(big).st_mode) == 0o644
+    assert str(res).startswith("SUCCESS"), res
+    assert stat.S_IMODE(os.stat(big).st_mode) == 0o644 and big.stat().st_ino == ino
     assert big.read_text().endswith("HIT\n")
-
-
-async def test_streaming_replace_refuses_a_source_swapped_after_the_guard(ws, home, monkeypatch):
-    """[R4] the streaming reader opens its own fd; a DIRECTORY swap between
-    the guard's open and that open hands it another inode — refused with the
-    guard's own verdict, and neither file is touched."""
-    (ws / "d").mkdir()
-    (ws / "d2").mkdir()
-    body = "HEAD\n" + ("pad\n" * 300_000) + "TARGET\n"
-    big = ws / "d" / "big.txt"
-    big.write_text(body)
-    other = ws / "d2" / "big.txt"
-    other.write_text(body)
-    import sys as _sys
-    real_open = os.open
-    state = {"swapped": False}
-
-    def _swap_for_the_streaming_reader(p, flags, *a, **k):
-        # swap exactly when the STREAMING closure opens its source (by the
-        # caller's frame, not by counting opens — a count was wrong once)
-        if (not state["swapped"] and str(p).endswith("big.txt")
-                and _sys._getframe(1).f_code.co_name == "_streaming_replace"):
-            state["swapped"] = True
-            os.rename(ws / "d", ws / "tmp")
-            os.rename(ws / "d2", ws / "d")
-        return real_open(p, flags, *a, **k)
-    monkeypatch.setattr(fs.os, "open", _swap_for_the_streaming_reader)
-    res = await tool_replace_text("d/big.txt", "TARGET", "HIT", ws)
-    assert state["swapped"], "the streaming reader never opened the file"
-    assert _rc(res) == "file_changed_underneath", res
-    assert (ws / "tmp" / "big.txt").read_text() == body
-    assert (ws / "d" / "big.txt").read_text() == body
 
 
 async def test_round4_diagnosis_sentences_are_true(ws, home):
@@ -1227,7 +1200,7 @@ async def test_replace_guard_halves_are_pinned_separately(ws, home, monkeypatch)
     assert "import io" in g.read_text() and "return 2" in g.read_text()
 
 
-async def test_streaming_replace_respects_a_read_only_file(ws, home):
+async def test_big_replace_respects_a_read_only_file(ws, home):
     """[R5] tmp+rename rewrote a 0444 file the other two writers refuse."""
     big = ws / "big.txt"
     big.write_text("HEAD\n" + ("pad\n" * 300_000) + "TARGET\n")

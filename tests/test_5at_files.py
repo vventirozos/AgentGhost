@@ -197,13 +197,13 @@ async def test_replace_keeps_the_earlier_version(ws, as_owner):
     assert [FV.version_path(v, ws).read_text() for v in vs] == ["Elena v3\n"]
 
 
-async def test_streaming_replace_of_a_large_file_keeps_the_earlier_version(ws, as_owner):
-    """World where it fails: the >1 MB replace path (its own writer: tmp + rename) keeps no version."""
+async def test_replace_in_a_large_file_keeps_the_earlier_version(ws, as_owner):
+    """World where it fails: a replace in a file over 1 MB keeps no version."""
     body = "".join(f"row {i} Markos\n" for i in range(90000)) + "needle here\n"
     assert len(body) > 1024 * 1024
     (ws / "big.txt").write_text(body)
     res = await fs(ws, operation="replace", path="big.txt", content="needle here", replace_with="pin there")
-    assert "Streaming replace applied" in str(res), str(res)[:200]
+    assert str(res).startswith("SUCCESS"), str(res)[:200]
     vs = FV.list_versions(ws / "big.txt", ws)
     assert len(vs) == 1 and FV.version_path(vs[0], ws).read_text() == body
 

@@ -282,7 +282,7 @@ class TestReplaceAutoPromote:
         )
         assert "SUCCESS" in result and "auto-promoted" in result
         written = target.read_text()
-        assert written == module.strip()
+        assert written == module                # §5BB: byte for byte, its last newline too
         assert "def helper" in written
         assert "```python" in written          # fence survives inside the docstring
         assert written.strip() != "x = 1"      # the old bug: only the snippet

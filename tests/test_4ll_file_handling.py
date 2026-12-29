@@ -229,7 +229,9 @@ def test_reading_a_directory_points_to_list_files(tmp_path):
 def test_an_empty_marker_file_can_be_written(tmp_path, name):
     out = _fs(operation="write", sandbox_dir=tmp_path, path=f"pkg/{name}", content="")
     assert "SUCCESS" in str(out) and (tmp_path / "pkg" / name).exists()
-    assert "MANDATORY" in str(_fs(operation="write", sandbox_dir=tmp_path, path="app.py", content=""))
+    # §5BB: any new file may be empty when content='' says so; a call without content is refused
+    assert "missing 'content'" in str(_fs(operation="write", sandbox_dir=tmp_path, path="app.py"))
+    assert not (tmp_path / "app.py").exists()
 
 
 def test_a_non_empty_replacement_wins_over_an_empty_alias(tmp_path):

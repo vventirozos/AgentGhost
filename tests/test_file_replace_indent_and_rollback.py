@@ -56,7 +56,7 @@ def test_reindent_anchors_dedented_block():
     file_c = "        x = 1\n        y = 2\n"
     matched = "x = 1\n        y = 2"          # match excludes leading 8 spaces of line 1
     new = "a = 1\nb = 2"                       # model dedented both lines
-    out = _reindent_replacement(file_c, matched, new)
+    out = _reindent_replacement(file_c, file_c.index(matched), new)
     assert out == "a = 1\n        b = 2"       # line 1 bare (file supplies indent), line 2 at 8
 
 
@@ -64,20 +64,20 @@ def test_reindent_preserves_internal_nesting():
     file_c = "        body()\n"
     matched = "body()"
     new = "if True:\n    body()"
-    out = _reindent_replacement(file_c, matched, new)
+    out = _reindent_replacement(file_c, file_c.index(matched), new)
     # block head sits at the anchor column (8); the model's internal
     # nesting (+4) is preserved, so the nested line lands at 8 + 4 = 12.
     assert out == "if True:\n            body()"
 
 
 def test_reindent_noop_for_single_line():
-    assert _reindent_replacement("    x = 1\n", "x = 1", "y = 2") == "y = 2"
+    assert _reindent_replacement("    x = 1\n", 4, "y = 2") == "y = 2"
 
 
 def test_reindent_noop_when_match_not_at_line_start():
     # match begins mid-line (code before it) → not genuine indentation
     file_c = "    z = foo()\n"
-    assert _reindent_replacement(file_c, "foo()", "bar()\nbaz()") == "bar()\nbaz()"
+    assert _reindent_replacement(file_c, file_c.index("foo()"), "bar()\nbaz()") == "bar()\nbaz()"
 
 
 # ------------------------------------------------ end-to-end: indentation

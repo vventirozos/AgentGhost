@@ -146,32 +146,21 @@ def test_retry_helper_returns_value_and_reraises_non_oserror():
 
 
 def _big_body(marker):
-    pad = ("# pad " + "x" * 90 + "\n") * 12000              # > 1 MB: the streaming replace path
+    pad = ("# pad " + "x" * 90 + "\n") * 12000              # > 1 MB
     return pad + marker + "\n" + pad
 
 
-async def test_streaming_replace_open_eagain_is_retried(ws, monkeypatch):
-    # world: the >1 MB line-by-line replace is not wrapped
+async def test_big_replace_open_eagain_is_retried(ws, monkeypatch):
+    # world: the in-place write of a >1 MB replace is not wrapped (§5BB: it has no path of its own any more)
     from ghost_agent.tools.file_system import tool_replace_text
     f = ws / "big.py"
     f.write_text(_big_body("VALUE = 1"))
+    ino = f.stat().st_ino
     calls = _flaky(monkeypatch, "open", fails=1,
-                   when=lambda p, flags, *a: str(p) == str(f) and flags & os.O_RDWR)
+                   when=lambda p, flags, *a: str(p) == str(f) and flags & (os.O_RDWR | os.O_WRONLY))
     res = await tool_replace_text("big.py", "VALUE = 1", "VALUE = 2", ws)
-    assert "Streaming replace" in str(res), res
-    assert "VALUE = 2" in f.read_text() and calls["n"] == 2
-    assert not [p for p in ws.iterdir() if p.suffix == ".tmp"]
-
-
-async def test_streaming_replace_rename_eagain_is_retried(ws, monkeypatch):
-    # world: the streaming commit's rename is not wrapped
-    from ghost_agent.tools.file_system import tool_replace_text
-    f = ws / "big.py"
-    f.write_text(_big_body("VALUE = 1"))
-    calls = _flaky(monkeypatch, "replace", fails=1, when=lambda s, d, *a: str(d) in (str(f), f.name))   # §4XC: dir_fd-relative names
-    res = await tool_replace_text("big.py", "VALUE = 1", "VALUE = 2", ws)
-    assert "Streaming replace" in str(res), res
-    assert "VALUE = 2" in f.read_text() and calls["n"] == 2
+    assert str(res).startswith("SUCCESS"), res
+    assert "VALUE = 2" in f.read_text() and calls["n"] >= 2 and f.stat().st_ino == ino
 
 
 # ── §4SD review: O_NONBLOCK is cleared once the fd is a regular file ──────
@@ -351,22 +340,18 @@ async def test_streaming_open_closes_its_fd_when_fstat_fails(ws, monkeypatch):
             os.fstat(fd)                                        # EBADF: closed
 
 
-async def test_append_tmp_build_eagain_is_retried(ws, monkeypatch):
-    # world: only the commit is retried — an EAGAIN while the temp copy is
-    # built (before the commit) fails the append (battery r3 P5)
-    # §4XC r1: the temp copy is created O_CREAT|O_EXCL relative to the PINNED
-    # parent fd (no `tempfile.mkstemp` by path any more) — the same property,
-    # failed at that create
+async def test_append_open_eagain_is_retried(ws, monkeypatch):
+    # world: an EAGAIN at the append's open fails the append (§5BB: it opens the file itself, there is no temp copy)
     f = ws / "os.js"
     f.write_text("const a = 1;\n")
     real, n = os.open, {"k": 0}
 
-    def flaky_create(path, flags, *a, **kw):
-        if n["k"] == 0 and flags & os.O_CREAT and kw.get("dir_fd") is not None:
+    def flaky_open(path, flags, *a, **kw):
+        if n["k"] == 0 and flags & os.O_APPEND and kw.get("dir_fd") is not None:
             n["k"] += 1
             raise OSError(errno.EAGAIN, "EAGAIN")
         return real(path, flags, *a, **kw)
-    monkeypatch.setattr(os, "open", flaky_create)
+    monkeypatch.setattr(os, "open", flaky_open)
     res = await tool_file_system(operation="write", path="os.js", sandbox_dir=ws,
                                  content="const b = 2;\n", append=True)
     assert n["k"] == 1

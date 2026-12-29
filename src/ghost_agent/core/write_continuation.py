@@ -80,8 +80,6 @@ _OVERLAP_MIN_NONSPACE = 8
 _STRUCTURAL_LINE_RE = re.compile(r"[\s\[\]{}()<>/;,.:`'\"=\-|#_*]*|(?:</?\w[\w-]*(?:\s[^<>]*)?/?>\s*)+")   # tags-only lines (`<td></td>`) too
 
 _THINK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
-_FENCE_OPEN_RE = re.compile(r"\A\s*```[\w+-]*[ \t]*\n")
-_FENCE_CLOSE_RE = re.compile(r"\n```\s*\Z")
 _CHATTER_RE = re.compile(
     r"\A\s*(?:here(?:'s| is| are)\b|continuing\b|sure[,!]|certainly[,!]|i(?:'ll| will) continue)",
     re.IGNORECASE)
@@ -141,8 +139,9 @@ def clean_round(text: str) -> tuple:
     removed only when the WHOLE reply is wrapped in one (a fence line the
     file itself needs is kept — §4NU's rule), the end marker consumed."""
     t = _THINK_RE.sub("", str(text or ""))
-    if _FENCE_OPEN_RE.match(t) and _FENCE_CLOSE_RE.search(t):
-        t = _FENCE_CLOSE_RE.sub("\n", _FENCE_OPEN_RE.sub("", t))
+    from ..tools.file_system import _fence_body
+    body = _fence_body(t)               # §5BB: one rule for every text that goes into a file
+    t = t if body is None else body
     done = END_MARKER in t
     if done:
         t = t[:t.index(END_MARKER)]

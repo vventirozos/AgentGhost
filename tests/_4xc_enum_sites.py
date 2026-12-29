@@ -1504,6 +1504,12 @@ SITES = {
         '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
     ('core/erased_copies.py', 'settle', '.write_text'):
         '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('tools/file_system.py', '_append_file_impl._append_bytes', 'os.open (as a callable)'):
+        '§5BB: the append opens the file itself, O_APPEND|O_NOFOLLOW, relative to the pinned parent (dir_fd passed through `_retry_transient`)',
+    ('tools/file_versions.py', '_note_folder', 'os.open'):
+        '§5BB: the list of a deleted folder in the HOST version store (outside the sandbox), O_EXCL|O_NOFOLLOW in a folder _safe_dir built link-free',
+    ('tools/file_versions.py', 'folder_deletes', 'os.listdir (listing)'):
+        '§5BB: names in the HOST version store (outside the sandbox), the folder verified by _real_store',
     ('workspace/state.py', '_file_snapshot', 'os.stat (stat)'):
         '§4XC E stat: GHOST_HOME workspace-state files',
 }

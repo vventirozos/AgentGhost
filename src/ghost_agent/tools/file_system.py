@@ -1,4 +1,5 @@
 import asyncio
+import bisect
 import contextvars
 import errno as _errno
 import functools
@@ -12,7 +13,7 @@ import json
 import shlex
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 import httpx  # pylint: disable=unused-import  # tests patch `file_system.httpx.AsyncClient`
 from .outcome import ToolOutcome, append_note
 try:
@@ -26,7 +27,7 @@ from ..utils.helpers import socks_url_with_identity
 from ..utils.helpers import request_new_tor_identity  # noqa: F401  pylint: disable=unused-import
 # §4XC: every host image decode refuses a decompression bomb (> 2×20M px)
 from ..utils.host_paths import cap_image_pixels as _cap_image_pixels
-from ..utils.text_lines import LineSource, decode_window, show_nuls, utf16_encoding
+from ..utils.text_lines import LineSource, decode_window, show_nuls, split_lines, utf16_encoding
 _cap_image_pixels()
 
 def _pin_root(sandbox_dir) -> Path:
@@ -59,6 +60,23 @@ def _lstat_pinned(root: Path, path: Path) -> os.stat_result:
 
 _SWAPPED_PARENT_MSG = ("Security Error: a directory on the way to this file is a link (it was "
                        "swapped for one) — the write was NOT applied (nothing was changed).")
+
+
+def _read_only_refusal(root: Path, path: Path, filename: str, sandbox_dir) -> str:
+    """§5BB: "" when the existing file ``path`` may be written, else the refusal. A rename over a 0444 file needs
+    only a writable folder, so `write` and append replaced what `edit` respects. The kernel is asked (owner,
+    group, ACLs), not the mode bits."""
+    from ..utils.host_paths import pinned_parent
+    try:
+        with pinned_parent(root, path) as (dfd, name):
+            os.stat(name, dir_fd=dfd, follow_symlinks=False)         # a new file is the write's own business
+            if os.access(name, os.W_OK, dir_fd=dfd):
+                return ""
+    except (OSError, ValueError):
+        return ""
+    cmd = "chmod u+w " + shlex.quote(_to_container_path(sandbox_dir, path))
+    return (f"Error: '{filename}' is read-only, so nothing was written. If it should change, make it "
+            f"writable first: execute with command={json.dumps(cmd)}.")
 
 
 def _pinned_write(root: Path, path: Path, payload: bytes):
@@ -2781,7 +2799,7 @@ class _PathWriteLock:
 def _first_line_at(file_content: str, text: str) -> int:
     """1-based line where the first non-blank line of ``text`` first occurs
     in the file, else 0. The cheapest anchor a miss diagnosis can offer."""
-    first = next((ln for ln in text.splitlines() if ln.strip()), "")
+    first = next((ln for ln in split_lines(text) if ln.strip()), "")
     if not first:
         return 0
     at = _occurrence_lines(file_content, first, cap=1)
@@ -2791,7 +2809,7 @@ def _first_line_at(file_content: str, text: str) -> int:
 def _snippet_at(file_content: str, line_no: int, context_lines: int = 3) -> str:
     """``context_lines`` around a 1-based line, rendered like
     `_nearest_snippet` (the `>>>` marks the anchor)."""
-    lines = file_content.splitlines()
+    lines = split_lines(file_content)
     if not lines:
         return "(file is empty)"
     i = max(0, min(len(lines) - 1, line_no - 1))
@@ -2833,21 +2851,14 @@ def _edit_miss_diagnosis(file_content: str, old: str) -> Tuple[str, int]:
         return ("old_string ends with a newline but the file's last line has "
                 "no trailing newline; drop the final newline from old_string.",
                 head.count("\n") + 1)
-    # Mixed endings: some lines CRLF, some LF — the all-CRLF inverse does
-    # not apply, and blaming indentation would be false.
-    if "\r" in head and "\r" not in old and old in head.replace("\r\n", "\n"):
-        return ("The file mixes CRLF and LF line endings and the lines you "
-                "named carry a CR the read could not show; edit those lines "
-                "one at a time, or use `execute` to normalise the endings "
-                "first.", line)
-    old_lines = [_ws_line(x) for x in old.splitlines()]
+    old_lines = [_ws_line(x) for x in split_lines(old)]
     _popped = 0
     while old_lines and not old_lines[-1]:
         old_lines.pop()                       # a trailing blank line is not a line to match
         _popped += 1
-    file_lines = [_ws_line(x) for x in head.splitlines()]
-    raw_file_lines = head.splitlines()
-    raw_old_lines = old.splitlines()[:len(old_lines)]
+    file_lines = [_ws_line(x) for x in split_lines(head)]
+    raw_file_lines = split_lines(head)
+    raw_old_lines = split_lines(old)[:len(old_lines)]
     n = len(old_lines)
     # The slice compare runs BEFORE the ends-at sentence: a block present
     # earlier in the file must not be reported as running past EOF (r5).
@@ -2855,7 +2866,7 @@ def _edit_miss_diagnosis(file_content: str, old: str) -> Tuple[str, int]:
         for i in range(len(file_lines) - n + 1):
             if file_lines[i:i + n] == old_lines:
                 if _popped and raw_file_lines[i:i + n] == raw_old_lines:
-                    _tail_old = old.splitlines()[n:n + _popped]
+                    _tail_old = split_lines(old)[n:n + _popped]
                     _tail_file = raw_file_lines[i + n:i + n + _popped]
                     _blank_after = sum(1 for x in _tail_file if not x.strip())
                     if _blank_after < _popped:
@@ -2881,7 +2892,7 @@ def _edit_miss_diagnosis(file_content: str, old: str) -> Tuple[str, int]:
         return ("The text matches only if letter case is ignored.",
                 head.count("\n", 0, m.start()) + 1)
     if line:
-        _first = next(ln for ln in old.splitlines() if ln.strip())
+        _first = next(ln for ln in split_lines(old) if ln.strip())
         at = list(dict.fromkeys(_occurrence_lines(head, _first, cap=3)))
         _where = ", ".join(str(k) for k in at)
         # (the contiguous-slice compare above already failed, so for a
@@ -3132,56 +3143,6 @@ def _retry_transient(fn, *args, **kwargs):
                 raise
         time.sleep(_pause)
     return fn(*args, **kwargs)
-
-
-def _unlink_at(dfd: int, name) -> None:
-    """Best-effort ``unlink(name)`` relative to a pinned dir fd (§4XC r1)."""
-    try:
-        os.unlink(str(name), dir_fd=dfd)
-    except OSError:
-        pass
-
-
-def _read_staged_at(dfd: int, name) -> str:
-    """Read a staging file this module created relative to ``dfd``."""
-    fd = os.open(str(name), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
-    with os.fdopen(fd, "r", encoding="utf-8", errors="surrogateescape") as fh:
-        return fh.read()
-
-
-def _commit_replace_at(dfd: int, tmp: str, dst: str) -> None:
-    """`_commit_replace` relative to a pinned dir fd (§4XC r1): EAGAIN/EBUSY
-    retried; a rename the mount reported failed but performed (the tmp's
-    inode now stands at ``dst``) is DONE."""
-    st0 = _retry_transient(os.stat, tmp, dir_fd=dfd, follow_symlinks=False)
-    tmp_id = (st0.st_dev, st0.st_ino)
-
-    def _landed() -> bool:
-        try:
-            os.stat(tmp, dir_fd=dfd, follow_symlinks=False)
-            return False
-        except FileNotFoundError:
-            pass
-        except OSError:
-            return False
-        try:
-            st = os.stat(dst, dir_fd=dfd, follow_symlinks=False)
-        except OSError:
-            return False
-        return (st.st_dev, st.st_ino) == tmp_id
-
-    def _once():
-        try:
-            os.replace(tmp, dst, src_dir_fd=dfd, dst_dir_fd=dfd)
-        except OSError as e:
-            if e.errno in _TRANSIENT_IO_ERRNOS | {_errno.ENOENT} and _landed():
-                return
-            raise
-    try:
-        _retry_transient(_once)
-    except OSError as e:
-        e._ghost_retried = True
-        raise
 
 
 def _commit_replace(tmp, dst) -> None:
@@ -3492,6 +3453,48 @@ async def tool_edit_text(filename: str, old_string: Any, new_string: Any,
     return result
 
 
+class _LfView:
+    """§5BB: a file as the model sees it — the transport strips every CR — and the way back to its own bytes.
+    ``text`` has LF line ends; places are found in it and ``splice`` changes exactly those places of ``raw``: the
+    bytes that were matched are the bytes that change, every other byte stays, whatever mix of endings the file
+    has. An ``old`` that carries a CR itself is looked for in the raw text."""
+
+    def __init__(self, raw: str, old: str = ""):
+        self.raw, self.text, self._crs = raw, raw, []
+        if "\r\n" in raw and "\r" not in old:
+            self.text = raw.replace("\r\n", "\n")
+            self._crs = [m.start() - k for k, m in enumerate(re.finditer("\r\n", raw))]
+
+    def raw_at(self, i: int) -> int:
+        return i + bisect.bisect_left(self._crs, i)
+
+    def _crlf_at(self, start: int) -> bool:
+        """The line ending new text gets at ``start``: that of the first line break inside or after the match,
+        else (a match on a last line without one) of the last break before it."""
+        r = self.raw_at(start)
+        nl = self.raw.find("\n", r)
+        if nl < 0:
+            nl = self.raw.rfind("\n", 0, r)
+        return nl > 0 and self.raw[nl - 1] == "\r"
+
+    def splice(self, spans) -> str:
+        """``raw`` with each ``(start, end, new text)`` of ``text`` put in; the spans in order, not overlapping."""
+        out, at = [], 0
+        for start, end, new in spans:
+            if "\n" in new and self._crlf_at(start):
+                new = new.replace("\r\n", "\n").replace("\n", "\r\n")
+            out += [self.raw[at:self.raw_at(start)], new]
+            at = self.raw_at(end)
+        return "".join(out) + self.raw[at:]
+
+
+def _places(text: str, needle: str) -> Tuple[int, bool]:
+    """(how often ``needle`` stands in ``text`` counted like `str.count`, one place only?). `}\\n}` in
+    `}\\n}\\n}` counts once and yet stands at two places."""
+    n = text.count(needle)
+    return n, n == 1 and text.find(needle, text.find(needle) + 1) < 0
+
+
 async def _edit_text_impl(filename: str, old_string: Any, new_string: Any,
                           sandbox_dir: Path, *, replace_all: bool = False,
                           telem: Optional[Dict[str, Any]] = None,
@@ -3638,30 +3641,17 @@ async def _edit_text_impl(filename: str, old_string: Any, new_string: Any,
     # sees them, so the model can never produce a CRLF old_string — a
     # byte-for-byte rule would make every CRLF file un-editable through
     # the documented route (fresh-eye §4KC round 2). This is not a
-    # tolerant rung: it is the exact inverse of the transport's own strip,
-    # applied only when the file is CRLF, old_string carries no CR, and the
-    # CRLF form is what is present. Recorded as `exact:crlf` so the ledger
-    # can see it.
-    _crlf = False
-    if "\r\n" in file_content and "\r" not in old and "\n" in old \
-            and file_content.count(old) == 0:
-        _old_c = old.replace("\n", "\r\n")
-        if file_content.count(_old_c) > 0:
-            old, new, _crlf = _old_c, new.replace("\r\n", "\n").replace("\n", "\r\n"), True
-    # §4LL: a one-line old_string in a CRLF file, with a multi-line
-    # new_string, inserted bare LF lines into the CRLF file
-    if not _crlf and "\r\n" in file_content and "\r" not in new and "\n" in new:
-        # the line ending of the REGION being edited, not a vote over the file
-        # (review: a mixed file's LF region got CRLF lines)
-        _at = file_content.find(old)
-        _eol = file_content.find("\n", _at) if _at >= 0 else -1
-        if _eol > 0 and file_content[_eol - 1] == "\r":
-            new = new.replace("\n", "\r\n")
+    # tolerant rung: old_string is looked for in the text the model was
+    # shown, and the place is mapped back to the file's bytes (`_LfView`;
+    # §5BB: also in a file that mixes endings). Recorded as `exact:crlf`
+    # when the bytes differ from old_string.
+    view = _LfView(file_content, old)
+    seen = view.text
 
-    _n_lines = len(file_content.splitlines())
-    _old_n_lines = len(old.splitlines())
+    _n_lines = len(split_lines(seen))
+    _old_n_lines = len(split_lines(old))
     if (_n_lines >= EDIT_WHOLE_FILE_MIN_LINES
-            and len(old) >= EDIT_WHOLE_FILE_SHARE * len(file_content)
+            and len(old) >= EDIT_WHOLE_FILE_SHARE * len(seen)
             and _old_n_lines >= EDIT_WHOLE_FILE_SHARE * _n_lines):
         return ToolOutcome.rejected(
             f"REJECTED: old_string is {_old_n_lines} of the {_n_lines} lines "
@@ -3672,18 +3662,18 @@ async def _edit_text_impl(filename: str, old_string: Any, new_string: Any,
             f"with the FULL new file in 'content'.",
             reason_code="whole_file_on_edit")
 
-    n = file_content.count(old)
+    n, _one_place = _places(seen, old)
     if n == 0:
         _why, _near_line = await asyncio.to_thread(
-            _edit_miss_diagnosis, file_content, old)
+            _edit_miss_diagnosis, seen, old)
         _ol = [ln for ln in old.splitlines() if ln.strip()]
         if _ol and all(re.match(r"^\s*\d+\t", ln) for ln in _ol):
             # §4LL: copied from a ranged read, line numbers and all
             _why = ("old_string starts every line with a number and a tab ('12\\t…') — if you "
                     "copied it from a ranged read, those line numbers are the read's display and "
                     "are NOT in the file; remove them. " + (_why or ""))
-        _near = (_snippet_at(file_content, _near_line) if _near_line
-                 else await asyncio.to_thread(_nearest_snippet, file_content, old))
+        _near = (_snippet_at(seen, _near_line) if _near_line
+                 else await asyncio.to_thread(_nearest_snippet, seen, old))
         return ToolOutcome.rejected(
             f"REJECTED: old_string was not found in '{filename}' — 'edit' "
             f"matches exactly, byte-for-byte, and nothing was changed."
@@ -3696,8 +3686,9 @@ async def _edit_text_impl(filename: str, old_string: Any, new_string: Any,
             reason_code="old_string_not_found")
     # NON-overlapping, like `str.count`/`str.replace` — the overlapping
     # walk named lines that no replacement touched.
-    _lines = _occurrence_lines(file_content, old, cap=_EDIT_AMBIGUITY_LINE_CAP,
-                               overlapping=False)
+    # (§5BB: except when the one counted hit overlaps a second place.)
+    _lines = _occurrence_lines(seen, old, cap=_EDIT_AMBIGUITY_LINE_CAP,
+                               overlapping=n == 1)
     # §4NZ (operator: "verify that append works"): asked to add a chapter
     # at the end, the model grows the file with `edit` — old_string = the
     # closing line, new_string = that line + the new text — 5 of 8 times in
@@ -3706,12 +3697,12 @@ async def _edit_text_impl(filename: str, old_string: Any, new_string: Any,
     # (probe-ap-d). An edit that only ADDS after text that ENDS the file is
     # exactly that: applied to the occurrence at the end.
     _adds = new.startswith(old) and len(new.strip()) > len(old.strip()) and not replace_all
-    if _adds and len(new) - len(old) >= 20 and file_content.rstrip().endswith(new.rstrip()):
+    if _adds and len(new) - len(old) >= 20 and seen.rstrip().endswith(new.rstrip()):
         # review: a re-sent add-at-end edit landed again at the end
         return ToolOutcome.rejected(
             f"SYSTEM INSTRUCTION: '{filename}' already ENDS with this edit's new text — it was most "
             f"likely applied before, so nothing was changed.", reason_code="duplicate_append")
-    _at_eof = not file_content[file_content.rfind(old) + len(old):].strip()
+    _at_eof = not seen[seen.rfind(old) + len(old):].strip()
     if _adds and not _at_eof and _is_in_progress(path):
         # review: a cut add-at-end edit was SAVED as a part (the file is in
         # progress); its complete re-send would land mid-file — a duplicate
@@ -3720,26 +3711,34 @@ async def _edit_text_impl(filename: str, old_string: Any, new_string: Any,
             f"is no longer its end — the text after it was most likely already saved. Read the file's "
             f"last lines and add only what is missing, with operation='write' and append=true. "
             f"Nothing was changed.", reason_code="file_in_progress")
-    _eof_add = n > 1 and _adds and _at_eof
-    if n > 1 and not replace_all and not _eof_add:
+    # §5BB: "adds after the end" means on a line of its own. `timeout = 3` → `timeout = 30` also starts with
+    # old_string, and the last of two such lines was changed under that note.
+    _eof_add = (not _one_place and _adds and _at_eof
+                and (old.endswith("\n") or new[len(old):].startswith(("\n", "\r\n"))))
+    if not _one_place and not replace_all and not _eof_add:
         _where = ", ".join(str(x) for x in _lines)
         _more = "" if n <= len(_lines) else f" — first {len(_lines)} shown"
         return ToolOutcome.rejected(
-            f"REJECTED: old_string occurs {n} times in '{filename}' (this call's old_string {_old_tag(old)}) — at "
+            f"REJECTED: old_string occurs {max(n, 2)} times in '{filename}' (this call's old_string {_old_tag(old)}) — at "
             f"line(s) {_where}{_more} — so 'edit' cannot know which one you "
             f"mean; nothing was changed. Include more surrounding lines in "
             f"old_string so it is unique, or pass replace_all=true to "
-            f"change every occurrence." + _append_instead_hint(file_content, old, new),
+            f"change every occurrence." + _append_instead_hint(seen, old, new),
             reason_code="old_string_ambiguous")
 
     _count = n if replace_all else 1
     if replace_all:
-        new_content = file_content.replace(old, new)
+        _lines = _occurrence_lines(seen, old, cap=_EDIT_AMBIGUITY_LINE_CAP, overlapping=False)
+        _starts = [m.start() for m in re.finditer(re.escape(old), seen)]
     else:
-        _i = file_content.rfind(old) if _eof_add else file_content.find(old)
-        new_content = file_content[:_i] + new + file_content[_i + len(old):]
-        if _eof_add:
-            _lines = [file_content.count("\n", 0, _i) + 1]
+        _starts = [seen.rfind(old) if _eof_add else seen.find(old)]
+        _lines = [seen.count("\n", 0, _starts[0]) + 1]
+    new_content = await asyncio.to_thread(view.splice, [(i, i + len(old), new) for i in _starts])
+    if new_content == file_content:
+        return ToolOutcome.rejected(
+            f"REJECTED: '{filename}' already holds exactly what this edit would write — nothing was changed.",
+            reason_code="identical_edit")
+    _crlf = "\n" in old and view.raw_at(_starts[0] + len(old)) - view.raw_at(_starts[0]) != len(old)
     telem["blocks_total"] = _count
     # Set BEFORE the write, like the ladder does: a rung that matched and
     # then failed to land must read "matched exact, did NOT apply".
@@ -3891,29 +3890,15 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
             # ⚠ BOUND BEFORE THE TRY (§4GJ). The handler below reads
             # `_wrote` to decide whether the file was touched, but the two
             # steps that precede the assignment can raise: `_get_safe_path`
-            # on a path escape, and `extract_code_from_markdown` on
-            # malformed input. Either one turned the handler itself into a
+            # on a path escape, for one. That turned the handler itself into a
             # `NameError` — the caller got an unhandled exception instead of
             # the SYSTEM INSTRUCTION the branch exists to return.
             _wrote = False
             try:
                 path = _get_safe_path(sandbox_dir, filename)
-                # Only strip markdown fences if they're actually present;
-                # otherwise preserve `old_text` byte-for-byte (trailing
-                # newlines, indentation, everything). The sanitizer's
-                # unconditional `.strip()` would drop the trailing newline
-                # which matters for clean file writes.
-                if "```" in str(old_text):
-                    from ..utils.sanitizer import extract_code_from_markdown
-                    # filename= arms the extractor's "whole input already
-                    # parses in the target language → keep it whole" guard
-                    # (same as tool_write_file) — without it a complete
-                    # module whose docstring embeds a ```python example was
-                    # overwritten by just the inner snippet, SUCCESS.
-                    clean_content = extract_code_from_markdown(
-                        str(old_text), filename=filename)
-                else:
-                    clean_content = str(old_text)
+                # Byte-for-byte: a text that parses as a Python module is
+                # not wrapped in a fence, so there is nothing to unwrap.
+                clean_content = str(old_text)
                 # ⚠ armed BEFORE the call, not after. `Path.write_text`
                 # opens with 'w': it truncates first and writes second, so an
                 # OSError raised by the write itself (ENOSPC, EIO, EDQUOT,
@@ -3989,25 +3974,13 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
             if _held_key else "")
         return ToolOutcome.rejected("SYSTEM INSTRUCTION: You used operation='replace' but forgot to specify 'replace_with'. To change part of the file use operation='edit' with old_string (the exact text now) and new_string; to rewrite the entire file use operation='write'." + _held_note, reason_code="missing_replace_with")
         
-    ext = str(filename).split('.')[-1].lower()
-    if ext in ["py", "html", "css", "js", "ts", "json", "sh", "yaml", "yml", "csv", "xml"]:
-        from ..utils.sanitizer import extract_code_from_markdown
-        # Only un-fence when fences are ACTUALLY present. The extractor's
-        # no-fence fallback `.strip()`s the text, which dedents the FIRST
-        # line of an indented replacement block (and only the first) —
-        # corrupting the block's relative indentation before the matcher
-        # re-anchors it, which then lands continuation lines at the wrong
-        # column. Same guard the replace→write auto-promote path already
-        # uses. When fences are absent, preserve old_text/new_text
-        # byte-for-byte (indentation included).
-        # filename= arms the "whole input already parses → keep it whole"
-        # guard so a block that is itself valid code containing a fenced
-        # docstring example is not collapsed to the inner snippet.
-        if "```" in str(old_text):
-            old_text = extract_code_from_markdown(str(old_text), filename=filename)
-        if new_text is not None and "```" in str(new_text):
-            new_text = extract_code_from_markdown(str(new_text), filename=filename)
-            
+    old_text = str(old_text)
+    if not has_aider_blocks:
+        new_text = str(new_text)
+    _fence_note = ""
+    if has_aider_blocks and _fence_body(old_text) is not None:
+        old_text = _fence_body(old_text)            # the whole envelope came in a fence: no file text is touched
+
     try:
         path = _get_safe_path(sandbox_dir, filename)
         if not path.exists():
@@ -4103,221 +4076,20 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
             pass
 
 
-        REPLACE_MAX_BYTES = 50 * 1024 * 1024
-        STREAMING_THRESHOLD = 1 * 1024 * 1024  # 1 MB
-
-        if file_size > REPLACE_MAX_BYTES:
-            return f"Error: '{filename}' is {file_size // (1024*1024)} MB; the 'replace' operation refuses files larger than {REPLACE_MAX_BYTES // (1024*1024)} MB. Use 'execute' with a Python streaming script instead."
-
-        # For large files (>1 MB), use streaming line-by-line replace
-        # to avoid loading the entire file into memory at once.
-        # Skip streaming when the search spans multiple lines — the
-        # line-by-line loop can never match a block that crosses a newline,
-        # so we'd silently return 0 replacements instead of falling back
-        # to the full-file heuristic. For multi-line replacements we have
-        # no choice but to read the whole file.
-        old_text_has_newline = "\n" in str(old_text)
-        if file_size > STREAMING_THRESHOLD and not has_aider_blocks and not old_text_has_newline:
-            # §4XC r1: the staging file is created, read back, chmod'ed and
-            # committed RELATIVE TO THE PINNED PARENT fd (it was a
-            # NamedTemporaryFile in `path.parent` + `os.replace` by path, so a
-            # parent swapped for a link moved the staged edit onto the host)
-            from ..utils.host_paths import pinned_parent as _pp
-            _pin = _pp(_pin_root(sandbox_dir), _real)
-            _pdfd, _leaf = _pin.__enter__()
-            try:
-                import secrets as _secrets
-                def _streaming_replace():
-                    # Stage the result in a sibling tmp file WITHOUT
-                    # committing — the guard chain below decides whether it
-                    # ever replaces the original. Also collects the changed
-                    # lines (before/after) so the marker-leak check can run
-                    # without materialising the whole file.
-                    replaced = 0
-                    changed_old = []
-                    changed_new = []
-                    tmp_path = None
-                    try:
-                        # surrogateescape on BOTH read and write so untouched
-                        # bad bytes round-trip to their exact originals (matches
-                        # the non-streaming path); errors="replace" used to
-                        # corrupt them to U+FFFD on write-back.
-                        # O_NOFOLLOW + a regular-file check on the fd: this
-                        # was the last read in the module that followed a
-                        # link planted after the check (§4KC r3).
-                        # O_RDWR: the KERNEL decides writability (uid, group,
-                        # ACLs), exactly as the other two writers' O_WRONLY —
-                        # an owner-bit test was the wrong proxy (r6)
-                        _sfd = os.open(str(_real), os.O_RDWR
-                                       | getattr(os, "O_NOFOLLOW", 0)
-                                       | getattr(os, "O_NONBLOCK", 0))
-                        try:                                     # §4SD review: no leak per retry
-                            _sst = os.fstat(_sfd)
-                        except BaseException:
-                            os.close(_sfd)
-                            raise
-                        if not stat_mod.S_ISREG(_sst.st_mode):
-                            os.close(_sfd)
-                            raise OSError(_errno.EINVAL, "not a regular file")
-                        if (_sst.st_dev, _sst.st_ino) != (_st.st_dev, _st.st_ino):
-                            os.close(_sfd)
-                            _not_own_content(_real, _outer_root(sandbox_dir))
-                            raise _FileChangedUnderneath()
-                        try:
-                            _block_if_regular(_sfd, _sst)       # §4SD: a buffered EAGAIN read = EOF
-                        except BaseException:
-                            os.close(_sfd)
-                            raise
-                        with open(_sfd, 'r', encoding='utf-8', errors='surrogateescape',
-                                  newline='') as f_in:                      # endings KEPT (review B)
-                            _tname = f".{_leaf}.{os.getpid()}.{_secrets.token_hex(6)}.tmp"
-                            _tfd = os.open(_tname, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                                           | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=_pdfd)
-                            tmp_path = _tname
-                            with os.fdopen(_tfd, 'w', encoding='utf-8', errors='surrogateescape',
-                                           newline='') as f_out:
-                                for line in f_in:
-                                    if old_text in line:
-                                        _nt = new_text
-                                        if line.endswith("\r\n") and "\r" not in _nt:
-                                            _nt = _nt.replace("\n", "\r\n")   # r2: the line's own ending
-                                        new_line = line.replace(old_text, _nt)
-                                        changed_old.append(line)
-                                        changed_new.append(new_line)
-                                        line = new_line
-                                        replaced += 1
-                                    f_out.write(line)
-                        if replaced == 0:
-                            _unlink_at(_pdfd, tmp_path)
-                            tmp_path = None
-                        return replaced, tmp_path, changed_old, changed_new
-                    except BaseException:
-                        if tmp_path is not None:
-                            _unlink_at(_pdfd, tmp_path)
-                        raise
-                replaced, _tmp, _chg_old, _chg_new = await asyncio.to_thread(
-                    _retry_transient, _streaming_replace)                          # §4SD
-                if replaced > 0 and _tmp is not None:
-                    _committed = False
-                    try:
-                        # Same guard chain as _write_replace_guarded — this
-                        # path used to bypass it entirely, so merged-args
-                        # corruption (literal '<<<< SEARCH'/'====' markers in
-                        # replace_with) was written verbatim with SUCCESS.
-                        # The marker check runs on the changed-line delta
-                        # only: unchanged lines cancel in the count-aware
-                        # guard, so the delta equals the whole-file delta.
-                        leak = _marker_leak("".join(_chg_old), "".join(_chg_new))
-                        if leak:
-                            pretty_log(
-                                "Replace Rejected",
-                                f"{filename}: streaming edit would write "
-                                f"SEARCH/REPLACE marker line(s) into the file "
-                                f"({leak}) — file left unchanged",
-                                icon=Icons.WARN, level="WARNING")
-                            return (
-                                ToolOutcome.rejected(f"REJECTED: that replace would have written "
-                                f"SEARCH/REPLACE marker line(s) ({leak}) into "
-                                f"'{filename}' as literal file content — "
-                                f"'{filename}' is unchanged on disk. Emit ONE "
-                                f"complete envelope per edit, or use "
-                                f"operation='write' if the file legitimately "
-                                f"needs such a line."))
-                        _g_ext = str(filename).split(".")[-1].lower()
-                        if _g_ext in ("py", "json", "js", "mjs", "cjs", "html", "htm"):
-                            # Syntax-checkable type: load both versions once
-                            # for the regression check (bounded by the 50 MB
-                            # replace cap, same as the non-streaming path).
-                            _prev_c = await asyncio.to_thread(
-                                _read_text_guarded, _real, _st)
-                            _new_c = await asyncio.to_thread(_read_staged_at, _pdfd, _tmp)
-                            regression = _syntax_regression(_prev_c, _new_c, filename)
-                            if not regression:
-                                regression = await _syntax_regression_js_html(
-                                    _prev_c, _new_c, filename)
-                            if regression:
-                                pretty_log(
-                                    "Replace Rejected",
-                                    f"{filename}: streaming edit would break "
-                                    f"syntax ({regression}) — file left unchanged",
-                                    icon=Icons.WARN, level="WARNING")
-                                return (
-                                    ToolOutcome.rejected(f"REJECTED: that replace would introduce a "
-                                    f"syntax error and was NOT applied — "
-                                    f"'{filename}' is unchanged on disk: "
-                                    f"{regression}. Re-read the file and emit a "
-                                    f"corrected surgical edit."))
-                        # keep the original's mode: a tmp file is 0600 and
-                        # `os.replace` carried that onto a 0644 script (r4)
-                        try:
-                            os.chmod(_tmp, stat_mod.S_IMODE(_st.st_mode) & 0o777, dir_fd=_pdfd,
-                                     follow_symlinks=False)
-                        except (OSError, NotImplementedError):
-                            pass
-                        # §5AT M3: the earlier version first, as every other overwrite
-                        _svnote = _edit_versions_note(await asyncio.to_thread(
-                            _keep_edit_version, _real, _outer_root(sandbox_dir)))
-                        await asyncio.to_thread(_commit_replace_at, _pdfd, _tmp, _leaf)   # §4SD
-                        _committed = True
-                    finally:
-                        if not _committed:
-                            _unlink_at(_pdfd, _tmp)
-                    # §4KB fix (fresh-eye review): this path applied a real
-                    # edit and recorded `applied: false` with no strategy,
-                    # so every >1 MB edit landed in the ledger's REJECTED
-                    # bucket and was invisible to the corrective-rate proxy.
-                    telem["op"] = "replace_streaming"
-                    telem["strategies"] = ["streaming"]
-                    # CHARS, like every other path. This recorded BYTES
-                    # (file_size), so one ledger column carried two units —
-                    # 1,843,200 vs 1,228,800 for the same file.
-                    telem["file_len"] = len(_chg_old) and sum(
-                        len(x) for x in _chg_old) or file_size
-                    telem["blocks_applied"] = replaced
-                    return (f"SUCCESS: Streaming replace applied to '{filename}' ({replaced} line(s) modified)."
-                            + _svnote)
-                # Fall through to heuristic match below
-            except _FileChangedUnderneath:
-                # r4: the source fd's inode differed from the guarded one —
-                # the same verdict the guarded writer gives, not a bare
-                # "Error: Streaming replace failed:" with an empty message.
-                return ToolOutcome.rejected(
-                    f"REJECTED: '{filename}' changed on disk between the "
-                    f"check and the read, so the replace was NOT applied — "
-                    f"nothing was written. Re-read the file and retry.",
-                    reason_code="file_changed_underneath")
-            except Exception as e:
-                return f"Error: Streaming replace failed: {e}"
-            finally:
-                _pin.__exit__(None, None, None)
-
+        # §5BB: files over 1 MB took a line-by-line branch of their own (a temp file renamed over the target). It
+        # lost lines a program wrote meanwhile, took the file away from a program that held it open and replaced
+        # in every line. One path now, `edit`'s: read (50 MB at most), place, in-place write under the stamp check.
         try:
             # errors="surrogateescape" (not "replace"): a mostly-text file with
             # a few stray non-UTF-8 bytes stays editable, AND the bad bytes
             # ROUND-TRIP losslessly — each becomes a lone surrogate on read and
             # is re-encoded to the exact original byte on write (see the
-            # matching surrogateescape write in _write_replace_guarded and the
-            # streaming path). Previously errors="replace" persisted every bad
+            # matching surrogateescape write in _write_replace_guarded). Previously errors="replace" persisted every bad
             # byte as U+FFFD on write-back, corrupting regions the edit never
             # touched (was a deferred finding).
             file_content = await asyncio.to_thread(
                 functools.partial(_read_text_guarded, _real, _st, newline=""))   # endings KEPT (review B)
             telem["file_len"] = len(file_content)
-            if "\r\n" in file_content and "\r" not in str(old_text):
-                # review B: `replace` used to rewrite every CRLF of the file as LF. The
-                # transport strips CRs from what the model sees, so a CRLF file is
-                # edited with LF-only old/new text — the same ONE invertible
-                # normalisation `edit` applies (r2: only when the LF form is absent,
-                # and the new text follows the ending of the REGION it lands in — a
-                # mixed file keeps its LF region LF)
-                _old_crlf = str(old_text).replace("\n", "\r\n")
-                if "\n" in str(old_text) and str(old_text) not in file_content and _old_crlf in file_content:
-                    old_text = _old_crlf
-                _at = file_content.find(str(old_text))
-                if _at >= 0 and "\r" not in str(new_text) and "\n" in str(new_text):
-                    _nl = file_content.find("\n", _at)         # the FIRST break inside/after the match — `edit`'s rule
-                    if _nl > 0 and file_content[_nl - 1] == "\r":
-                        new_text = str(new_text).replace("\n", "\r\n")
         except _FileChangedUnderneath:
             # r6: the same verdict the guarded writer and the streaming
             # branch give — not a bare read-error string
@@ -4471,52 +4243,37 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
                 # fuzzy → anchor), same rescue chain the two-argument form
                 # gets — the SEARCH-block form is the one we now steer the
                 # model toward, so it must not be the weaker matcher.
-                located = _locate_block(file_content, search_str)
-                if located is None:
+                view = _LfView(file_content, search_str)
+                hit = await asyncio.to_thread(_locate_block, view.text, search_str)
+                if hit is None:
                     errors.append(f"Could not find block:\n{search_str[:50]}...")
                     continue
-                matched_text, strategy = located
-                if matched_text is None:
+                if hit.start is None:
                     # AMBIGUOUS (§4KB). Reject the envelope, keep the rest of
                     # the batch going — a partial apply plus a named reason
                     # beats an all-or-nothing failure the model cannot act on.
-                    _n = 0
-                    try:
-                        _n = int(str(strategy).split(":", 1)[1])
-                    except Exception:                       # noqa: BLE001
-                        _n = file_content.count(search_str)
                     telem["reason"] = "ambiguous_block"
                     ambiguous_count += 1
                     pretty_log(
                         "Replace Rejected",
-                        f"{filename}: SEARCH block matched {_n}× (lines "
-                        f"{', '.join(str(x) for x in _occurrence_lines(file_content, search_str))}) "
+                        f"{filename}: SEARCH block matched {hit.count}× (lines "
+                        f"{', '.join(str(x) for x in hit.lines)}) "
                         f"— ambiguous, this block NOT applied",
                         icon=Icons.WARN, level="WARNING")
-                    errors.append(
-                        _ambiguous_block_error(file_content, search_str, _n))
+                    errors.append(_ambiguous_block_error(search_str, hit))
                     continue
-                if strategy == "flexible":
-                    # Re-anchor the replacement's indentation to the matched
-                    # region so the whitespace-flexible match doesn't corrupt
-                    # block indentation.
-                    replacement = _reindent_replacement(
-                        file_content, matched_text, replace_str)
-                else:
-                    replacement = replace_str
-                    # Fuzzy/anchor windows are sliced with keepends; preserve
-                    # a trailing newline the model's replacement omits, else
-                    # the following line is welded onto the edited one.
-                    if (matched_text.endswith("\n")
-                            and not replacement.endswith("\n")):
-                        replacement += "\n"
-                file_content = file_content.replace(
-                    matched_text, replacement, 1)
+                strategy = hit.strategy
+                file_content = await asyncio.to_thread(
+                    view.splice, [_fit_replacement(view.text, hit, search_str, replace_str)])
                 success_count += 1
                 strategies.append(strategy)
                 telem["strategies"] = list(strategies)
                 telem["blocks_applied"] = success_count
 
+            if success_count > 0 and file_content == prev_content:
+                return ToolOutcome.rejected(
+                    f"SYSTEM INSTRUCTION: '{filename}' already holds exactly what these blocks would write — "
+                    f"nothing was changed.", reason_code="identical_edit")
             if success_count > 0:
                 msg = f"SUCCESS: Applied {success_count} SEARCH/REPLACE blocks to '{filename}'."
                 non_exact = [s for s in strategies if s != "exact"]
@@ -4558,103 +4315,58 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
                         reason_code="ambiguous_block")
                 return ToolOutcome.rejected(f"SYSTEM INSTRUCTION: None of the SEARCH/REPLACE blocks matched in '{filename}'.\n" + "\n".join(errors), reason_code="no_blocks_matched")
 
-        # 1. Exact match attempt
-        if old_text in file_content:
-            occurrences = file_content.count(old_text)
-            new_file_content = file_content.replace(old_text, new_text)
+        view = _LfView(file_content, old_text)
+        old_text, new_text, _fence_note = _unfence_pair(str(filename), view.text, old_text, new_text)
+        view = _LfView(file_content, old_text)
+        seen = view.text
+        # 1. Exact: this form replaces every occurrence and says how many
+        #    (§4KB; the block form and `edit` want exactly one place).
+        # 2. The ladder, as the block form has it. The place it finds is the
+        #    place that is changed (§5BB: the matched text was looked up again,
+        #    and an earlier line that merely held it was edited instead).
+        if old_text in seen:
+            occurrences = seen.count(old_text)
+            hit = None
+            spans = [(m.start(), m.end(), new_text) for m in re.finditer(re.escape(old_text), seen)]
             telem["strategies"] = ["exact"]
             msg = f"SUCCESS: Exact match found and replaced in '{filename}'."
-            if occurrences > 1: msg += f" WARNING: Replaced {occurrences} identical occurrences."
-            return await _write_replace_guarded(path, file_content, new_file_content, filename, msg, writer=_writer)
-
-        # 2. Heuristic match (ignore arbitrary whitespace & newlines). The
-        # match starts at the first token, so re-anchor the replacement's
-        # indentation to the matched region before substituting (otherwise a
-        # multi-line block's continuation lines land at the wrong column).
-        words = [re.escape(w) for w in str(old_text).split()]
-        flexible_old = r'\s+'.join(words)
-
-        matches = re.findall(flexible_old, file_content)
-        if len(matches) == 1:
-            if "\r\n" in file_content and "\r" not in str(new_text) and "\n" in str(new_text):
-                _fat = file_content.find(matches[0])          # review 14: the region's ending, as the exact rung
-                _fnl = file_content.find("\n", _fat) if _fat >= 0 else -1
-                if _fnl > 0 and file_content[_fnl - 1] == "\r":
-                    new_text = str(new_text).replace("\n", "\r\n")
-            reindented = _reindent_replacement(file_content, matches[0], str(new_text))
-            # Replace only the FIRST occurrence (count=1), matching the
-            # exact/fuzzy/anchor/aider paths — an unbounded replace would
-            # clobber every later copy of an identical block.
-            telem["strategies"] = ["flexible"]
-            new_file_content = file_content.replace(matches[0], reindented, 1)
-            return await _write_replace_guarded(
-                path, file_content, new_file_content, filename,
-                f"SUCCESS: Flexible match found and replaced in '{filename}'.",
-                writer=_writer)
-        elif len(matches) > 1:
-            return ToolOutcome.rejected("SYSTEM INSTRUCTION: Multiple instances of this text block found. Please provide a larger, more unique block of code in 'content' to ensure we replace the correct one.", reason_code="ambiguous_block")
-
-        # 2.5 Fuzzy contiguous-block match. The flexible matcher above
-        # only forgives whitespace; a single misremembered character or a
-        # stray/missing token makes it miss, and the model's documented
-        # next move is to rewrite the WHOLE file (a 200s+ regeneration of a
-        # large index.html, and a fresh chance to introduce new bugs). A
-        # high-confidence, UNIQUE difflib window match rescues exactly that
-        # case surgically. Conservative on purpose: ratio >= 0.92 AND a
-        # clear margin over the runner-up, so we never silently patch the
-        # wrong region.
-        fuzzy = _fuzzy_block_match(file_content, str(old_text))
-        if fuzzy is not None:
-            matched_text, ratio = fuzzy
-            telem["strategies"] = [f"fuzzy:{ratio:.0%}"]
-            replacement = str(new_text)
-            # The matched block was sliced with keepends, so it may carry a
-            # trailing newline the model's replacement omits. Preserve it,
-            # else a single-line fuzzy replace would weld the following line
-            # onto the edited one.
-            if matched_text.endswith("\n") and not replacement.endswith("\n"):
-                replacement += "\n"
-            new_file_content = file_content.replace(matched_text, replacement, 1)
-            res = await _write_replace_guarded(
-                path, file_content, new_file_content, filename,
-                f"SUCCESS: Fuzzy match ({ratio:.0%} similar) found and replaced "
-                f"in '{filename}'. Your `old_text` did not byte-match, but a single "
-                f"near-identical block was unambiguous.",
-                writer=_writer)
-            if res.startswith("SUCCESS"):
-                res = append_note(res, f" VERIFY the change is what you "
-                                  f"intended:\n--- REPLACED BLOCK (was) ---\n"
-                                  f"{matched_text[:600]}")
-            return res
-
-        # 2.7 Anchor-block match. When the block's BOUNDARIES are stable but
-        # its middle drifted (the model remembers the signature + shape but
-        # mis-transcribes the body), fuzzy's whole-block ratio falls below
-        # threshold and misses. Anchoring on the unique first+last lines (or
-        # a brace-balanced block from a unique signature) rescues exactly the
-        # live `addFace` case that otherwise thrashed for minutes and forced
-        # a full-file rewrite. Safe: both anchors must be unique and the span
-        # is capped relative to the target size.
-        anchor = _anchor_block_match(file_content, str(old_text))
-        if anchor is not None:
-            matched_text, info = anchor
-            telem["strategies"] = [
-                f"anchor:{info['start_line']}-{info['end_line']}"]
-            replacement = str(new_text)
-            if matched_text.endswith("\n") and not replacement.endswith("\n"):
-                replacement += "\n"
-            new_file_content = file_content.replace(matched_text, replacement, 1)
-            res = await _write_replace_guarded(
-                path, file_content, new_file_content, filename,
-                f"SUCCESS: Anchor match — replaced the block spanning lines "
-                f"{info['start_line']}–{info['end_line']} in '{filename}' "
-                f"(matched on its unique {'first+last lines' if info['strategy']=='first_last' else 'signature + balanced braces'}; "
-                f"the middle differed from your old_text).",
-                writer=_writer)
-            if res.startswith("SUCCESS"):
-                res = append_note(res, f" VERIFY the change:\n"
-                                  f"--- REPLACED BLOCK (was) ---\n"
-                                  f"{matched_text[:600]}")
+            if occurrences > 1:
+                msg += f" WARNING: Replaced {occurrences} identical occurrences."
+        else:
+            hit = await asyncio.to_thread(_locate_block, seen, old_text)
+            if hit is not None and hit.start is None:
+                return ToolOutcome.rejected("SYSTEM INSTRUCTION: Multiple instances of this text block found"
+                                            f" (at line(s) {', '.join(str(x) for x in hit.lines)}). Please provide a "
+                                            "larger, more unique block of code in 'content' to ensure we replace the "
+                                            "correct one. Nothing was changed.", reason_code="ambiguous_block")
+            spans = []
+        if hit is not None:
+            spans = [_fit_replacement(seen, hit, old_text, new_text)]
+            telem["strategies"] = [hit.strategy]
+            if hit.strategy == "flexible":
+                msg = f"SUCCESS: Flexible match found and replaced in '{filename}'."
+            elif hit.strategy.startswith("fuzzy"):
+                ratio = hit.strategy.split(":")[1]
+                msg = (f"SUCCESS: Fuzzy match ({ratio} similar) found and replaced "
+                       f"in '{filename}'. Your `old_text` did not byte-match, but a single "
+                       f"near-identical block was unambiguous.")
+            else:
+                span_lines = hit.strategy.split(":")[1].replace("-", "–")
+                msg = (f"SUCCESS: Anchor match — replaced the block spanning lines "
+                       f"{span_lines} in '{filename}' "
+                       f"(matched on its unique {'first+last lines' if hit.how == 'first_last' else 'signature + balanced braces'}; "
+                       f"the middle differed from your old_text).")
+        if spans:
+            new_file_content = await asyncio.to_thread(view.splice, spans)
+            if new_file_content == file_content:
+                return ToolOutcome.rejected(
+                    f"SYSTEM INSTRUCTION: '{filename}' already holds exactly what this replace would write — "
+                    f"nothing was changed.", reason_code="identical_edit")
+            res = await _write_replace_guarded(path, file_content, new_file_content, filename, msg + _fence_note,
+                                               writer=_writer)
+            if hit is not None and hit.strategy != "flexible" and res.startswith("SUCCESS"):
+                res = append_note(res, f" VERIFY the change is what you intended:\n--- REPLACED BLOCK (was) ---\n"
+                                       f"{seen[hit.start:hit.end][:600]}")
             return res
 
         # 3. Neither exact nor flexible nor fuzzy nor anchor match. Return a
@@ -4669,7 +4381,7 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
         # blame reformatting for every failure, but that path is gone
         # — so do NOT tell the model the file was reformatted (false
         # hint that sends it into a debugging spiral).
-        snippet = _nearest_snippet(file_content, str(old_text))
+        snippet = await asyncio.to_thread(_nearest_snippet, seen, old_text)
         # Scale the recovery advice to file size. A full rewrite is fine
         # for a small file but catastrophic for a large one: regenerating
         # a 400+ line index.html costs minutes of model output AND risks
@@ -4725,6 +4437,53 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
         return ToolOutcome.failed(f"Error: {wf}", world_changed=wf.changed, reason_code="edit_write_failed")
     except Exception as e: return f"Error: {e}"
 
+_FENCE_LINE_RE = re.compile(r"[ \t]{0,3}(`{3,})[ \t]*([\w.+#-]*)[ \t]*\r?")
+
+
+def _fence_body(text) -> Optional[str]:
+    """§5BB, THE rule for a ``` fence around text that goes into a file: the text inside when the WHOLE text is ONE
+    fenced block — opened by its first line, closed by its last — else None and the text is taken as it is. (A
+    page with a ```js sample was saved as the sample, a YAML file with two fenced literals as the first one.)
+    A fenced block inside counts when it names its language; a bare ``` inside closes the outer one."""
+    lines = str(text or "").strip().split("\n")
+    first = _FENCE_LINE_RE.fullmatch(lines[0]) if len(lines) > 1 else None
+    if first is None:
+        return None
+    width, depth = len(first.group(1)), 1
+    for i, ln in enumerate(lines[1:], 1):
+        m = _FENCE_LINE_RE.fullmatch(ln)
+        if m is None or len(m.group(1)) < width:
+            continue
+        depth += 1 if m.group(2) else -1
+        if depth == 0:
+            body = "".join(x + "\n" for x in lines[1:i])
+            return body if i == len(lines) - 1 and body.strip() else None
+    return None
+
+
+_FENCE_NOTE = " (The ``` fence around the text was left out.)"
+#: files whose text is never itself one markdown fence
+_UNFENCE_EXTS = frozenset({"py", "html", "css", "js", "ts", "json", "sh", "yaml", "yml", "csv", "xml"})
+
+
+def _unfence_pair(filename: str, seen: str, old: str, new: str) -> tuple:
+    """``(old, new, note)`` of a `replace` without the fence the model put around them. A fence that is the file's
+    own text stays: ``old`` as given stands in the file, or speaks of a fence itself."""
+    if _ext_of(filename) not in _UNFENCE_EXTS:
+        return old, new, ""
+    body_old = _fence_body(old) if old not in seen else None
+    note = ""
+    if body_old is not None:
+        old = body_old if body_old in seen else body_old[:-1]
+        note = _FENCE_NOTE
+    if body_old is not None or "```" not in old:
+        body = _fence_body(new)
+        if body is not None:
+            new = body if old.endswith("\n") else body[:-1]
+            note = _FENCE_NOTE
+    return old, new, note
+
+
 #: Occurrence line numbers are capped in the rejection message: the model
 #: needs enough to disambiguate, not a listing. Five is two more than the
 #: duplicate count that actually occurs in practice.
@@ -4756,8 +4515,7 @@ def _occurrence_lines(file_content: str, needle: str,
     return out
 
 
-def _ambiguous_block_error(file_content: str, search_str: str,
-                           occurrences: int) -> str:
+def _ambiguous_block_error(search_str: str, hit) -> str:
     """The ONE message every rung emits for an ambiguous match (§4KB).
 
     Before this existed the ladder told three different stories about the
@@ -4768,7 +4526,7 @@ def _ambiguous_block_error(file_content: str, search_str: str,
     one outcome no downstream guard can detect (a first-occurrence edit is
     syntactically valid, leaks no markers, and regresses no parse).
     """
-    lines = _occurrence_lines(file_content, search_str)
+    lines, occurrences = hit.lines, hit.count
     where = ", ".join(str(n) for n in lines)
     more = "" if occurrences <= len(lines) else f" (first {len(lines)} shown)"
     head = str(search_str).strip().splitlines()[0][:60] if str(search_str).strip() else ""
@@ -4783,44 +4541,104 @@ def _ambiguous_block_error(file_content: str, search_str: str,
     )
 
 
-def _locate_block(file_content: str, search_str: str):
-    """Full matching ladder shared by the SEARCH/REPLACE-block loop:
-    exact → whitespace-flexible (unique) → fuzzy window → anchor block.
+class _Hit(NamedTuple):
+    """Where the ladder found a text: ``[start, end)`` in the text it searched, and the rung. ``start`` None =
+    found at ``count`` places (``lines``), none of them chosen."""
+    start: Optional[int]
+    end: Optional[int]
+    strategy: str
+    count: int = 1
+    lines: tuple = ()
+    how: str = ""
 
-    Returns ``(matched_text, strategy)`` where ``matched_text`` is the
-    ORIGINAL bytes in the file to replace and ``strategy`` is one of
-    ``"exact"``, ``"flexible"``, ``"fuzzy:NN%"``, ``"anchor:L1-L2"`` — or
-    ``None`` when no matcher produces a unique, high-confidence hit.
 
-    ⚠ THIRD OUTCOME (§4KB): ``(None, "ambiguous:N")`` when the search text
-    is found but N>1 times. Every caller must branch on a ``None``
-    ``matched_text`` BEFORE using it — the previous contract had only two
-    outcomes, so the exact rung resolved a 2-occurrence search to the first
-    hit and called it ``exact``. Uniqueness is a property of the ladder, not
-    of the caller: `flexible` already required ``len(matches) == 1``,
-    `_fuzzy_block_match` requires a clear margin over the runner-up, and
-    `_anchor_block_match` requires both anchors to be unique. The exact rung
-    was the only one that did not check, and it is the rung that matches
-    most often."""
-    if search_str in file_content:
-        n = file_content.count(search_str)
-        if n > 1:
-            return None, f"ambiguous:{n}"
-        return search_str, "exact"
-    words = [re.escape(w) for w in str(search_str).split()]
+def _locate_block(file_content: str, search_str: str) -> Optional[_Hit]:
+    """The matching ladder of `replace` (both forms): exact → whitespace-flexible → fuzzy window → anchor block.
+    → a `_Hit` with the PLACE (``strategy`` = ``"exact"``, ``"flexible"``, ``"fuzzy:NN%"``, ``"anchor:L1-L2"``), or
+    None when no rung has a unique, high-confidence place.
+
+    ⚠ THIRD OUTCOME (§4KB): ``start is None``, ``"ambiguous:N"`` when the text is found at N>1 places. Uniqueness
+    is a property of the ladder, not of the caller. §5BB: offsets, not the matched text: the callers looked that
+    text up again and changed its first occurrence, which could be another place."""
+    def _many(starts) -> _Hit:
+        return _Hit(None, None, f"ambiguous:{len(starts)}", len(starts),
+                    tuple(file_content.count("\n", 0, i) + 1 for i in starts[:_AMBIGUITY_LINE_CAP]))
+    if search_str and search_str in file_content:
+        starts = [m.start() for m in re.finditer(re.escape(search_str), file_content)]
+        if len(starts) == 1:
+            again = file_content.find(search_str, starts[0] + 1)
+            starts += [again] if again >= 0 else []
+        if len(starts) > 1:
+            return _many(starts)
+        return _Hit(starts[0], starts[0] + len(search_str), "exact")
+    words = search_str.split()
     if words:
-        flexible = r'\s+'.join(words)
-        matches = re.findall(flexible, file_content)
-        if len(matches) == 1:
-            return matches[0], "flexible"
-    fuzzy = _fuzzy_block_match(file_content, str(search_str))
+        flexible = r"\s+".join(re.escape(w) for w in words)
+        # §5BB: whole words at both ends — `timeout = 30` is not a part of `connect_timeout  = 30`
+        if re.match(r"\w", words[0]):
+            flexible = r"(?<![\w-])(?<!\d\.)" + flexible
+        if re.search(r"\w\Z", words[-1]):
+            flexible += r"(?![\w-]|\.\d)"
+        found = list(re.finditer(flexible, file_content))
+        if len(found) > 1:
+            return _many([m.start() for m in found])
+        if found:
+            return _Hit(found[0].start(), found[0].end(), "flexible")
+    fuzzy = _fuzzy_block_match(file_content, search_str)
     if fuzzy is not None:
-        return fuzzy[0], f"fuzzy:{fuzzy[1]:.0%}"
-    anchor = _anchor_block_match(file_content, str(search_str))
+        return _Hit(fuzzy[2], fuzzy[2] + len(fuzzy[0]), f"fuzzy:{fuzzy[1]:.0%}")
+    anchor = _anchor_block_match(file_content, search_str)
     if anchor is not None:
-        info = anchor[1]
-        return anchor[0], f"anchor:{info['start_line']}-{info['end_line']}"
+        matched, info = anchor
+        return _Hit(info["start"], info["start"] + len(matched), f"anchor:{info['start_line']}-{info['end_line']}",
+                    how=info["strategy"])
     return None
+
+
+def _fit_replacement(text: str, hit: _Hit, old: str, new: str) -> tuple:
+    """``(start, end, new text)`` for a hit of the ladder. A tolerant rung matches less, or more, than ``old``
+    itself: what of ``old``'s edges is outside the match must not come in again with ``new``."""
+    start, end = hit.start, hit.end
+    if hit.strategy == "exact":
+        return start, end, new
+    if not new.strip():                         # the block is deleted: with its lines, when it is whole lines
+        lo = text.rfind("\n", 0, start) + 1
+        hi = text.find("\n", max(start, end - 1))
+        hi = len(text) if hi < 0 else hi + 1
+        if "\n" in old[len(old.rstrip()):] or hit.strategy != "flexible":
+            if not text[lo:start].strip() and not text[end:hi].strip():
+                start, end = lo, max(end, hi)
+        return start, end, ""
+    # blank lines around the block that both texts have are not part of the change
+    k = min(old[:len(old) - len(old.lstrip())].count("\n"), new[:len(new) - len(new.lstrip())].count("\n"))
+    new = new.split("\n", k)[k]
+    old = old.split("\n", k)[k]
+    if hit.strategy == "flexible":
+        k = min(old[len(old.rstrip()):].count("\n"), new[len(new.rstrip()):].count("\n"))
+        if k:
+            new = new.rsplit("\n", k)[0]
+        else:
+            same = os.path.commonprefix([old[len(old.rstrip()):][::-1], new[len(new.rstrip()):][::-1]])
+            new = new[:len(new) - len(same)] if "\n" not in same else new
+        line = text.rfind("\n", 0, start) + 1
+        if text[line:start].strip():            # code before it on its line: only the shared blanks go
+            same = os.path.commonprefix([old[:len(old) - len(old.lstrip())], new[:len(new) - len(new.lstrip())]])
+            return start, end, new[len(same):]
+        return start, end, _reindent_replacement(text, start, new)
+    # fuzzy and anchor match whole lines, their indentation ignored: a block typed at another depth is moved
+    def _first(t):
+        return next((ln for ln in t.split("\n") if ln.strip()), "")
+    here, typed = _lead(_first(text[start:end])), _lead(_first(old))
+    if here != typed:
+        new = _reindent_lines(here, new)
+    if text[start:end].endswith("\n") and not new.endswith("\n"):
+        new += "\n"                             # else the next line is welded onto it
+    return start, end, new
+
+
+def _lead(line: str) -> str:
+    """The blanks a line starts with."""
+    return line[:len(line) - len(line.lstrip())]
 
 
 def _nearest_snippet(file_content: str, target: str,
@@ -4838,7 +4656,7 @@ def _nearest_snippet(file_content: str, target: str,
     """
     if not file_content:
         return "(file is empty)"
-    lines = file_content.splitlines()
+    lines = split_lines(file_content)
     target_tokens = {
         t for t in re.findall(r"\w+", target.lower()) if len(t) > 2
     }
@@ -4865,6 +4683,11 @@ def _nearest_snippet(file_content: str, target: str,
     return out
 
 
+def _whole_lines(text: str) -> list:
+    """The lines of `text_lines.split_lines` with their ends: joined they are ``text`` again."""
+    return re.findall(r"[^\n]*\n|[^\n]+", text)
+
+
 def _fuzzy_block_match(file_content: str, target: str,
                        min_ratio: float = 0.92,
                        margin: float = 0.04,
@@ -4872,8 +4695,8 @@ def _fuzzy_block_match(file_content: str, target: str,
     """Find a UNIQUE contiguous line-block in ``file_content`` that is a
     near-identical match to ``target`` once per-line whitespace is ignored.
 
-    Returns ``(matched_text, ratio)`` — ``matched_text`` is the ORIGINAL
-    (un-normalised) bytes to replace — or ``None`` when there is no high-
+    Returns ``(matched_text, ratio, start)`` — ``matched_text`` is the ORIGINAL
+    (un-normalised) text to replace, ``start`` its offset — or ``None`` when there is no high-
     confidence, unambiguous match. Runs only AFTER the exact and flexible-
     whitespace matchers miss; it rescues a single misremembered character
     or stray token surgically instead of letting the model fall back to a
@@ -4891,14 +4714,14 @@ def _fuzzy_block_match(file_content: str, target: str,
         return None
     if len(target) > max_target_chars:
         return None
-    target_lines = target.splitlines()
+    target_lines = split_lines(target)
     n = len(target_lines)
     if n == 0:
         return None
     norm_target = "\n".join(line.strip() for line in target_lines)
     if not norm_target.strip():
         return None  # all-whitespace target is too ambiguous to anchor
-    file_lines = file_content.splitlines(keepends=True)
+    file_lines = _whole_lines(file_content)
     if n > len(file_lines):
         return None
     best_ratio = -1.0
@@ -4925,7 +4748,7 @@ def _fuzzy_block_match(file_content: str, target: str,
     if best_ratio - second_ratio < margin:
         return None  # two windows nearly equally good — refuse to guess
     matched_text = "".join(file_lines[best_idx:best_idx + n])
-    return matched_text, best_ratio
+    return matched_text, best_ratio, sum(len(ln) for ln in file_lines[:best_idx])
 
 
 def _anchor_block_match(file_content: str, target: str,
@@ -4952,12 +4775,12 @@ def _anchor_block_match(file_content: str, target: str,
     """
     if not target or not file_content:
         return None
-    tgt_nonblank = [ln for ln in target.splitlines() if ln.strip()]
+    tgt_nonblank = [ln for ln in split_lines(target) if ln.strip()]
     if len(tgt_nonblank) < 2:
         return None
     target_n = target.count("\n") + 1
     span_cap = max(target_n * max_span_factor, target_n + 8)
-    file_lines = file_content.splitlines(keepends=True)
+    file_lines = _whole_lines(file_content)
     stripped = [ln.strip() for ln in file_lines]
 
     # Strategy 1: unique first + last non-blank line.
@@ -4970,6 +4793,7 @@ def _anchor_block_match(file_content: str, target: str,
             if span <= span_cap:
                 matched = "".join(file_lines[starts[0]:ends[0] + 1])
                 return matched, {"strategy": "first_last",
+                                 "start": sum(len(ln) for ln in file_lines[:starts[0]]),
                                  "start_line": starts[0] + 1,
                                  "end_line": ends[0] + 1}
 
@@ -5002,6 +4826,7 @@ def _anchor_block_match(file_content: str, target: str,
             if end is not None and end >= start and (end - start + 1) <= span_cap:
                 matched = "".join(file_lines[start:end + 1])
                 return matched, {"strategy": "brace",
+                                 "start": sum(len(ln) for ln in file_lines[:start]),
                                  "start_line": start + 1,
                                  "end_line": end + 1}
     return None
@@ -5092,14 +4917,14 @@ def _inline_js_blocks(html: str):
     return blocks
 
 
-async def _node_check_source(source: str) -> str:
-    """`node --check` a JS source string. Returns node's raw diagnostic
+async def _node_check_source(source: str, suffix: str = ".js") -> str:
+    """`node --check` a JS source string (``suffix`` as the file's: `.mjs` is a module). Returns node's raw diagnostic
     (stderr) when it does NOT parse, else "" (also "" when node is absent)."""
     import tempfile
     node = _find_node()
     if not node:
         return ""
-    tmp = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8")
+    tmp = tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False, encoding="utf-8")
     try:
         tmp.write(source)
         tmp.close()
@@ -5124,39 +4949,83 @@ async def _node_check_source(source: str) -> str:
             pass
 
 
-def _remap_node_diag(diag: str, start_line: int) -> str:
-    """Turn node's temp-file diagnostic into an HTML-line-anchored message.
-
-    node prints `<tmp>:<lineno>`, the offending source line, a caret, then
-    `SyntaxError: …`. We recover the line, add the block's HTML offset, and
-    keep the source line + message — dropping the module-loader stack noise.
-    """
+def _node_diag_parts(diag: str) -> tuple:
+    """(line number or None, the `SyntaxError: …` line, the source line it points at) of node's diagnostic:
+    it prints `<tmp>:<lineno>`, the offending source line, a caret, then the error and a module-loader stack."""
     lines = diag.splitlines()
     nonempty = [ln for ln in lines if ln.strip()]
-    node_line = None
-    if nonempty:
-        m = re.search(r":(\d+)\s*$", nonempty[0])
-        if m:
-            node_line = int(m.group(1))
-    msg = ""
-    for ln in lines:
-        s = ln.strip()
-        if re.match(r"^[\w.]*Error:", s):
-            msg = s
-            break
-    src_line = ""
-    for i, ln in enumerate(lines):
-        if ln.strip() and set(ln.strip()) <= {"^", "~"} and i > 0:
-            src_line = lines[i - 1].strip()
-            break
+    m = re.search(r":(\d+)\s*$", nonempty[0]) if nonempty else None
+    msg = next((ln.strip() for ln in lines if re.match(r"^[\w.]*Error:", ln.strip())), "")
+    src_line = next((lines[i - 1].strip() for i, ln in enumerate(lines)
+                     if i > 0 and ln.strip() and set(ln.strip()) <= {"^", "~"}), "")
+    return (int(m.group(1)) if m else None), msg, src_line
+
+
+def _remap_node_diag(diag: str, start_line: int) -> str:
+    """Turn node's temp-file diagnostic into a message anchored at the file's own line (``start_line`` = the line
+    the checked source starts at): line, message and source line — never the host path of the temp file."""
+    node_line, msg, src_line = _node_diag_parts(diag)
     if node_line is not None:
         head = f"line {start_line + node_line - 1}: {msg or 'SyntaxError'}"
     else:
-        head = msg or (nonempty[0][:200] if nonempty else "syntax error")
+        head = msg or "syntax error"
     return head + (f"\n    {src_line[:160]}" if src_line else "")
 
 
-# Definition shapes the orphan guard recognizes: Python def/class, JS
+#: a placeholder of a template language (Jinja, ERB, PHP) — the checked text is not the text that is loaded
+_TEMPLATE_MARK_RE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}|<%.*?%>|<\?(?:php|=)")
+#: a JSX tag; the tags of a whole page are not one (HTML pasted into a script)
+_JSX_TAG_RE = re.compile(r"<(?!/?(?:script|html|head|body|style)\b)[A-Za-z>]")
+_JSONC_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
+
+
+def _is_jsonc(text: str, filename: str) -> bool:
+    """JSON with comments (tsconfig.json, editor settings): it parses once they, and trailing commas, are out. A
+    trailing comma alone is a mistake, except in the two files whose reader takes it."""
+    comments = []
+
+    def _drop(m):
+        if m.group(0)[0] == '"':
+            return m.group(0)
+        comments.append(1)
+        return " "
+    bare = _JSONC_TOKEN_RE.sub(_drop, text.lstrip("\ufeff"))
+    if not comments and not re.match(r"(?:ts|js)config\b", Path(str(filename)).name.lower()):
+        return False
+    bare = re.sub(r'("(?:\\.|[^"\\\n])*")|,(?=\s*[}\]])', lambda m: m.group(1) or "", bare)
+    try:
+        json.loads(bare)
+        return True
+    except ValueError:
+        return False
+
+
+def _dialect_of(filename, text: str, message: str = "", line: str = "") -> str:
+    """§5BB: why the checker cannot judge this text — what the file seems to be instead — or "" when it can. Its
+    finding is then told and never refuses an edit: the first JSX of a React file, the first comment in
+    tsconfig.json and the first `{{ … }}` of a template could not be written at all. ``message`` and ``line``:
+    the checker's error and the source line it points at."""
+    ext = _ext_of(filename)
+    if ext == "json" and _is_jsonc(text, filename):
+        return "JSON with comments: tsconfig.json and editor settings take it, a strict reader (JSON.parse, " \
+               "json.loads, package.json) does not"
+    mark = _TEMPLATE_MARK_RE.search(line)
+    if mark and not (ext == "py" and mark.group(0).startswith("{{")):      # `{{` is ordinary in an f-string
+        return "a template: right if it is rendered before it is used, broken if it is used as it is"
+    if ext in _NODE_EXTS:
+        if "Unexpected token '<'" in message and _JSX_TAG_RE.search(line):
+            return "JSX: right for a React build, broken if a page or node loads this file directly"
+        if "@flow" in text[:500]:
+            return "Flow types: right with a build that removes them, broken if it is loaded directly"
+    return ""
+
+
+def _line_of(text: str, number) -> str:
+    lines = text.split("\n")
+    return lines[number - 1] if isinstance(number, int) and 1 <= number <= len(lines) else ""
+
+
+# Definition shapes the orphan guard# Definition shapes the orphan guard recognizes: Python def/class, JS
 # function declarations/assignments, and object-literal/class method
 # shorthand. Keyword heads are excluded so `if (...) {` never reads as a
 # method definition.
@@ -5420,10 +5289,12 @@ def html_page_notes(text: str) -> str:
 
 
 async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = False,
-                           last_rows: Optional[int] = None, root: Optional[Path] = None) -> str:
+                           last_rows: Optional[int] = None, root: Optional[Path] = None,
+                           advice: Optional[list] = None) -> str:
     """Best-effort post-write syntax check. Returns "" when clean or unknown.
     ``in_progress``: the file is a PART (more_parts) — not parseable yet by
     design, so the finding is logged as a deferred check, not an error.
+    ``advice``: takes the sentence about a file the checker cannot judge (`_dialect_of`); that is no failure.
 
     Write time is the cheapest place to catch a parse error: the same tool
     result that says SUCCESS also names the exact broken line, so the fix
@@ -5437,7 +5308,7 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
     otherwise — a missing checker must never fail a successful write).
     """
     ext = str(filename).split(".")[-1].lower()
-    err = ""
+    err = dialect = ""
     _tmp_dirs: list = []
     try:
         # §4XC r1: the file is read ONCE — through the pinned walk from
@@ -5477,6 +5348,7 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
                 parse_python(_pytext)
             except SyntaxError as se:
                 err = f"{se.msg} (line {se.lineno}, col {se.offset})"
+                dialect = _dialect_of(filename, _pytext, se.msg, _line_of(_pytext, se.lineno))
                 # Whole-file DOUBLE-ESCAPE shape (2026-08-01, req 50855398):
                 # the content landed as ONE long line full of literal \n
                 # two-char sequences (a JSON-escaped string written
@@ -5525,6 +5397,7 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
                 json.loads(_text.lstrip("\ufeff"))   # §4SH r10: as the end check
             except json.JSONDecodeError as je:
                 err = f"{je.msg} (line {je.lineno}, col {je.colno})"
+                dialect = _dialect_of(filename, _text, je.msg, _line_of(_text, je.lineno))
         elif ext in ("js", "mjs", "cjs"):
             node = _find_node()
             if not node:
@@ -5545,8 +5418,11 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
                 # node prints "path:line", the offending source line, a
                 # caret marker, then "SyntaxError: ..." — keep those, drop
                 # the trailing module-loader noise.
-                lines = (stderr_b or b"").decode("utf-8", "replace").splitlines()
-                err = "\n".join(ln[:200] for ln in lines if ln.strip())[:800]
+                _diag = (stderr_b or b"").decode("utf-8", "replace")
+                err = "\n".join(ln[:200] for ln in _diag.splitlines() if ln.strip())[:800]
+                dialect = _dialect_of(filename, _text, *_node_diag_parts(_diag)[1:])
+                if dialect:
+                    err = _remap_node_diag(_diag, 1)
         elif ext in ("csv", "tsv"):
             # probe-big2 (2026-10-12): a 250-row CSV "looked" fine to the model while
             # 82 rows had an unquoted comma inside a field — nothing checked the shape
@@ -5561,7 +5437,9 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
                 diag = await _node_check_source(src)
                 if diag:
                     err = _remap_node_diag(diag, start_line)
-                    break
+                    dialect = _dialect_of(filename, src, *_node_diag_parts(diag)[1:])
+                    if not dialect:                  # a template block says nothing about the next one
+                        break
     except Exception:
         return ""
     finally:
@@ -5570,6 +5448,12 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
             # map the private copy's path back before it is gone
             _sh.rmtree(_d, ignore_errors=True)
     if not err:
+        return ""
+    if dialect:
+        _found = " ".join(err.split())[:200]
+        pretty_log("syntax check", f"{filename}: not judged ({dialect.split(':')[0]}): {_found}", icon=Icons.WARN)
+        if advice is not None:
+            advice.append(f"\nNOTE: the syntax check does not read '{filename}' ({_found}). It looks like {dialect}.")
         return ""
     # §4RD: node/bash name the file by the HOST path they were given; the model
     # only knows the sandbox, so it ran `cd /Users/…/sandbox/webos` ("No such
@@ -5689,7 +5573,24 @@ _SYNTAX_FIX_RECIPES = (
 )
 
 
-def _reindent_replacement(file_content: str, matched_text: str, new_text: str) -> str:
+def _reindent_lines(anchor: str, new_text: str) -> str:
+    """``new_text`` moved so that its first line stands at the indentation ``anchor``; every other line keeps what it
+    has more, or less, than that first line — its own characters (§5BB: a tab came back as one space)."""
+    lines = new_text.split("\n")
+    base = _lead(next((ln for ln in lines if ln.strip()), ""))
+    out = []
+    for ln in lines:
+        own = _lead(ln)
+        if not ln.strip():
+            out.append("")
+        elif len(own) >= len(base):
+            out.append(anchor + own[len(base):] + ln.lstrip())
+        else:
+            out.append(anchor[:max(0, len(anchor) - (len(base) - len(own)))] + ln.lstrip())
+    return "\n".join(out)
+
+
+def _reindent_replacement(file_content: str, start: int, new_text: str) -> str:
     """Re-anchor a multi-line replacement block to the indentation of the
     region it is replacing.
 
@@ -5711,40 +5612,15 @@ def _reindent_replacement(file_content: str, matched_text: str, new_text: str) -
     *relative* to the block's first line. Nesting inside the block is
     preserved; the block as a whole lands at the right column.
 
-    Only fires when the match begins at the start of a line (so the anchor
-    is genuine indentation, not code) and the replacement is multi-line.
-    Returns ``new_text`` unchanged otherwise.
+    Only fires when the match (at ``start``) begins its line, so the anchor
+    is genuine indentation, not code. Returns ``new_text`` unchanged otherwise.
     """
-    if "\n" not in new_text:
+    anchor_indent = file_content[file_content.rfind("\n", 0, start) + 1:start]
+    if anchor_indent.strip() or not new_text.strip():
         return new_text
-    idx = file_content.find(matched_text)
-    if idx < 0:
-        return new_text
-    line_start = file_content.rfind("\n", 0, idx) + 1
-    anchor_indent = file_content[line_start:idx]
-    if anchor_indent.strip():
-        # Match did not start at column 0 of its line (there's code before
-        # it) — re-indentation doesn't apply; insert verbatim.
-        return new_text
-
-    lines = new_text.split("\n")
-    base = None
-    for ln in lines:
-        if ln.strip():
-            base = len(ln) - len(ln.lstrip())
-            break
-    if base is None:
-        return new_text
-
-    out = []
-    for i, ln in enumerate(lines):
-        if not ln.strip():
-            out.append("")
-            continue
-        rel = max(0, (len(ln) - len(ln.lstrip())) - base)
-        prefix = (" " * rel) if i == 0 else (anchor_indent + " " * rel)
-        out.append(prefix + ln.lstrip())
-    return "\n".join(out)
+    moved = _reindent_lines(anchor_indent, new_text)
+    # the file already holds the first line's indentation
+    return moved[len(anchor_indent):] if moved.startswith(anchor_indent) else moved
 
 
 def _syntax_regression(prev_content: str, new_content: str, filename: str) -> str:
@@ -5773,6 +5649,8 @@ def _syntax_regression(prev_content: str, new_content: str, filename: str) -> st
                 parse_python(prev_content)
             except SyntaxError:
                 return ""  # already broken — not a regression
+            if _dialect_of(filename, new_content, se.msg, _line_of(new_content, se.lineno)):
+                return ""  # not this checker's to judge: told after the write
             return f"{se.msg} (line {se.lineno}, col {se.offset})"
         except Exception:
             # ast.parse can raise UnicodeEncodeError/ValueError (not a
@@ -5783,12 +5661,15 @@ def _syntax_regression(prev_content: str, new_content: str, filename: str) -> st
             return ""
     elif ext == "json":
         try:
-            json.loads(new_content)
+            json.loads(new_content.lstrip("\ufeff"))
             return ""
         except json.JSONDecodeError as je:
             try:
-                json.loads(prev_content)
+                json.loads(prev_content.lstrip("\ufeff"))
             except json.JSONDecodeError:
+                if not _is_jsonc(prev_content, filename):
+                    return ""
+            if _dialect_of(filename, new_content, je.msg, _line_of(new_content, je.lineno)):
                 return ""
             return f"{je.msg} (line {je.lineno}, col {je.colno})"
         except Exception:
@@ -5863,18 +5744,17 @@ async def _syntax_regression_js_html(prev_content: str, new_content: str,
     ext = str(filename).split(".")[-1].lower()
     try:
         if ext in ("js", "mjs", "cjs"):
-            diag = await _node_check_source(new_content)
-            if not diag:
+            diag = await _node_check_source(new_content, f".{ext}")
+            if not diag or _dialect_of(filename, new_content, *_node_diag_parts(diag)[1:]):
                 return ""
-            if await _node_check_source(prev_content):
+            if await _node_check_source(prev_content, f".{ext}"):
                 return ""  # already broken — not a regression
-            first = next((ln for ln in diag.splitlines() if ln.strip()), "syntax error")
-            return first[:200]
+            return _remap_node_diag(diag, 1)
         if ext in ("html", "htm"):
             new_err = ""
             for start_line, src in _inline_js_blocks(new_content):
                 diag = await _node_check_source(src)
-                if diag:
+                if diag and not _dialect_of(filename, src, *_node_diag_parts(diag)[1:]):
                     new_err = _remap_node_diag(diag, start_line)
                     break
             if not new_err:
@@ -5893,7 +5773,7 @@ def _would_be_snippet(new_content: str, regression: str,
     """Numbered lines of the REJECTED content around the error line named
     in ``regression`` ('… (line N, col M)'), '>' marking the line itself.
     Empty when no line number is present or it's out of range."""
-    m = re.search(r"\(line (\d+)", regression or "")
+    m = re.search(r"(?:\(|^)line (\d+)", regression or "")
     if not m:
         return ""
     ln = int(m.group(1))
@@ -5941,7 +5821,7 @@ async def _write_replace_guarded(path: Path, prev_content: str, new_content: str
     # and `edit` has no envelope — while a Markdown setext underline
     # (`====`) is a line an edit must be allowed to write. `edit` refuses
     # marker lines in its ARGUMENTS instead (see `_edit_envelope_refusal`).
-    leak = _marker_leak(prev_content, new_content) if marker_guard else ""
+    leak = await asyncio.to_thread(_marker_leak, prev_content, new_content) if marker_guard else ""
     if leak:
         pretty_log("Replace Rejected",
                    f"{filename}: edit would write SEARCH/REPLACE marker "
@@ -5958,7 +5838,7 @@ async def _write_replace_guarded(path: Path, prev_content: str, new_content: str
             f"legitimately needs a line of exactly '====', use "
             f"operation='write' or an execute script instead.")
         )
-    regression = _syntax_regression(prev_content, new_content, filename)
+    regression = await asyncio.to_thread(_syntax_regression, prev_content, new_content, filename)
     if not regression:
         regression = await _syntax_regression_js_html(
             prev_content, new_content, filename)
@@ -6049,10 +5929,11 @@ async def _write_replace_guarded(path: Path, prev_content: str, new_content: str
     _open = _is_in_progress(path)
     # §4SH r3: a file still open for parts gets the deferred verdict, as its write and
     # append parts do ("Fix this BEFORE any other step" told the model to close it early)
-    _syn = await _syntax_feedback(path, filename, in_progress=_open)
+    _advice: list = []
+    _syn = await _syntax_feedback(path, filename, in_progress=_open, advice=_advice)
     _text = (success_msg + _vnote
              + _orphaned_symbol_warning(prev_content, new_content, new_content)
-             + (_PARTS_PENDING_NOTE if (_open and _syn) else _syn))
+             + (_PARTS_PENDING_NOTE if (_open and _syn) else _syn) + "".join(_advice))
     if _end:
         _text += _finished_by_end_note(filename, _end)
     elif _open:
@@ -6145,16 +6026,12 @@ async def tool_write_file(filename: str, content: Any, sandbox_dir: Path, more_p
     _n = len(content) if isinstance(content, (str, bytes)) else len(str(content or ""))
     pretty_log("File Write", f"{filename} ({_n} chars)", icon=Icons.TOOL_FILE_W)
     try:
-        # Reject a missing/empty payload, or the LITERAL Python None the LLM
-        # sometimes emits as a string. Do NOT reject a legitimate file whose
-        # content is the word "none"/"None" or is only whitespace — match the
-        # bare token exactly, not any content that lowercases to "none".
-        _c_str = "" if content is None else str(content)
-        # §4LL: an EMPTY marker file is a real request (`__init__.py`, `.gitkeep`)
-        _marker = Path(str(filename)).name.lower() in _EMPTY_OK_NAMES
-        if content is None or (_c_str.strip() == "" and not (_marker and content == "")) \
-                or _c_str.strip() == "None":
-            return f"Error: The 'content' you provided for '{filename}' is empty or 'None'. You MUST provide the actual text to write. If you intended to use data from a previous tool, ensure that tool succeeded and produced output."
+        # a call that lost its text writes nothing; an EMPTY text is a text
+        # (§5BB: `write_text_lost` is the one rule, the turn loop asks it too)
+        if write_text_lost({"path": filename, "content": content, "more_parts": more_parts}):
+            return ToolOutcome.rejected(empty_write_message(str(filename)), reason_code="missing_content")
+        if content is None:
+            content = ""
 
         # Auto-serialize if the LLM sends a JSON object/list instead of a string
         if isinstance(content, (dict, list)):
@@ -6162,22 +6039,14 @@ async def tool_write_file(filename: str, content: Any, sandbox_dir: Path, more_p
         elif not isinstance(content, str):
             content = str(content)
 
-        # Strip accidental markdown wrappers for code/data files.
-        # We pass `filename` so the extractor can skip the strip when
-        # the payload is already valid code for the target language —
-        # this protects raw .py files whose docstrings embed fenced
-        # examples (sphinx / mkdocs style) from having their content
-        # replaced by the inner example snippet.
         ext = str(filename).split('.')[-1].lower()
-        # §4NU r1: only a payload WRAPPED in a fence (one opening within its
-        # first 200 chars, closing at its end) is unwrapped. An HTML page with
+        # §4NU r1, §5BB: only a payload that is ONE fenced block as a whole is
+        # unwrapped (`_fence_body`), and the result says so. An HTML page with
         # a ```js sample inside a <pre> was saved as just that sample — "Wrote
-        # 10 chars" — and a part of a file never matches.
-        _cs = content.strip()
-        if (ext in ["py", "html", "css", "js", "ts", "json", "sh", "yaml", "yml", "csv", "xml"]
-                and not more_parts and _cs.endswith("```") and 0 <= _cs.find("```") < 200):
-            from ..utils.sanitizer import extract_code_from_markdown
-            content = extract_code_from_markdown(content, filename=filename)
+        # 10 chars". A part of a file is never unwrapped.
+        _unwrapped = _fence_body(content) if ext in _UNFENCE_EXTS and not more_parts else None
+        _fence_note = "" if _unwrapped is None else _FENCE_NOTE
+        content = content if _unwrapped is None else _unwrapped
 
         path = _get_safe_path(sandbox_dir, filename)
 
@@ -6195,6 +6064,30 @@ async def tool_write_file(filename: str, content: Any, sandbox_dir: Path, more_p
                     f"(it is a FIFO, device, socket or directory), so it "
                     f"cannot be written as text. '{filename}' is unchanged.")
 
+        _root = _pin_root(sandbox_dir)
+        _empty_note = ""
+        if not content.strip():
+            # §5BB: a file with content is never emptied by a write that may merely have lost its text; the way
+            # that does it is named. A new file, or one that is empty already, may be empty.
+            try:
+                _held = _lstat_pinned(_root, path).st_size
+            except (OSError, ValueError):
+                _held = 0
+            _cpath = shlex.quote(_to_container_path(sandbox_dir, path))
+            if _held:
+                return ToolOutcome.rejected(
+                    f"SYSTEM INSTRUCTION: '{filename}' holds {_held:,} bytes and this write has no text, so it was "
+                    f"NOT emptied and nothing was changed. If it should get new text, send that text in 'content'. "
+                    f"To empty it on purpose, use execute with command={json.dumps(': > ' + _cpath)}.", world_changed=False, reason_code="would_empty_file")
+            if content == "" and path.name.lower() not in _EMPTY_OK_NAMES:
+                _empty_note = (" The file is EMPTY: if it should hold text, write it again with the text in "
+                               "'content'.")
+        _refused = await asyncio.to_thread(_read_only_refusal, _root, path, filename, sandbox_dir)
+        if _refused:
+            _keep = _hold_rejected_content(sandbox_dir, filename, content)
+            return ToolOutcome.rejected(
+                _refused + (f" Your text is HELD for 10 minutes: write again with content='{_HELD_CONTENT_TOKEN}'."
+                            if _keep else ""), world_changed=False, reason_code="read_only")
         _stray_note = _stray_root_prefix_note(sandbox_dir, path)
         _stray_note += await asyncio.to_thread(keep_before_replace, path, filename, sandbox_dir)   # §4UY C6/C21
         # §4NY: a NEW throwaway test/debug script is noted for the end-of-turn
@@ -6205,7 +6098,6 @@ async def tool_write_file(filename: str, content: Any, sandbox_dir: Path, more_p
         # SELF-HEALING: missing parent directories are created — by the pinned
         # write below, component by component, never through a link (§4XC r1:
         # `path.parent.mkdir(parents=True)` followed a swapped parent).
-        _root = _pin_root(sandbox_dir)
         # Always UTF-8: without an explicit encoding, write_text uses the
         # process locale (comma-decimal Greek Macs, LANG unset), which
         # mojibakes non-ASCII content. Encode BEFORE touching the target:
@@ -6255,7 +6147,10 @@ async def tool_write_file(filename: str, content: Any, sandbox_dir: Path, more_p
         except Exception:
             rel_str = str(filename)
         summary = _fixture_summary(content, ext)
-        syntax_note = await _syntax_feedback(path, filename, in_progress=bool(more_parts), root=_root)
+        _advice: list = []
+        syntax_note = await _syntax_feedback(path, filename, in_progress=bool(more_parts), root=_root,
+                                             advice=_advice)
+        _stray_note = _fence_note + _empty_note + "".join(_advice) + _stray_note
         rewrite_note = note_full_rewrite(request_id_context.get() or "", rel_str, _prev_bytes) if _prev_bytes >= 0 else ""
         _text = (
             f"SUCCESS: Wrote {len(content)} chars to '{filename}'. "
@@ -6948,11 +6843,11 @@ def keep_before_replace(path: Path, filename: str, sandbox_dir, *, delete: bool 
     if not unseen:
         if delete and kept:
             # §5AT m1: a delete says where the file went, read or not (it said only "Deleted")
-            return "\n" + versions_note(kept, skipped)
+            return "\n" + versions_note(kept, skipped, folder=str(filename) if path.is_dir() else "")
         return ("\n" + versions_note([], skipped)) if skipped else ""
     what = "deleted" if delete else "replaced"
     return (f"\nNOTE: '{filename}' held content this request had not read whole and it was {what}. "
-            + versions_note(kept, skipped))
+            + versions_note(kept, skipped, folder=str(filename) if delete and path.is_dir() else ""))
 
 
 #: a tree with this many files is not walked further for the "had not read" note (§4UY: the delete is not refused)
@@ -7033,6 +6928,7 @@ def _append_instead_hint(file_content: str, old: str, new: str) -> str:
     only ADDS after text that ENDS the file is an append."""
     try:
         if (new.startswith(old) and len(new) > len(old)
+                and (old.endswith("\n") or new[len(old):].lstrip(" \t\r").startswith("\n"))   # new lines, not a longer value (§5BB)
                 and file_content.rstrip().endswith(old.rstrip())):
             return (" This edit only ADDS text after the file's last lines — use "
                     "operation='write' with append=true and content = just the new text "
@@ -7042,17 +6938,52 @@ def _append_instead_hint(file_content: str, old: str, new: str) -> str:
     return ""
 
 
-async def tool_append_file(filename: str, content: Any, sandbox_dir: Path, more_parts: bool = False):
+class _AppendCut(Exception):
+    """An in-place append that did not land whole: ``left`` = bytes of it that are in the file now (0 = none)."""
+
+    def __init__(self, err, left: int):
+        super().__init__(str(err))
+        self.err, self.left = err, left
+
+
+def _write_at_end(fd: int, data: bytes) -> None:
+    """``data`` at the end of the O_APPEND file ``fd``, whole or not at all: a write that fails half way takes its
+    bytes back, unless something else was written after or between them. Raises `_AppendCut`."""
+    view, start, done, end = memoryview(data), None, 0, 0
+    try:
+        while view:
+            n = _retry_transient(os.write, fd, view)
+            if n <= 0:
+                raise OSError(_errno.EIO, "the disk took no bytes")
+            end = os.lseek(fd, 0, os.SEEK_CUR)
+            start = end - n if start is None else start
+            done += n
+            view = view[n:]
+    except OSError as e:
+        left = done
+        try:
+            if done and end - start == done and os.fstat(fd).st_size == end:
+                os.ftruncate(fd, start)
+                left = 0
+        except OSError:
+            pass
+        raise _AppendCut(e, left) from e
+
+
+async def tool_append_file(filename: str, content: Any, sandbox_dir: Path, more_parts: bool = False,
+                           project_store=None):
     """§5AT m6: one writer per file — two appends each rewrote "old + its own part" and one part was lost."""
     async with _PathWriteLock(sandbox_dir, filename):
-        return await _append_file_impl(filename, content, sandbox_dir, more_parts=more_parts)
+        return await _append_file_impl(filename, content, sandbox_dir, more_parts=more_parts,
+                                       project_store=project_store)
 
 
-async def _append_file_impl(filename: str, content: Any, sandbox_dir: Path, more_parts: bool = False):
+async def _append_file_impl(filename: str, content: Any, sandbox_dir: Path, more_parts: bool = False,
+                            project_store=None):
     """§4NU: `write` with append=true — add `content` to the END of an
     existing file, so a file larger than one reply's output (~16k tokens,
     7140be61) is written in parts. Same guards as `write` (the operation is
-    still 'write'); the whole new file is written tmp-then-rename. A part
+    still 'write'); the part is added in place. A part
     the file already ends with is refused (a re-send after a cut-off would
     otherwise land twice). With more_parts=true a syntax error is noted,
     not booked; the LAST part (no more_parts) is checked like a write."""
@@ -7089,56 +7020,98 @@ async def _append_file_impl(filename: str, content: Any, sandbox_dir: Path, more
                 f"too big to grow by appends; build it with a script (execute). Unchanged.",
                 reason_code="append_too_big")
         _state = {}
+        _gone = (f"Error: '{filename}' is no longer a regular file inside the sandbox "
+                 f"(it was swapped for a link, FIFO or device) — nothing was appended.")
 
-        def _atomic_append():
-            _swap0 = _parent_swapped(sandbox_dir, path)      # §4PF r4 (F15): judged IN the thread, before mkstemp
+        def _append_bytes():
+            """§5BB: in place, O_APPEND. It was "read all, write old + part, rename": a line a program wrote
+            meanwhile was lost, and a program that held the file open went on writing into the removed one."""
+            from ..utils.host_paths import pinned_parent
+            _swap0 = _parent_swapped(sandbox_dir, path)      # §4PF r4 (F15): the readable refusal, judged first
             if _swap0:
                 return _swap0
-            from ..utils.host_paths import read_capped as _rc
             try:
-                # §4XC r1: pinned, regular files only (a FIFO swapped in after
-                # the checks wedged a worker thread), capped at the limit
-                _old = _rc(path, APPEND_MAX_FILE_BYTES + 1, root=_root)
+                with pinned_parent(_root, path) as (dfd, name):       # §4XC r1: no link on the way
+                    fd = _retry_transient(os.open, name, os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+                                          | getattr(os, "O_NONBLOCK", 0), dir_fd=dfd)
             except (NotADirectoryError, ValueError):
                 return _SWAPPED_PARENT_MSG
             except OSError as _oe:
-                import errno as _errno
-                if _oe.errno in (_errno.ELOOP, _errno.ENOTDIR, _errno.EINVAL):
-                    return (f"Error: '{filename}' is no longer a regular file inside the sandbox "
-                            f"(it was swapped for a link, FIFO or device) — nothing was appended.")
+                if _oe.errno in (_errno.EACCES, _errno.EPERM):
+                    return ToolOutcome.rejected(
+                        _read_only_refusal(_root, path, filename, sandbox_dir) or f"Error: {_oe}",
+                        world_changed=False, reason_code="read_only")
+                if _oe.errno in (_errno.ELOOP, _errno.ENOTDIR, _errno.EINVAL, _errno.ENXIO):
+                    return _gone
                 raise
-            if len(_old) + len(_part) > APPEND_MAX_FILE_BYTES:
-                return (f"Error: '{filename}' grew past the append limit while it was being "
-                        f"appended to — nothing was appended.")
-            _new = _part
-            # §5AT m8: a file whose every line ends CRLF gets its part in CRLF (it got bare LF lines)
-            if b"\r\n" in _old and b"\r" not in _new and _old.count(b"\n") == _old.count(b"\r\n"):
-                _new = _new.replace(b"\n", b"\r\n")
-            if len(_c.strip()) >= APPEND_DUP_MIN_CHARS and _old.rstrip().endswith(_new.rstrip()):
-                _state["dup"] = True
-                return len(_old)
-            # `write` strips the trailing newline of a code file, so part 1
-            # ends without one: put the line break back at the boundary
-            # (parts are split at line boundaries — the guidance says so), in
-            # the file's own line-ending style
-            if _old and not _old.endswith(b"\n") and not _new.startswith((b"\n", b"\r\n")):
-                _new = (b"\r\n" if b"\r\n" in _old[-4096:] else b"\n") + _new
-                _state["nl"] = True
-            # §5AT r2 F1: an append changes the file too — without this the request's NEXT overwrite kept the
-            # appended text as its "before" (one version per file and request: `file_versions`)
-            if "kept" not in _state:
+            try:
+                st = os.fstat(fd)
+                if not stat_mod.S_ISREG(st.st_mode):
+                    return _gone
+                _block_if_regular(fd, st)                              # §4SD
+                _old = bytearray()
+                while len(_old) <= APPEND_MAX_FILE_BYTES:
+                    _b = _retry_transient(os.pread, fd, 1 << 20, len(_old))
+                    if not _b:
+                        break
+                    _old += _b
+                if len(_old) + len(_part) > APPEND_MAX_FILE_BYTES:
+                    return (f"Error: '{filename}' grew past the append limit while it was being "
+                            f"appended to — nothing was appended.")
+                if _looks_like_binary(bytes(_old[:8192])) or _old[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                    return ToolOutcome.rejected(
+                        f"Error: '{filename}' is a binary file or UTF-16 text; UTF-8 text at its end would damage "
+                        f"it, so nothing was added. Change it with a program that reads its format (execute).",
+                        world_changed=False, reason_code="binary")
+                _new = _part
+                # §5AT m8: a file whose every line ends CRLF gets its part in CRLF (it got bare LF lines)
+                if b"\r\n" in _old and b"\r" not in _new and _old.count(b"\n") == _old.count(b"\r\n"):
+                    _new = _new.replace(b"\n", b"\r\n")
+                if len(_c.strip()) >= APPEND_DUP_MIN_CHARS and _old.rstrip().endswith(_new.rstrip()):
+                    _state["dup"] = True
+                    return len(_old)
+                # `write` strips the trailing newline of a code file, so part 1
+                # ends without one: put the line break back at the boundary
+                # (parts are split at line boundaries — the guidance says so), in
+                # the file's own line-ending style
+                if _old and not _old.endswith(b"\n") and not _new.startswith((b"\n", b"\r\n")):
+                    _new = (b"\r\n" if b"\r\n" in _old[-4096:] else b"\n") + _new
+                    _state["nl"] = True
+                _deny = _inode_write_refusal(fd, filename, sandbox_dir, project_store)
+                if _deny is not None and getattr(_deny, "reason_code", "") != "hard_linked":
+                    return _deny
+                # §5AT r2 F1: an append changes the file too — without this the request's NEXT overwrite kept the
+                # appended text as its "before" (one version per file and request: `file_versions`)
                 _state["kept"] = _keep_edit_version(path, _outer_root(sandbox_dir))
-            _refused = _pinned_write(_root, path, _old + _new)   # §4XC r1: tmp+rename on the pinned parent
-            if _refused:
-                _discard_edit_version(_state["kept"][0], _outer_root(sandbox_dir))
-                return _refused
-            return len(_old) + len(_new)
+                if _deny is not None:
+                    # another name shares the inode and is not this call's to change: this name gets a file of its own
+                    _refused = _retry_transient(_pinned_write, _root, path, bytes(_old) + _new)
+                    if _refused:
+                        _discard_edit_version(_state["kept"][0], _outer_root(sandbox_dir))
+                        return _refused
+                    return len(_old) + len(_new)
+                try:
+                    _write_at_end(fd, _new)
+                except _AppendCut as _ac:
+                    if not _ac.left:
+                        _discard_edit_version(_state["kept"][0], _outer_root(sandbox_dir))
+                        return ToolOutcome.failed(
+                            f"Error: the append to '{filename}' failed ({_ac.err}) — nothing was added, the file is "
+                            f"as it was.", world_changed=False, reason_code="append_failed")
+                    _note_mutation(path)
+                    return ToolOutcome.failed(
+                        f"Error: the append to '{filename}' was CUT ({_ac.err}): only the first {_ac.left:,} of "
+                        f"{len(_new):,} bytes were added. Read the file's last lines and add only what is missing.",
+                        world_changed=True, reason_code="append_cut")
+                return os.fstat(fd).st_size
+            finally:
+                os.close(fd)
         def _append_and_note():
-            r = _retry_transient(_atomic_append)                # §4SD: re-runs only before the commit
+            r = _append_bytes()
             if isinstance(r, int) and not _state.get("dup"):
                 _note_mutation(path)        # §4OG-1 (h): a direct append (the §4OB continuation) keeps the file this request's own
             return r
-        total = await asyncio.to_thread(_append_and_note)
+        total = await _thread_to_the_end(_append_and_note)     # §5BB: as `edit`: the lock outlives a cancel
         if isinstance(total, str):                                # §4PF r4 (F15): the dir was swapped
             return total
         if _state.get("dup"):
@@ -7151,12 +7124,13 @@ async def _append_file_impl(filename: str, content: Any, sandbox_dir: Path, more
             rel_str = str(path.resolve().relative_to(sandbox_dir.resolve()))
         except Exception:
             rel_str = str(filename)
+        _advice: list = []
         syntax_note = await _syntax_feedback(path, filename, in_progress=bool(more_parts), root=_root,
-                                             last_rows=sum(1 for ln in str(_c).splitlines() if ln.strip()) or None)
+                                             advice=_advice, last_rows=sum(1 for ln in str(_c).splitlines() if ln.strip()) or None)
         _nl = " A line break was added before it (the file did not end with one)." if _state.get("nl") else ""
         _text = (f"SUCCESS: Appended {len(_c)} chars to '{filename}'. Script-side path "
                  f"(from sandbox cwd): '{rel_str}'. The file is now {total:,} bytes.{_nl}"
-                 + _edit_versions_note(_state.get("kept")))
+                 + _edit_versions_note(_state.get("kept")) + "".join(_advice))
         _handler = ""
         if not more_parts and str(filename).lower().endswith((".html", ".htm")):
             try:                                                     # §4OI (iii): the finished page, checked whole
@@ -8752,6 +8726,17 @@ def _carry_outside(src, dst) -> None:
         pass
 
 
+def _is_below(path: Path, folder: Path) -> bool:
+    """``path`` (which need not exist) lies inside ``folder``, by identity and not by spelling: the disk may fold case."""
+    for p in path.parents:
+        try:
+            if p.samefile(folder):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 async def tool_rename_file(old_name: str, new_name: str, sandbox_dir: Path):
     pretty_log("File Rename", f"{old_name} -> {new_name}", icon=Icons.TOOL_FILE_W)
     try:
@@ -8792,6 +8777,9 @@ async def tool_rename_file(old_name: str, new_name: str, sandbox_dir: Path):
                 return (f"Error: destination '{new_name}' already exists. "
                         f"Delete or rename it first if you intended to "
                         f"overwrite.")
+        if old_path.is_dir() and _is_below(new_path, old_path):
+            return (f"Error: '{new_name}' is inside '{old_name}' — a folder cannot be moved into itself. "
+                    f"Nothing was changed.")
         _old_rp = str(old_path.resolve())
         # §4XC r1: `shutil.move` by path after the checks followed a parent
         # swapped for a link; the rename is done between the two PINNED
@@ -8876,11 +8864,15 @@ async def tool_delete_file(filename: str, sandbox_dir: Path):
     except Exception as e: return f"Error: {e}"
 
 
+#: files a `versions` of a folder lists
+_VERSIONS_SHOWN = 60
+
+
 async def tool_file_versions(operation: str, filename: str, sandbox_dir: Path, version: str = ""):
     """§4UY C6/C21 r1: the versions a tool kept before overwriting or deleting ``filename`` (`versions`), and
     putting one back (`restore`, the newest unless ``version`` names a stamp). The store is outside the
     sandbox, so this is the model's only way to it."""
-    from .file_versions import list_versions, restore_version
+    from .file_versions import folder_deletes, list_versions, restore_folder, restore_version, versions_below
     if not filename:
         return ToolOutcome.rejected("SYSTEM INSTRUCTION: 'path' is MANDATORY for versions/restore (the file "
                                     "whose earlier version you want).", reason_code="missing_path")
@@ -8889,8 +8881,23 @@ async def tool_file_versions(operation: str, filename: str, sandbox_dir: Path, v
     except ValueError as ve:
         return ToolOutcome.rejected(str(ve), reason_code="unsafe_path")
     root = _outer_root(sandbox_dir)
+    vs = await asyncio.to_thread(list_versions, path, root)
+    # §5BB: a folder — what stands there, or what was kept below that name. (A FILE's own versions come first
+    # when no folder stands there.)
+    below = {} if vs and not path.is_dir() else await asyncio.to_thread(versions_below, path, root)
+    deletes = await asyncio.to_thread(folder_deletes, path, root) if below or not vs else []
     if operation == "versions":
-        vs = await asyncio.to_thread(list_versions, path, root)
+        if below or deletes:
+            shown = [f"  {f} ({len(st)}: newest {st[-1]})" for f, st in list(below.items())[:_VERSIONS_SHOWN]]
+            more = len(below) - len(shown)
+            return ToolOutcome.ok(
+                f"'{filename}' is a folder; {len(below)} file(s) below it have kept versions"
+                + (f". Deletes of the whole folder: {', '.join(deletes)} — file_system(operation='restore', "
+                   f"path='{filename}') brings back what the last one took (version='<stamp>' for another)" if deletes
+                   else f" — file_system(operation='restore', path='{filename}') brings back those that are not there now")
+                + ". One file: restore with its own path, as listed from the workspace root:\n" + "\n".join(shown)
+                + (f"\n  … and {more} more (name a folder below it to see them)" if more > 0 else ""),
+                world_changed=False)
         if not vs:
             from .file_versions import other_spellings
             _other = await asyncio.to_thread(other_spellings, path, root)
@@ -8902,6 +8909,28 @@ async def tool_file_versions(operation: str, filename: str, sandbox_dir: Path, v
         return ToolOutcome.ok(f"Kept versions of '{filename}' (oldest first; restore one with "
                               f"file_system(operation='restore', path='{filename}', version='<stamp>')):\n"
                               + "\n".join(f"  {v.rsplit('@', 1)[1]}" for v in vs), world_changed=False)
+    if below or deletes:
+        try:
+            _all = tuple(_fold(p) for p in path.resolve().relative_to(Path(root).resolve()).parts) == ("projects",)
+        except (OSError, ValueError):
+            _all = False
+        if _all:
+            return ToolOutcome.rejected("Error: restore one project's folder or a file in it, not all projects at "
+                                        "once. Nothing was changed.", reason_code="restore_failed")
+        done, failed, msg = await asyncio.to_thread(restore_folder, path, root, version)
+        real_root = Path(os.path.realpath(root))
+        for f in done:
+            _mark_written(real_root / f)
+        note = note_project_writes_hook(sandbox_dir, [str(real_root / f) for f in done]) if done else ""
+        note = ("\n" + note) if note else ""
+        if failed and done:
+            return ToolOutcome.partial(f"Restored '{filename}' only in part — {msg}.{note}", world_changed=True,
+                                       reason_code="restore_incomplete")
+        if done:
+            return ToolOutcome.ok(f"SUCCESS: Restored '{filename}' — {msg}.{note}", world_changed=True)
+        if failed or not msg[:1].isdigit():
+            return ToolOutcome.rejected(f"Error: {msg}. Nothing was changed.", reason_code="restore_failed")
+        return ToolOutcome.ok(f"NOTE: '{filename}' needed no restore — {msg}.", world_changed=False)
     ok, msg = await asyncio.to_thread(restore_version, path, root, version)
     if not ok:
         return ToolOutcome.rejected(f"Error: {msg}. Nothing was changed.", reason_code="restore_failed")
@@ -9433,9 +9462,46 @@ def _unknown_project_block(project_store, sandbox_dir, target):
     return None
 
 
-#: files whose whole point is to exist empty (§4LL review: a write with
-#: content="" was refused as a lost payload)
-_EMPTY_OK_NAMES = frozenset({"__init__.py", ".gitkeep", ".keep", ".nojekyll", "py.typed"})
+#: files that are normally empty: a write of one that names no content at all is meant so (§4LL)
+_EMPTY_OK_NAMES = frozenset({"__init__.py", ".gitkeep", ".keep", ".nojekyll", "py.typed", ".gitignore",
+                             "conftest.py"})
+
+
+def write_text_of(args: dict):
+    """The text of a `write` call: the first of `content`, `data`, `text` that holds something, "" when one was
+    given empty, None when none was given."""
+    vals = [args.get(k) for k in ("content", "data", "text")]
+    given = [v for v in vals if v is not None]
+    return next((v for v in given if v != ""), "" if given else None)
+
+
+def write_text_lost(args: dict) -> bool:
+    """§5BB, THE rule for a write that came without its text (§4ZB: six such calls ended a live request); the turn
+    loop and the tool both ask it. Lost: no content at all, the word None, or a blank FIRST PART. An empty string
+    is a text — an empty new file on purpose; over a file that holds something the tool refuses it by itself."""
+    text = write_text_of(args)
+    if isinstance(text, str) and text.strip() == "None":
+        return True
+    if text is None:
+        name = str(args.get("path") or args.get("filename") or args.get("file") or "")
+        return name.replace("\\", "/").rsplit("/", 1)[-1].lower() not in _EMPTY_OK_NAMES
+
+    def _on(v) -> bool:
+        return v is True or str(v).strip().lower() in ("true", "1", "yes")
+    return isinstance(text, str) and not text.strip() and _on(args.get("more_parts")) and not _on(args.get("append"))
+
+
+def empty_write_message(path: str, finish_hint: str = "", miss: int = 1) -> str:
+    """What the model is told about a write without its text (§4ZB). From the second one in a row it is given two
+    other ways: the same sentence five times changed nothing (req 96653946)."""
+    way = ("Send the call again with the file's text in 'content'" if miss < 2 else
+           f"This is number {miss} in a row: write the call differently. Put 'content' DIRECTLY after 'path', and "
+           "'append' / 'more_parts' after it, and send a shorter part (under ~5KB). Or write the file with execute, "
+           f"where the text is part of the one field: command=\"cat > {shlex.quote(str(path))} <<'EOF'\\n<the text>"
+           "\\nEOF\" (`cat >>` adds to its end)")
+    return (f"SYSTEM BLOCK: file_system operation='write' on path={path!r} was not run: empty or missing 'content' "
+            f"argument, so nothing was written. {way}{finish_hint}. (An EMPTY new file on purpose: content='' and no "
+            "more_parts.)")
 
 
 #: the operations the tool schema advertises (tools/registry.py enum) — the
@@ -9738,7 +9804,7 @@ async def tool_file_system(operation: str = None, sandbox_dir: Path = None, path
                 _note = note_project_writes_hook(sandbox_dir, _template_written_paths(str(res or "")))
                 if _note:
                     res = append_note(res, "\n" + _note)
-            elif _ok:
+            elif _ok and not (_op == "restore" and _hook_full_path(sandbox_dir, path or "").is_dir()):
                 _target = destination if _op in ("move", "rename", "copy") else path
                 _note = note_project_write_hook(sandbox_dir,
                                                 _target or kwargs.get("filename") or kwargs.get("file"))
@@ -9877,7 +9943,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
         kwargs["filename"] = None
 
     target_path = path or kwargs.get("filename") or kwargs.get("path") or kwargs.get("file")
-    final_content = content or kwargs.get("data") or kwargs.get("text") or kwargs.get("content")
+    final_content = write_text_of({"content": content, "data": kwargs.get("data"), "text": kwargs.get("text")})
     destination = destination or kwargs.get("new_name") or kwargs.get("target") or kwargs.get("new_path")
     pattern = pattern or kwargs.get("query") or kwargs.get("search_pattern")
 
@@ -9944,14 +10010,13 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
                                     f"path. A new file is written with operation='write' and its full content.",
                                     reason_code="missing_file")
 
-    # If the LLM put the content in 'path' but didn't provide 'content' (common for write)
-    if (operation == "write" and target_path and not final_content
-            and not (content == "" and Path(str(target_path)).name.lower() in _EMPTY_OK_NAMES)):
-        # Check if the LLM accidentally sent the content as the only other parameter
+    # a write that came without its text (an append with content='' was answered above)
+    if operation == "write" and target_path and write_text_lost(
+            {"path": target_path, "content": final_content, "append": kwargs.get("append"),
+             "more_parts": kwargs.get("more_parts")}):
         _fin_hint = (" To FINISH a file written in parts, send content='' (an empty string) with append=true — "
                      "do not re-send the file." if _flag(kwargs.get("append")) else "")      # §4SH r3
-        return ToolOutcome.rejected("SYSTEM INSTRUCTION: The 'content' parameter is MANDATORY for write operations. "
-                                    "You must provide the full text to write." + _fin_hint, reason_code="missing_content")
+        return ToolOutcome.rejected(empty_write_message(str(target_path), _fin_hint), reason_code="missing_content")
 
     sandbox_manager = kwargs.get("sandbox_manager")
 
@@ -10430,10 +10495,10 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
             if _ends:
                 _more = False
         if _app:
-            res = await tool_append_file(target_path, final_content, sandbox_dir, more_parts=_more)
+            res = await tool_append_file(target_path, final_content, sandbox_dir, more_parts=_more,
+                                         project_store=kwargs.get("project_store"))
         else:
-            res = await tool_write_file(target_path, "" if (final_content is None and content == "")
-                                        else final_content, sandbox_dir, more_parts=_more)
+            res = await tool_write_file(target_path, final_content, sandbox_dir, more_parts=_more)
             if _held_redeemed and (str(getattr(res, "status", "")).lower().endswith("rejected")
                                    or str(res).startswith("REJECTED")):
                 # §4PE (F8): the hold was consumed by a write the gate then

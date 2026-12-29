@@ -86,8 +86,8 @@ async def test_read_nonexistent(sandbox):
 @pytest.mark.asyncio
 async def test_write_empty_content(sandbox):
     result = await tool_write_file("empty.txt", "", sandbox)
-    assert "Error" in result
-    assert "empty" in result
+    # §5BB: a NEW file may be empty on purpose, and the result says that it is
+    assert "EMPTY" in result and (sandbox / "empty.txt").read_bytes() == b""
 
 class MockResponse:
     status_code = 200

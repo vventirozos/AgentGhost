@@ -1561,7 +1561,7 @@ class TestProducerParserParity:
     # 2026-09-21 (§4JP): the write site's message gained `{rewrite_note}` —
     # a hint, not a path; the renderer's heuristic counts it as a slot. The
     # ledger's captures were re-checked (the parity assertions below pass).
-    EXPECTED_SLOT_COUNTS = [1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 4, 5, 5, 5, 6]   # §4UY C21: restore (2: the path, then the store's own sentence after ` — `, which names the same file);   # §4UY C21: the delete receipt carries the kept-version note after its period (a hint, not a path) 1→2;   # §4UU-5: template write line (1);   # §4UN-fetch: download receipt 4→5 (the redirect note, after the receipt's period — a hint, not a path);   # §4SH r1: Finished 5 (+ the honest check phrase, after the path); §4SH: Finished (4: the path, then three check notes after the `;` terminator)   # §4QA: both write receipts carry the stray-prefix NOTE (a hint after the path, not a path)   # §4PE: one download receipt with 4 slots replaced two 2-slot sites   # §4KW: + link delete (1), link rename (2); §4NU: append (4), more_parts write (4); §4OC: edit success names its old_string (2 — the ledger regex accepts the trailing «…» and still takes the path first)
+    EXPECTED_SLOT_COUNTS = [1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 4, 5, 5, 5, 6]   # §5BB: the line-by-line replace of big files is gone (1); restore of a folder is new (3: the path, then its sentence and the project note)   # §4UY C21: restore (2: the path, then the store's own sentence after ` — `, which names the same file);   # §4UY C21: the delete receipt carries the kept-version note after its period (a hint, not a path) 1→2;   # §4UU-5: template write line (1);   # §4UN-fetch: download receipt 4→5 (the redirect note, after the receipt's period — a hint, not a path);   # §4SH r1: Finished 5 (+ the honest check phrase, after the path); §4SH: Finished (4: the path, then three check notes after the `;` terminator)   # §4QA: both write receipts carry the stray-prefix NOTE (a hint after the path, not a path)   # §4PE: one download receipt with 4 slots replaced two 2-slot sites   # §4KW: + link delete (1), link rename (2); §4NU: append (4), more_parts write (4); §4OC: edit success names its old_string (2 — the ledger regex accepts the trailing «…» and still takes the path first)
 
     def _rendered_messages(self):
         """Every `SUCCESS:` message tools/file_system.py can emit, rendered.
@@ -1774,7 +1774,6 @@ class TestProducerParserParity:
         "Fuzzy match (",
         "Renamed/Moved",
         "Restored",                       # §4UY C21 file_system restore (a whole-file write)
-        "Streaming replace applied to",
         "Wrote",
         "auto-promoted operation=",
         "edited — replaced",
@@ -1798,8 +1797,6 @@ class TestProducerParserParity:
         ("SUCCESS: auto-promoted operation='replace' to 'write' for 'b.py' "
          "because your 'content' was a complete Python module and "
          "'replace_with' was missing.", ["b.py"]),
-        ("SUCCESS: Streaming replace applied to 'c.py' (3 line(s) modified).",
-         ["c.py"]),
         ("SUCCESS: Applied 2 SEARCH/REPLACE blocks to 'd.py'.", ["d.py"]),
         ("SUCCESS: Exact match found and replaced in 'e.py'.", ["e.py"]),
         ("SUCCESS: Exact match found and replaced in 'e2.py'. WARNING: "

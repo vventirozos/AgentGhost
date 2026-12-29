@@ -71,7 +71,7 @@ async def test_seven_edits_in_one_request_keep_what_the_file_held_before(ws, as_
     assert str(res).startswith("SUCCESS") and f.read_text() == "ORIGINAL owner content 0\n"
 
 
-async def _streaming_replace(root, name, n):
+async def _big_replace(root, name, n):
     return await fs(root, operation="replace", path=name, content=f"needle {n}\n", replace_with=f"needle {n + 1}\n")
 
 
@@ -109,8 +109,8 @@ KEEPERS = {
     "replace": ("k.txt", b"rep 0\n",
                 lambda root, name, n: fs(root, operation="replace", path=name, content=f"rep {n}",
                                          replace_with=f"rep {n + 1}")),
-    "replace_streaming": ("big.txt", ("".join(f"row {i} Markos\n" for i in range(90000)) + "needle 0\n").encode(),
-                          _streaming_replace),
+    "replace_big": ("big.txt", ("".join(f"row {i} Markos\n" for i in range(90000)) + "needle 0\n").encode(),
+                          _big_replace),
     "append": ("k.txt", b"line 0\n",
                lambda root, name, n: fs(root, operation="write", path=name, content=f"line {n + 1}\n", append=True)),
     "delete_then_write": ("k.txt", b"Kosmas before\n", None),
@@ -130,20 +130,20 @@ def test_the_keeper_table_names_every_caller_of_keep_previous():
     import ghost_agent.api.routes as routes
     callers = {
         "file_system.keep_before_replace": FS.keep_before_replace,      # write, delete, download, move, copy
-        "file_system._keep_edit_version": FS._keep_edit_version,        # edit, replace, streaming replace
+        "file_system._keep_edit_version": FS._keep_edit_version,        # edit, replace
         "execute._keep_versions_before_run": ex._keep_versions_before_run,
         "report_pdf._keep_replaced": rp._keep_replaced,
         "routes._keep_before_upload": routes._keep_before_upload,
         "file_versions.restore_version": FV.restore_version,
     }
     assert all(callable(c) for c in callers.values())
-    assert {"write", "edit", "replace", "replace_streaming", "append", "report_pdf", "execute_command",
+    assert {"write", "edit", "replace", "replace_big", "append", "report_pdf", "execute_command",
             "execute_filename", "restore", "delete_then_write"} == set(KEEPERS)
 
 
 @pytest.mark.parametrize("keeper", sorted(KEEPERS))
 async def test_every_keeper_keeps_one_version_per_request_the_content_from_before(ws, as_owner, keeper):
-    """World where it fails: a keeper (write, edit, replace, the streaming replace, append, report_pdf, a
+    """World where it fails: a keeper (write, edit, replace, a big replace, append, report_pdf, a
     shell command, execute's saved script, restore, delete) adds a version on EVERY overwrite of one request —
     the content from before the request is pushed out by the request's own intermediate states."""
     name, before, step = KEEPERS[keeper]

@@ -593,7 +593,7 @@ TOOL_DEFINITIONS = [
                     },
                     "version": {
                         "type": "string",
-                        "description": "Optional for operation='restore': the stamp of the version to put back (as operation='versions' lists them). Omit for the newest. Every file a tool overwrote or deleted keeps its previous versions for 14 days; 'restore' keeps the content it replaces as a version too."
+                        "description": "Optional for operation='restore': the stamp of the version to put back (as operation='versions' lists them). Omit for the newest. Every file a tool overwrote or deleted keeps its previous versions for 14 days; 'restore' keeps the content it replaces as a version too. A deleted FOLDER works the same with its own path: 'versions' lists the files below it, 'restore' brings back what its last delete took."
                     },
                     "start_line": {
                         "type": "integer",
@@ -613,7 +613,7 @@ TOOL_DEFINITIONS = [
                     },
                     "content": {
                         "type": "string",
-                        "description": "For 'write': the FULL new file contents (none with template=; or, with append=true, the next part to add at the end). For 'replace' (older form of 'edit'): the exact EXISTING text to find, copied byte-for-byte from a read — small and unique, never the whole file."
+                        "description": "For 'write': the FULL new file contents (none with template=; or, with append=true, the next part to add at the end; '' makes a new EMPTY file). For 'replace' (older form of 'edit'): the exact EXISTING text to find, copied byte-for-byte from a read — small and unique, never the whole file."
                     },
                     "old_string": {
                         "type": "string",
