@@ -282,6 +282,18 @@ async def test_a_bmp_and_a_heavy_file_go_in_a_form_the_node_takes(tmp_path, monk
     assert node.payloads[0]["messages"][1]["content"][1]["image_url"]["url"].count(base64.b64encode(raw).decode()) == 0
 
 
+async def test_several_heavy_pictures_share_what_one_request_may_carry(tmp_path, monkeypatch):
+    """Fails where eight 30 MB pictures go out as they are and the server refuses the request as too large."""
+    raw = _bytes(_quadrants(), compress_level=0)
+    for n in "ab":
+        (tmp_path / f"{n}.png").write_bytes(raw)
+    monkeypatch.setattr(V, "_REQUEST_BYTES", int(len(raw) * 1.5))
+    _out, node = await _look(tmp_path, "a.png, b.png")
+    assert len(json.dumps(node.payloads[0])) < len(raw) and len(node.pictures()) == 2
+    _out, node = await _look(tmp_path, "a.png")
+    assert len(json.dumps(node.payloads[0])) > len(raw), "one alone goes untouched"
+
+
 def test_a_photo_too_heavy_as_png_goes_as_jpeg():
     """Fails where the re-made copies of eight large photos do not fit into one request (128 MB)."""
     img = Image.merge("RGB", [Image.effect_noise((2000, 2000), 90) for _ in range(3)])
@@ -302,7 +314,7 @@ async def test_a_turned_photo_is_upright_after_the_conversion(tmp_path, fmt):
     (tmp_path / "p").write_bytes(_bytes(stored, fmt, exif=exif, **({"lossless": True} if fmt == "WEBP" else {})))
     _out, node = await _look(tmp_path, "p")
     got = node.pictures()[0].convert("RGB")
-    assert got.size == (800, 600)
+    assert got.size == (800, 600) == V._upright_size((tmp_path / "p").read_bytes())
     assert got.getpixel((100, 100)) == (255, 0, 0) and got.getpixel((700, 100)) == (0, 255, 0)
 
 
