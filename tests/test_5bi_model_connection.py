@@ -616,7 +616,7 @@ def test_plain_text_and_code_are_counted_as_before():
     assert len(code) / 3.184 <= TC._chars_estimate(code) <= 1.1 * len(code) / 3.184
     for run in ("x" * 5000, "=" * 5000, "-+" * 2500):          # a run of one or two signs is cheap in every tokenizer
         assert TC._chars_estimate(run) == int(5000 / 3.184)
-    assert TC._chars_estimate("") == 0 and TC._chars_estimate("1中" * 500) >= 1000
+    assert TC._chars_estimate("") == 0 and TC._chars_estimate("1中" * 500) == 1300     # a sign in two sets: never below their sum
 
 
 def test_the_too_large_line_names_the_window_in_force(caplog):
