@@ -490,6 +490,17 @@ def test_a_file_changed_before_the_delete_of_its_folder_comes_back_too(box):
     assert (d / "n0.md").read_text() == "other\n"            # as it was when the folder was deleted
 
 
+def test_a_file_put_back_before_the_delete_is_in_the_record(box):
+    """Fails where a file that holds its kept content again when the folder goes is missing in what the delete took."""
+    d = _docs(box)
+    _do(box, "edit", path="docs/n0.md", old_string="note 0", new_string="other")
+    _do(box, "restore", path="docs/n0.md")
+    _do(box, "delete", path="docs")
+    _next_request()
+    _do(box, "restore", path="docs")
+    assert (d / "n0.md").read_text() == "note 0\n"
+
+
 def test_the_record_of_a_delete_cannot_name_a_file_elsewhere(box):
     """Fails where a changed record makes `restore docs` write outside the folder."""
     d = _docs(box)
@@ -784,6 +795,16 @@ def test_a_folder_restore_names_what_it_did_not_bring_back(box):
     assert (d / "empty" / "deep").is_dir() and not (d / "build").exists()
 
 
+def test_files_deleted_one_by_one_come_back_with_their_folder(box):
+    """Fails where a folder that was never deleted as a whole names files that are there, or a stamp it has not."""
+    d = _docs(box)
+    _do(box, "write", path="docs/n0.md", content="newer\n")
+    _do(box, "delete", path="docs/n1.md")
+    r = str(_do(box, "restore", path="docs"))
+    assert (d / "n1.md").exists() and (d / "n0.md").read_text() == "newer\n"
+    assert "docs/n1.md" in r and "n0.md" not in r and "None" not in r
+
+
 # ── the rest of the second reading ────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("name,text,noted", [
@@ -838,6 +859,7 @@ def test_only_files_that_take_comments_are_excused(box, name, ok):
     ("let b = <T>2;\n", False),
     ("<div>\n  <p>hi</p>\n</div>\n", False),
     ("foo({{a:1}});\n", False),
+    ("<p>a = <b>x</b></p>\n", False),
     ("const a = () => <Card title=\"x\" onClick={() => go()} />;\n", True),
     ("function A() {\n  return (\n    <><b>x</b></>\n  );\n}\n", True),
     ("const d = {{ data|tojson }};\n", True),
