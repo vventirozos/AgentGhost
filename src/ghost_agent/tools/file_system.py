@@ -5667,7 +5667,8 @@ def _syntax_regression(prev_content: str, new_content: str, filename: str) -> st
             try:
                 json.loads(prev_content.lstrip("\ufeff"))
             except json.JSONDecodeError:
-                return ""
+                if not _is_jsonc(prev_content, filename):
+                    return ""
             if _dialect_of(filename, new_content, je.msg, _line_of(new_content, je.lineno)):
                 return ""
             return f"{je.msg} (line {je.lineno}, col {je.colno})"

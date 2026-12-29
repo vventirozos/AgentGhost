@@ -658,7 +658,7 @@ def test_the_first_comment_of_tsconfig_is_written(box):
     p2.write_text('{"a": 1}\n')
     bad2 = str(_do(box, "edit", path="b.json", old_string="1", new_string="1,"))
     assert not bad2.startswith("SUCCESS") and p2.read_text() == '{"a": 1}\n'
-    assert "tru\n" not in p.read_text() or "NOTE" in bad or "SYNTAX" in bad
+    assert not bad.startswith("SUCCESS") and '"strict": true\n' in p.read_text()
 
 
 # ── minor 12 ──────────────────────────────────────────────────────────────────────────────────────────────
