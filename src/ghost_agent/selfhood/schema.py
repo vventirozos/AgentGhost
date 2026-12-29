@@ -82,7 +82,9 @@ class Mood:
     or an intensity is only given up clearly past a boundary — with when
     (``set_at``), by whom (``source``: "auto" | "owner") and why (``cause``).
     ``novelty`` is the tag that makes the P+ E+ region "curious". ``recent``
-    holds the last few events that moved the pair (``{"at","cause","kind"}``).
+    holds the few events that weigh most in the pair (``{"at","cause","kind"}``
+    and §5BH their push, ``mood.PUSH_KEYS`` / ``mood.remember``): the reason
+    for the mood is read off them (``mood.reasons``).
 
     The MANNER is separate: a way of talking the owner set, with its own
     intensity. It lasts until the end of the day it was set on, stepping
@@ -170,7 +172,9 @@ class Mood:
         if label not in LABELS or intensity == 0:
             label, intensity = NEUTRAL, 0
         recent = [{"at": str(r.get("at") or "")[:40], "cause": str(r.get("cause") or "")[:400],
-                   "kind": str(r.get("kind") or "")[:24]}
+                   "kind": str(r.get("kind") or "")[:24],
+                   **{k: clamp(r[k]) for k in ("dp", "de") if k in r},
+                   **{k: str(r[k])[:120] for k in ("from", "about") if r.get(k)}}
                   for r in (d.get("recent") if isinstance(d.get("recent"), list) else [])
                   if isinstance(r, dict)][-MOOD_RECENT_CAUSES:]
         manner = resolve_manner(d.get("manner")) if isinstance(d.get("manner"), str) else ""
@@ -233,7 +237,7 @@ class Mood:
         return prev
 
 
-#: how many of the latest events ``Mood.recent`` keeps
+#: how many events ``Mood.recent`` keeps (``mood.remember``: the newest, and those that weigh most)
 MOOD_RECENT_CAUSES = 5
 
 

@@ -50,6 +50,7 @@ class Matcher:
         self.times = [t for t in (_at(ts) for _x, ts in removed) if t is not None]
         self.facts = [w for w in (M._distinct_words(x) for x, _ts in removed) if len(w) >= 3]
         self.name, self.words, self.why_ask = "", set(), ""
+        self.unsearched = False      # §5BH: the owner named something, and no word of it can be looked for
         t = str(target or "").strip()
         self._capital = {M._entity_of(w.lower()) for w in re.findall(r"\w[\w.\-]*", t) if w[0].isupper()} - {""}
         if not t or getattr(profile_memory, "_degraded", False) is True:
@@ -58,6 +59,7 @@ class Matcher:
         if M._is_owner_name(profile_memory, name or t):
             return
         self.words = {w for w in M._distinct_words(t) if len(w) >= 3}
+        self.unsearched = not self.words
         if len(self.words) == 1:
             self.name = name if len(name) >= 3 else next(iter(self.words))
             if not M._names_an_entity(t):
@@ -175,6 +177,9 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
     the graded past turns (§5AS G8), the workspace log and the record of background work (§5BH); report lines for the owner. ``sure``: also what a first forget only showed."""
     out: List[str] = []
     gone_words: List[str] = []      # the first words of the removed diary messages: the tone log holds them too
+    if m.unsearched:
+        out.append(f"ℹ️ What was SAID about {target!r} was not searched: it is too short, or too common a word, to look "
+                   "for. Tell the owner that messages and notes with it are kept.")
     if not m:
         return out
     autobio = getattr(self_model, "autobio", None)
@@ -417,6 +422,11 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
     if autobio is not None:
         await _leg("Diary", _diary)
         await _leg("Tone log", _tone)
+    from ..core.agent import _holds_hidden_value
+    from ..selfhood.state import forget_mood_notes
+    await _leg("Mood journal", lambda: out.extend(forget_mood_notes(      # §5BH
+        self_model, m, target, ask=ask, sure=sure, at_once=_AT_ONCE, how=_how(),
+        secret=lambda note: _holds_hidden_value(profile_memory, note))))
     narrative = getattr(self_model, "narrative", None)
     if narrative is not None and hasattr(narrative, "forget"):
         await _leg("Old diary entries", _narrative)

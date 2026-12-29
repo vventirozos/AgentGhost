@@ -26,6 +26,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.helpers import sentiment_rows, tone_net
 from ghost_agent.core import agent as A
 from ghost_agent.core import feedback as F
 from ghost_agent.distill.user_correction import has_correction_phrase, is_correction_candidate
@@ -540,7 +541,7 @@ def test_a_tone_a_thumb_replaced_gives_its_room_back(tmp_path):
     sm.owner_arrived(request_id="r2", now=T0)
     sm.note_owner_sentiment("positive", 0.97, request_id="r2", now=T0)
     sm.note_owner_reaction(M.KIND_THUMB_UP, reply_id="r1", now=T0)
-    assert sm.state.private_share(now=T0) == (0.0, 0.0)
+    assert tone_net(sm.state, T0) == (0.0, 0.0)
     _a, dp, why = sm.note_owner_sentiment("positive", 0.97, request_id="m3", now=T0)
     assert why == "" and dp == pytest.approx(0.08)
 
@@ -591,7 +592,7 @@ def test_a_second_tone_on_one_reply_cannot_pass_the_cap(tmp_path):
         sm.note_owner_sentiment("negative", 0.97, request_id=rid, now=T0)
     _two_tones_one_reply(sm, "positive", "negative")
     v = sm.mood(now=T0)
-    assert v.intensity == 0 and sm.state.private_share(now=T0)[0] >= -0.12 - 1e-3
+    assert v.intensity == 0 and tone_net(sm.state, T0)[0] >= -0.12 - 1e-3
 
 
 def test_a_cut_tone_never_moves_the_mood_the_other_way(tmp_path):
@@ -673,7 +674,7 @@ def test_a_tone_a_changed_thumb_brings_back_fits_the_room(tmp_path):
         sm.owner_arrived(request_id="m" + rid, now=T0)
         sm.note_owner_sentiment("positive", 0.97, request_id="m" + rid, now=T0)
     sm.note_owner_reaction(M.KIND_THUMB_DOWN, reply_id="X", now=T0)
-    assert sm.state.private_share(now=T0)[0] <= M.SENTIMENT_SHARE_MAX + 1e-3
+    assert tone_net(sm.state, T0)[0] <= M.SENTIMENT_SHARE_MAX + 1e-3
 
 
 @pytest.mark.parametrize("text,trouble", [
@@ -703,7 +704,7 @@ async def test_the_service_is_sent_the_prepared_text(client, tmp_path):
     assert await C.score_message(raw, sm.root, self_model=sm) is True
     assert await C.score_message("summarise this: the war began", sm.root, self_model=sm) is True
     assert clf.seen == ["why is this still broken", "summarise this"]
-    rows = C.journal_rows(sm.root)
+    rows = sentiment_rows(sm.root)
     assert rows[0]["text"] == "why is this still broken" and "war" not in json.dumps(rows)
 
 
@@ -723,12 +724,12 @@ def test_the_share_never_passes_the_cap_whatever_the_ledger_does(tmp_path):
     t = NOW
     for i in range(6):
         sm.note_owner_sentiment("positive", 0.95, now=t, request_id=f"web-elena-cap{i}")
-    share = sm.state.private_share(now=t)[0]
+    share = tone_net(sm.state, t)[0]
     assert 0 < share <= M.SENTIMENT_SHARE_MAX + 1e-9
     # a direct write past the cap (a ledger that asks for more than the room) is cut too
     sm.state.nudge(0.0, 0.0, "the owner's message sounded pleased", M.KIND_SENTIMENT, now=t,
                    tone=(0.10, 0.0, 0.0, 0.0))
-    share2 = sm.state.private_share(now=t)[0]
+    share2 = tone_net(sm.state, t)[0]
     assert share2 <= M.SENTIMENT_SHARE_MAX + 1e-9
 
 
@@ -756,7 +757,7 @@ async def test_sarcasm_is_read_off_the_owners_own_words(client, tmp_path):
     """Battery: the doubt check must see the message text (an upbeat score on "still broken" is sarcasm)."""
     sm = SelfModel(tmp_path / "selfhood")
     assert await C.score_message("great, it's still broken", sm.root, self_model=sm) is True
-    row = C.journal_rows(sm.root)[-1]
+    row = sentiment_rows(sm.root)[-1]
     assert row["label"] == "positive" and row["nudge"] == 0.0 and row["held"] == C.HELD_SARCASM
 
 
@@ -816,7 +817,7 @@ def test_a_cut_by_the_cap_is_charged_to_the_tones_not_the_thumbed_reply(tmp_path
     sm.note_owner_sentiment("positive", 0.95, now=t, request_id="mB")
     sm.note_owner_sentiment("positive", 0.95, now=t, request_id="mC")
     _, after = None, sm.note_owner_reaction(M.KIND_THUMB_DOWN, now=t, reply_id="A")
-    assert sm.state.private_share(now=t)[0] == pytest.approx(M.SENTIMENT_SHARE_MAX)
+    assert tone_net(sm.state, t)[0] == pytest.approx(M.SENTIMENT_SHARE_MAX)
     assert _ledger_share(sm, t) == pytest.approx(M.SENTIMENT_SHARE_MAX, abs=1e-4)
     w = sm._owner_word()
     assert sm._booked_now(sm._applied["A"], t, w)[0] == pytest.approx(-0.30, abs=1e-4)   # A: its own move only
@@ -826,9 +827,9 @@ def test_a_cut_by_the_cap_is_charged_to_the_tones_not_the_thumbed_reply(tmp_path
     assert sm._booked_now(sm._private_booked["C"], t, w)[0] == pytest.approx(0.04, abs=1e-4)
     for kind, rid in ((M.KIND_THUMB_UP, "B"), (M.KIND_THUMB_UP, "A"), (M.KIND_THUMB_UP, "C")):
         sm.note_owner_reaction(kind, now=t, reply_id=rid)
-        assert sm.state.private_share(now=t)[0] == pytest.approx(_ledger_share(sm, t), abs=1e-4)
+        assert tone_net(sm.state, t)[0] == pytest.approx(_ledger_share(sm, t), abs=1e-4)
     # every tone but A's (counting again under its thumbs-up) has stopped: A's own −0.08 is the whole share
-    assert sm.state.private_share(now=t)[0] == pytest.approx(-0.08, abs=1e-4)
+    assert tone_net(sm.state, t)[0] == pytest.approx(-0.08, abs=1e-4)
 
 
 def test_after_view_says_what_the_cap_took(tmp_path):

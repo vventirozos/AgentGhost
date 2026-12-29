@@ -818,6 +818,14 @@ def _level(value) -> int:
     return max(0, min(3, value)) if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
+def _dated_cause(cause: str, at) -> str:
+    """§5BH: the mood's cause with how long ago it happened — a face shows it hours later. At most 200 characters."""
+    from ..tools.introspect import _exp_age
+    age = _exp_age(at) if cause and isinstance(at, str) else ""
+    tail = f" ({age})" if age and age != "just now" else ""
+    return cause[:200 - len(tail)] + tail
+
+
 def _health_mood(context) -> dict:
     """The ``mood`` block of ``/api/health`` (2026-09-11; §4TC: one shape, always
     an object): label ("neutral" when there is none), intensity 0–3, the manner
@@ -866,7 +874,7 @@ def _health_mood(context) -> dict:
             "set_at": str(getattr(_m, "set_at", "") or "") if _n else "",
             "source": "owner" if (_n and getattr(_m, "source", "") == "owner") else "auto",
             # §4TX: why, in the system's own words (never a message), and the owner's hold
-            "cause": str(getattr(_m, "cause", "") or "")[:200] if _n else "",
+            "cause": _dated_cause(_M.plain_cause(getattr(_m, "cause", "")), getattr(_m, "cause_at", "")) if _n else "",
             "held_until": (_held[:40] if isinstance(_held, str) else "") if _n else "",
             "face": _face,
         })
@@ -4217,6 +4225,7 @@ def _forget_conversation(context, session_id: str) -> None:
     """What the agent keeps beside a session's messages, under the same id: the work of its last request, the state of
     a stopped one, its checklist, and the project it was in. §4XX: /clear empties a conversation and goes on under the
     SAME id, and the next message was told of the work before it. Blocking: run in a worker thread."""
+    from ..core.agent import forget_mood_heard
     from ..core.request_scope import conversation_key_for_session
     from ..core.step_memory import forget_last_work
     from ..core.task_state import clear_state_of_work
@@ -4230,6 +4239,7 @@ def _forget_conversation(context, session_id: str) -> None:
     forget_last_work(session_id)
     from ..tools.memory import forget_conversation_marks
     forget_conversation_marks(session_id, key)      # §5AO: holds, handed-back marks, open previews
+    forget_mood_heard(session_id, key)              # §5BH: "you already let this mood show here"
 
 
 @router.delete("/api/sessions/{session_id}", dependencies=[Security(verify_api_key)])

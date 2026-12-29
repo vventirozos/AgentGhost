@@ -103,7 +103,7 @@ async def test_an_obvious_synonym_is_translated_and_the_reply_says_so(tmp_path, 
     assert _now(sm)[:2] == (label, 1)
 
 
-@pytest.mark.parametrize("word", ["focused", "furious", "inquisitive and calm", "meh", "very happy", "sarcastic",
+@pytest.mark.parametrize("word", ["focused", "furious", "inquisitive and calm", "meh", "very happy",
                                   "stuck", "idle", "overloaded", "self-noted", "cheerful!", "1"])
 async def test_any_other_word_is_refused_with_the_list_and_nothing_is_stored(tmp_path, word):
     """Free text is not a mood any more (it was stored as the label)."""
@@ -125,7 +125,7 @@ async def test_a_refused_word_refuses_the_whole_call(tmp_path):
     assert "is not one of my moods" in out and _now(sm) == ("neutral", 0, "", 0)
     out = await _set(sm, mood="cheerful", manner="rude")
     assert out == ("SYSTEM ERROR: 'rude' is not one of my manners. A manner is one of: sarcastic, playful, "
-                   "formal, terse, gentle, dramatic, evil — or 'none' to clear it. Pick the closest one and call "
+                   "formal, terse, gentle, dramatic, evil, warm, blunt, funny, dry — or 'none' to clear it. Pick the closest one and call "
                    "set_mood again. Nothing was changed.")
     assert _now(sm) == ("neutral", 0, "", 0) and not sm.state.path.exists()
 
@@ -217,8 +217,10 @@ async def test_a_manner_is_over_by_the_next_day(tmp_path):
 
 async def test_a_manner_word_is_no_mood_and_a_mood_word_is_no_manner(tmp_path):
     sm = SelfModel(root=tmp_path)
-    assert "is not one of my moods" in await _set(sm, mood="sarcastic")
-    assert _now(sm) == ("neutral", 0, "", 0)
+    # §5BH: a manner sent as the mood is the manner (it was refused: "pick the closest mood")
+    assert (await _set(sm, mood="sarcastic")).startswith("Manner set to 'sarcastic', 2 of 3")
+    assert _now(sm) == ("neutral", 0, "sarcastic", 2)
+    await _set(sm, manner="none")
     # §4TX (review: "be grumpy" sent as the manner was refused): a MOOD word sent as the manner is the mood
     assert await _set(sm, manner="irritable") == "Mood set to 'irritable', 2 of 3."
     assert await _set(sm, manner="grumpy", manner_intensity=3) == "Mood set to 'irritable', 3 of 3, asked as 'grumpy'."
@@ -290,11 +292,10 @@ async def test_the_mood_action_says_what_why_since_when_and_today(tmp_path):
     out = await tool_introspect(action="mood", self_model=sm)
     lines = out.split("\n")
     assert lines[0] == f"My mood now: cheerful, 2 of 3 — since {_when(0, 3)} (set by the owner)."
-    assert lines[1] == (f"Why: a turn of 5 tool calls went through without a failure ({_when(0, 1)}); "
-                        f"4 tool calls failed in this turn ({_when(0, 2)}); "
-                        f"the owner said so (set_mood) ({_when(0, 3)}).")
+    # §5BH: only what the mood comes from (this pinned the failure as a reason for "cheerful")
+    assert lines[1] == f"Why: the owner said so (set_mood) ({_when(0, 3)})."
     assert lines[2] == (f"Today: {_hm(0, 1)} content 1 — a turn of 5 tool calls went through without a failure → "
-                        f"{_hm(0, 2)} irritable 2 — 4 tool calls failed in this turn → "
+                        f"{_hm(0, 2)} irritable 2 — 4 tool calls failed → "
                         f"{_hm(0, 3)} cheerful 2 — the owner said so (set_mood) (Elena said Bruno is home)")
     assert lines[3] == f'{I.TONE_SNAPSHOT}"{M.tone_line("cheerful", 2)}"'
     assert lines[4] == I.MOOD_HOW_IT_MOVES and len(lines) == 5
@@ -329,7 +330,7 @@ async def test_a_mood_that_wore_off_unseen_is_shown_as_it_is_now(tmp_path):
     assert len(_rows(sm)) == 3                                   # a read writes no row
 
 
-CAUSES = ("a turn of 5 tool calls went through without a failure", "4 tool calls failed in this turn",
+CAUSES = ("a turn of 5 tool calls went through without a failure", "4 tool calls failed",
           "the owner said so (set_mood)", "Bruno is home")
 
 
@@ -377,7 +378,7 @@ async def test_on_a_public_surface_a_mood_that_wore_off_shows_no_cause_either(tm
     finally:
         reply_surface_context.reset(tok)
     assert "My mood now: cheerful, 1 of 3" in out and "it wore off" not in out
-    assert "→ now cheerful, 1 of 3 — it wore off" in await tool_introspect(action="mood", self_model=sm)
+    assert "→ now cheerful, 1 of 3 — the owner said so (set_mood)" in await tool_introspect(action="mood", self_model=sm)
 
 
 async def test_on_a_public_surface_overview_summary_and_stats_withhold_the_cause(tmp_path, monkeypatch):
@@ -405,7 +406,7 @@ async def test_on_a_public_surface_overview_summary_and_stats_withhold_the_cause
     assert "set by the owner" not in over + stats + summ and "off at" not in over + stats + summ
     assert "tool calls failed" not in over + stats + summ
     private = await tool_introspect(action="stats", self_model=sm, context=ctx)
-    assert "Mood: irritable, 2 of 3 — 4 tool calls failed (of 6) in this turn\n" in private
+    assert "Mood: irritable, 2 of 3 — 4 tool calls failed (of 6)\n" in private
     I._LEARNING_CACHE.clear()
 
 
@@ -509,11 +510,11 @@ async def test_overview_summary_and_stats_show_the_mood_with_its_latest_cause(tm
     sm.note_owner_turn(M.TurnSignals(tool_calls=6, failures=4))
     sm.state.set_manner("gentle", 1)
     over = await tool_introspect(action="overview", self_model=sm, context=_ctx(tmp_path))
-    assert "  mood: irritable, 2 of 3 — 4 tool calls failed (of 6) in this turn\n" in over
+    assert "  mood: irritable, 2 of 3 — 4 tool calls failed (of 6)\n" in over
     assert re.search(r"\n  manner \(set by the owner\): gentle, 1 of 3 — off at (?:\w{3} \d\d )?\d\d:\d\d\n", over), over
     for action in ("summary", "stats"):
         out = await tool_introspect(action=action, self_model=sm, context=_ctx(tmp_path))
-        assert "Mood: irritable, 2 of 3 — 4 tool calls failed (of 6) in this turn\n" in out, action
+        assert "Mood: irritable, 2 of 3 — 4 tool calls failed (of 6)\n" in out, action
         assert re.search(r"Manner \(set by the owner\): gentle, 1 of 3 — off at (?:\w{3} \d\d )?\d\d:\d\d\n", out), action
     for gone in ("derived", "self-noted", "STALE", "Last noted mood", "no reading on file"):
         assert gone not in over + out, gone

@@ -13959,6 +13959,17 @@ def _mood_remarked(conv_key: str, signature: str, req_id: str) -> bool:
         return False
 
 
+def forget_mood_heard(*conv_keys: str) -> None:
+    """§5BH: a conversation that was cleared or deleted has heard no mood: /clear goes on under the SAME id, and
+    its first reply was told "it already showed earlier in this conversation". A member's own memo of it
+    (``member:<id>:<conversation>``, `_mood_conversation`) goes too."""
+    keys = {str(k) for k in conv_keys if k}
+    with _MOOD_MEMO_LOCK:
+        for held in list(_MOOD_HEARD_BY_CONV):
+            if held in keys or (held.startswith("member:") and any(held.endswith(":" + k) for k in keys)):
+                del _MOOD_HEARD_BY_CONV[held]
+
+
 def mood_tone_heard(req_id: str) -> Optional[Dict[str, Any]]:
     """What the tone line of request ``req_id`` said (None = none was heard)."""
     with _MOOD_MEMO_LOCK:
@@ -33332,7 +33343,9 @@ class GhostAgent:
         praised = False
         try:
             from ..selfhood.mood import KIND_PRAISE as _kp, has_praise as _hp
-            if _hp(content):
+            from ..selfhood.sentiment import message_text as _own_text
+            # §5BH: the message may be a list of parts (thanks sent with a picture), or carry a client's note
+            if _hp(_own_text(content)):
                 praised = True
                 self._mood_owner_reaction(_kp)
         except Exception as e:  # noqa: BLE001 — the mood never breaks a turn

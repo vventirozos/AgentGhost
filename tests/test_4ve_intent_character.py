@@ -333,7 +333,8 @@ def test_a_damaged_or_unclear_reading_is_not_a_label(tmp_path):
 
 def test_every_label_is_decided_for_the_character():
     # catches: a label added to intent.LABELS (or renamed) with no decision about which dial it feeds
-    groups = (D.TALK_WARM_INTENTS, D.TALK_BANTER_INTENTS, D.TALK_NO_SIGNAL_INTENTS)
+    nothing = ("advice", "instruction", "question", "greeting", "reply", "thanks", "venting", "correcting")
+    groups = (D.TALK_WARM_INTENTS, D.TALK_BANTER_INTENTS, nothing)
     named = [lab for g in groups for lab in g]
     assert sorted(named) == sorted(I.LABELS) and len(named) == len(set(named))
 

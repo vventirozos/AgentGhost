@@ -820,9 +820,15 @@ CLEAR_WORDS = frozenset({"clear", "none", "neutral"})
 
 #: a manner is a way of talking: set by the owner, and it lasts until the end
 #: of that day (``manner_level``)
-MANNERS = ("sarcastic", "playful", "formal", "terse", "gentle", "dramatic", "evil")
+MANNERS = ("sarcastic", "playful", "formal", "terse", "gentle", "dramatic", "evil", "warm", "blunt", "funny", "dry")
+#: §5BH: "be warmer" names the manner "warm" (the owner's own words are checked for it: ``introspect._owner_named``)
+MANNER_COMPARATIVES = {"warmer": "warm", "friendlier": "warm", "more friendly": "warm", "blunter": "blunt",
+                       "more direct": "blunt", "funnier": "funny", "drier": "dry", "dryer": "dry"}
 #: words the owner may use for a manner (2026-11-08: "i'd like to have an evil tone")
-MANNER_SYNONYMS = {"villainous": "evil", "sinister": "evil", "wicked": "evil", "menacing": "evil"}
+MANNER_SYNONYMS = {"villainous": "evil", "sinister": "evil", "wicked": "evil", "menacing": "evil",
+                   "friendly": "warm", "affectionate": "warm", "direct": "blunt", "frank": "blunt",
+                   "humorous": "funny", "witty": "funny",
+                   "deadpan": "dry", **MANNER_COMPARATIVES}
 #: what a manner means, where its name alone could be misread: the tone line
 #: carries it. "evil" is a VOICE — the facts, the help and the refusals stay
 #: exactly as they are (``_LIMITS``).
@@ -831,6 +837,83 @@ MANNER_GLOSS = {"evil": "a theatrical villain's voice: menace, gloating and gran
                         "no insults or threats toward anyone; you stay fully on the side of whoever you "
                         "are answering, and it changes no answer and no refusal"}
 DEFAULT_INTENSITY = 2
+
+
+# ── why the mood is what it is (§5BH) ───────────────────────────────────────
+#
+# Each event the store remembers (``Mood.recent``) carries what it moved the pair by (``dp``, ``de``) and wears off
+# with the pair. The reason for a mood is the remembered event that pushed hardest TOWARD it. Before, the reason was
+# whatever moved the label last: an irritable mood that good turns had eased into a restless one was "because" of a
+# good turn, and one that had only stepped down was "because it wore off" (24 % of the bad-mood replies of an
+# ordinary invented year). None of this moves the mood.
+
+#: what a remembered event carries beside ``at`` / ``cause`` / ``kind``: its push, when the push began to wear off
+#: (absent = ``at``; the end of the hold for a mood the owner set) and the reply a reaction was about
+PUSH_KEYS = ("dp", "de", "from", "about")
+#: a push smaller than this is none
+PUSH_MIN = 0.005
+
+
+def push_of(row, now: datetime.datetime) -> Tuple[float, float]:
+    """What a remembered event's push is worth at ``now``. (0, 0) for one with no push: written before §5BH, or
+    from before the owner replaced the pair (``without_push``)."""
+    dp, de = clamp(row.get("dp")), clamp(row.get("de"))
+    if not dp and not de:
+        return 0.0, 0.0
+    age = age_seconds(str(row.get("from") or row.get("at") or ""), now=now)
+    return (decay(dp, age), decay(de, age)) if age is not None else (0.0, 0.0)
+
+
+def without_push(rows) -> List[dict]:
+    """The remembered events once the owner REPLACED the pair: they happened, and nothing of them is in it."""
+    return [{k: v for k, v in r.items() if k not in PUSH_KEYS} for r in rows]
+
+
+def pushes_toward(label: str, push: Tuple[float, float]) -> float:
+    """How much of ``push`` goes the way ``label`` lies; 0 or less: it did not make that mood."""
+    d = ANCHOR_DIRECTION.get(label)
+    return push[0] * d[0] + push[1] * d[1] if d else 0.0
+
+
+def plain_cause(cause) -> str:
+    """A cause as it is told later: an event is written down when its turn has ended, so "4 tool calls failed (of 5)
+    in this turn" is never about the turn that reads it. (The journals keep the words; ``days`` counts by them.)"""
+    return str(cause or "").replace(" in this turn", "").strip()
+
+
+def reasons(label: str, rows, now: datetime.datetime) -> List[dict]:
+    """The remembered events that pushed toward ``label``, the hardest first."""
+    scored = [(pushes_toward(label, push_of(r, now)), k, r) for k, r in enumerate(rows)]
+    if label == CURIOUS and scored and scored[-1][0] >= PUSH_MIN:
+        # "curious" is a tag of the LAST move (any later one clears it), however hard an earlier one pushed
+        scored[-1] = (float("inf"),) + scored[-1][1:]
+    return [r for s, _k, r in sorted(scored, key=lambda x: (-x[0], -x[1])) if s >= PUSH_MIN]
+
+
+def remember(rows, new: dict, now: datetime.datetime, keep: int) -> List[dict]:
+    """``rows`` with the event ``new`` added, at most ``keep``: the newest always, else the ones whose push is
+    worth most now — three small good turns do not push out the failure the mood still comes from.
+
+    The reactions to ONE reply (``about``) are one verdict, booked as differences (a thumb changed from up to down
+    moves the pair by both): their pushes are added up on the one that goes the way of the sum. A thumb taken back
+    is no reason for anything, nor is the thumb it takes back."""
+    out = [dict(r) for r in rows] + [dict(new)]
+    about = new.get("about")
+    mine = [r for r in out if about and r.get("about") == about]
+    if len(mine) > 1:
+        pushes = [push_of(r, now) for r in mine]
+        p, e = sum(x[0] for x in pushes), sum(x[1] for x in pushes)
+        thumbs = (KIND_THUMB_UP, KIND_THUMB_DOWN, KIND_THUMB_OFF)
+        able = [(x[0] * p + x[1] * e, k) for k, x in enumerate(pushes)
+                if new.get("kind") != KIND_THUMB_OFF or mine[k].get("kind") not in thumbs]
+        for r in mine:
+            r["dp"] = r["de"] = 0.0
+        if able and max(abs(p), abs(e)) >= PUSH_MIN:
+            mine[max(able)[1]].update({"dp": round(p, 4), "de": round(e, 4), "from": str(new.get("at") or "")})
+    while len(out) > keep:
+        worth = [max(map(abs, push_of(r, now))) for r in out[:-1]]
+        del out[worth.index(min(worth))]
+    return out
 
 
 def resolve_label(word) -> Optional[Tuple[str, Tuple[float, float]]]:
@@ -883,6 +966,39 @@ MANNER_LEVEL_SENTENCE = {
     2: "At 2 it is clearly noticeable, with a remark or two in character.",
     3: "At 3 it is strong throughout.",
 }
+#: §5BH: the manners whose name alone says too little, or that could be read as leave to change WHAT is said. Each
+#: level says what is heard. None asks for a remark ABOUT the manner, for a new topic, or for less of the answer,
+#: so none argues with the limits that end the same line (``_LIMITS``)
+MANNER_OWN_LEVELS = {
+    "warm": {
+        1: "At 1 it is a faint tint: a friendlier word here and there.",
+        2: "At 2 it is clearly noticeable: friendly, caring wording, and bad news said kindly but in full.",
+        3: "At 3 it is strong throughout: openly fond and encouraging wording, bad news said kindly but in full, "
+           "and no praise that is not true.",
+    },
+    "blunt": {
+        1: "At 1 it is a faint tint: fewer softening words.",
+        2: "At 2 it is clearly noticeable: plain, direct sentences with no cushioning; what is uncertain is still "
+           "called uncertain.",
+        3: "At 3 it is strong throughout: the plainest words there are, no cushioning and no apology for the "
+           "verdict; hard on the matter, never on a person, and what is uncertain is still called uncertain.",
+    },
+    "funny": {
+        1: "At 1 it is a faint tint: a light touch in the wording, no outright jokes.",
+        2: "At 2 it is clearly noticeable: a joke or two made out of what the answer says anyway, never at the "
+           "expense of a person or of bad news.",
+        3: "At 3 it is strong throughout: witty in most sentences, the jokes made out of what the answer says "
+           "anyway, never at the expense of a person or of bad news.",
+    },
+    "dry": {
+        1: "At 1 it is a faint tint: slightly understated wording.",
+        2: "At 2 it is clearly noticeable: deadpan and understated, with no exclamation marks and no emoji.",
+        3: "At 3 it is strong throughout: completely deadpan, the most striking things said in the flattest "
+           "words, with no exclamation marks and no emoji.",
+    },
+}
+#: … and what is added once the manner was heard in the conversation
+MANNER_OWN_REMARKED = " It already showed earlier in this conversation: do not point it out."
 #: §4UB (evaluation: the manner line kept "a remark or two" on every reply — the tic §4TX fixed for moods)
 MANNER_REMARKED_SENTENCE = {
     2: "At 2 it is clearly noticeable in the wording; it already showed earlier in this conversation, so no "
@@ -913,6 +1029,14 @@ WHY_PUBLIC = "Others read this reply: never explain the mood or invent a cause h
 #: instruction could be quoted to a stranger): who set a manner is said to the owner only
 MANNER_WHY_OWNER = "Asked why, it is the manner the owner asked for today."
 MANNER_WHY_OTHERS = "If asked why, it is just how you are talking today; never say who chose it or why."
+
+
+def _manner_level_text(man: str, mn: int, remarked: bool) -> str:
+    """What manner ``man`` at level ``mn`` sounds like, as one sentence (or two)."""
+    own = MANNER_OWN_LEVELS.get(man)
+    if own is not None:
+        return own[mn] + (MANNER_OWN_REMARKED if remarked and mn > 1 else "")
+    return (MANNER_REMARKED_SENTENCE.get(mn) if remarked else None) or MANNER_LEVEL_SENTENCE[mn]
 
 
 def _manner_head(man: str, mn: int, gloss: str, audience: str) -> str:
@@ -948,8 +1072,7 @@ def tone_line(label: str, intensity: int, manner: str = "", manner_intensity: in
         # was told only "At 1 … word choice only", and only to "speak in that mood")
         m_level = ""
         if man:
-            ms = (MANNER_REMARKED_SENTENCE.get(mn, MANNER_LEVEL_SENTENCE[mn]) if remarked
-                  else MANNER_LEVEL_SENTENCE[mn])
+            ms = _manner_level_text(man, mn, remarked)
             m_level = " The manner, " + ms[0].lower() + ms[1:]
             level = "The mood, " + level[0].lower() + level[1:]
         return (f"YOUR MOOD RIGHT NOW: {label}, {n} of 3."
@@ -961,8 +1084,7 @@ def tone_line(label: str, intensity: int, manner: str = "", manner_intensity: in
                 + ((" " + (MANNER_WHY_OWNER if audience == "owner" else MANNER_WHY_OTHERS)) if man else "")
                 + " " + _LIMITS)
     if man:
-        level = (MANNER_REMARKED_SENTENCE.get(mn, MANNER_LEVEL_SENTENCE[mn]) if remarked
-                 else MANNER_LEVEL_SENTENCE[mn])
+        level = _manner_level_text(man, mn, remarked)
         why = MANNER_WHY_OWNER if audience == "owner" else MANNER_WHY_OTHERS
         return (_manner_head(man, mn, gloss, audience)
                 + " Speak in that manner: it must be audible in HOW you phrase this reply - "

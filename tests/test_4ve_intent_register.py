@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.helpers import sentiment_rows
 from ghost_agent.core import agent as A
 from ghost_agent.core.agent import GhostAgent
 from ghost_agent.selfhood import SelfModel
@@ -910,14 +911,14 @@ async def test_the_journal_row_and_the_request_path_tell_the_same_story(tmp_path
         await _request(ctx)
         offered = A.intent_register_heard(rid)
         for _ in range(100):                                     # the row is written from the background
-            if S.journal_rows(ctx.self_model.root):
+            if sentiment_rows(ctx.self_model.root):
                 break
             await asyncio.sleep(0.02)
         await asyncio.sleep(0.05)
         reading = await S.reading_for(rid, wait_s=0.0, part="all")
         # the ONE computation of the pitch, asked as journal mode asks it (what the reply would hear)
         would = A._register_offer(ctx, ASK, reading, switch="would")[0]
-    rows = S.journal_rows(ctx.self_model.root)
+    rows = sentiment_rows(ctx.self_model.root)
     assert len(rows) == 1
     row_key = rows[0].get("register", "")
     if mode == "journal":
@@ -1136,7 +1137,7 @@ async def test_a_late_reading_is_written_down_as_too_late_and_not_offered(tmp_pa
     with _req(rid="web-4ve-late2"):
         line = await _request(ctx)
         await asyncio.wait_for(asyncio.gather(*spawned.tasks), timeout=3.0)
-    rows = S.journal_rows(ctx.self_model.root)
+    rows = sentiment_rows(ctx.self_model.root)
     assert len(rows) == 1 and rows[0]["register"] == I.REG_PATIENT
     rating = [h for h in hearts if "pitch:" in h]
     assert len(rating) == 1

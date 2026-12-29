@@ -119,21 +119,3 @@ def build_wakeup_prefix(
         f"{body}\n"
         f"{PREFIX_CLOSE}\n"
     )
-
-
-def strip_wakeup_prefix(text: str) -> str:
-    """Remove the selfhood block from ``text`` if present. Used by
-    evaluators / tests that want to inspect the underlying system
-    prompt without the continuity scaffold."""
-    if not text or PREFIX_OPEN not in text:
-        return text
-    start = text.index(PREFIX_OPEN)
-    end_marker = text.find(PREFIX_CLOSE)
-    if end_marker == -1:
-        return text  # malformed — leave alone
-    end = end_marker + len(PREFIX_CLOSE)
-    # Also trim a single trailing newline that the prefix itself
-    # introduces, so callers don't see double blank lines after strip.
-    if end < len(text) and text[end] == "\n":
-        end += 1
-    return text[:start] + text[end:]

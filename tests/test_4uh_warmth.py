@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "interface" / "sentiment-service"))
 
 import sentiment_service as S  # noqa: E402
+from tests.helpers import sentiment_rows
 from ghost_agent.selfhood import character as C  # noqa: E402
 from ghost_agent.selfhood import days as D  # noqa: E402
 from ghost_agent.selfhood import mood as M  # noqa: E402
@@ -160,7 +161,7 @@ async def test_the_journal_row_holds_the_emotions(tmp_path, monkeypatch):
         return SE._answer(_body(emotions={"gratitude": 0.99}))
     monkeypatch.setattr(SE, "classify", fake)
     assert await SE.score_message("thank you so much, that worked", tmp_path, request_id="r1")
-    row = SE.journal_rows(tmp_path)[-1]
+    row = sentiment_rows(tmp_path)[-1]
     assert row["emotions"] == {"gratitude": 0.99} and row["label"] == "positive"
 
 

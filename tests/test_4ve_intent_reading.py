@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from tests.helpers import sentiment_rows
 from ghost_agent.selfhood import intent as I
 from ghost_agent.selfhood import mood as M
 from ghost_agent.selfhood import sentiment as C
@@ -376,7 +377,7 @@ async def test_the_unsure_plan_message_gets_patience_and_the_asked_event(svc, tm
     svc.body = _body("negative", 0.81, intent=_only("advice"), emotions=UNSURE_PLAN_READING["emotions"])
     sm = _model(tmp_path)
     await C.score_message(UNSURE_PLAN, sm.root, self_model=sm, request_id="web-ve-plan", register_audience="owner")
-    row = C.journal_rows(sm.root)[0]
+    row = sentiment_rows(sm.root)[0]
     assert row["held"] == "below 0.85" and row["register"] == "patient"
     assert row["intent_effect"] == I.CAUSE_ASKED and row["intent_held"] == ""
     assert sm.mood().p == pytest.approx(I.EV_ASKED[0])
@@ -572,7 +573,7 @@ async def test_journal_mode_moves_nothing_and_says_what_it_would_have_done(svc, 
                                  register_audience="owner") is True
     # catches: journal mode booking the event (or a held row) anywhere in the mood
     assert (sm.mood().p, sm.mood().e) == (0.0, 0.0) and _events(sm) == []
-    (row,) = C.journal_rows(sm.root)
+    (row,) = sentiment_rows(sm.root)
     assert row["intent"] == VENT and row["nudge"] == 0.0 and row["held"] == "neutral"
     assert (row["intent_effect"], row["intent_held"], row["register"]) == (I.CAUSE_VENTED, C.INTENT_HELD_JOURNAL,
                                                                           "acknowledge")
@@ -588,7 +589,7 @@ async def test_mode_0_rows_and_log_lines_are_as_before(svc, tmp_path, monkeypatc
     svc.body = _body("positive", 0.85, intent=_only("banter"), urgent=0.9)
     calls = _logged(monkeypatch)
     await C.score_message("Markos loved the new garden", tmp_path)
-    (row,) = C.journal_rows(tmp_path)
+    (row,) = sentiment_rows(tmp_path)
     # catches: a new key on the row or the line with the switch off
     assert set(row) == OLD_ROW_KEYS
     assert calls == [("Sentiment", "positive 85% (negative 5%, neutral 5%) · mood unchanged: no mood to move",
@@ -601,12 +602,12 @@ async def test_the_row_keeps_every_score_the_service_sent(svc, tmp_path):
             "thanks": 0.0005, "correcting": 0.0731, "banter": 0.0044, "confiding": 0.2518, "venting": 0.0102}
     svc.body = _body("neutral", 0.9, intent=full, urgent=0.0213)
     await C.score_message("what would you do about Markos's garden?", tmp_path)
-    row = C.journal_rows(tmp_path)[0]
+    row = sentiment_rows(tmp_path)[0]
     assert row["intent"] == full and row["urgent"] == 0.0213
     # … and a partial set is kept as it came
     svc.body = _body("neutral", 0.9, intent={"advice": 0.91, "question": 0.2})
     await C.score_message("what would you do?", tmp_path)
-    assert C.journal_rows(tmp_path)[1]["intent"] == {"advice": 0.91, "question": 0.2}
+    assert sentiment_rows(tmp_path)[1]["intent"] == {"advice": 0.91, "question": 0.2}
 
 
 #: an intent row's keys: today's, the answer's own intent fields, and what the intent did / would have done
@@ -616,7 +617,7 @@ INTENT_ROW_KEYS = OLD_ROW_KEYS | {"intent", "urgent", "intent_effect", "intent_h
 async def test_an_intent_rows_shape(svc, tmp_path):
     svc.body = _body("neutral", 0.9, intent=_only("advice"), urgent=0.2)
     await C.score_message("what would you do?", tmp_path)
-    assert set(C.journal_rows(tmp_path)[0]) == INTENT_ROW_KEYS      # catches: a key added or lost unannounced
+    assert set(sentiment_rows(tmp_path)[0]) == INTENT_ROW_KEYS      # catches: a key added or lost unannounced
 
 
 @pytest.mark.parametrize("env,want", [
@@ -632,7 +633,7 @@ async def test_the_row_says_whether_the_correction_judge_was_nominated(svc, tmp_
     await C.score_message("that is not the file I meant", tmp_path)
     svc.body = _body("negative", 0.7, intent=_only("instruction"))
     await C.score_message("open the other file", tmp_path)
-    first, second = C.journal_rows(tmp_path)
+    first, second = sentiment_rows(tmp_path)
     # catches: the nomination never written, written for every row, or ignoring the mode and the switch
     assert first["intent_judge"] == want and second["intent_judge"] == ""
 
@@ -640,7 +641,7 @@ async def test_the_row_says_whether_the_correction_judge_was_nominated(svc, tmp_
 async def test_a_row_without_an_intent_reading_is_as_before_in_journal_mode(svc, tmp_path):
     svc.body = _body("positive", 0.85)
     await C.score_message("Markos loved the new garden", tmp_path)
-    assert set(C.journal_rows(tmp_path)[0]) == OLD_ROW_KEYS
+    assert set(sentiment_rows(tmp_path)[0]) == OLD_ROW_KEYS
 
 
 async def test_mode_1_books_the_intent_as_the_messages_one_tone(svc, tmp_path, monkeypatch):
@@ -650,7 +651,7 @@ async def test_mode_1_books_the_intent_as_the_messages_one_tone(svc, tmp_path, m
     await C.score_message("the whole week at work has been awful", sm.root, self_model=sm, request_id="web-ve1")
     v = sm.mood()
     assert (v.p, v.e) == (pytest.approx(I.EV_VENTING[0]), pytest.approx(I.EV_VENTING[1]))
-    (row,) = C.journal_rows(sm.root)
+    (row,) = sentiment_rows(sm.root)
     assert row["nudge"] == pytest.approx(-0.05) and row["intent_held"] == "" and row["held"] == "neutral"
     (ev,) = _events(sm)
     assert ev["kind"] == M.KIND_SENTIMENT and ev["cause"] == I.CAUSE_VENTED
@@ -666,7 +667,7 @@ async def test_mode_1_with_the_mood_switch_off_moves_nothing(svc, tmp_path, monk
     sm = _model(tmp_path)
     await C.score_message("the whole week has been awful", sm.root, self_model=sm)
     assert sm.mood().p == 0.0 and _events(sm) == []
-    assert C.journal_rows(sm.root)[0]["intent_held"] == C.INTENT_HELD_OFF
+    assert sentiment_rows(sm.root)[0]["intent_held"] == C.INTENT_HELD_OFF
 
 
 async def test_greek_keeps_its_intent_and_can_move_the_mood(svc, tmp_path, monkeypatch):
@@ -677,7 +678,7 @@ async def test_greek_keeps_its_intent_and_can_move_the_mood(svc, tmp_path, monke
     calls = _logged(monkeypatch)
     await C.score_message("τι λες, να το κάνω;", sm.root, self_model=sm, request_id="web-ve-gr")
     assert sm.mood().p == pytest.approx(I.EV_ASKED[0])
-    (row,) = C.journal_rows(sm.root)
+    (row,) = sentiment_rows(sm.root)
     assert row["label"] == "unknown" and row["held"] == "not English" and row["intent_effect"] == I.CAUSE_ASKED
     (_t, line, _i), = calls
     assert line == "not rated: not English · intent: advice 95% · mood nudged up +0.02 (asked for my opinion)"
@@ -691,7 +692,7 @@ async def test_one_verdict_praise_and_banter(svc, tmp_path, monkeypatch):
     sm.note_owner_reaction(M.KIND_PRAISE, request_id="web-ve-p")
     await C.score_message("haha thanks, perfect", sm.root, self_model=sm, praised=True, request_id="web-ve-p")
     assert sm.mood().p == pytest.approx(M.EV_PRAISE[0])
-    assert C.journal_rows(sm.root)[0]["intent_held"] == C.HELD_PRAISED
+    assert sentiment_rows(sm.root)[0]["intent_held"] == C.HELD_PRAISED
 
 
 async def test_one_verdict_sentiment_and_venting(svc, tmp_path, monkeypatch):
@@ -701,7 +702,7 @@ async def test_one_verdict_sentiment_and_venting(svc, tmp_path, monkeypatch):
     sm = _model(tmp_path)
     await C.score_message("my flight got cancelled again", sm.root, self_model=sm, request_id="web-ve-s")
     assert sm.mood().p == pytest.approx(-0.08)
-    row = C.journal_rows(sm.root)[0]
+    row = sentiment_rows(sm.root)[0]
     assert row["intent_held"] == C.INTENT_HELD_TONE and row["held"] == ""
     assert [e["cause"] for e in _events(sm)] == ["the owner's message sounded unhappy"]
 
@@ -727,7 +728,7 @@ async def test_a_doubted_tone_under_its_gate_silences_advice(svc, tmp_path, monk
     before = sm.mood().p
     await C.score_message("great, you broke it again, what would you do now?", sm.root, self_model=sm)
     assert sm.mood().p == before
-    row = C.journal_rows(sm.root)[0]
+    row = sentiment_rows(sm.root)[0]
     assert row["held"] == "below 0.85" and row["intent_held"] == C.HELD_SARCASM and row["intent_effect"] == ""
 
 
@@ -738,7 +739,7 @@ async def test_an_unbacked_unhappy_tone_is_not_vented(svc, tmp_path, monkeypatch
     sm = _model(tmp_path)
     await C.score_message("the dashboard is still empty after the update", sm.root, self_model=sm)
     assert sm.mood().p == 0.0 and _events(sm) == []
-    row = C.journal_rows(sm.root)[0]
+    row = sentiment_rows(sm.root)[0]
     assert row["held"] == C.HELD_UNBACKED and row["intent_held"] == C.HELD_UNBACKED
 
 
@@ -751,11 +752,11 @@ async def test_the_intent_reason_says_what_happened_to_the_tone_it_deferred_to(s
     sm.state.set_owner_mood("calm", M.resolve_label("calm")[1], 1,
                             now=dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5))
     await C.score_message("my flight got cancelled", sm.root, self_model=sm)
-    row = C.journal_rows(sm.root)[0]
+    row = sentiment_rows(sm.root)[0]
     assert row["held"] == SelfStateThread.HELD_OWNER_HOLD and row["intent_held"] == SelfStateThread.HELD_OWNER_HOLD
     # … and without a mood to move at all
     await C.score_message("my flight got cancelled", tmp_path / "bare", self_model=None)
-    assert C.journal_rows(tmp_path / "bare")[0]["intent_held"] == C.HELD_NO_MOOD
+    assert sentiment_rows(tmp_path / "bare")[0]["intent_held"] == C.HELD_NO_MOOD
 
 
 # ── the row's register key says what the reply would really hear ────────────
@@ -765,7 +766,7 @@ async def _journal_register(svc, tmp_path, body, text, **kw):
     sm = kw.pop("sm", None) or _model(tmp_path)
     kw.setdefault("register_audience", "owner")          # the owner's own reply, as the request path passes it
     await C.score_message(text, sm.root, self_model=sm, **kw)
-    return C.journal_rows(sm.root)[-1]["register"]
+    return sentiment_rows(sm.root)[-1]["register"]
 
 
 async def test_the_rows_register_follows_the_switch_audience_humour_and_trouble(svc, tmp_path, monkeypatch):
@@ -801,7 +802,7 @@ async def test_banter_after_the_agents_trouble_is_held(svc, tmp_path, monkeypatc
     sm.note_owner_reaction(M.KIND_THUMB_DOWN, reply_id="web-ve-prev")      # trouble the owner saw
     before = sm.mood().p
     await C.score_message("haha nice one", sm.root, self_model=sm)
-    assert sm.mood().p == before and C.journal_rows(sm.root)[0]["intent_held"] == C.HELD_SARCASM
+    assert sm.mood().p == before and sentiment_rows(sm.root)[0]["intent_held"] == C.HELD_SARCASM
 
 
 async def test_the_owners_hold_holds_the_intent(svc, tmp_path, monkeypatch):
@@ -814,7 +815,7 @@ async def test_the_owners_hold_holds_the_intent(svc, tmp_path, monkeypatch):
     before = sm.mood().p
     await C.score_message("this whole week has been awful", sm.root, self_model=sm)
     assert sm.mood().p == before
-    assert C.journal_rows(sm.root)[0]["intent_held"] == SelfStateThread.HELD_OWNER_HOLD
+    assert sentiment_rows(sm.root)[0]["intent_held"] == SelfStateThread.HELD_OWNER_HOLD
 
 
 async def test_a_message_set_before_the_owners_word_does_not_move_the_mood(svc, tmp_path, monkeypatch):
@@ -830,7 +831,7 @@ async def test_a_message_set_before_the_owners_word_does_not_move_the_mood(svc, 
     monkeypatch.setattr(C, "classify", _slow)
     await C.score_message("this whole week has been awful", sm.root, self_model=sm)
     assert sm.mood().neutral
-    assert C.journal_rows(sm.root)[0]["intent_held"] == SelfStateThread.HELD_OWNER_LATER
+    assert sentiment_rows(sm.root)[0]["intent_held"] == SelfStateThread.HELD_OWNER_LATER
 
 
 def test_only_a_tone_is_taken_as_the_messages_event(tmp_path):
@@ -870,7 +871,7 @@ async def test_a_queued_message_keeps_the_requests_own_reading(svc, tmp_path, mo
     svc.body = _body("neutral", 0.7, intent=_only("banter"))
     await C.score_message("haha anyway", sm.root, self_model=sm, request_id="web-ve-q")
     assert (await C.reading_for("web-ve-q", part="all"))["intent"] == VENT
-    assert [r["intent_effect"] for r in C.journal_rows(sm.root)] == [I.CAUSE_VENTED, I.CAUSE_BANTER]
+    assert [r["intent_effect"] for r in sentiment_rows(sm.root)] == [I.CAUSE_VENTED, I.CAUSE_BANTER]
 
 
 async def test_read_only_keeps_the_reading_and_writes_no_row_and_no_mood(svc, tmp_path, monkeypatch):
@@ -983,7 +984,7 @@ async def test_the_rows_register_is_what_the_request_path_computes_from_the_stor
     C.expect_reading(rid)
     await C.score_message(text, sm.root, self_model=sm, request_id=rid, register_audience=audience,
                           register_humour=humour)
-    row = C.journal_rows(sm.root)[-1]
+    row = sentiment_rows(sm.root)[-1]
     stored = await C.reading_for(rid, part="all")
     path_key, _line = I.register(stored, audience=audience, humour=humour, text=C.prepare_text(text),
                                  after_trouble=sm.recent_trouble())
@@ -1220,7 +1221,7 @@ async def test_banter_right_after_trouble_keeps_the_sarcasm_reason_whatever_the_
     sm = _model(tmp_path)
     sm.note_owner_reaction(M.KIND_THUMB_DOWN, reply_id="web-ve-prev")
     await C.score_message("lol nice one", sm.root, self_model=sm, register_audience="owner")
-    row = C.journal_rows(sm.root)[0]
+    row = sentiment_rows(sm.root)[0]
     assert row["intent_held"] == C.HELD_SARCASM and row["intent_effect"] == ""
 
 
@@ -1241,7 +1242,7 @@ async def _late(svc, tmp_path, monkeypatch, mode, *, rid="web-ve-late", mark=Non
     await C.score_message(UNSURE_PLAN, sm.root, self_model=sm, request_id=rid, register_audience="owner",
                           register_humour=None)
     C.forget_reading(rid)
-    return C.journal_rows(sm.root)[0], calls[0][1]
+    return sentiment_rows(sm.root)[0], calls[0][1]
 
 
 async def test_mode_1_a_late_reading_says_its_pitch_was_not_offered(svc, tmp_path, monkeypatch):
@@ -1319,7 +1320,7 @@ async def test_the_capped_step_in_mode_1_is_what_the_row_moved(svc, tmp_path, mo
         svc.body = _plan_body()
         await C.score_message(UNSURE_PLAN, sm.root, self_model=sm, request_id=f"web-ve-cap{i}",
                               register_audience="owner")
-    for row, (_t, line, _i) in zip(C.journal_rows(sm.root), calls):
+    for row, (_t, line, _i) in zip(sentiment_rows(sm.root), calls):
         if row["nudge"]:
             assert f"mood nudged up {C._step(row['nudge'])} (asked for my opinion)" in line
         else:
@@ -1332,7 +1333,7 @@ async def test_score_message_without_an_audience_states_no_register(svc, tmp_pat
     svc.body = _plan_body()
     calls = _logged(monkeypatch)
     await C.score_message(UNSURE_PLAN, tmp_path, register_humour=None)
-    assert C.journal_rows(tmp_path)[0]["register"] == "" and "pitch" not in calls[0][1]
+    assert sentiment_rows(tmp_path)[0]["register"] == "" and "pitch" not in calls[0][1]
 
 
 # ── the register's wait covers the service's own budget (operator 2026-11-21: "raise the wait") ─────────

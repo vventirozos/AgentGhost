@@ -66,8 +66,12 @@ _MOOD_EVIDENCE_MAX_CHARS = 300
 
 #: the cause a row carries when the owner set the mood in chat
 OWNER_CAUSE = "the owner said so (set_mood)"
-#: … and when a mood stepped down or ended with nothing happening
+#: … and when a mood ENDED with nothing happening. §5BH: only then — a mood that is still on has the reason it
+#: began with, however much of it has worn off
 DECAY_CAUSE = "it wore off"
+#: §5BH: the JOURNAL's text for a mood that only grew weaker, or that a turn the other way changed into another one
+EASED_CAUSE = "it eased"
+STILL_FROM = "{now}; still from: {why}"
 #: §4UD (G2): … and when the owner took the last set mood back
 UNDO_CAUSE = "the owner took the last set mood back (set_mood undo)"
 #: §4UD (F9): the row that closes a boredom when a job the owner started did work
@@ -154,6 +158,7 @@ class MoodView:
     source: str = M.SOURCE_AUTO
     set_at: str = ""            # when this label and intensity began
     cause: str = ""             # why it is what it is
+    cause_at: str = ""          # §5BH: when THAT happened — often long before ``set_at``; "" when not known
     manner_set_at: str = ""
     recent: Tuple[Dict[str, str], ...] = ()   # the last events that moved it
     #: §4TX: an owner-set mood is held (no decay, no event moves it) until this stamp; "" when not held
@@ -534,12 +539,6 @@ class SelfStateThread:
         return tuple(M.decay(v, age) for v in sides)   # type: ignore[return-value]
 
     @staticmethod
-    def _private_now(stored: Optional[Mood], now: Optional[datetime.datetime]) -> Tuple[float, float]:
-        """§4TX: the owner's-sentiment part of the pair at ``now``, NET (up − down) per axis."""
-        up_p, up_e, dn_p, dn_e = SelfStateThread._sides_now(stored, now)
-        return up_p - dn_p, up_e - dn_e
-
-    @staticmethod
     def _wore_off_at(stored: Optional[Mood], n: int, now: Optional[datetime.datetime]) -> str:
         """WHEN a mood that only decayed came down to intensity ``n`` — the
         stamp its journal row and its "since" carry, though nobody was
@@ -629,21 +628,51 @@ class SelfStateThread:
             return MoodView(**base)                     # nothing on file, nothing to say
         if stored is not None and (label, n) == (stored.label, stored.intensity):
             return MoodView(source=(stored.source if n else M.SOURCE_AUTO),
-                            set_at=stored.set_at, cause=(stored.cause if n else ""), **base)
+                            set_at=stored.set_at, **self._why(stored, label, n, now), **base)
         # the pair has decayed past a boundary since it was stored and nobody
         # has written that down yet
         keeps_owner = (stored is not None and stored.source == M.SOURCE_OWNER
                        and n and label == stored.label)
         return MoodView(source=(M.SOURCE_OWNER if keeps_owner else M.SOURCE_AUTO),
                         set_at=self._wore_off_at(stored, n, now),
-                        cause=(DECAY_CAUSE if n else ""), **base)
+                        **self._why(stored, label, n, now), **base)
+
+    @staticmethod
+    def _reason(m: Optional[Mood], label: str, n: int, now: Optional[datetime.datetime]) -> str:
+        """§5BH: why the mood is ``label`` — the remembered event that pushed hardest toward it (``mood.reasons``);
+        the owner's word for a mood the owner set. "" for no mood. With no push on record (a file written before
+        §5BH) the cause it was stored with, unless that is "it wore off"."""
+        return SelfStateThread._why(m, label, n, now)["cause"]
+
+    @staticmethod
+    def _why(m: Optional[Mood], label: str, n: int, now: Optional[datetime.datetime]) -> Dict[str, str]:
+        """``_reason`` with the time it happened (``cause_at``): a mood that eased an hour ago can come from
+        something of this morning."""
+        if m is None or not n:
+            return {"cause": "", "cause_at": ""}
+        if not (m.source == M.SOURCE_OWNER and label == m.label):
+            top = M.reasons(label, m.recent, _aware(now))
+            if top:
+                return {"cause": str(top[0].get("cause") or ""), "cause_at": str(top[0].get("at") or "")}
+        if m.cause == DECAY_CAUSE:
+            return {"cause": "", "cause_at": ""}
+        same = [str(r.get("at") or "") for r in m.recent if m.cause and r.get("cause") == m.cause]
+        return {"cause": m.cause, "cause_at": same[-1] if same else ""}
+
+    def _journal_cause(self, m: Mood, happened: str) -> str:
+        """§5BH: what the journal says of a change to ``m``: what happened, and — when that did not push toward
+        the mood it left — what the mood still comes from. ("restless 2 — a turn of 5 tool calls went through"
+        read as if the good turn had made it restless.)"""
+        if not m.intensity or not m.cause or m.cause == happened:
+            return happened
+        return _cap_text(STILL_FROM.format(now=happened, why=M.plain_cause(m.cause)), 2 * _MOOD_EVIDENCE_MAX_CHARS)
 
     # -----------------------------------------------------------------
     # The journal
     # -----------------------------------------------------------------
 
     def _append_history_locked(self, m: Mood, kind: str, note: str = "",
-                               prev: str = "") -> None:
+                               prev: str = "", why_at: str = "") -> None:
         """One journal row for a change of label or intensity — and one
         operator line (🪞). Failures are swallowed — the mood itself is
         already in state.json."""
@@ -669,6 +698,8 @@ class SelfStateThread:
                 rec["rest"] = [round(rp, 3), round(re_, 3)]
             if note:
                 rec["note"] = note
+            if why_at and "; still from: " in m.cause:
+                rec["why_at"] = why_at               # §5BH: when what the mood still comes from happened
             with open_append(self.mood_history_path) as f:
                 f.write(json.dumps(rec, ensure_ascii=False))
                 f.write("\n")
@@ -703,12 +734,6 @@ class SelfStateThread:
             self._compact_locked(self.mood_events_path, MOOD_EVENTS_MAX_ROWS, MOOD_EVENTS_KEEP_ROWS)
         except Exception as e:  # noqa: BLE001
             logger.warning("mood events append failed: %s", e)
-
-    def private_share(self, *, now: Optional[datetime.datetime] = None) -> Tuple[float, float]:
-        """§4UB: what the owner's message sentiment has in the pair now (decayed, stored — a restart keeps it;
-        the reaction ledger takes it back out when a stronger reaction replaces a tone)."""
-        with self._lock:
-            return self._private_now(self._stored(now), now)
 
     def private_sides(self, *, now: Optional[datetime.datetime] = None) -> Sides:
         """§4UD: the four tone shares now — (up p, up e, down p, down e), each ≥ 0, decayed."""
@@ -888,14 +913,16 @@ class SelfStateThread:
         )
         if (label, n) == (base.label, base.intensity):
             return cur                       # nothing to write: decay is a function of time
-        cur.cause = DECAY_CAUSE
+        cur.cause = self._reason(base, label, n, now) if n else DECAY_CAUSE
         # a mood that wore off is dated when it did, not when it was noticed
         cur.set_at = self._wore_off_at(stored, n, now)
         # an owner-set mood that only steps down is still the owner's
         if not (base.source == M.SOURCE_OWNER and n and label == base.label):
             cur.source = M.SOURCE_AUTO
         self._store_locked(cur)
-        self._append_history_locked(self._as_at(stored, cur, cur.set_at), M.KIND_DECAY, prev=self._describe(base))
+        row = replace(cur, cause=(self._journal_cause(cur, EASED_CAUSE) if n else DECAY_CAUSE))
+        self._append_history_locked(self._as_at(stored, row, cur.set_at), M.KIND_DECAY, prev=self._describe(base),
+                                    why_at=self._why(base, label, n, now)["cause_at"])
         return cur
 
     def _as_at(self, stored: Optional[Mood], row: Mood, at_iso: str) -> Mood:
@@ -977,7 +1004,7 @@ class SelfStateThread:
 
     def nudge(self, dp: float, de: float, cause: str, kind: str, *, novelty: bool = False,
               now: Optional[datetime.datetime] = None, arrived: str = "",
-              tone: Optional[Sides] = None) -> Tuple[MoodView, MoodView]:
+              tone: Optional[Sides] = None, about: str = "") -> Tuple[MoodView, MoodView]:
         """THE function every event goes through: move the pair by
         ``(dp, de)``, clamp it, record it. Returns ``(before, after)``.
         §4TX: an event is held — recorded in the events log, not applied —
@@ -992,7 +1019,9 @@ class SelfStateThread:
         down e)`` — is what the caller asks the shares to change by, and
         ``tone_sink`` decides what of it gets in. An event of kind
         ``sentiment`` with no ``tone`` IS a tone: its ``(dp, de)`` goes to
-        the shares of its sign and the tone-free pair does not move."""
+        the shares of its sign and the tone-free pair does not move.
+
+        §5BH: ``about`` — the reply a reaction is about (``mood.remember``)."""
         with self._lock:
             base = self._settle_locked(now)
             rest = self.rest()                   # §4UA: one rest for both views of the event
@@ -1046,20 +1075,27 @@ class SelfStateThread:
                 # the one that set made — once an event has moved it, undo would put back a mood from
                 # before things that happened since (and say the set mood "was" a level it never had)
                 owner = dict(owner, prev={})
+            event = {"at": at, "cause": cause, "kind": str(kind or ""),
+                     "dp": round(p - base.p, 4), "de": round(e - base.e, 4)}
+            if about:
+                event["about"] = str(about)
             new = Mood(
                 p=p, e=e, updated_at=at, label=label, intensity=n, novelty=nov,
                 source=(M.SOURCE_AUTO if changed else base.source),
                 set_at=(at if changed else base.set_at),
-                cause=(cause if changed else base.cause),
-                recent=(list(base.recent) + [{"at": at, "cause": cause, "kind": str(kind or "")}]
-                        )[-MOOD_RECENT_CAUSES:],
+                cause=(base.cause if base.intensity else cause),
+                recent=M.remember(base.recent, event, _aware(now), MOOD_RECENT_CAUSES),
                 **self._kept_manner(base, now), **owner,
             )
+            new.cause = self._reason(new, label, n, now) if n else (cause if changed else base.cause)
             self._store_locked(new)
             self._append_event_locked(kind=kind, cause=cause, dp=ask_p, de=ask_e, after=self._describe(new),
                                       now=now, moved=(p - base.p, e - base.e))
             if changed:
-                self._append_history_locked(new, str(kind or ""), prev=before.describe())
+                made_it = M.pushes_toward(label, (event["dp"], event["de"])) >= M.PUSH_MIN
+                self._append_history_locked(
+                    replace(new, cause=(cause if made_it else self._journal_cause(new, cause))),
+                    str(kind or ""), prev=before.describe(), why_at=self._why(new, label, n, now)["cause_at"])
             r9 = lambda *vs: tuple(round(v, 9) for v in vs)   # noqa: E731 — float dust is not a move
             return before, self._view_of(
                 new, now, rest, moved=r9(p - base.p, e - base.e), base_moved=r9(bp - bp0, be - be0),
@@ -1161,14 +1197,14 @@ class SelfStateThread:
             p, e = M.anchor_for(direction, n)
             at = _iso(now)
             changed = (label, n) != (base.label, base.intensity)
+            held_until = (hold_until or self._hold_end(at)) if hold else ""
             new = Mood(
                 p=p, e=e, updated_at=at, label=label, intensity=n,
                 novelty=(label == M.CURIOUS), source=M.SOURCE_OWNER,
                 set_at=(at if changed else (base.set_at or at)), cause=OWNER_CAUSE,
-                recent=(list(base.recent) + [{"at": at, "cause": OWNER_CAUSE, "kind": M.KIND_OWNER}]
-                        )[-MOOD_RECENT_CAUSES:],
+                recent=self._owner_row(base, at, OWNER_CAUSE, now, p, e, held_until),
                 **self._kept_manner(base, now),
-                held_until=((hold_until or self._hold_end(at)) if hold else ""), owner_at=at,
+                held_until=held_until, owner_at=at,
                 prev=self._replaced(base, at),
             )
             self._store_locked(new)
@@ -1181,6 +1217,16 @@ class SelfStateThread:
                                             _cap_text(note, _MOOD_EVIDENCE_MAX_CHARS),
                                             prev=before.describe())
             return before, self._view_of(new, now)
+
+    @staticmethod
+    def _owner_row(base: Mood, at: str, cause: str, now: Optional[datetime.datetime], p: float = 0.0,
+                   e: float = 0.0, wears_from: str = "") -> List[dict]:
+        """§5BH: the remembered events after the owner REPLACED the pair with ``(p, e)``: the ones before it no
+        longer push, and the owner's word pushes by the whole pair — from the end of its hold on, as it wears off."""
+        row = {"at": at, "cause": cause, "kind": M.KIND_OWNER, "dp": round(p, 4), "de": round(e, 4)}
+        if wears_from:
+            row["from"] = wears_from
+        return M.remember(M.without_push(base.recent), row, _aware(now), MOOD_RECENT_CAUSES)
 
     @staticmethod
     def _replaced(base: Mood, at: str) -> Dict[str, object]:
@@ -1242,8 +1288,7 @@ class SelfStateThread:
                        novelty=(owners and label == M.CURIOUS),
                        source=(M.SOURCE_OWNER if owners else M.SOURCE_AUTO), set_at=at,
                        cause=(UNDO_CAUSE if n else ""),
-                       recent=(list(base.recent) + [{"at": at, "cause": UNDO_CAUSE, "kind": M.KIND_OWNER}]
-                               )[-MOOD_RECENT_CAUSES:],
+                       recent=self._owner_row(base, at, UNDO_CAUSE, now, p, e, then.held_until if owners else ""),
                        **self._kept_manner(base, now),
                        held_until=(then.held_until if owners else ""), owner_at=at)
             self._store_locked(new)
@@ -1310,8 +1355,7 @@ class SelfStateThread:
                 p=0.0, e=0.0, updated_at=at, label=M.NEUTRAL, intensity=0, novelty=False,
                 source=M.SOURCE_AUTO, set_at=(at if was_mood else base.set_at),
                 cause=(OWNER_CAUSE if was_mood else base.cause),
-                recent=((list(base.recent) + [{"at": at, "cause": OWNER_CAUSE, "kind": M.KIND_OWNER}])
-                        if visible else list(base.recent))[-MOOD_RECENT_CAUSES:],
+                recent=(self._owner_row(base, at, OWNER_CAUSE, now) if visible else M.without_push(base.recent)),
                 owner_at=(at if visible else base.owner_at),
                 # §4UD review r2: a "neutral" is not undone, and it clears what an undo could put back — ALWAYS:
                 # whether it is "the owner's word on record" (``visible``) depends on the owner's own tone, and
@@ -1385,8 +1429,34 @@ class SelfStateThread:
             out.append({"label": label, "intensity": n,
                         "p": M.clamp(d.get("p")), "e": M.clamp(d.get("e")),
                         "at": str(d.get("at") or ""), "cause": str(d.get("cause") or ""),
-                        "kind": str(d.get("kind") or ""), "note": str(d.get("note") or "")})
+                        "kind": str(d.get("kind") or ""), "note": str(d.get("note") or ""),
+                        "why_at": str(d.get("why_at") or "")})
         return out[-limit:]
+
+    #: what a journal row can hold in words: why the owner set the mood ("evidence" before §4TC)
+    _NOTE_FIELDS = ("note", "evidence")
+
+    def forget_notes(self, which: Callable[[str, str], bool], *, dry: bool = False) -> int:
+        """§5BH: take the sentence on why the owner set a mood — the owner's news can stand in it — out of every
+        journal row ``which(sentence, at)`` is true for; the row stays, the mood it dates was real. Returns how
+        many (``dry``: only counts). Raises when the journal cannot be read or rewritten: a forget says so."""
+        with self._lock:
+            try:
+                os.close(os.open(self.mood_history_path, os.O_RDONLY))    # the reader answers [] for a closed file
+            except FileNotFoundError:
+                return 0
+            rows, n = read_jsonl_rows(self.mood_history_path, what="mood journal"), 0
+            for row in rows:
+                for k in self._NOTE_FIELDS:
+                    if row.get(k) and which(str(row[k]), str(row.get("at") or row.get("set_at") or "")):
+                        n += 1
+                        if not dry:
+                            del row[k]
+            if n and not dry:
+                tmp = self.mood_history_path.with_suffix(".jsonl.tmp")
+                tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+                tmp.replace(self.mood_history_path)
+            return n
 
     def mood_timeline(self, *, now: Optional[datetime.datetime] = None, tz=None,
                       limit: int = 200) -> List[Dict[str, object]]:
@@ -1456,3 +1526,56 @@ class SelfStateThread:
         if len(text) > max_chars:
             text = text[: max_chars - 1] + "…"
         return text
+
+
+def forget_mood_notes(self_model, m, target: str, *, ask: str = "", sure: bool = False, at_once: int = 5,
+                      how: str = "", secret: Callable[[str], bool] = lambda note: False) -> List[str]:
+    """§5BH: a forget reaches the mood journal's notes, by the rules the workspace log goes by (`tools.forget_said`,
+    which calls this once): ``m`` is its ``Matcher``, ``ask`` why what only NAMES the target is shown first ("" = it
+    goes too), ``sure`` the owner's second word, ``at_once`` how many such notes go without one, ``secret`` true for
+    a text that may not be quoted. A name written with a capital counts only with a capital ("Rose" is not "prices
+    rose again"), and what went is quoted: it is gone for good. Report lines. What failed: "Elena moved out", kept
+    as the reason of a set mood, was shown by `introspect` after the forget."""
+    state = getattr(self_model, "state", None)
+    if state is None:
+        return []
+    named = m.names if sure else m.names_as_written
+
+    def left(test) -> List[str]:
+        found: List[str] = []
+        state.forget_notes(lambda note, _at: bool(test(note)) and not found.append(note), dry=True)
+        return found
+
+    def quoted(notes: List[str]) -> str:
+        lines = [" ".join(x.split()) for x in dict.fromkeys(notes) if not secret(x)]
+        more = len(lines) - _NOTES_QUOTED
+        return "; ".join(f'"{x if len(x) <= _NOTE_QUOTE else x[:_NOTE_QUOTE - 1] + "…"}"' for x in lines[:_NOTES_QUOTED]) + (
+            f" and {more} more" if more > 0 else "")
+    out: List[str] = []
+    why = ask or ("" if sure or len(left(named)) <= at_once else f"more than {at_once} name it")
+    gone: List[str] = []
+    n = state.forget_notes(lambda note, at: (m.same_turn(at) or m.retells(note) or (not why and named(note)))
+                           and not gone.append(note))
+    if n:
+        what = quoted(gone)
+        out.append(f"✅ Mood journal: removed {n} note(s) on why a mood was set; the mood itself stays."
+                   + (f" Tell the owner what went: {what}." if what else ""))
+    if why:
+        kept = left(named)
+        if kept:
+            out.append(f"ℹ️ Mood journal: {len(kept)} note(s) on why a mood was set name {target!r} — kept: {why}.{how}")
+    else:
+        small = left(m.names)
+        if small:
+            out.append(f"ℹ️ Mood journal: {len(small)} note(s) on why a mood was set have {target!r} only in small letters "
+                       f"— kept, it may be the ordinary word.{how}")
+    part = left(lambda note: m.partly(note) and not m.names(note))
+    if part:
+        what = quoted(part)
+        out.append(f"ℹ️ Mood journal: {len(part)} note(s) on why a mood was set name only a part of {target!r} — kept"
+                   + (f": {what}" if what else "") + ". If the owner meant these too, run forget again with the word they share.")
+    return out
+
+
+#: how many notes a forget quotes, and how much of each
+_NOTES_QUOTED, _NOTE_QUOTE = 5, 90

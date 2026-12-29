@@ -1375,6 +1375,7 @@ def test_a_diary_over_the_bar_keeps_the_other_stores_and_each_says_so(w, tmp_pat
 class _Asks:
     """A matcher whose own rule already asks (as for a target that is a kind of thing)."""
     why_ask, words, name, facts, times = "the owner named a kind", ["python"], "python", [], []
+    unsearched = False              # §5BH
 
     def __bool__(self):
         return True

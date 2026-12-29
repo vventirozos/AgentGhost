@@ -32,6 +32,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.helpers import sentiment_rows, tone_net
 from ghost_agent.core import agent as A
 from ghost_agent.core import feedback as F
 from ghost_agent.selfhood import SelfModel
@@ -170,7 +171,7 @@ def test_the_two_sides_of_the_share_never_net(tmp_path):
     for _ in range(4):
         s.nudge(*M.EV_SENTIMENT_NEGATIVE, "unhappy", M.KIND_SENTIMENT, now=T0)
     assert s.private_sides(now=T0) == (pytest.approx(CAP), pytest.approx(CAP_E), pytest.approx(CAP), pytest.approx(CAP_E))
-    assert s.private_share(now=T0) == (pytest.approx(0.0), pytest.approx(0.0))          # the net says nothing …
+    assert tone_net(s, T0) == (pytest.approx(0.0), pytest.approx(0.0))          # the net says nothing …
     assert s.state.mood.p == pytest.approx(0.0, abs=1e-9)                              # … and the pair is the base
     _b, a = s.nudge(*M.EV_SENTIMENT_NEGATIVE, "unhappy", M.KIND_SENTIMENT, now=T0)     # a fifth: no room
     assert a.moved == (0.0, 0.0) and a.refused[2] == pytest.approx(0.08)
@@ -430,7 +431,7 @@ def test_the_state_file_is_forced_to_disk_before_it_replaces_the_old_one(tmp_pat
 
 
 def test_one_bad_byte_in_any_selfhood_journal_costs_its_line(tmp_path):
-    """`sentiment.journal_rows` raised UnicodeDecodeError on it; the mood journals each had their own reader."""
+    """the sentiment journal's reader raised UnicodeDecodeError on it; the mood journals each had their own reader."""
     sm = _sm(tmp_path)
     sm.state.nudge(0.3, 0.0, "work", M.KIND_TURN, now=T0)
     sm.state.note_held(M.KIND_THUMB_UP, "the owner gave a thumbs-up", 0.25, 0.0, "why", now=T0)
@@ -438,9 +439,9 @@ def test_one_bad_byte_in_any_selfhood_journal_costs_its_line(tmp_path):
     for path in (sm.state.mood_history_path, sm.state.mood_events_path):
         with path.open("ab") as f:
             f.write(b'{"at": "caf\xe9\n')
-    rows = SE.journal_rows(sm.root)
+    rows = sentiment_rows(sm.root)
     assert [r for r in rows if "t" not in r] == [{"a": 1}, {"b": 2}] and len(rows) == 3
-    assert SE.journal_rows(sm.root, limit=1) == [{"b": 2}]
+    assert sentiment_rows(sm.root, limit=1) == [{"b": 2}]
     assert [r["label"] for r in sm.state.mood_history()] == ["content"]
     assert [r.get("held", "") for r in sm.state.mood_events()] == ["", "why"]
     assert read_jsonl_rows(tmp_path / "absent.jsonl") == []
