@@ -134,7 +134,7 @@ MUT = [
     ('P20 plain-band-planned', FR, '    if band_contrast(scene.crop(box)) < BAND_MIN_CONTRAST:', '    if False:'),
     ('P21 contrast-limit', FR, 'BAND_MIN_CONTRAST = 20.0', 'BAND_MIN_CONTRAST = 2.0'),
     ('P22 contrast-of-the-middle', FR, '    return float(g[_band(g.shape[0])].std())', '    return float(g[~_band(g.shape[0])].std())'),
-    ('P23 full-before-turning', FR, '        rgb = _on_white(ImageOps.exif_transpose(im))\n    full = rgb.size', '        full = im.size\n        rgb = _on_white(ImageOps.exif_transpose(im))'),
+    ('P23 full-before-turning', FR, '        rgb = _on_white(ImageOps.exif_transpose(im))\n    full = (rgb.width * by, rgb.height * by)', '        full = (im.width * by, im.height * by)\n        rgb = _on_white(ImageOps.exif_transpose(im))'),
     ('P24 reference-size-by-shorter', FR, '    if max(ref_face[3], ref_face[4]) < MIN_FACE_PX:', '    if min(ref_face[3], ref_face[4]) < MIN_FACE_PX:'),
     ('A9 unreadable-render-raises', FR, '    except Exception:  # noqa: BLE001 — unreadable: the caller keeps it whole\n        return None\n    found = register', '    except ZeroDivisionError:\n        return None\n    found = register'),
     ('T34b cancel-save-may-raise', IG, '    except Exception:  # noqa: BLE001\n        pass\n\n\nasync def _face_take', '    except ZeroDivisionError:\n        pass\n\n\nasync def _face_take'),
