@@ -340,6 +340,18 @@ def test_a_held_recording_that_failed_goes_out_with_the_next_press(page, press):
     assert _sent(page) == ["Buy milk." if press == "click" else "Buy milk. Buy milk."] and not page.evaluate("!!window.__mic")
 
 
+def test_a_kept_recording_does_not_close_the_way_to_a_conversation(page):
+    """Fails where every click asks a dead service for the old recording and never opens the microphone."""
+    page.evaluate(RECORDER)
+    _down(page, 99, "")
+    _hold(page)
+    page.wait_for_function("document.querySelector('#note').textContent.includes('press the microphone to try again')")
+    page.click("#mic")
+    page.wait_for_function("document.querySelector('#note').textContent.includes('goes out with your next recording')")
+    page.click("#mic")
+    page.wait_for_function("window.__mic?.open")
+
+
 def test_a_held_recording_of_another_conversation_is_not_sent_into_this_one(page):
     """Fails where it lands in the chat that is open now."""
     page.evaluate(RECORDER)

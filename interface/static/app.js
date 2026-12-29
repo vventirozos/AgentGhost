@@ -3,7 +3,7 @@ import { initEffortSelector, effortForPayload } from './effort.js?v=1.5';   // �
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
 import { StepList, progressMode } from './progress.js?v=1.3';   // §4UT: the agent's steps   // what the status line under the reply shows
-import { createBargeIn, isStopWord, isWordless } from './bargein.js?v=1.6';   // talk over a spoken reply
+import { createBargeIn, isStopWord, isWordless, writeDownClips } from './bargein.js?v=1.6';   // talk over a spoken reply
 import { apiKey, ensureManifest, keyMissing, showKeyNeeded } from './key.js?v=1.0';   // the API key: read here only
 
 // --- Voice Globals ---
@@ -7110,13 +7110,13 @@ async function processTTSFetch() {
             const _e = await _httpError(res, '🔊 Voice error');
             if (gen !== _ttsGeneration) return;
             console.error("TTS Fetch Error:", _e.message);
-            addMessage('system', _e.message + ' The rest is not read.');
+            addMessage('system', _e.message.replace(/\.?$/, '.') + ' The rest is not read.');
             _endReading();
         }
     } catch (e) {
         if (gen !== _ttsGeneration) return;
         console.error("TTS Fetch Error:", e);
-        addMessage('system', '🔊 Voice error: ' + e.message + '. The rest is not read.');
+        addMessage('system', '🔊 Voice error: ' + e.message.replace(/\.?$/, '.') + ' The rest is not read.');
         _endReading();
     }
 
@@ -7510,6 +7510,7 @@ function _bargeResume() {
 }
 
 let _unwritten = [];      // push-to-talk recordings not written down yet: {blob, name, sid, text}
+let _writingDown = Promise.resolve();
 
 function _bargeFalseStart() {
     _bargeFalseStarts += 1;
@@ -7521,21 +7522,37 @@ function _bargeFalseStart() {
     _bargeResume();
 }
 
-// One clip through the transcriber, asked a second time when the first try fails. Throws what to tell.
+// One clip through the transcriber. Throws what to tell.
 async function _writeDown(blob, name, timeoutMs) {
-    const ask = async () => {
-        const form = new FormData();
-        form.append('file', blob, name);
-        const res = await fetch('/api/stt', { method: 'POST', body: form, ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}) });
-        if (!res.ok) throw await _httpError(res, '🎙️ STT Error');
-        return String((await res.json()).text || '').trim();
-    };
-    try {
-        return await ask();
-    } catch (_) {
-        await new Promise(r => setTimeout(r, 1000));
-        return ask();
+    const form = new FormData();
+    form.append('file', blob, name);
+    const res = await fetch('/api/stt', { method: 'POST', body: form, ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}) });
+    if (!res.ok) throw await _httpError(res, '🎙️ STT Error');
+    return String((await res.json()).text || '').trim();
+}
+
+const _sttTrouble = (err) => err.status ? err.message : '🎙️ STT Upload Failed: ' + err.message;
+
+async function _sendUnwritten(spokenIn, voiceToken) {
+    const clips = _unwritten;
+    _unwritten = [];
+    const { ready, wait, gone, error } = await writeDownClips(clips, c => _writeDown(c.blob, c.name));
+    _unwritten = [...wait, ..._unwritten];
+    // voice.py raises real diagnoses ("'ffmpeg' not found on PATH… set GHOST_FFMPEG_BIN", "Audio is 22.3 min;
+    // the limit is 15 min") and stt_proxy returns each verbatim: the message is shown, not only the status (R3 lens A).
+    if (wait.length) {
+        addMessage('system', _sttTrouble(error).replace(/\.?$/, '.') + ' The recording is kept and goes out with your next one.');
+    } else if (gone.length) {
+        addMessage('system', _sttTrouble(error) + (ready.length ? ' (an earlier recording)' : ''));
+    } else if (!ready.some(c => c.text)) {
+        addMessage('system', '🎙️ STT transcribed nothing.');
     }
+    const words = ready.filter(c => c.text && !isWordless(c.text));
+    for (const c of words) {
+        if (c.sid !== spokenIn.sid) _restoreToComposer([c.text], 'You said this in another conversation, so it was not sent.', c.sid);
+    }
+    const said = words.filter(c => c.sid === spokenIn.sid).map(c => c.text).join(' ');
+    if (said) _voiceWords(said, spokenIn, voiceToken);
 }
 
 async function _bargeTranscribe(wav, spokenIn) {
@@ -7543,10 +7560,13 @@ async function _bargeTranscribe(wav, spokenIn) {
     let text = '', failed = true;
     if (!isProcessingRequest) activeFace.setWorkingState(true);
     try {
-        text = await _writeDown(new Blob([wav], { type: 'audio/wav' }), 'voice_record.wav', BARGE_STT_TIMEOUT_MS);
+        const clip = {}, blob = new Blob([wav], { type: 'audio/wav' });
+        await writeDownClips([clip], () => _writeDown(blob, 'voice_record.wav', BARGE_STT_TIMEOUT_MS));
+        if (clip.error) throw clip.error;
+        text = clip.text;
         failed = false;
     } catch (err) {
-        addMessage('system', err.status ? err.message : '🎙️ STT Upload Failed: ' + err.message);
+        addMessage('system', _sttTrouble(err));
     }
     if (!isProcessingRequest) activeFace.setWorkingState(false);
     if (text && isWordless(text)) {      // "Mm." is no message, and nothing about the room either
@@ -7783,29 +7803,12 @@ if (micBtn) {
                     // revived it and it broke STT with "can't find variable".)
                     activeFace.setWorkingState(true);
 
-                    const mine = _unwritten;
-                    for (const clip of mine) {
-                        if (clip.text === undefined) clip.text = await _writeDown(clip.blob, clip.name);
-                    }
-                    if (mine !== _unwritten) return;      // a later recording took them along
-                    _unwritten = [];
-                    const words = mine.filter(c => c.text && !isWordless(c.text));
-                    const said = words.filter(c => c.sid === spokenIn.sid).map(c => c.text).join(' ');
-                    for (const c of words) {
-                        if (c.sid !== spokenIn.sid) _restoreToComposer([c.text], 'You said this in another conversation, so it was not sent.', c.sid);
-                    }
-                    if (said) {
-                        _voiceWords(said, spokenIn, voiceToken);
-                    } else if (!words.length) {
-                        addMessage('system', '🎙️ STT transcribed nothing.');
-                    }
+                    // One after the other: a second press while the first is written down sends its own message after it.
+                    const run = _writingDown.then(() => _sendUnwritten(spokenIn, voiceToken));
+                    _writingDown = run.catch(() => {});
+                    await run;
                 } catch (err) {
-                    // voice.py raises real diagnoses ("'ffmpeg' not found on
-                    // PATH… set GHOST_FFMPEG_BIN", "Audio is 22.3 min; the
-                    // limit is 15 min") and stt_proxy returns each verbatim:
-                    // the message is shown, not only the status (R3 lens A).
-                    addMessage('system', (err.status ? err.message : '🎙️ STT Upload Failed: ' + err.message)
-                        + ' The recording is kept and goes out with your next one.');
+                    addMessage('system', _sttTrouble(err));
                 } finally {
                     if (!isProcessingRequest) activeFace.setWorkingState(false);
                 }

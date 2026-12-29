@@ -5,7 +5,7 @@ import { $, h, icon, I, store, uuid } from './dom.js?v=2';
 import { initExtras } from './extras.js?v=18';
 import { createConversation, endsReading, endWord, isEcho, likeStop, talkedOver, TALK } from './converse.js?v=11';
 import { openMic } from './mic.js?v=2';
-import { isStopWord, isWordless } from '../bargein.js?v=1.6';
+import { isStopWord, isWordless, writeDownClips } from '../bargein.js?v=1.6';
 import { chartEl, fromCsv, fromTableEl, normalise, tableChartEl, tableKey } from './chart.js?v=3';
 const clamp=x=>Math.max(0,Math.min(1,x)), nap=ms=>new Promise(r=>setTimeout(r,ms));
 // each browser tab keeps its own conversation; a new tab starts from the one used last
@@ -121,7 +121,7 @@ export function initUI(stage){
     const T=turn; mute(); hush(); if(T||settling){ if(T) T.voiced=sound; enqueue(t); } else if(!send(t,true)){ putBack(t,'Not sent yet'); return false; } return true; }
   // the rest of the reply being written is not read aloud; the agent's next step, or a new request, is
   const mute=()=>{ if(turn&&(talking()||turn.answering)){ turn.cut=true; turn.speech=''; if(turn.catch) Object.assign(turn.catch,{cut:true,speech:''}); } };
-  function converse(){ if(C.on()){ C.close(true); return; } if(rec||asking) return; if(clips.length){ audio(); sendClips(); return; } misses=0; told=false; audio(); if(stale&&C.asleep()) C.shut(); clearTimeout(retry); stale=false; C.open().then(buttons); buttons(); }
+  function converse(){ if(C.on()){ C.close(true); return; } if(rec||asking) return; if(clips.length&&!clips.some(k=>k.pressed)){ clips.forEach(k=>{ k.pressed=true; }); audio(); sendClips(); return; }      /* once: a service that is down must not keep the conversation closed */ misses=0; told=false; audio(); if(stale&&C.asleep()) C.shut(); clearTimeout(retry); stale=false; C.open().then(buttons); buttons(); }
   snd.onclick=()=>{ sound=!sound; store.set(SOUND,sound?'1':'0'); setSound(); if(sound) audio(); else{ hush(); if(turn) turn.voiced=false; } };
   const BAR=new Float32Array(160); let barT=0, lipT=0;
   function drawBars(cv,color){ const r=Math.min(devicePixelRatio||1,2), w=cv.clientWidth, hh=cv.clientHeight; if(!w) return; if(cv.width!==Math.round(w*r)){ cv.width=Math.round(w*r); cv.height=Math.round(hh*r); } const x=cv.getContext('2d'); x.setTransform(r,0,0,r,0,0); x.clearRect(0,0,w,hh); x.fillStyle=color; const n=Math.min(160,Math.floor(w/5)); for(let i=0;i<n;i++){ const v=BAR[i], b=Math.max(2.5,v*hh*.92); x.globalAlpha=.35+.65*(1-i/n); x.beginPath(); x.roundRect(w-(i+1)*5,(hh-b)/2,3,b,1.5); x.fill(); } }
@@ -444,13 +444,14 @@ export function initUI(stage){
   for(const t of ['pointerup','pointercancel','blur']) addEventListener(t,letGo);
   mic.addEventListener('contextmenu',e=>e.preventDefault()); mic.addEventListener('keydown',e=>{ if(e.repeat) e.preventDefault(); });
   mic.onclick=()=>{ if(wasHeld){ wasHeld=false; return; } if(rec){ rec.r.stop(); return; } converse(); };
-  // A recording is asked about twice. One that still could not be written down waits here, and goes out with the next press of the button
-  let clips=[];      // {b, name, room, text}
-  const heard_=async k=>{ const once=async()=>((await api.hear(k.b,k.name)).text||'').trim(); try{ return await once(); }catch{ await nap(1000); return once(); } };
+  // A recording that could not be written down waits here, and goes out with the next press of the button
+  let clips=[];      // {b, name, room, text, pressed: a click has already asked for it again}
   async function sendClips(){ asking=true; buttons(); stage.think(1); say('Writing down what you said',60);
-    try{ for(const k of clips) k.text??=await heard_(k); }catch(e){ asking=false; if(!turn) stage.think(0); say(`That could not be written down: ${e.message.replace(/\.$/,'')}. It is kept: press the microphone to try again.`,15); buttons(); return; }
-    const all_=clips.filter(k=>k.text&&!isWordless(k.text)), t=all_.filter(k=>k.room===room).map(k=>k.text).join(' '); clips=[]; hold=''; asking=false; if(!turn) stage.think(0); for(const k of all_) if(k.room!==room) later_(k.text,'',k.room);
-    if(!t){ if(!all_.length) say('I did not hear any words.'); } else if(turn||settling) enqueue(t,true); else if(!send(t,true)) input.value=t; buttons(); }
+    const c=await writeDownClips(clips,async k=>((await api.hear(k.b,k.name)).text||'').trim()), why=c.error?c.error.message.replace(/\.$/,''):'', all_=c.ready.filter(k=>!isWordless(k.text)), t=all_.filter(k=>k.room===room).map(k=>k.text).join(' ');
+    clips=c.wait; asking=false; if(!turn) stage.think(0); for(const k of all_) if(k.room!==room) later_(k.text,'',k.room);
+    if(c.wait.length) say(`That could not be written down: ${why}. It is kept: ${clips.some(k=>k.pressed)?'it goes out with your next recording':'press the microphone to try again'}.`,15);
+    else if(c.gone.length) say(`${c.ready.length?'An earlier recording':'That recording'} cannot be written down: ${why}.`,15); else{ hold=''; if(!all_.length) say('I did not hear any words.'); }
+    if(t){ if(turn||settling) enqueue(t,true); else if(!send(t,true)) input.value=t; } buttons(); }
   async function record(){ if(C.on()||rec||asking||sending||editing||clearing||X.busy()) return; chat=cutIn=false; mute(); hush(); asking=true; audio(); let stream=null;
     try{ if(!navigator.mediaDevices?.getUserMedia) throw new Error('The microphone needs the https address.'); stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
       const type=['audio/mp4','audio/webm;codecs=opus','audio/webm'].find(t=>MediaRecorder.isTypeSupported(t)), r=new MediaRecorder(stream,type?{mimeType:type}:{}), an=audio().createAnalyser(), parts=[]; an.fftSize=1024; const src=audio().createMediaStreamSource(stream); src.connect(an);

@@ -231,3 +231,31 @@ export function createBargeIn({ openMic, onListening, onSpeechStart, onUtterance
         close: shut,
     };
 }
+
+// These answers are about the clip itself (too long, unreadable): the same clip gets the same answer again.
+const _CLIP_REFUSED = [400, 413, 415, 422];
+/** Recordings made by holding the button, oldest first: {text?, …}. hear(clip) writes one down, asked twice.
+ *  ready: to be sent now, in order. wait: the service does not work, all of them stay for the next press.
+ *  gone: never to be written down; kept, it would hold up everything after it. */
+export async function writeDownClips(clips, hear, pauseMs = 1000) {
+    const refused = (e) => _CLIP_REFUSED.includes(e?.status);
+    let error = null;
+    for (const clip of clips) {
+        if (clip.text !== undefined) continue;
+        clip.error = null;
+        try {
+            clip.text = await hear(clip);
+        } catch (e) {
+            clip.error = e;
+            if (!refused(e)) {
+                await new Promise((r) => setTimeout(r, pauseMs));
+                try { clip.text = await hear(clip); clip.error = null; } catch (again) { clip.error = again; }
+            }
+        }
+        if (clip.error) error = clip.error;
+    }
+    const works = clips.length > 0 && clips[clips.length - 1].text !== undefined;      // then an older one that failed is itself the reason
+    const gone = clips.filter((c) => c.text === undefined && (works || refused(c.error))), rest = clips.filter((c) => !gone.includes(c));
+    const waits = rest.some((c) => c.text === undefined);
+    return { ready: waits ? [] : rest, wait: waits ? rest : [], gone, error };
+}
