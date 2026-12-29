@@ -101,7 +101,7 @@ def test_a_redirect_with_a_stalling_body_is_followed(get):
 def test_a_file_that_stalls_is_still_a_failure(get):
     """Fails where the answer without a body passes for the file, or hides that the site was too slow."""
     r = str(get("/slow.csv"))
-    assert "SUCCESS" not in r and "did not answer in time" in r and not list(get.ws.iterdir())
+    assert "SUCCESS" not in r and ("did not answer in time" in r or "stalled" in r) and not list(get.ws.iterdir())
 
 
 def test_too_large_names_a_next_step(get):

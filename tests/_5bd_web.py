@@ -44,8 +44,14 @@ async def _http(reader, writer):
 async def _socks(reader, writer, web_port):
     try:
         _v, n = await reader.readexactly(2)
-        await reader.readexactly(n)
-        writer.write(b"\5\0")
+        if 2 in await reader.readexactly(n):                 # a retry names its circuit by user and password
+            writer.write(b"\5\2")
+            await reader.readexactly(1)
+            for _ in range(2):
+                await reader.readexactly((await reader.readexactly(1))[0])
+            writer.write(b"\1\0")
+        else:
+            writer.write(b"\5\0")
         _a, _b, _c, kind = await reader.readexactly(4)
         if kind == 3:
             host = (await reader.readexactly((await reader.readexactly(1))[0])).decode()
