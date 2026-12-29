@@ -198,6 +198,8 @@ class Forgotten:
             return bool(key) and covered == key and bool(others & key)
         if r.get("cue") and re.search(r["cue"], folded):
             return True
+        if hit["n"] and key and not key & have:                  # "Vesper sold 41 tickets": a number beside its thing's name
+            return False
         need = 1 if len(things) <= 1 and not (hit["n"] and len(key) >= 2) else 2
         return len(covered) >= min(need, max(1, len(key))) and (not things or bool(covered & things))
 
