@@ -118,6 +118,16 @@ def test_what_is_said_two_seconds_after_a_failure_is_the_next_message(failing, f
     assert _out(out["log"]) == want, (out["log"], out["asked"])
 
 
+def test_the_failed_sentence_keeps_its_own_age_and_a_slow_answer_is_no_failure():
+    """Fails where the next words make the failed sentence younger, or where a slow answer alone cuts one message in two."""
+    talk = "await talk(1500); await quiet(2000); await talk(400); await quiet(2500); await later(20000);"
+    out = node(CLOCK + "failing = 3; lag = 250; " + talk)
+    ages = [i["at"] - 1e12 for i in out["infos"]]
+    assert len(ages) == 2 and ages[0] < 2000 < 3500 < ages[1], ages
+    out = node(CLOCK + "pending = {}; await talk(1500); await quiet(2000); const slow = pending; pending = null; await talk(400); slow.y({ text: 'x' }); await quiet(2500); await later(3000);")
+    assert len(_out(out["log"])) == 1 and len(out["infos"]) == 1
+
+
 def test_an_answer_that_comes_after_two_minutes_is_not_sent():
     """Fails where the age is looked at only before the question: the computer slept while it was asked."""
     out = node(CLOCK + "pending = {}; await talk(900); c.close(true); await tick(); clock += 150000; pending.y({ text: 'Delete it.' }); await tick(); await tick(); await later(500);")
