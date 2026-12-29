@@ -646,7 +646,7 @@ TOOL_DEFINITIONS = [
                     },
                     "pattern": {
                         "type": "string",
-                        "description": "MANDATORY for 'search' operation: The exact text pattern to search for."
+                        "description": "MANDATORY for 'search' and 'find'. For 'search': the text to look for, exactly as it is in the file, or a regular expression — both readings are tried. For 'find': a file name glob (*.py, *.{ts,tsx}), or one with folders (src/**/*.ts), taken from 'path'; hidden files and node_modules are left out unless 'path' or the glob names them."
                     },
                     "replace_with": {
                         "type": "string",

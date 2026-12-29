@@ -144,6 +144,7 @@ async def test_tool_file_search_ripgrep(sandbox):
     
     # 2. Test specific path injection immunity
     sandbox_manager.execute.reset_mock()
+    (sandbox / "app" / "main; rm -rf ").mkdir(parents=True)     # §5BB: a path that is not there is not searched
     await tool_file_search("pattern;", sandbox, "app/main; rm -rf /", sandbox_manager)
     args, kwargs = sandbox_manager.execute.call_args
     cmd = args[0]
@@ -178,5 +179,5 @@ async def test_tool_find_files(sandbox):
     assert cmd.startswith("sh -c ")
     assert "find " in cmd
     assert "*.py" in cmd
-    assert "-not -path" in cmd
-    assert "| head -n 100" in cmd
+    assert "-prune" in cmd                  # §5BB: exclusions below the named folder only
+    assert "| head -n 5000" in cmd          # …100 are shown, with the true count

@@ -389,7 +389,7 @@ async def test_a_name_that_starts_with_http_is_a_file_not_a_url(tmp_path):
 
 
 async def test_find_says_when_its_listing_was_capped(tmp_path):
-    sm = SimpleNamespace(execute=lambda cmd, timeout=15: ("\n".join(f"./f{i}.py" for i in range(100)) + "\n", 0))
+    sm = SimpleNamespace(execute=lambda cmd, timeout=15: ("\n".join(f"./f{i}.py" for i in range(101)) + "\n", 0))
     out = await FS.tool_find_files("*.py", sm, sandbox_dir=tmp_path)
     assert "capped at 100" in out
     sm2 = SimpleNamespace(execute=lambda cmd, timeout=15: ("./a.py\n", 0))

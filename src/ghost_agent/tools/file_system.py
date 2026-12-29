@@ -26,6 +26,7 @@ from ..utils.helpers import socks_url_with_identity
 from ..utils.helpers import request_new_tor_identity  # noqa: F401  pylint: disable=unused-import
 # §4XC: every host image decode refuses a decompression bomb (> 2×20M px)
 from ..utils.host_paths import cap_image_pixels as _cap_image_pixels
+from ..utils.text_lines import LineSource, decode_window, show_nuls, utf16_encoding
 _cap_image_pixels()
 
 def _pin_root(sandbox_dir) -> Path:
@@ -99,6 +100,7 @@ def _read_head(path: Path, max_bytes: int = 8192, *, root: Path) -> bytes:
 # few dozen lines — but bounded.
 _LINE_RANGE_MAX_LINES = 2000
 _LINE_RANGE_MAX_BYTES = 96 * 1024   # review B: 2,000 lines of minified JS/CSV came back as 3 MB
+_LONG_LINE_SCAN = 64 * 1024 * 1024  # §5BB: how far a cut line is followed to say how long it is
 
 
 def _read_line_range(path: Path, filename: str,
@@ -124,71 +126,70 @@ def _read_line_range(path: Path, filename: str,
     cap_end = s + _LINE_RANGE_MAX_LINES - 1
     hard_end = cap_end if e is None else min(e, cap_end)
 
-    # Binary sniff first (mirrors the whole-file read path).
     try:
-        if _looks_like_binary(_read_head(path, 8192, root=root)):
-            return (f"Error: '{filename}' appears to be a binary file. You "
-                    "cannot read it as text. If it is an image, use "
-                    "'vision_analysis'.")
-    except OSError as oe:
-        return f"Error: failed to read '{filename}': {oe}"
-
-    picked = []
-    last_lineno = 0
-    picked_bytes, byte_capped = 0, False
-    try:
-        with _open_pinned(path, root, "r", encoding="utf-8", errors="replace") as f:
-            for lineno, line in enumerate(f, start=1):
-                last_lineno = lineno
-                if lineno < s:
-                    continue
-                if lineno > hard_end:
-                    break
-                _lb = len(line.encode("utf-8", "replace"))
-                if picked and picked_bytes + _lb > _LINE_RANGE_MAX_BYTES:
-                    byte_capped = True    # review B: stop at the last line that fits, say where
-                    hard_end = lineno - 1
-                    break
-                if not picked and _lb > _LINE_RANGE_MAX_BYTES:
-                    # r2: one 5 MB line — show its head, say how long it really is
-                    _cut = line.encode("utf-8", "replace")[:_LINE_RANGE_MAX_BYTES].decode("utf-8", "ignore")
-                    picked.append(f"{lineno}\t{_cut.rstrip(chr(10))} [... line truncated: {_lb:,} bytes; "
-                                  f"use operation='read_chunked', 'search' or an 'execute' script for the rest]")
-                    byte_capped = True
-                    hard_end = lineno
-                    break
-                picked.append(f"{lineno}\t{line.rstrip(chr(10))}")
-                picked_bytes += _lb
+        with _open_pinned(path, root) as f:
+            # Binary sniff first (mirrors the whole-file read path).
+            head = f.read(8192)
+            utf16 = utf16_encoding(head)
+            if not utf16 and _looks_like_binary(head):
+                return (f"Error: '{filename}' appears to be a binary file. You "
+                        "cannot read it as text. If it is an image, use "
+                        "'vision_analysis'.")
+            f.seek(0)
+            src = LineSource(f, utf16)
+            picked, cut_off = _take_lines(src, s, hard_end, _LINE_RANGE_MAX_BYTES)
+            more = src.more()
     except OSError as oe:
         return f"Error: failed to read '{filename}': {oe}"
 
     if not picked:
-        if last_lineno == 0:
+        if src.lines_seen == 0:
             return f"--- {filename} (lines {s}-{hard_end}) ---\n(file is empty)"
         return (f"Error: start_line {s} is past the end of '{filename}' "
-                f"(only {last_lineno} lines). Re-read with a start_line "
-                f"between 1 and {last_lineno}.")
+                f"(only {src.lines_seen} lines). Re-read with a start_line "
+                f"between 1 and {src.lines_seen}.")
 
-    body = "\n".join(picked)
-    shown_first = s
+    body = "\n".join(f"{n}\t{line}" for n, line in enumerate(picked, start=s))
     shown_last = s + len(picked) - 1
     truncated = ""
-    if byte_capped:
-        truncated = (f"\n[... range capped at {_LINE_RANGE_MAX_BYTES // 1024} KB — showed lines "
-                     f"{shown_first}-{shown_last}; re-read from start_line={shown_last + 1} for more]")
-    elif e is not None and hard_end < e:
-        truncated = (f"\n[... range capped at {_LINE_RANGE_MAX_LINES} lines; "
-                     f"re-read from start_line={hard_end + 1} for more]")
-    elif e is None and len(picked) == _LINE_RANGE_MAX_LINES:
-        truncated = (f"\n[... {_LINE_RANGE_MAX_LINES}-line cap; re-read from "
-                     f"start_line={hard_end + 1} for more]")
-    return (f"--- {filename} (lines {shown_first}-{shown_last}) ---\n"
+    if more and (e is None or shown_last < e):       # §5BB: only a line that exists is named as the next one
+        why = (f"range capped at {_LINE_RANGE_MAX_BYTES // 1024} KB — showed lines {s}-{shown_last}" if cut_off
+               else f"range capped at {_LINE_RANGE_MAX_LINES} lines")
+        truncated = f"\n[... {why}; re-read from start_line={shown_last + 1} for more]"
+    return (f"--- {filename} (lines {s}-{shown_last}) ---\n"
             f"{body}{truncated}")
 
 
-# Allowable text-control characters (TAB, LF, CR, FF) — anything else in the
+def _take_lines(src: LineSource, first: int, last: int, cap: int) -> Tuple[list, bool]:
+    """§5BB: lines ``first``..``last`` as text, at most ``cap`` bytes of them, and whether ``cap`` ended them. A first
+    line longer than ``cap`` comes cut, with its true size. Never holds more of the file than that."""
+    picked, used = [], 0
+    if not src.skip_to(first):
+        return picked, False
+    while src.line <= last:
+        got = src.next_line(cap - used)
+        if got is None:
+            return picked, False
+        raw, whole = got
+        if not whole and picked:
+            return picked, True             # the lines that fit; this one starts the next read
+        if not whole:
+            rest, known = src.end_line(_LONG_LINE_SCAN)
+            size = f"{len(raw) + rest:,} bytes" if known else f"over {len(raw) + rest:,} bytes"
+            return [show_nuls(decode_window(raw, 0, len(raw) - 3)) +
+                    f" [... line truncated: {size}; use operation='read_chunked', 'search' or an 'execute' "
+                    f"script for the rest]"], True
+        picked.append(show_nuls(raw.decode("utf-8", "replace")))
+        used += len(raw) + 1
+        if used >= cap:
+            return picked, True
+    return picked, False
+
+
+# Allowable text-control characters (TAB, LF, CR, FF; §5BB: BS and ESC, a
+# progress bar and a coloured log are text) — anything else in the
 # 0..31 range that ISN'T one of these is a strong binary signal.
-_TEXT_CTRL_OK = frozenset({0x09, 0x0A, 0x0C, 0x0D})
+_TEXT_CTRL_OK = frozenset({0x08, 0x09, 0x0A, 0x0C, 0x0D, 0x1B})
 
 
 def _looks_like_complete_python_module(text: str) -> bool:
@@ -1094,6 +1095,13 @@ def _get_safe_path(sandbox_dir: Path, filename: str, *, allow_root: bool = True)
     if "\x00" in str(filename or ""):
         raise ValueError("Security Error: the path contains a NUL byte and cannot name a file. "
                          "Nothing was changed — send a plain filename.")
+    name = str(filename or "")
+    if name != name.strip() and name.strip():
+        # §5BB: a stray space around a name is dropped, but an entry really called that opens (the listing named
+        # it, and every call on it answered "does not exist")
+        exact = _get_safe_path_inner(sandbox_dir, filename, allow_root=allow_root, strip=False)
+        if exact.exists():
+            return exact
     return _get_safe_path_inner(sandbox_dir, filename, allow_root=allow_root)
 
 
@@ -1149,7 +1157,7 @@ def _outer_root(sandbox_dir) -> Path:
     return outer_root(sandbox_dir)
 
 
-def _get_safe_path_inner(sandbox_dir: Path, filename: str, *, allow_root: bool = True) -> Path:
+def _get_safe_path_inner(sandbox_dir: Path, filename: str, *, allow_root: bool = True, strip: bool = True) -> Path:
     """
     Safely resolve a path relative to the sandbox root, preventing
     traversal attacks.
@@ -1205,7 +1213,7 @@ def _get_safe_path_inner(sandbox_dir: Path, filename: str, *, allow_root: bool =
     fall back to the outer root when the file genuinely lives there.
     Host-absolute paths under the outer root anchor the same way in step 0.
     """
-    raw = str(filename).strip()
+    raw = str(filename).strip() if strip else str(filename)
 
     # 0a. Expand a leading "~" first. The model echoes host-style paths it
     # saw in conversation (e.g. the run command "python3 ~/Data/AI/Data/
@@ -1381,20 +1389,21 @@ def _get_safe_path_inner(sandbox_dir: Path, filename: str, *, allow_root: bool =
     if (_had_workspace_prefix and _outer_root is not None
             and anchor is sandbox_dir and _ws_remainder):
         try:
-            _scoped_cand = (sandbox_dir / clean_name).resolve()
-            _root_cand = (_outer_root / _ws_remainder).resolve()
+            from ..utils.host_paths import resolve_in_sandbox
+            _scoped_cand = resolve_in_sandbox(sandbox_dir / clean_name, sandbox_dir)
+            _root_cand = resolve_in_sandbox(_outer_root / _ws_remainder, sandbox_dir)
             if _root_cand != _scoped_cand and not _scoped_cand.exists():
                 if _root_cand.exists() or (
                         _root_cand.parent.is_dir()
                         and not _scoped_cand.parent.is_dir()):
                     anchor = _outer_root
                     clean_name = _ws_remainder
-        except OSError:
+        except (OSError, RuntimeError):      # a link loop is step 2's to report
             pass
 
     # 2. Resolve to absolute path inside the anchor root
-    from ..utils.host_paths import resolve_path
-    target_path = resolve_path(anchor / clean_name)
+    from ..utils.host_paths import resolve_in_sandbox
+    target_path = resolve_in_sandbox(anchor / clean_name, sandbox_dir)
 
     # 2b. §4XC C1: the scope's own folders must be real directories, and the
     # target must lie inside the RESOLVED OUTER root. Step 3 alone contained
@@ -1667,9 +1676,26 @@ def _scoped_root_fallback(sandbox_dir: Path, filename):
         cand = _get_safe_path(root, filename)
         if cand.exists() and cand != root.resolve():
             return cand
-    except (ValueError, OSError):
+    except (ValueError, OSError, RuntimeError):
         pass
     return None
+
+
+def _root_copy_note(sandbox_dir: Path, fb: Path) -> str:
+    """What a read says when `_scoped_root_fallback` served the file."""
+    return (f"NOTE: serving the sandbox-ROOT copy '{_to_container_path(sandbox_dir, fb)}' (not in this "
+            f"project's workspace).\n")
+
+
+def _error_text(e: BaseException) -> str:
+    """§5BB: an exception as a tool result that reads as a failure (`result_is_failure`): a library's bare
+    "document closed or encrypted" was taken for the content."""
+    text = str(e) or e.__class__.__name__
+    if isinstance(e, OSError) and e.strerror:
+        text = e.strerror                         # (its str() carries the path on this machine)
+    elif text.startswith("Symlink loop"):
+        text = "this name is a symbolic link that leads back to itself; nothing can be read through it."
+    return text if text.startswith(("Error", "Security Error")) else f"Error: {text}"
 
 
 def _outer_root_files_hint(sandbox_dir: Path, limit: int = 8) -> str:
@@ -1787,7 +1813,7 @@ def _download_error(code, url) -> str:
             f"and if none works, tell the user the file could not be downloaded.")
 
 
-def outside_workspace_message(filename) -> str:
+def outside_workspace_message(filename, sandbox_dir=None) -> str:
     """The message for an absolute path that lies outside the sandbox
     workspace, or "" when the path is relative / inside. One home: every
     missing-file branch reads it through `_missing_file_message`."""
@@ -1799,6 +1825,17 @@ def outside_workspace_message(filename) -> str:
             f"Error: '{raw}' is a URL, not a file in your sandbox. To READ a web page use the "
             f"`browser` tool (or web_search); to SAVE a file from the web use file_system "
             f"operation='download' with url='{raw}'."
+        )
+    if sandbox_dir is not None and raw.startswith(("/", "~/")):
+        from ..utils.host_paths import within_sandbox      # §5BB: the sandbox, spelled as this machine does
+        if within_sandbox(os.path.expanduser(raw), sandbox_dir):
+            return ""
+    if raw == "~" or raw.startswith("~/"):
+        # §5BB: read as a name in the sandbox root, `~/x.txt` was "CREATE it with write"
+        return (
+            f"Error: '{raw}' is in a home folder, and file_system reads only files under /workspace. "
+            f"In the container, `execute` can read it (`cat {raw}`). If it is a file on the user's own "
+            f"computer, neither can: ask the user to upload it."
         )
     if not raw.startswith("/"):
         return ""
@@ -1914,14 +1951,20 @@ def _missing_file_message(filename, sandbox_dir) -> str:
     model's favour-of-reality: the live sandbox is authoritative, lists
     what actually exists, and gives a concrete exit (create it, or pick a
     real file). Best-effort directory scan; never raises."""
-    _outside = outside_workspace_message(filename)
+    _outside = outside_workspace_message(filename, sandbox_dir)
     if _outside:
         return _outside
     existing = []
+    seen, unseen = 0, False      # §5BB: a tree of 30,000 empty folders was walked whole
     try:
         import os
         from ..utils.host_paths import walk_in_sandbox as _wis   # §4XC r2 D: listed pinned (no host names)
         for root, dirs, files in _wis(sandbox_dir):
+            seen += len(files) + len(dirs)
+            if seen > _HINT_SCAN_MAX:
+                unseen = True
+                break
+            unseen = unseen or any(d in ("node_modules", "venv", "env") for d in dirs)
             dirs[:] = [d for d in dirs if not d.startswith(".")
                        and d not in ("__pycache__", "node_modules", "venv", "env")]
             for f in sorted(files):
@@ -1936,7 +1979,10 @@ def _missing_file_message(filename, sandbox_dir) -> str:
         pass
     where = _sandbox_where(sandbox_dir)
     if existing:
-        listing = "Files that DO exist here: " + ", ".join(existing[:20]) + "."
+        listing = ("Files that DO exist here: " + ", ".join(existing[:20])
+                   + (" (there may be more)." if len(existing) >= 20 or unseen else "."))
+    elif unseen:
+        listing = "No other file was found in a short look; operation='list_files' shows what is here."
     else:
         # Reads directly after "does not exist in <where>." — the place is
         # already named, so this line must not name it a second time.
@@ -2116,7 +2162,7 @@ async def tool_read_file(filename: str, sandbox_dir: Path, max_context: int = 81
             # "sandbox is EMPTY" error the 2026-07-14 session looped on.
             fb = _scoped_root_fallback(sandbox_dir, filename)
             if fb is None:
-                return _missing_file_message(filename, sandbox_dir)
+                return await asyncio.to_thread(_missing_file_message, filename, sandbox_dir)
             path = fb
             _fb_note = (
                 f"NOTE: '{filename}' is not in the current project's "
@@ -2258,7 +2304,8 @@ async def tool_read_file(filename: str, sandbox_dir: Path, max_context: int = 81
             head = await asyncio.to_thread(_read_head, path, 8192, root=_root)
         except OSError as oe:
             return f"Error: failed to read '{filename}': {oe}"
-        if _looks_like_binary(head):
+        _utf16 = utf16_encoding(head)
+        if not _utf16 and _looks_like_binary(head):
             return f"Error: '{filename}' appears to be a binary file. You cannot read it as text. If it is an image, use the 'vision_analysis' tool."
 
         try:
@@ -2271,7 +2318,7 @@ async def tool_read_file(filename: str, sandbox_dir: Path, max_context: int = 81
             _raw = await asyncio.to_thread(_rc, path, max_bytes + 1, root=_root)
             if len(_raw) > max_bytes:
                 return f"Error: File '{filename}' grew past the read limit while it was being read; read it again or use a ranged read."
-            content = _raw.decode("utf-8", "replace")
+            content = show_nuls(_raw.decode("utf-16" if _utf16 else "utf-8", "replace"))
         except (UnicodeDecodeError, LookupError):
             return f"Error: '{filename}' appears to be a binary file. You cannot read it as text. If it is an image, use the 'vision_analysis' tool."
         except OSError as oe:
@@ -2280,9 +2327,11 @@ async def tool_read_file(filename: str, sandbox_dir: Path, max_context: int = 81
         # read in this same turn sees a smaller remaining allowance.
         if read_budget is not None:
             read_budget.charge(len(content))
+        if _utf16:
+            _fb_note += f"NOTE: '{filename}' is stored as UTF-16; it is shown decoded.\n"
         return f"{_fb_note}--- {filename} CONTENTS ---\n{content}"
-    except ValueError as ve: return str(ve)
-    except Exception as e: return f"Error: {e}"
+    except ValueError as ve: return _error_text(ve)
+    except Exception as e: return _error_text(e)
 
 # §4HB — the payload of a rejected `replace` is HELD so the corrective
 # `write` does not regenerate it. Live (req 6a7882f5): operation='replace'
@@ -6313,8 +6362,8 @@ def _file_stamp(path: Path):
 
 def _line_ranges_coverage(path: Path, ranges) -> float:
     """§4TJ: the share of the file inside these line ranges, 0.0 when the file is too
-    big to bother. Lines are split as the ranged read splits them (a CR-only file is
-    many lines to it). The lower of two shares, lines and size: nine short lines
+    big to bother. Lines are split as the ranged read splits them (§5BB: at ``\\n``
+    only). The lower of two shares, lines and size: nine short lines
     are not 90% of a file whose tenth holds the rest, and one 90 KB comment is not
     87% of a file with 800 more lines."""
     spans = sorted((int(s), int(e)) for s, e in ranges)     # by start: the first still open starts earliest
@@ -6328,7 +6377,7 @@ def _line_ranges_coverage(path: Path, ranges) -> float:
         if len(_raw) > _COVERAGE_MAX_BYTES:
             return 0.0
         i = 0
-        with _io.TextIOWrapper(_io.BytesIO(_raw), encoding="utf-8", errors="replace") as fh:
+        with _io.TextIOWrapper(_io.BytesIO(_raw), encoding="utf-8", errors="replace", newline="\n") as fh:
             for lineno, line in enumerate(fh, start=1):
                 total += len(line)
                 lines += 1
@@ -7154,12 +7203,12 @@ async def tool_list_files(sandbox_dir: Path, memory_system=None, path: str = Non
         if _want_sub:
             try:
                 base = _get_safe_path(sandbox_dir, path)
-            except ValueError as ve:
-                return str(ve)
+            except (ValueError, RuntimeError) as ve:
+                return _error_text(ve)
             if not base.exists():
                 fb = _scoped_root_fallback(sandbox_dir, path)
                 if fb is None:
-                    return _missing_file_message(path, sandbox_dir)
+                    return await asyncio.to_thread(_missing_file_message, path, sandbox_dir)
                 base = fb
             if base.is_file():
                 return (f"Note: '{path}' is a FILE, not a directory. Use "
@@ -7174,10 +7223,16 @@ async def tool_list_files(sandbox_dir: Path, memory_system=None, path: str = Non
             except ValueError:
                 display_prefix = _to_container_path(sandbox_dir, base).rstrip("/") + "/"
 
+        left_out = {}                 # §5BB: what this listing does not show, by reason, for its one closing line
+
+        def _leave_out(why: str, name: str):
+            left_out.setdefault(why, []).append(name)
+
         def _build_map():
             import ast
             import os
             import stat as _stat
+            from ..utils.host_paths import resolve_in_sandbox, within_sandbox
             tree_lines = []
             total = 0
             # §4XC r1: an fd-relative walk from the PINNED top (opened from the
@@ -7197,10 +7252,14 @@ async def tool_list_files(sandbox_dir: Path, memory_system=None, path: str = Non
 
             def _walk(dfd, rel: Path, depth: int):
                 nonlocal total
+                root_prefix = display_prefix if rel == Path(".") else f"{display_prefix}{rel.as_posix()}/"
                 try:
                     names = sorted(os.listdir(dfd))
                 except OSError:
+                    _leave_out("could not be read", root_prefix or ".")
                     return
+                if rel != Path(".") and all(nm.startswith(".") for nm in names):
+                    _leave_out("folders with only hidden files" if names else "empty folders", root_prefix)
                 dirs_, files_ = [], []
                 for nm in names:
                     try:
@@ -7210,17 +7269,21 @@ async def tool_list_files(sandbox_dir: Path, memory_system=None, path: str = Non
                     if _stat.S_ISDIR(st.st_mode):
                         dirs_.append(nm)
                     elif _stat.S_ISLNK(st.st_mode):
-                        try:   # os.walk listed a link to a directory under dirs (never entered)
-                            if _stat.S_ISDIR(os.stat(nm, dir_fd=dfd).st_mode):
+                        try:   # a link to a folder is named, never entered
+                            _to = resolve_in_sandbox(_top / rel / nm, sandbox_dir)
+                            if within_sandbox(_to, sandbox_dir) and _to.is_dir():
+                                if not nm.startswith('.'):
+                                    _leave_out("links to folders", f"{root_prefix}{nm}")
                                 continue
-                        except OSError:
+                        except (OSError, RuntimeError):
                             pass
                         files_.append((nm, None))
                     else:
                         files_.append((nm, st))
-                root_prefix = display_prefix if rel == Path(".") else f"{display_prefix}{rel.as_posix()}/"
                 for f, st in files_:
                     if f.startswith('.'):
+                        if rel == Path("."):
+                            _leave_out("hidden", f"{root_prefix}{f}")
                         continue
                     total += 1
                     if len(tree_lines) >= _LIST_MAX_ENTRIES:
@@ -7250,16 +7313,23 @@ async def tool_list_files(sandbox_dir: Path, memory_system=None, path: str = Non
                             pass
                     tree_lines.append(line)
                 if depth >= MAX_TREE_DEPTH:
+                    if dirs_:
+                        _leave_out("folders too deep to list", root_prefix)
                     return
                 # Ignore hidden and virtual env directories; sorted so the
                 # listing is deterministic across calls
                 for d in dirs_:
                     if d.startswith('.') or d in ('__pycache__', 'node_modules', 'venv', 'env'):
+                        if d in ('node_modules', 'venv', 'env'):
+                            _leave_out("not opened", f"{root_prefix}{d}/")
+                        elif d.startswith('.') and rel == Path("."):
+                            _leave_out("hidden", f"{root_prefix}{d}/")
                         continue
                     try:
                         cfd = os.open(d, _DIR_FLAGS, dir_fd=dfd)
-                    except OSError:
-                        continue                  # swapped for a link/file mid-walk: skipped
+                    except OSError:               # no permission, or swapped for a link/file mid-walk
+                        _leave_out("could not be read", f"{root_prefix}{d}/")
+                        continue
                     try:
                         _walk(cfd, rel / d, depth + 1)
                     finally:
@@ -7293,6 +7363,12 @@ async def tool_list_files(sandbox_dir: Path, memory_system=None, path: str = Non
                 # root-level files (e.g. an execute-side git clone) instead of
                 # letting the model conclude its files vanished.
                 sandbox_tree += _outer_root_files_hint(sandbox_dir)
+        if tree_lines:
+            left_out.pop("hidden", None)          # the header says so
+        if left_out:
+            sandbox_tree += "\n[Not listed — " + "; ".join(
+                f"{why}: {', '.join(names[:6])}{f' and {len(names) - 6} more' if len(names) > 6 else ''}"
+                for why, names in left_out.items()) + "]"
 
         return f"CURRENT SANDBOX DIRECTORY STRUCTURE:\n{sandbox_tree}\n\n(Use these filenames for all file tools)"
     except Exception as e: return f"Error scanning sandbox: {e}"
@@ -7419,6 +7495,8 @@ async def _save_download_stream(target_path: Path, chunks, _max: int = _DOWNLOAD
                     await asyncio.to_thread(f.write, buffer)
                 except OSError as oe:
                     raise _LocalSaveError(f"{oe.strerror or oe} while writing '{target_path.name}'") from oe
+            if not overflow:
+                os.fchmod(f.fileno(), 0o644)      # §5BB: as every other writer; 0600 shut a server in the container out
         if not overflow:
             try:
                 os.replace(tmp, leaf, src_dir_fd=dfd, dst_dir_fd=dfd)
@@ -8076,6 +8154,46 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
                 f"the user the file could not be downloaded.")
     return f"Error: Failed after 3 attempts. Last error: {last_error}"
 
+#: §5BB: what `timeout -k 5s` leaves as the exit code of a command it stopped
+_TIMEOUT_CODES = frozenset({124, 137, 143})
+_SEARCH_TIMEOUT_S = 20
+_FIND_TIMEOUT_S = 15
+#: the characters that mean something in a ripgrep expression
+_RG_META = frozenset("\\.+*?()|[]{}^$")
+#: a match as ripgrep prints it: `path:12:text`, or `12:text` for one named file (its errors are `rg: path: why`)
+_RG_HIT_RE = re.compile(r"^(?:(?!rg: ).+?:)?\d+:|^(?!rg: ).*\bbinary file matches")
+
+
+def _no_sandbox(what: str):
+    return ToolOutcome.failed(
+        f"Error: '{what}' runs in the sandbox, which is not available now. operation='list_files', 'read' and "
+        f"'symbols' work without it.", reason_code="no_sandbox")
+
+
+def _readings(pattern: str) -> str:
+    """ripgrep's arguments for ``pattern`` as an expression, and beside it as the exact text it is."""
+    args = f"-e {shlex.quote(pattern)}"
+    if not _RG_META.isdisjoint(pattern):
+        args += " -e " + shlex.quote("".join("\\" + c if c in _RG_META else c for c in pattern))
+    return args
+
+
+def _search_kind(path: Path, root: Path) -> str:
+    """``pdf``, ``binary``, ``not utf-8`` or ``text``: how ripgrep has to be asked about one named file. A NUL byte alone does not
+    make a log binary here (ripgrep stopped at it and showed no line)."""
+    try:
+        head = _read_head(path, 8192, root=root)
+    except (OSError, ValueError):
+        return "text"
+    if head.startswith(b"%PDF-"):
+        return "pdf"
+    if utf16_encoding(head):
+        return "text"
+    if any(head.startswith(magic) for magic, _name in _BINARY_MAGIC) or _looks_like_binary(head.replace(b"\x00", b"")):
+        return "binary"
+    return "not utf-8" if "\ufffd" in decode_window(head, 0, len(head) - 3) else "text"
+
+
 async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None, sandbox_manager=None):
     # 1. Safety check for None
     if not pattern: return "Error: 'content' (search pattern) is required."
@@ -8113,16 +8231,28 @@ async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None
             )
             filename = None
             _healed_dup_filename = True
+        if sandbox_manager is None:
+            return _no_sandbox("search")
+        kind = "folder"
         if filename:
             search_path = _get_safe_path(sandbox_dir, filename)
             if not search_path.exists():
                 # Read-only root fallback (see _scoped_root_fallback): the
                 # target may live at the sandbox ROOT, outside the project.
                 fb = _scoped_root_fallback(sandbox_dir, filename)
-                if fb is not None:
-                    search_path = fb
+                if fb is None:
+                    return await asyncio.to_thread(_missing_file_message, filename, sandbox_dir)
+                search_path = fb
+            if not search_path.is_dir():
+                _nr = _nonregular_refusal(search_path, filename)
+                if _nr:
+                    return _nr
+                kind = await asyncio.to_thread(_search_kind, search_path, _pin_root(sandbox_dir))
+                if kind == "pdf":
+                    return (f"Report: '{filename}' is a PDF: its text is compressed, so it was NOT searched. Read it "
+                            f"with operation='read_chunked' (page=1…), or in execute: `pdftotext "
+                            f"'{_to_container_path(sandbox_dir, search_path)}' - | grep -n …`.")
             container_path = _to_container_path(sandbox_dir, search_path)
-            escaped_path = shlex.quote(container_path)
         else:
             # Scope the default search to the ACTIVE workspace. The rg
             # command runs at the container root (/workspace), so a bare "."
@@ -8130,11 +8260,9 @@ async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None
             # — matches from other projects came back with paths the scoped
             # read op couldn't resolve. "/workspace" when unscoped (same
             # tree as "." was), "/workspace/projects/<id>" when scoped.
-            escaped_path = shlex.quote(
-                _to_container_path(sandbox_dir, Path(sandbox_dir)))
-
-        pattern = str(pattern).strip("'\"") # Strip accidental quotes
-        escaped_pattern = shlex.quote(pattern)
+            container_path = _to_container_path(sandbox_dir, Path(sandbox_dir))
+        escaped_path = shlex.quote(container_path)
+        pattern = str(pattern)
 
         pretty_log("File Search", f"'{pattern}' in {filename or 'workspace'}", icon=Icons.TOOL_FILE_S)
 
@@ -8145,52 +8273,104 @@ async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None
         # hidden files always (.env); git-ignored files only when the call
         # names a path — a whole-workspace search through node_modules/.venv
         # flooded the head+tail cap and dropped the project's own hits (review)
+        # §5BB: a text file named by path is searched past a NUL byte too.
         _rg = ("rg --line-number --no-heading --color=never --max-columns=300 "
-               "--hidden --glob '!.git' " + ("--no-ignore-vcs " if filename else ""))
-        cmd = f"{_rg}-e {escaped_pattern} {escaped_path}"
-        output, exit_code = await asyncio.to_thread(sandbox_manager.execute, cmd, timeout=20)
-        _as_text_note = ""
-        if exit_code == 2 and "regex parse error" in str(output or ""):
-            # the schema says "exact text": `print(` is a broken regex, not a
-            # failed search — search it as plain text (§4LL review)
-            output, exit_code = await asyncio.to_thread(
-                sandbox_manager.execute, f"{_rg}-F -e {escaped_pattern} {escaped_path}", timeout=20)
-            _as_text_note = (f" [searched as plain text: '{pattern}' is not a valid regular "
-                             f"expression]")
-        if exit_code == 2:
+               "--hidden --glob '!.git' " + ("--no-ignore-vcs " if filename else "")
+               + ("--text " if kind in ("text", "not utf-8") else ""))
+        _rg_wide = "rg --files-with-matches --color=never --hidden --glob '!.git' --no-ignore --text "
+
+        def _run(flags: str, timeout: int = _SEARCH_TIMEOUT_S):
+            out, code = sandbox_manager.execute(f"{flags} {escaped_path}", timeout=timeout)
+            out = str(out or "")
+            if out.strip() == f"[SYSTEM ERROR]: Process failed (Exit {code}) with no output.":
+                out = ""                            # the docker layer's words for "it printed nothing"
+            return out, code
+
+        def _search(text: str):
+            """``(output, exit code, why only as plain text)``. The schema says "exact text" and the model also
+            sends regular expressions: both readings are searched, in one run. `f(3)`, `items[0]` and `$5` are valid
+            expressions that match something else, and were "NOT FOUND" (§5BB)."""
+            multi = "--multiline " if "\n" in text else ""
+            why = ""
+            if re.search(r"(?<!\\)\|\|", text):
+                why = "as a regular expression '||' matches every line"
+            else:
+                out, code = _run(_rg + multi + _readings(text))
+                if code == 2 and "regex parse error" in out:
+                    # `print(` is a broken regex, not a failed search (§4LL review)
+                    why = f"'{text}' is not a valid regular expression"
+            if why:
+                out, code = _run(f"{_rg}{multi}-F -e {shlex.quote(text)}")
+            return out, code, why
+
+        output, exit_code, _as_text = await asyncio.to_thread(_search, pattern)
+        notes = []
+        if _as_text:
+            notes.append(f"[searched as plain text: {_as_text}]")
+        inner = pattern[1:-1]
+        if exit_code == 1 and not output.strip() and inner.strip() and pattern[0] == pattern[-1] and pattern[0] in "'\"":
+            _out, _code, _ = await asyncio.to_thread(_search, inner)
+            if _code == 0 and _out.strip():
+                output, exit_code = _out, _code
+                notes = [f"[nothing matches with the quotes; these match {inner} without them]"]
+        stopped = exit_code in _TIMEOUT_CODES
+        _hits = [ln for ln in output.split("\n") if _RG_HIT_RE.match(ln)]
+        if stopped or exit_code == 2:
             # rg exits 2 when ANY file errored, even with matches printed —
             # keep the matches (review); fail only when nothing was found
-            _hits = [ln for ln in str(output or "").splitlines() if re.match(r"^[^:\n]+:\d+:", ln)]
             if not _hits:
                 return ToolOutcome.failed(
-                    f"Error: the search failed (rg exit 2): {str(output or '').strip()[:400]}",
-                    reason_code="search_error")
-            output = "\n".join(_hits) + "\n[note: some files could not be read and were skipped]"
-            exit_code = 0
-        if _as_text_note and exit_code == 0 and isinstance(output, str) and output.strip():
-            output = output.rstrip() + "\n" + _as_text_note.strip()
+                    (f"Error: the search was stopped after {_SEARCH_TIMEOUT_S} seconds, before it was through: whether "
+                     f"the pattern is there is NOT known. Name a smaller folder or a file with path=." if stopped else
+                     f"Error: the search failed (rg exit 2): {output.strip()[:400]}"),
+                    reason_code="search_timeout" if stopped else "search_error")
+            output = "\n".join(_hits)
+            notes.append(f"[INCOMPLETE: the search was stopped after {_SEARCH_TIMEOUT_S} seconds; there may be more "
+                         f"matches — name a smaller folder with path=]" if stopped else
+                         "[note: some files could not be read and were skipped]")
+        elif exit_code != 0 and output.strip():
+            # not rg's answer: the sandbox itself failed
+            return ToolOutcome.failed(f"Error: the search could not run: {output.strip()[:400]}",
+                                      reason_code="search_error")
+        elif exit_code == 0 and not _as_text and _hits and not _RG_META.isdisjoint(pattern) \
+                and all(pattern in ln for ln in _hits):
+            # every line shown holds the pattern as it was typed: say so when the expression itself matches nothing
+            _out, _code = await asyncio.to_thread(_run, f"{_rg}--quiet -e {shlex.quote(pattern)}")
+            if _code == 1:
+                notes.append("[matched as plain text; as a regular expression the pattern matches nothing]")
 
         # rg exits 1 to mean "no matches" — a successful query with an empty
-        # result, not a failure. The docker layer substitutes "[SYSTEM
-        # ERROR]: Process failed (Exit 1) with no output." for empty output
-        # before we see it, so the friendly no-matches fallback below never
-        # fired and the model read its own successful verification as a tool
-        # failure (observed live 2026-07-14: three identical searches burned
-        # verification turns because "artifacts gone" was indistinguishable
-        # from "search broken"). Mirrors execute.py's grep-exit-1
-        # normalization. rg signals real errors with exit 2 + stderr, which
-        # still passes through untouched.
-        _out_stripped = (output or "").strip() if isinstance(output, str) else ""
-        if exit_code == 1 and (
-                not _out_stripped
-                or _out_stripped == "[SYSTEM ERROR]: Process failed (Exit 1) with no output."):
-            _dup_note = (
-                " [NOTE: your 'filename' arrived identical to the pattern — "
-                "suspected upstream argument duplication; the whole "
-                "workspace was searched.]" if _healed_dup_filename else "")
+        # result, not a failure (observed live 2026-07-14: three identical
+        # searches burned verification turns because "artifacts gone" was
+        # indistinguishable from "search broken").
+        if exit_code == 1:
+            if _healed_dup_filename:
+                notes.append("[NOTE: your 'filename' arrived identical to the pattern — suspected upstream argument "
+                             "duplication; the whole workspace was searched.]")
+            if kind == "binary":
+                notes.append(f"['{filename}' is a binary file: only its raw bytes were searched]")
+            if kind == "not utf-8" and not pattern.isascii():
+                notes.append(f"['{filename}' is not UTF-8, so letters outside ASCII cannot match in it; search for a "
+                             f"part without them]")
+            if kind == "folder":
+                # §5BB: "NOT FOUND" also covered the files a folder search leaves out: git-ignored ones, and
+                # those with a NUL byte. Only an empty answer pays for this second look.
+                flags = f"-F -e {shlex.quote(pattern)}" if _as_text else _readings(pattern)
+                _out, _code = await asyncio.to_thread(
+                    _run, _rg_wide + ("--multiline " if "\n" in pattern else "") + flags, 10)
+                _left = [ln for ln in _out.split("\n") if ln.startswith("/")]
+                if _left:
+                    return (f"Report: '{pattern}' is in no file this search covers, but it IS in {len(_left)} that it "
+                            f"leaves out (git-ignored, or with binary data in them): {', '.join(_left[:10])}"
+                            f"{' …' if len(_left) > 10 else ''}. Name one with path= to see the lines."
+                            + "".join(" " + n for n in notes))
+                if _code not in (0, 1):
+                    notes.append("[git-ignored files and files with binary data in them were not all searched]")
             return (f"Report: No matches found for '{pattern}'. (rg exited 1, "
                     f"which for a search means the pattern was NOT FOUND — "
-                    f"the search itself did not fail.){_dup_note}{_as_text_note}")
+                    f"the search itself did not fail.){''.join(' ' + n for n in notes)}")
+        if notes and output.strip():
+            output = output.rstrip() + "\n" + "\n".join(notes)
 
         # Cap search output but keep BOTH head and tail. Without the tail
         # we'd silently hide the last matches in the file, which is the
@@ -8226,13 +8406,69 @@ async def tool_file_search(pattern: str, sandbox_dir: Path, filename: str = None
             )
         return output if output.strip() else "Report: No matches found. (Tip: Use list_files to verify the path)"
 
-    except ValueError as ve: return str(ve)
-    except Exception as e: return f"Error: {e}"
+    except (ValueError, RuntimeError) as ve: return _error_text(ve)
+    except Exception as e: return _error_text(e)
+
+_FIND_SHOWN = 100
+_FIND_READ = 5000          # paths taken from one find run
+
+
+def _glob_braces(pattern: str, most: int = 64) -> list:
+    """``*.{ts,tsx}`` as the plain globs it stands for (find knows no braces); the pattern itself when it has none."""
+    done, todo = [], [pattern]
+    while todo and len(done) + len(todo) <= most:
+        p = todo.pop(0)
+        m = re.search(r"\{([^{}]*,[^{}]*)\}", p)
+        if m is None:
+            done.append(p)
+        else:
+            todo += [p[:m.start()] + alt + p[m.end():] for alt in m.group(1).split(",")]
+    return list(dict.fromkeys(done + todo))
+
+
+def _glob_regex(pattern: str) -> str:
+    """The regular expression of a glob with folders in it: ``*`` stays inside one folder, ``**`` is any depth."""
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pattern[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            out, i = out + "[^/]", i + 1
+        elif pattern[i] == "[" and pattern.find("]", i + 2) > 0:
+            j = pattern.index("]", i + 2)
+            body = pattern[i + 1:j]
+            neg = body[0] in "!^"
+            body = re.sub(r"([\\\[&~|^])", r"\\\1", body[1:] if neg else body)
+            out, i = out + f"[{'^' if neg else ''}{body}]", j + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return out
+
 
 async def tool_find_files(pattern: str, sandbox_manager, path: str = ".", sandbox_dir: Path = None):
     if not pattern: return "Error: 'pattern' is required for find operation."
     pretty_log("Find Files", f"'{pattern}' in {path}", icon=Icons.TOOL_FILE_S)
     try:
+        if sandbox_manager is None:
+            return _no_sandbox("find")
+        glob = str(pattern)
+        while glob.startswith("./"):
+            glob = glob[2:]
+        if glob.endswith("/"):
+            glob += "**"                      # a folder: what is in it
+        by_path = "/" in glob
+        parts = glob.split("/")
+        if by_path and (parts[0] == "" or ".." in parts):
+            # `/workspace/src/*.ts`, `../x/*.py`: the folders before the first wildcard are the place to look in
+            n = next((i for i, c in enumerate(parts[:-1]) if re.search(r"[*?\[{]", c)), len(parts) - 1)
+            head = "/".join(parts[:n]) or "/"
+            path = head if parts[0] == "" else f"{path or '.'}/{head}"
+            parts = parts[n:]
+            glob = "/".join(parts)
         # Normalize the path the same way `tool_file_search` does: if
         # the caller hands us a HOST-absolute path that points inside
         # the sandbox, translate it to its container-visible
@@ -8250,30 +8486,99 @@ async def tool_find_files(pattern: str, sandbox_manager, path: str = ".", sandbo
             else:
                 try:
                     resolved = _get_safe_path(sandbox_dir, path)
-                    if not resolved.exists():
-                        # Read-only root fallback — the dir may live at the
-                        # sandbox ROOT (execute-created), outside the project.
-                        fb = _scoped_root_fallback(sandbox_dir, path)
-                        if fb is not None:
-                            resolved = fb
-                    search_path = _to_container_path(sandbox_dir, resolved)
                 except ValueError:
                     # Outside-sandbox traversal — surface clearly rather than
                     # silently searching the wrong tree.
                     return f"Error: path '{path}' resolves outside the sandbox."
-        # The sandbox runs commands WITHOUT a shell (docker exec splits the
-        # string into argv), so a bare `| head` would be passed as literal
-        # args to `find`. Wrap the whole pipeline in `sh -c` so the pipe is
-        # interpreted (mirrors the `bash -c` pattern in execute.py).
-        _inner = f"find {shlex.quote(search_path)} -type f -name {shlex.quote(pattern)} -not -path '*/\\.*' -not -path '*/node_modules/*' -not -path '*/__pycache__/*' | head -n 100"
-        cmd = f"sh -c {shlex.quote(_inner)}"
-        output, exit_code = await asyncio.to_thread(sandbox_manager.execute, cmd, timeout=15)
-        if not output.strip():
-            return "Report: No files found matching that pattern."
-        if len(output.strip().splitlines()) >= 100:       # §4PE: 100 names read as "all"
-            output = output.rstrip("\n") + "\n[Note: the listing is capped at 100 names — there may be more; narrow the pattern or the path.]"
-        return output
-    except Exception as e: return f"Error: {e}"
+                if not resolved.exists():
+                    # Read-only root fallback — the dir may live at the
+                    # sandbox ROOT (execute-created), outside the project.
+                    fb = _scoped_root_fallback(sandbox_dir, path)
+                    if fb is None:
+                        return await asyncio.to_thread(_missing_file_message, path, sandbox_dir)
+                    resolved = fb
+                search_path = _to_container_path(sandbox_dir, resolved)
+
+        globs = _glob_braces(glob)
+        plain_root = re.sub(r"([\\*?\[])", r"\\\1", search_path)       # as a -path pattern: itself
+        if by_path:
+            # find's `*` crosses folders: a wide net here, the exact glob below
+            tests = [f"-path {shlex.quote(plain_root + '/*' + re.sub(r'[*][*]+/?', '*', g))}" for g in globs]
+        else:
+            tests = [f"-name {shlex.quote(g)}" for g in globs]
+        # Hidden files and folders and dependency folders are left out below the folder that was named, unless the
+        # pattern itself names one (§5BB: they were left out even when named).
+        hidden = any(c.startswith(".") for c in parts)
+        skip = [n for n in (".git", "node_modules", "__pycache__") if n not in parts] + ([] if hidden else [".*"])
+
+        def _find(skipped):
+            """``(paths, skipped folders, other output, exit code, cut at _FIND_READ)`` of one run."""
+            # `-prune` alone would let a hidden FILE through to the tests on the right of -o
+            prune = ("" if not skipped else
+                     "\\( " + " -o ".join(f"-name {shlex.quote(n)}" for n in skipped)
+                     + f" \\) ! -path {shlex.quote(plain_root)} -prune \\( ! -type d -o -print \\) -o ")
+            # The sandbox runs commands WITHOUT a shell (docker exec splits the
+            # string into argv), so a bare `| head` would be passed as literal
+            # args to `find`. Wrap the whole pipeline in `sh -c` so the pipe is
+            # interpreted (mirrors the `bash -c` pattern in execute.py).
+            _inner = (f"find {shlex.quote(search_path)} {prune}\\( -type f -o -type l \\) "
+                      f"\\( {' -o '.join(tests)} \\) -print | head -n {_FIND_READ}")
+            output, code = sandbox_manager.execute(f"sh -c {shlex.quote(_inner)}", timeout=_FIND_TIMEOUT_S)
+            paths, other = [], []
+            lines = str(output or "").split("\n")
+            for ln in lines:
+                if ln.startswith(("/", "./")) or ln == search_path:
+                    paths.append(ln)
+                elif paths and ln and not ln.startswith("find: "):
+                    paths[-1] += "\n" + ln            # a line break in a file name
+                elif ln.strip():
+                    other.append(ln)
+            named = {n for n in skipped if n != ".*"}
+            left = [x for x in paths if x != search_path and
+                    (x.rsplit("/", 1)[-1] in named or (".*" in skipped and x.rsplit("/", 1)[-1].startswith(".")))]
+            found = sorted(set(paths) - set(left))
+            if by_path:
+                rx = "(?:" + "|".join(_glob_regex(g) for g in globs) + ")"
+                root = re.escape(search_path.rstrip("/")) + "/"
+                # from the folder that was searched; else the same path further down
+                found = ([x for x in found if re.fullmatch(root + rx, x, re.S)]
+                         or [x for x in found if re.fullmatch(root + "(?:.*/)?" + rx, x, re.S)])
+            return found, left, other, code, len(lines) > _FIND_READ
+
+        found, left, other, code, cut = await asyncio.to_thread(_find, skip)
+        notes = []
+        if not found and code not in _TIMEOUT_CODES and not (other and not left and code != 0):
+            again, _l, other2, code2, cut2 = await asyncio.to_thread(_find, [])
+            if again:
+                found, left, other, code, cut = again, [], other2, code2, cut2
+                notes.append("[Found only among what a find leaves out: hidden files and folders, node_modules, "
+                             "__pycache__.]")
+            elif code2 in _TIMEOUT_CODES:
+                notes.append("[Hidden folders and node_modules were not all looked through.]")
+        if code in _TIMEOUT_CODES:
+            if not found:
+                return ToolOutcome.failed(
+                    f"Error: the find was stopped after {_FIND_TIMEOUT_S} seconds, before it was through: whether such "
+                    f"a file exists is NOT known. Name a smaller folder with path=.", reason_code="find_timeout")
+            notes.append(f"[INCOMPLETE: the find was stopped after {_FIND_TIMEOUT_S} seconds; there may be more — "
+                         f"name a smaller folder with path=.]")
+        elif other:
+            if not found and not all(ln.startswith("find: ") for ln in other):
+                return ToolOutcome.failed(f"Error: the find could not run: {' '.join(other)[:400]}",
+                                          reason_code="find_error")
+            notes.append("[Some folders could not be read.]")
+        if not found:
+            return " ".join(["Report: No files found matching that pattern."] + notes)
+        if any(x.endswith("/node_modules") for x in left):
+            notes.append("[node_modules was not looked into; name it with path= to do so.]")
+        if len(found) > _FIND_SHOWN:                      # §4PE: 100 names read as "all"
+            notes.append(f"[Note: the listing is capped at {_FIND_SHOWN} names — {'more than ' if cut else ''}"
+                         f"{len(found):,} match; narrow the pattern or the path.]")
+        elif cut:
+            notes.append("[There may be more matches; narrow the pattern or the path.]")
+        return "\n".join(found[:_FIND_SHOWN] + notes) + "\n"
+    except (ValueError, RuntimeError) as e: return _error_text(e)
+    except Exception as e: return _error_text(e)
 
 _BINARY_MAGIC = (
     (b"\xff\xd8\xff", "JPEG image"),
@@ -8289,6 +8594,8 @@ _BINARY_MAGIC = (
 )
 
 
+#: §5BB: the most of a source file `outline` parses; a longer one says so
+_OUTLINE_MAX_BYTES = 16 * 1024 * 1024
 #: §4XC r1: the most of a PDF `read_chunked` reads into memory to page it
 _PDF_READ_CAP = 256 * 1024 * 1024
 
@@ -8333,11 +8640,9 @@ async def tool_inspect_file(filename: str, sandbox_dir: Path, lines: int = 10):
         if not path.exists():
             fb = _scoped_root_fallback(sandbox_dir, filename)
             if fb is None:
-                return _missing_file_message(filename, sandbox_dir)
+                return await asyncio.to_thread(_missing_file_message, filename, sandbox_dir)
             path = fb
-            _fb_note = (f"NOTE: serving the sandbox-ROOT copy "
-                        f"'{_to_container_path(sandbox_dir, fb)}' (not in this "
-                        f"project's workspace).\n")
+            _fb_note = _root_copy_note(sandbox_dir, fb)
         # Binary sniff, as `read` / `read_chunked` already do. Without it a
         # JPEG "peek" returned its first ten newline-delimited runs of
         # JFIF/Exif/ICC bytes as text (req 2422eb25, 2026-09-06). This is NOT
@@ -8347,23 +8652,29 @@ async def tool_inspect_file(filename: str, sandbox_dir: Path, lines: int = 10):
         if _nr:
             return _nr
         _root = _pin_root(sandbox_dir)          # §4XC r1: the reads below walk from here
+
+        def _read_peek():
+            with _open_pinned(path, _root) as f:
+                head = f.read(8192)
+                utf16 = utf16_encoding(head)
+                if not utf16 and _looks_like_binary(head):
+                    return _binary_peek_summary(path, filename, root=_root)
+                f.seek(0)
+                src = LineSource(f, utf16)
+                picked, cut_off = _take_lines(src, 1, lines, _LINE_RANGE_MAX_BYTES)
+                if not picked:
+                    return f"'{filename}' is empty (0 bytes)."
+                if cut_off and src.more() and len(picked) < lines:
+                    picked.append(f"[... cut at {_LINE_RANGE_MAX_BYTES // 1024} KB after line {len(picked)}; "
+                                  f"operation='read' with start_line={len(picked) + 1} continues]")
+            return "\n".join(picked)
+
         try:
-            if _looks_like_binary(_read_head(path, 8192, root=_root)):
-                return _fb_note + _binary_peek_summary(path, filename, root=_root)
+            return _fb_note + await asyncio.to_thread(_read_peek)
         except OSError as oe:
             return f"Error: failed to read '{filename}': {oe}"
-        def _read_peek():
-            content = []
-            with _open_pinned(path, _root, 'r', encoding='utf-8', errors='replace') as f:
-                for _ in range(lines):
-                    line = f.readline()
-                    if not line: break
-                    content.append(line.strip())
-            return "\n".join(content)
-
-        return _fb_note + await asyncio.to_thread(_read_peek)
-    except ValueError as ve: return str(ve)
-    except Exception as e: return f"Error: {e}"
+    except ValueError as ve: return _error_text(ve)
+    except Exception as e: return _error_text(e)
 
 async def tool_copy_file(src_name: str, dest_name: str, sandbox_dir: Path):
     """Copy a file or directory within the sandbox.
@@ -8619,11 +8930,13 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
 
     try:
         path = _get_safe_path(sandbox_dir, filename)
+        _fb_note = ""
         if not path.exists():
             fb = _scoped_root_fallback(sandbox_dir, filename)
             if fb is None:
-                return _missing_file_message(filename, sandbox_dir)
+                return await asyncio.to_thread(_missing_file_message, filename, sandbox_dir)
             path = fb
+            _fb_note = _root_copy_note(sandbox_dir, fb)
 
         # Ensure page and chunk_size are integers
         try:
@@ -8632,10 +8945,10 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
         except:
             page = 1
             
+        max_chunk = max(80000, int(max_context * 3.5 * 0.2))
         try:
             chunk_size = int(chunk_size)
             if chunk_size < 1000: chunk_size = 1000
-            max_chunk = max(80000, int(max_context * 3.5 * 0.2))
             if chunk_size > max_chunk: chunk_size = max_chunk # dynamic cap sanity
         except:
             chunk_size = 32000
@@ -8651,7 +8964,8 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
             # served as page 1); declare nonlocal so that assignment doesn't
             # shadow the enclosing parameter and UnboundLocalError the reads.
             nonlocal page
-            if str(filename).lower().endswith(".pdf"):
+            head = _read_head(path, 8192, root=_root)
+            if head.startswith(b"%PDF-") or str(filename).lower().endswith(".pdf"):
                 try:
                     import pymupdf
                 except ImportError:
@@ -8665,6 +8979,11 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
                     return (f"Error: '{filename}' is over {_PDF_READ_CAP // (1024 * 1024)} MB — too large "
                             f"to page through here; use knowledge_base(action='ingest_document').")
                 doc = pymupdf.open(stream=_pdf, filetype="pdf")
+                if doc.needs_pass:
+                    doc.close()
+                    return (f"Error: '{filename}' is protected with a password, so its text cannot be read. "
+                            f"Ask the user for the password or an open copy (with the password: "
+                            f"`pdftotext -upw <password> '{_to_container_path(sandbox_dir, path)}' -` in execute).")
                 total_pages = len(doc)
                 
                 if page > total_pages:
@@ -8683,9 +9002,15 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
                 text = doc[page - 1].get_text()
                 last = page >= total_pages
                 doc.close()
+                if not text.strip():
+                    text = (f"[This page holds no text — it is a scan, a picture or blank. To read it: "
+                            f"vision_analysis(action='extract_text_pdf', target='{filename}').]")
                 if len(text) > chunk_size:                     # §4PF (F11): a page is bounded like a text chunk
+                    _more = (f"raise chunk_size (up to {max_chunk:,}) for the rest" if chunk_size < max_chunk else
+                             f"all of it: `pdftotext -f {page} -l {page} "
+                             f"'{_to_container_path(sandbox_dir, path)}' page.txt` in execute, then read page.txt")
                     text = text[:chunk_size] + (f"\n[… page {page} has {len(text):,} chars; the first "
-                                                f"{chunk_size:,} are shown — raise chunk_size for the rest]")
+                                                f"{chunk_size:,} are shown — {_more}]")
                 tail = (
                     f"\n[End of PDF — page {page} is the last of {total_pages}; do not request page {page+1}.]"
                     if last else
@@ -8694,6 +9019,9 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
                 return f"[PDF Data - Page {page} of {total_pages}]\n{text}{tail}"
             else:
                 # Text-based file reading with overlap
+                utf16 = utf16_encoding(head)
+                if not utf16 and _looks_like_binary(head):       # §5BB: as `read` and `inspect`
+                    return "Error: this cannot be read as text. " + _binary_peek_summary(path, filename, root=_root)
                 file_size = _lstat_pinned(_root, path).st_size
                 overlap = min(200, chunk_size // 4)
                 
@@ -8730,9 +9058,25 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
                 read_amount = chunk_size
 
                 with _open_pinned(path, _root, "rb") as f:
-                    f.seek(start_byte)
-                    raw_bytes = f.read(read_amount)
-                text = raw_bytes.decode("utf-8", errors="ignore")
+                    # §5BB: 3 bytes more on each side tell a character the border splits (left to the next
+                    # section) from a byte that is not UTF-8 (shown as U+FFFD; both were dropped in silence)
+                    before = min(3, start_byte)
+                    f.seek(start_byte - before)
+                    raw_bytes = f.read(before + read_amount + 3)
+                if utf16:
+                    # two-byte units; a surrogate pair the border splits is whole in the neighbouring section
+                    a, b = before - start_byte % 2, before + read_amount - (start_byte + read_amount) % 2
+                    text = raw_bytes[a:b].decode(utf16, "surrogatepass").lstrip("\ufeff" if page == 1 else "")
+                    text = re.sub(r"\A[\udc00-\udfff]|[\ud800-\udbff]\Z", "", text)
+                    text = re.sub(r"[\ud800-\udfff]", "\ufffd", text)
+                else:
+                    window = raw_bytes[before:before + read_amount]
+                    if b"\x00" in window and not window.strip(b"\x00"):
+                        text = f"[{len(window):,} NUL bytes, no text]"
+                    elif b"\x00" in window and _looks_like_binary(window[:8192]) and page > 1:
+                        text = f"[{len(window):,} bytes of binary data, no text]"
+                    else:
+                        text = show_nuls(decode_window(raw_bytes, before, before + read_amount))
 
                 # End-aware footer: on the LAST section, telling the model to
                 # "use page=N+1 to continue" is exactly what produced the
@@ -8749,17 +9093,42 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
                     else:
                         footer = (
                             f"End of Section {page} — this is the LAST section "
-                            f"({total_pages} total). You have now read the whole "
-                            f"file; do NOT request page {page+1} (it does not exist)."
+                            f"({total_pages} total); do NOT request page {page+1} (it does not exist)."
                         )
                 else:
                     footer = f"End of Section {page}. Use page={page+1} to continue reading"
                 return f"--- [TEXT DATA - Section {page} of {total_pages}] ---\n\n{text}\n\n--- [{footer}] ---"
 
-        return await asyncio.to_thread(_extract_chunk)
+        res = await asyncio.to_thread(_extract_chunk)
+        return res if res.startswith("Error") else _fb_note + res
         
-    except ValueError as ve: return str(ve)
-    except Exception as e: return f"Error reading document: {e}"
+    except ValueError as ve: return _error_text(ve)
+    except Exception as e: return "Error reading document: " + _error_text(e).removeprefix("Error: ")
+
+
+
+def _mark_chunk_read(sandbox_dir, target_path, shown: str, chunk_size, max_context) -> None:
+    """What a `read_chunked` answer showed of its file (`_mark_read`)."""
+    path = _get_safe_path(sandbox_dir, target_path)
+    pdf = re.search(r"(?m)^\[PDF Data - Page (\d+) of (\d+)\]", shown[:600])
+    if pdf:
+        # §4TJ: pages, not bytes (one page of a 35 KB PDF counted as 90%, every page of a 10 MB one as 2%). A page
+        # cut at the chunk size, or one with no text (a scan: nothing was seen) earns nothing
+        if "\n[This page holds no text" not in shown[:900] and not re.search(
+                r"\n\[… page \d+ has [\d,]+ chars; the first [\d,]+ are shown", shown[-700:]):
+            _mark_read(path, page=int(pdf.group(1)), pages_total=int(pdf.group(2)))
+        return
+    text = re.search(r"(?m)^--- \[TEXT DATA - Section (\d+) of \d+\] ---", shown[:600])   # the section SERVED
+    if not text:
+        return
+    try:
+        size = int(chunk_size)
+    except (TypeError, ValueError):
+        size = 32000
+    size = min(max(1000, size), max(80000, int(max_context * 3.5 * 0.2)))      # the reader's clamp (reader M2)
+    at = (int(text.group(1)) - 1) * (size - min(200, size // 4))                 # …and its stride
+    _mark_read(path, byte_from=at, byte_to=at + size - 1)
+
 
 # Unified router
 _PROJECT_DIR_RE = re.compile(r"projects/([0-9a-f]{12})(?:/|$)")
@@ -9744,10 +10113,11 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
                     # §4TJ: a line cut at the cap was not seen. Counted, one read of a
                     # 500 KB minified file made 81% of it "read"
                     if not (_shown.group(1) == _shown.group(2) and "[... line truncated: " in str(_rd)[-400:]):
-                        _mark_read(_get_safe_path(sandbox_dir, target_path),
+                        await asyncio.to_thread(
+                            _mark_read, _get_safe_path(sandbox_dir, target_path),
                                    start=int(_shown.group(1)), end=int(_shown.group(2)))
                 elif _start is None and _end is None:
-                    _mark_read(_get_safe_path(sandbox_dir, target_path), whole=True)
+                    await asyncio.to_thread(_mark_read, _get_safe_path(sandbox_dir, target_path), whole=True)
             except Exception:  # noqa: BLE001
                 pass
         if not str(_rd).startswith("Error"):
@@ -9803,28 +10173,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
                     pass
         if not str(_ck).startswith("Error"):
             try:                                                            # §4OE-2; §4OG-1 (h): one page = its byte range
-                _pg = max(1, int(page or 1))
-                try:
-                    _cs = int(chunk_size)
-                except (TypeError, ValueError):
-                    _cs = 32000
-                _cs = min(max(1000, _cs), max(80000, int(max_context * 3.5 * 0.2)))   # the reader's clamp (reader M2)
-                _eff = _cs - min(200, _cs // 4)                                          # …and its stride
-                if str(target_path).lower().endswith(".pdf"):
-                    # §4TJ: pages, not bytes (one page of a 35 KB PDF counted as 90%, every
-                    # page of a 10 MB one as 2%). A page cut at the chunk size, one past
-                    # the end or one with no text (a scan: nothing was seen) earns nothing
-                    _pdf = re.match(r"\[PDF Data - Page (\d+) of (\d+)\]", str(_ck))
-                    _body = str(_ck).split("\n", 1)[-1].rsplit("\n", 1)[0]
-                    if _pdf and _body.strip() and not re.search(
-                            r"\n\[… page \d+ has [\d,]+ chars; the first [\d,]+ are shown", str(_ck)[-400:]):
-                        _mark_read(_get_safe_path(sandbox_dir, target_path),
-                                   page=int(_pdf.group(1)), pages_total=int(_pdf.group(2)))
-                elif not _looks_like_binary(_read_head(_get_safe_path(sandbox_dir, target_path), 8192,
-                                                       root=_pin_root(sandbox_dir))):
-                    # §4TJ: a binary's page is its bytes with half of them dropped: nothing seen
-                    _mark_read(_get_safe_path(sandbox_dir, target_path),
-                               byte_from=(_pg - 1) * _eff, byte_to=(_pg - 1) * _eff + _cs - 1)
+                await asyncio.to_thread(_mark_chunk_read, sandbox_dir, target_path, str(_ck), chunk_size, max_context)
             except Exception:  # noqa: BLE001
                 pass
         return _ck
@@ -9834,22 +10183,38 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
         # knowing a function is at line 120 is not having seen line 120.
         from .outline import outline_source, render_outline
         pretty_log("File Outline", str(target_path), icon=Icons.TOOL_FILE_O)
+        _note = ""
         try:
             _p = _get_safe_path(sandbox_dir, target_path)
-        except ValueError as ve:
-            return str(ve)
+        except (ValueError, OSError, RuntimeError) as ve:      # RuntimeError: a link that leads back to itself
+            return _error_text(ve)
+        if not _p.exists():
+            _fb = _scoped_root_fallback(sandbox_dir, target_path)
+            if _fb is None:
+                return await asyncio.to_thread(_missing_file_message, target_path, sandbox_dir)
+            _p, _note = _fb, _root_copy_note(sandbox_dir, _fb)
         _nr = _nonregular_refusal(_p, target_path)      # §4PE: a FIFO was reported as nonexistent
         if _nr:
             return _nr
-        if not _p.exists() or not _p.is_file():
-            return _missing_file_message(target_path, sandbox_dir)
+
+        def _outline():
+            from ..utils.host_paths import read_capped
+            root = _pin_root(sandbox_dir)
+            head = _read_head(_p, 8192, root=root)
+            utf16 = utf16_encoding(head)
+            if not utf16 and _looks_like_binary(head):
+                return "Error: this has no outline. " + _binary_peek_summary(_p, target_path, root=root)
+            raw = read_capped(_p, _OUTLINE_MAX_BYTES + 1, root=root)           # §4XC r1
+            part = len(raw) > _OUTLINE_MAX_BYTES
+            syms, method = outline_source(raw[:_OUTLINE_MAX_BYTES].decode("utf-16" if utf16 else "utf-8", "replace"),
+                                          str(target_path))
+            return _note + render_outline(
+                syms, str(target_path), method,
+                note=(f"[only the first {_OUTLINE_MAX_BYTES >> 20} MB of the file were looked at]" if part else ""))
         try:
-            _src = await asyncio.to_thread(_read_sandbox_text, _p, sandbox_dir)   # §4XC r1
+            return await asyncio.to_thread(_outline)
         except (OSError, ValueError) as oe:
             return f"Error: failed to read '{target_path}': {oe}"
-        _syms, _method = await asyncio.to_thread(
-            outline_source, _src, str(target_path))
-        return render_outline(_syms, str(target_path), _method)
     elif operation == "symbols":
         # §4KB step 5b. Project-wide DEFINITION lookup. Uses is a different
         # question with a better existing answer (`search` is ripgrep), and
@@ -9874,8 +10239,11 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
     elif operation == "inspect":
         # `lines` used to be dropped here, so the model could never widen the
         # peek; tool_inspect_file coerces bad values back to the default.
-        return await tool_inspect_file(target_path, sandbox_dir,
-                                       lines=kwargs.get("lines", 10))
+        _peek = await tool_inspect_file(target_path, sandbox_dir,
+                                        lines=kwargs.get("lines", 10))
+        if read_budget is not None and read_budget.remaining > 0:
+            read_budget.charge(len(_peek))
+        return _peek
     elif operation == "write":
         _app = kwargs.get("append")
         _app = _app is True or str(_app).strip().lower() in ("true", "1", "yes")
