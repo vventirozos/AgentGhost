@@ -64757,6 +64757,19 @@ Decided by the operator: (1) logins last between browser calls; (2) a question a
 - Lessons: Playwright has no frame for the first request of a new tab (ask for it and it raises). ERR_ABORTED on a click is often a download. A page that waits for an unanswered navigation cannot be read: `evaluate` hangs. The network guard of the tests refuses invented hosts for curl also through a local proxy; that is right (a local proxy may be Tor), the test asks its own 127.0.0.1 server instead.
 - Open: a question from a timer in the 0.5 s after a click counts as the click's. Code run in the sandbox can read the login file.
 
+**Part w, round 3.**
+
+
+- The wait before a click used Playwright's `trial`, which sends the page real `pointerdown` and `click` events: a listener on `window` counted two clicks. A script in the page now checks the same things (shown, enabled, at rest, on top) without the mouse. Event counts are the same as before §5BD.
+- A click has the whole `timeout_ms` for the page's own handler (it was 3 s; a handler that works for 4 s ended as an error).
+- A step whose element is only in the tab before goes back only after its whole waiting time in the new tab. A slow sign-in page had the shop's form sent instead.
+- A file that an iframe starts during a `goto` is named, not saved. Only a `goto` that is itself the download keeps the file.
+- A file belongs to a step for up to 10 s while its request is open (an export), a question for 3 s. A single `click`, or a click as the last step, waits that long for an open request.
+- Upload wall: only the current message counts. It names the file, or it says "upload it" / "attach the file" and the workspace holds one file. "submit" alone opens nothing. A generic word counts when the name has no other ("my report", report.pdf).
+- Also: an unknown key is not called pressed; a field that the page draws anew is looked up again; a read after `goto` does not wait for `load`; the tool text says that a selector can be the words on a button.
+- Upload wall, last change: "upload it" also means a file written since the message came, and a short answer without an address ("yes, try again") stands for the message before it if that one asked to upload this file. The strict form refused both, which ordinary work needs. Limit: a private file that Ghost copies in the same request counts as made for it.
+
+
 ## §5BF — Splash 1.9.3: tried on eve, rolled back, Ghost made ready for it (operator 12-29: "upgrade splash to 1.9.3", "just upgrade it and restart, have a rollback plan")
 
 - **Tried and rolled back the same hour.** On Muse, 1.9.3 serves `enable_thinking: false` as effort low. Calls with a small reply limit ran out of it while reasoning: a one-word classification (8 tokens) empty 5 of 5, a query rewrite (60) usable 2 of 5. 1.9.2: all right.
