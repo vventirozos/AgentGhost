@@ -175,6 +175,17 @@ def test_a_thumb_taken_back_is_no_reason(tmp_path):
     assert [r["cause"] for r in M.reasons("down", v.recent, _at(minutes=3))] == [v.cause]
 
 
+def test_what_is_left_of_a_verdict_goes_to_what_still_stands():
+    """Fails where a reply's unhappy tone, back after its thumbs-down was taken off, is booked on that thumb."""
+    row = lambda k, kind, dp: {"at": f"2026-03-10T09:0{k}:00Z", "cause": kind, "kind": kind, "dp": dp, "de": 0.0,  # noqa: E731
+                               "about": "r1"}
+    rows = []
+    for k, (kind, dp) in enumerate((("sentiment", -0.08), ("thumb_down", -0.22), ("thumb_off", 0.22))):
+        rows = M.remember(rows, row(k, kind, dp), _at(minutes=k), 5)
+    left = {r["kind"]: M.push_of(r, _at(minutes=2))[0] for r in rows}
+    assert left == {"sentiment": pytest.approx(-0.08, abs=5e-3), "thumb_down": 0.0, "thumb_off": 0.0}
+
+
 def test_the_owners_word_replaces_every_push_before_it(tmp_path):
     """Fails where an event from before "be cheerful" is a reason afterwards, or where the owner's word wears off
     while it is held (a small turn after the hold was then named for the mood the owner had set)."""
@@ -296,6 +307,14 @@ def test_a_forget_takes_the_words_out_of_the_mood_journal(tmp_path):
     assert [r.get("note") for r in after] == [None, "a long week at work"]
     assert [{k: v for k, v in r.items() if k != "note"} for r in after] == \
         [{k: v for k, v in r.items() if k != "note"} for r in before]
+
+
+def test_the_note_of_the_turn_a_forgotten_fact_came_from_goes_with_it(tmp_path):
+    """Fails where only the words count: the note says "she is ill", the removed fact names Elena."""
+    sm = _noted(tmp_path, "she is ill", "a long week at work")
+    m = Matcher("", removed=[("Elena, the owner's sister, has the flu", _journal(sm)[0]["at"])])
+    asyncio.run(forget_said(m, "", self_model=sm))
+    assert [r.get("note") for r in _journal(sm)] == [None, "a long week at work"]
 
 
 def test_a_common_word_and_many_notes_are_shown_first(tmp_path):
