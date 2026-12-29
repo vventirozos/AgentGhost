@@ -144,7 +144,7 @@ _MEMBER_CAPABILITY_NOTICE = (
     "one of them, do not look for a way around it and do not search for download links: "
     "say plainly that it cannot be done on this channel, then answer as far as search "
     "results allow. Data the user wants you to work on must be pasted as text into the "
-    "message — any other uploaded document or data file cannot be read here, so never ask for one. "
+    "message — other uploaded documents and data files cannot be read here, so never ask for one. "
     # §4KS (2026-09-30): slack-b4c319b1 opened a joke with "I can do this without
     # tools — here goes:"; slack-8f0ef540 "evaluated" a linked post it could not
     # open by presenting another project's search snippet as that post's claims.

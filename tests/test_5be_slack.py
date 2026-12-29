@@ -366,6 +366,9 @@ def test_a_text_over_slacks_limit_is_posted_whole(tmp_path):
         assert len(posts) == 2 and all(len(p) < 40000 and p.count("```") == 2 for p in posts)
         assert "".join(posts).replace("```", "").split() == text.split()
         assert len(w.bot._REPLY_INDEX) == 2
+        w.slack.fail["chat.postMessage"] = [None, "lost500"]                # its second part gets lost on the way
+        await w.ask(MARKOS, "all of it", ch="C2")
+        assert w.slack.texts("C2") == posts
     run(tmp_path, s)
 
 
@@ -725,7 +728,7 @@ def test_both_texts_to_a_member_name_the_same_files(tmp_path):
     """Fails where the file's note names images only and the member's rules name PDFs too (K14)."""
     from ghost_agent.core.agent import _MEMBER_CAPABILITY_NOTICE as rules
     note = load_bot(tmp_path)._file_note("mu_1_kos.pdf", member=True)
-    assert "PDF" in note and "IMAGE or PDF" in rules and "any other uploaded document" in rules
+    assert "PDF" in note and "IMAGE or PDF" in rules and "other uploaded documents" in rules
 
 
 # ── K12: the status line goes ───────────────────────────────────────────────

@@ -457,7 +457,7 @@ def test_the_chat_route_sends_the_member_the_stripped_copy(tmp_path, stream, rol
 # ── (i) the notice says how to share data ─────────────────────────────
 
 def test_the_notice_says_to_paste_data():
-    assert ("Data the user wants you to work on must be pasted as text into the message — uploaded "
+    assert ("Data the user wants you to work on must be pasted as text into the message — other uploaded "
             "documents and data files cannot be read here, so never ask for one.") in A._MEMBER_CAPABILITY_NOTICE
 
 

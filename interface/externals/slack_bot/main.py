@@ -1972,9 +1972,10 @@ async def post_notice(say, text: str, thread_ts=None):
         return None
 
 
-async def _find_own_post(channel, thread_ts, after_ts):
+async def _find_own_post(channel, thread_ts, after_ts, known=()):
     """The newest post of this bot after `after_ts` that is on no record: the
-    one whose answer from Slack was lost. False when there is none, None when
+    one whose answer from Slack was lost. ``known``: the ts of the parts of
+    this answer that are posted already. False when there is none, None when
     Slack cannot be asked. (One turn per conversation at a time, so nothing
     else of the bot's is under way there.)"""
     try:
@@ -1986,7 +1987,7 @@ async def _find_own_post(channel, thread_ts, after_ts):
             resp = await app.client.conversations_history(channel=channel, oldest=str(after_ts), limit=200)
         found = [m for m in resp.get("messages") or []
                  if BOT_USER_ID and m.get("user") == BOT_USER_ID and float(m.get("ts") or 0) > after
-                 and str(m.get("text") or "").strip() and not lookup_reply(channel, m.get("ts"))
+                 and str(m.get("text") or "").strip() and m["ts"] not in known and not lookup_reply(channel, m["ts"])
                  and not is_bot_notice(m["text"]) and not _NOTIFICATION_RE.match(m["text"])]
     except Exception as e:  # noqa: BLE001
         logger.warning("could not look up whether the post arrived: %s", _why(e))
@@ -1996,7 +1997,7 @@ async def _find_own_post(channel, thread_ts, after_ts):
     return {"channel": channel, "ts": max(found, key=lambda m: float(m["ts"]))["ts"]}
 
 
-async def _post_once(say, text: str, thread_ts, after_ts):
+async def _post_once(say, text: str, thread_ts, after_ts, known=()):
     """Post `text` and return Slack's answer. A failure that may hide a
     delivered post is looked up first; only a post that is not there is sent
     again. Raises when it is not (or not known to be) delivered."""
@@ -2009,7 +2010,7 @@ async def _post_once(say, text: str, thread_ts, after_ts):
                 raise
             logger.warning("post unconfirmed (%s) — looking it up", _why(e))
             await asyncio.sleep(_LOOK_UP_AFTER_S)
-            there = await _find_own_post(getattr(say, "channel", None), thread_ts, after_ts)
+            there = await _find_own_post(getattr(say, "channel", None), thread_ts, after_ts, known)
             if there:
                 return there
             if there is None:
@@ -2029,7 +2030,7 @@ async def post_answer(say, text: str, thread_ts, request_id: str, after_ts=None)
     done, parts = [], split_for_slack(text)
     for part in parts:
         try:
-            done.append(await _post_once(say, part, thread_ts, after_ts))
+            done.append(await _post_once(say, part, thread_ts, after_ts, [p.get("ts") for p in done if p]))
         except Exception as e:  # noqa: BLE001
             unsure = _maybe_delivered(e)
             logger.error("ANSWER %s to Slack: request %s channel=%s thread=%s, part %d of %d, %d characters: %s",
@@ -2041,7 +2042,7 @@ async def post_answer(say, text: str, thread_ts, request_id: str, after_ts=None)
 
 
 async def _fetch_download(client, url: str, headers: dict, limit: float) -> tuple:
-    """(response headers holder, bytes) of an agent download, or (None, why).
+    """(the response, its bytes) of an agent download, or (None, why).
     Read in pieces: a file over `limit` bytes is never held in memory."""
     async with client.stream("GET", url, headers=headers) as resp:
         if resp.status_code != 200:
