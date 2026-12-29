@@ -369,6 +369,11 @@ class TestTheNewlyMigratedProducers:
             content = [v for k, v in zip(node.keys, node.values)
                        if isinstance(k, ast.Constant) and k.value == "content"]
             u = ast.unparse(content[0]) if content else ""
+            if u.startswith("empty_write_message("):       # §5BB: one refusal, built in one place, with its status
+                from ghost_agent.tools.file_system import empty_write_message
+                from ghost_agent.tools.outcome import ToolOutcome
+                assert isinstance(empty_write_message("a.py"), ToolOutcome)
+                continue
             if "ToolOutcome" not in u and "_TO." not in u:
                 bare.append((node.lineno, u[:70]))
         assert not bare, (

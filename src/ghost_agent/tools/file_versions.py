@@ -486,14 +486,19 @@ def _carry_exec_bits(version_id: str, mode: int, root: Path) -> None:
     """§5BB: `chmod +x run.sh` after this request's version was kept, then an overwrite of the same text: the version
     gets the execute bits too, or a restore brings back a script that does not start. Only for the same text, and
     only where the version may be read (a private file stays private). Never raises."""
+    from ..utils.host_paths import open_regular_under
     try:
         src = version_path(version_id, root)
         stored = stat.S_IMODE(os.lstat(src).st_mode) if src is not None else _MODE_NOT_RECORDED
         have = 0o600 if stored == _MODE_PRIVATE else stored
         bits = have | (mode & 0o111 & ((have & 0o444) >> 2))
         if stored != _MODE_NOT_RECORDED and bits != have and _holds_now(version_id, root):
-            os.chmod(src, bits, follow_symlinks=False)
-    except (OSError, ValueError, NotImplementedError):
+            fd = open_regular_under(_real_store(_store(root)), src)
+            try:
+                os.fchmod(fd, bits)
+            finally:
+                os.close(fd)
+    except (OSError, ValueError, TypeError):
         pass
 
 

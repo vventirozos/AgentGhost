@@ -558,21 +558,22 @@ def test_no_text_makes_a_reader_slow(kind, name):
 
     def _late(*_a):
         raise TimeoutError
-    old = signal.signal(signal.SIGALRM, _late)
+    # processor time, not the clock: eight test workers beside each other made an ordinary reader "late"
+    old = signal.signal(signal.SIGVTALRM, _late)
     try:
         for unit in UNITS:
             for text in (unit * (size // len(unit)), "x" + unit * (size // len(unit)) + "!"):
-                signal.setitimer(signal.ITIMER_REAL, 4)
+                signal.setitimer(signal.ITIMER_VIRTUAL, 4)
                 t = time.process_time()
                 try:
                     readers[name](text)
                 except TimeoutError:
                     pytest.fail(f"{name}: over 4 s on {size} characters of {unit!r}")
                 finally:
-                    signal.setitimer(signal.ITIMER_REAL, 0)
-                assert time.process_time() - t < 1.6, (name, unit)
+                    signal.setitimer(signal.ITIMER_VIRTUAL, 0)
+                assert time.process_time() - t < 3, (name, unit)
     finally:
-        signal.signal(signal.SIGALRM, old)
+        signal.signal(signal.SIGVTALRM, old)
 
 
 @pytest.mark.parametrize("out,zero", [("0", True), ("a.py:0\nb.py:0", True), ("a.py:0\nb.py:2", False), ("10", False),

@@ -64688,6 +64688,8 @@ Second reading (2 major, 7 minor), all fixed:
 - **Seen, not fixed:** "It contains 3 files, listed as,, and." The model had put the file names inside `[src: …]` markers; that is the limit §5BA left open, and it happens in ordinary file work.
 - **ripgrep 13 with `--crlf`** ends its own lines, and the file names of `-l`, with `\r\n`. The driver against the real container showed it, no test did.
 
-**Verification.** @@VERIFY@@
+**Verification.** Two confirming readers (commands and container; reading and editing) found one major each in the round-2 fixes, closed and, for the first, read again: ready. Mutants: 344 of 350 killed, the rest without effect or only on Linux. The network rule: 16,856 simulated runs, and once with the real Tor container: a program that kept asking a web site directly got out 55 times, each time through Tor, across failing docker calls and restarts of both containers. The real model on an empty home: eight file, command and service requests, all with the right stored result. 50,000 files: a plain search costs the same as before (0.40 s), one without a hit 0.92 s instead of 0.41 s. Full suite, 8 workers, 10 min 28 s, lint OK: three failures that need the real checkout and three new ones, fixed and their files run again (a by-path `chmod`, a refusal the status test could not see, a time limit by the clock instead of by processor time).
+
+**Limits.** A service started before this update has no log limit until it is restarted. The rules check of a silent docker cuts the network after 300 s, not at once; it needs somebody outside to have removed the rules. IPv6 rules are not read back. windows-1252 text is searched only when nothing else was found.
 
 **Rollback.** Nothing stored changes its form in a way the older version cannot read. It ignores the `…Zd` copies and `.ghost_folder@` records of the version store.
