@@ -271,6 +271,8 @@ def test_the_waiting_messages_of_that_conversation_teach_nothing_back(w):
     assert [w.journal.after_forgets(i) for i in items] == [None, None]
     assert w.journal.after_forgets(late) is None
     assert w.journal.after_forgets(other) == other
+    anew = {"ts": 9e12, "data": {"user": "My sister's boat is called Vesper again.", "text": "", "req_id": "req-9"}}
+    assert w.journal.after_forgets(anew) == anew, "a later request may tell it again"
 
 
 @pytest.mark.parametrize("again", ["remember", "profile"])
@@ -284,6 +286,7 @@ def test_told_again_later_it_is_known_again(w, again):
         _in("req-6", lambda: M.tool_knowledge_base(action="insert_fact", content="The sister's boat is called Vesper.",
                                                    memory_system=w.vm, profile_memory=w.pm, graph_memory=w.gm,
                                                    sandbox_dir=w.root / "box"))
+    assert not FG.standing(w.pm).says("The sister's boat is called Vesper.")
     assert "Vesper" in _recall(w)
     assert "41" not in _recall(w)
 
@@ -363,7 +366,8 @@ def test_a_reset_leaves_no_history_and_no_waiting_message(w):
     (SAID, "", True), ("Berth 41.", ASKED, True), ("My sister has a boat. It is called Vesper.", "", True),
     ("The name Vesper was stored, but it is now only a past value.", ASKED_AGAIN, True),
     ("Berth 41.", "", False), ("My neighbour's boat is called Vesper.", "", False), ("My sister's boat needs paint.", "", False),
-    ("Bus 41 is late.", "", False), ("Our cat Vesper sleeps.", "", False)])
+    ("Bus 41 is late.", "", False), ("Bus 41 to the museum was late again this morning.", ASKED, False),
+    ("Vesper sold 41 tickets.", "", False), ("Our cat Vesper sleeps.", "", False)])
 def test_what_says_a_deleted_entry(w, text, about, said):
     """Fails where one word was enough, or where a short answer lost the question that says what it is about."""
     FG.add(w.pm, [("relationships", "sister_boat_name", ["Vesper"]), ("relationships", "sister_boat_berth", ["41", "12"])])
