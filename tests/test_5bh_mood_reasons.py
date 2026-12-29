@@ -200,6 +200,18 @@ def test_the_owners_word_replaces_every_push_before_it(tmp_path):
     assert sm.mood(now=end + dt.timedelta(hours=3)).cause == OWNER_CAUSE       # one level lower: still his word
 
 
+def test_a_mood_still_marked_as_the_owners_names_the_owners_word(tmp_path):
+    """Fails where an event after the hold, harder than what is left of the owner's push but changing nothing you
+    can see, is the reason of a mood that is still shown as "set by the owner"."""
+    s = SelfStateThread(tmp_path)
+    _b, v = s.set_owner_mood("cheerful", M.ANCHOR_DIRECTION["cheerful"], 1, now=T0)
+    t, (dp, de) = M.parse_iso_utc(v.held_until) + dt.timedelta(hours=3), M.ANCHOR_DIRECTION["cheerful"]
+    s.nudge(0.2 * dp, 0.2 * de, "a great turn", M.KIND_TURN, now=t)
+    v = s.mood(now=t)
+    assert M.reasons("cheerful", v.recent, t)[0]["cause"] == "a great turn"
+    assert (v.label, v.intensity, v.source, v.cause) == ("cheerful", 1, M.SOURCE_OWNER, OWNER_CAUSE)
+
+
 def test_after_neutral_and_after_undo_old_pushes_are_gone(tmp_path):
     """Fails where "be neutral" leaves the old failures as reasons for a mood that comes later."""
     sm = _sm(tmp_path)
