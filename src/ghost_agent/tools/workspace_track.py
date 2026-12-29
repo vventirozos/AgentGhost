@@ -117,6 +117,11 @@ async def tool_workspace_track(
             text = (text or "").strip()
             if not text:
                 return "SYSTEM ERROR: 'text' is required for note."
+            # §5BH: it is shown in later project prompts, like a scratchpad note — with the same label
+            from ..utils.provenance import untrusted_seen
+            from .memory import UNTRUSTED_NOTE_LABEL
+            if untrusted_seen() and not text.startswith(UNTRUSTED_NOTE_LABEL):
+                text = f"{UNTRUSTED_NOTE_LABEL}{text}"
             ev = workspace_model.note(text)
             if ev is None:
                 return "Nothing recorded — the note was empty."

@@ -19,7 +19,7 @@ import re
 import threading
 from collections import deque
 from pathlib import Path
-from typing import Iterable, Iterator, List, Optional
+from typing import Callable, Iterable, Iterator, List, Optional
 
 from .schema import WorkspaceEvent
 
@@ -81,7 +81,7 @@ class WorkspaceActivity:
         try:
             if self.path.stat().st_size <= _COMPACT_MAX_BYTES:
                 return
-            with self.path.open("r", encoding="utf-8") as f:
+            with self.path.open("r", encoding="utf-8", errors="replace") as f:
                 tail = deque(f, maxlen=_COMPACT_KEEP_LINES)
             tmp = self.path.with_suffix(".jsonl.tmp")
             with tmp.open("w", encoding="utf-8") as f:
@@ -93,6 +93,32 @@ class WorkspaceActivity:
             )
         except Exception as e:  # noqa: BLE001
             logger.warning("workspace activity compaction failed: %s", e)
+
+    def forget(self, which: Callable[[WorkspaceEvent], bool]) -> int:
+        """§5BH: remove the events ``which`` is true for, each as a whole; how many went. A line that cannot be read
+        stays. Raises OSError when the file could not be rewritten: the caller says so."""
+        import os
+        with self._lock:
+            try:
+                lines = self.path.read_text(encoding="utf-8", errors="replace").split("\n")
+            except FileNotFoundError:
+                return 0
+            keep = []
+            for ln in lines:
+                try:
+                    gone = bool(ln.strip()) and which(WorkspaceEvent.from_dict(json.loads(ln)))
+                except (ValueError, TypeError, AttributeError):
+                    gone = False
+                if not gone:
+                    keep.append(ln)
+            if len(keep) != len(lines):
+                tmp = self.path.with_suffix(".jsonl.tmp")
+                with tmp.open("w", encoding="utf-8") as f:
+                    f.write("\n".join(keep))
+                    f.flush()
+                    os.fsync(f.fileno())
+                tmp.replace(self.path)
+            return len(lines) - len(keep)
 
     def iter_events(self) -> Iterator[WorkspaceEvent]:
         """Yield all events, oldest first. Robust to mid-file
@@ -106,7 +132,7 @@ class WorkspaceActivity:
             with self._lock:
                 if not self.path.exists():
                     return
-                with self.path.open("r", encoding="utf-8") as f:
+                with self.path.open("r", encoding="utf-8", errors="replace") as f:
                     lines = f.readlines()
         except OSError as e:
             logger.warning("workspace activity read failed: %s", e)

@@ -189,7 +189,7 @@ class NarrativeSummariser:
         if not self.path.exists():
             return ""
         try:
-            return self.path.read_text(encoding="utf-8")
+            return self.path.read_text(encoding="utf-8", errors="replace")
         except OSError as e:
             logger.warning("narrative read failed: %s", e)
             return ""
@@ -200,7 +200,7 @@ class NarrativeSummariser:
 
     def _history_lines(self) -> List[str]:
         try:
-            with self.history_path.open("r", encoding="utf-8") as f:
+            with self.history_path.open("r", encoding="utf-8", errors="replace") as f:
                 return [ln for ln in f.read().split("\n") if ln.strip()]
         except FileNotFoundError:
             return []
@@ -509,7 +509,7 @@ class NarrativeSummariser:
             if self.history_path.stat().st_size <= _HISTORY_COMPACT_MAX_BYTES:
                 return
             from collections import deque
-            with self.history_path.open("r", encoding="utf-8") as f:
+            with self.history_path.open("r", encoding="utf-8", errors="replace") as f:
                 tail = deque(f, maxlen=_HISTORY_COMPACT_KEEP_LINES)
             tmp = self.history_path.with_suffix(".jsonl.tmp")
             with tmp.open("w", encoding="utf-8") as f:

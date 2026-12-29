@@ -62,6 +62,20 @@ def _skill_args_error(schema, args):
     return None
 
 
+def _skill_store(context):
+    """The acquired skills, for the forget (§5BH); None without a store."""
+    base = getattr(context, "memory_dir", None)
+    try:
+        return AcquiredSkillManager.get_shared(base, getattr(context, "memory_system", None)) if base else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _scheduled_tasks() -> dict:
+    from . import tasks as _tasks
+    return _tasks._load_task_store()
+
+
 async def _sandbox_offline(sandbox_manager, last_strike: bool) -> bool:
     """§5BH: did the sandbox have no network when a skill failed? Read from the sandbox itself, never from what the
     skill printed (§4LS). ``last_strike``: the failure would switch the skill off, so one real request is worth its
@@ -1552,7 +1566,7 @@ def get_available_tools(context):
         "run": lambda **kwargs: tool_run(context=context, **kwargs),
         "notify_operator": lambda **kwargs: tool_notify_operator(context=context, **kwargs),
         "probe_model": lambda **kwargs: tool_probe_model(context=context, **kwargs),
-        "knowledge_base": lambda **kwargs: tool_knowledge_base(sandbox_dir=_proj_ws()[0], tor_proxy=context.tor_proxy, memory_system=context.memory_system, profile_memory=context.profile_memory, graph_memory=getattr(context, "graph_memory", None), llm_client=context.llm_client, model_name=getattr(context.args, "model", "default"), memory_bus=getattr(context, "memory_bus", None), episodic_memory=getattr(context, "episodic_memory", None), session_store=getattr(context, "session_store", None), project_store=getattr(context, "project_store", None), owner_agent=getattr(context, "agent", None), self_model=getattr(context, "self_model", None), journal=getattr(context, "journal", None), scratchpad=getattr(context, "scratchpad", None), experience_memory=getattr(context, "experience_memory", None), **kwargs),
+        "knowledge_base": lambda **kwargs: tool_knowledge_base(sandbox_dir=_proj_ws()[0], tor_proxy=context.tor_proxy, memory_system=context.memory_system, profile_memory=context.profile_memory, graph_memory=getattr(context, "graph_memory", None), llm_client=context.llm_client, model_name=getattr(context.args, "model", "default"), memory_bus=getattr(context, "memory_bus", None), episodic_memory=getattr(context, "episodic_memory", None), session_store=getattr(context, "session_store", None), project_store=getattr(context, "project_store", None), owner_agent=getattr(context, "agent", None), self_model=getattr(context, "self_model", None), journal=getattr(context, "journal", None), scratchpad=getattr(context, "scratchpad", None), experience_memory=getattr(context, "experience_memory", None), workspace_model=getattr(context, "workspace_model", None), activity_log=getattr(context, "activity_log", None), skills=_skill_store(context), tasks=_scheduled_tasks, **kwargs),
         "recall": lambda **kwargs: (_ISOLATED_RECALL_REFUSAL if getattr(context, "owner_memory_isolated", False) is True
                                     else tool_recall(memory_system=context.memory_system, graph_memory=getattr(context, "graph_memory", None),
                                                     session_store=getattr(context, "session_store", None),

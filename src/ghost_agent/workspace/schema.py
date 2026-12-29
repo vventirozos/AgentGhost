@@ -17,6 +17,11 @@ from typing import Any, Dict, List, Optional
 SCHEMA_VERSION = "v1"
 
 
+def event_texts(ev) -> List[str]:
+    """What an event says in words: its summary and the values of its payload."""
+    return [str(ev.summary or ""), *(str(v) for v in (ev.payload or {}).values() if isinstance(v, (str, list, dict)))]
+
+
 def _utcnow_iso() -> str:
     return (
         datetime.datetime.now(datetime.timezone.utc)

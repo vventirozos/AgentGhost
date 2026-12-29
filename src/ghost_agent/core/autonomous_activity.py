@@ -463,6 +463,52 @@ class ActivityLog:
                 logger.debug("activity on_notify failed: %s", e)
         return True
 
+    def _lines(self):
+        """``[(start, line)]`` of the file; [] when there is none."""
+        try:
+            data = self.path.read_bytes()
+        except FileNotFoundError:
+            return []
+        out, at = [], 0
+        for ln in data.split(b"\n"):
+            out.append((at, ln))
+            at += len(ln) + 1
+        return out
+
+    @staticmethod
+    def _says(line: bytes, says) -> bool:
+        try:
+            rec = ActivityRecord.from_dict(json.loads(line.decode("utf-8", "replace")))
+        except Exception:  # noqa: BLE001 — a torn line shows nothing anywhere
+            return False
+        return bool(rec.summary) and any(says(t) for t in (rec.summary, *map(str, rec.meta.values())))
+
+    def count(self, says) -> int:
+        """How many records say it (their text or their meta)."""
+        return sum(1 for _at, ln in self._lines() if self._says(ln, says))
+
+    def forget(self, says) -> int:
+        """§5BH: take the words out of the records ``says`` is true for; how many. IN PLACE and with the same length:
+        the digest and every client remember a byte position in this file, and a shorter file would make them skip
+        or repeat records. What stays is that something ran, and when; a record without text is shown nowhere.
+        Raises OSError when it could not be written: the caller says so."""
+        n = 0
+        with self._lock:
+            hits = [(at, ln) for at, ln in self._lines() if self._says(ln, says)]
+            if not hits:
+                return 0
+            with open(self.path, "r+b") as f:
+                for at, ln in hits:
+                    old = json.loads(ln.decode("utf-8", "replace"))
+                    new = json.dumps({"ts": old.get("ts"), "phase": old.get("phase"), "summary": "",
+                                      "severity": SEVERITY_INFO, "meta": {}}).encode("utf-8")
+                    f.seek(at)
+                    f.write((new if len(new) <= len(ln) else b"").ljust(len(ln)))
+                    n += 1
+                f.flush()
+                os.fsync(f.fileno())
+        return n
+
     def current_offset(self) -> int:
         """Current end-of-file byte offset (the baseline watermark)."""
         try:

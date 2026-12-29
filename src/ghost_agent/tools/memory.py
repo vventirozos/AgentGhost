@@ -7594,7 +7594,8 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
 
     elif action == "forget":
         _said = {k: kwargs.get(k) for k in ("self_model", "journal", "session_store", "scratchpad",
-                                            "experience_memory", "project_store")}      # §4YV; §5AS G8
+                                            "experience_memory", "project_store",      # §4YV; §5AS G8
+                                            "workspace_model", "activity_log", "skills", "tasks")}      # §5BH
         # §4UK: with `confirm` (a token from a LIST or a kept-items line) it deletes exactly those items;
         # without, the sweep deletes its default list at once (items='list' only lists).
         if kwargs.get("confirm"):

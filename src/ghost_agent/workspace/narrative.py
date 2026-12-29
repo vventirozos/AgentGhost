@@ -185,10 +185,21 @@ class WorkspaceNarrative:
         if not self.path.exists():
             return ""
         try:
-            return self.path.read_text(encoding="utf-8")
+            return self.path.read_text(encoding="utf-8", errors="replace")
         except OSError as e:
             logger.warning("workspace narrative read failed: %s", e)
             return ""
+
+    def forget(self, says: Callable[[str], bool]) -> bool:
+        """§5BH: drop the summary when it says what the owner had me forget. The whole text goes (a model wrote it from
+        the log); the next idle pass writes a new one from the log that is left. Raises OSError when it stays."""
+        if not says(self.latest()):
+            return False
+        self.path.unlink()
+        self._last_input_key = ""
+        for p in (self._key_path(), self._scope_path()):
+            p.unlink(missing_ok=True)
+        return True
 
     def _persist(self, text: str) -> bool:
         try:

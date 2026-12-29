@@ -372,7 +372,7 @@ FORGOTTEN_SUMMARY = "I worked on something the owner asked me to forget."
 def _file_lines(path: Path) -> List[str]:
     """The file's rows. Not `splitlines`: it also cuts at U+2028 and the like, which a row may hold — a rewrite then
     broke that row in two and lost it."""
-    return path.read_text(encoding="utf-8").rstrip("\n").split("\n")
+    return path.read_text(encoding="utf-8", errors="replace").rstrip("\n").split("\n")
 
 
 class AutobiographicalMemory:
@@ -443,10 +443,10 @@ class AutobiographicalMemory:
             if self.path.stat().st_size <= _COMPACT_MAX_BYTES:
                 return
             from collections import deque
-            with self.path.open("r", encoding="utf-8") as f:
+            with self.path.open("r", encoding="utf-8", errors="replace") as f:
                 tail = deque(f, maxlen=_COMPACT_KEEP_LINES)
             # Count what we're dropping so the summary is honest.
-            with self.path.open("r", encoding="utf-8") as f:
+            with self.path.open("r", encoding="utf-8", errors="replace") as f:
                 total = sum(1 for _ in f)
             dropped = max(0, total - len(tail))
             tmp = self.path.with_suffix(".jsonl.tmp")
@@ -608,7 +608,7 @@ class AutobiographicalMemory:
         if not self.path.exists():
             return
         try:
-            with self.path.open("r", encoding="utf-8") as f:
+            with self.path.open("r", encoding="utf-8", errors="replace") as f:
                 for line in f:
                     line = line.strip()
                     if not line:
@@ -654,7 +654,7 @@ class AutobiographicalMemory:
         scan = (max(limit * _RECENT_FILTER_OVERSCAN, _RECENT_FILTER_MIN_TAIL)
                 if filtering else limit)
         try:
-            with self.path.open("r", encoding="utf-8") as f:
+            with self.path.open("r", encoding="utf-8", errors="replace") as f:
                 tail_lines = deque(f, maxlen=scan)
         except OSError as e:
             logger.warning("cannot read autobiographical log %s: %s", self.path, e)

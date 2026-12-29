@@ -9,7 +9,11 @@ Removed at once: the message a removed fact was made from (a fact carries the ti
 all a removed fact says, and up to five messages that say what the owner named — the name, or every distinct word of
 the target. Where only my REPLY says it, only the reply goes. Shown instead, with the call that removes them: more than
 five, a name a kept profile value still holds, a target that is a file or document, and messages with only some of the
-target's words (review of §4YV: "forget the Postgres handbook" also took what the owner had said about it)."""
+target's words (review of §4YV: "forget the Postgres handbook" also took what the owner had said about it).
+
+§5BH: the workspace log with its summary, and the record of background work, are cleaned by the same rules. A learned
+skill, a scheduled task or a watched file that names it is NAMED: it is something the owner uses, and only they know
+whether it goes."""
 from __future__ import annotations
 
 import asyncio
@@ -150,10 +154,11 @@ EXPERIENCE_FORGOTTEN_NOTE = "forgotten"
 
 
 async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None, session_store=None, scratchpad=None,
-                      experience_memory=None, project_store=None, session_id: str = "", profile_memory=None,
+                      experience_memory=None, project_store=None, workspace_model=None, activity_log=None, skills=None,
+                      tasks: Optional[Callable[[], dict]] = None, session_id: str = "", profile_memory=None,
                       sure: bool = False) -> List[str]:
     """Remove the matching words from the diary, the tone log, the waiting queue, the old diary entries (§5AS F6)
-    and the graded past turns (§5AS G8); report lines for the owner. ``sure``: also what a first forget only showed."""
+    the graded past turns (§5AS G8), the workspace log and the record of background work (§5BH); report lines for the owner. ``sure``: also what a first forget only showed."""
     out: List[str] = []
     gone_words: List[str] = []      # the first words of the removed diary messages: the tone log holds them too
     if not m:
@@ -260,6 +265,65 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
         if kept:
             out.append(f"ℹ️ Graded past turns: {len(kept)} name {target!r} — kept: {why}.{_how()}")
 
+    def _workspace():
+        # §5BH: its lines came back in a later project prompt, and its summary and changelog are made from them
+        from ..workspace.schema import event_texts
+        log = workspace_model.activity
+
+        def named(ev) -> bool:
+            return any(map(m.names, event_texts(ev)))
+        why = _own_ask(sum(1 for ev in log.iter_events() if named(ev)))
+
+        def says(text) -> bool:
+            return m.retells(text) or (not why and m.names(text))
+        n = log.forget(lambda ev: (ev.kind == "task_outcome" and m.same_turn(ev.timestamp))
+                       or any(map(says, event_texts(ev))))
+        summary = workspace_model.narrative.forget(says)
+        for path in workspace_model.root.glob("CHANGELOG*.md"):
+            lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
+            left = [ln for ln in lines if not says(ln)]
+            if len(left) != len(lines):
+                tmp = path.with_suffix(".md.tmp")
+                tmp.write_text("\n".join(left), encoding="utf-8")
+                tmp.replace(path)
+        if n or summary:
+            out.append("✅ Workspace log: removed " + " and ".join(
+                [f"{n} entr{'y' if n == 1 else 'ies'}"] * bool(n) + ["its summary (a new one is written later)"] * summary)
+                + " that named it.")
+        kept = sum(1 for ev in log.iter_events() if named(ev)) if why else 0
+        if kept:
+            out.append(f"ℹ️ Workspace log: {kept} entr{'y names' if kept == 1 else 'ies name'} {target!r} — kept: {why}.{_how()}")
+        files = [t.path for t in workspace_model.state.tracked_files() if m.names(f"{t.path} {t.label}")]
+        if files:
+            out.append(f"ℹ️ Watched files: {len(files)} name{'s' if len(files) == 1 else ''} it — still watched: "
+                       f"{', '.join(map(workspace_model.display_path, files[:5]))} (workspace_track action='untrack' "
+                       f"stops it).")
+
+    def _background():
+        why = _own_ask(activity_log.count(m.names))
+        n = activity_log.forget(lambda text: m.retells(text) or (not why and m.names(text)))
+        if n:
+            out.append(f"✅ Record of background work: removed the words of {n} entr{'y' if n == 1 else 'ies'} that named it.")
+        kept = activity_log.count(m.names) if why else 0
+        if kept:
+            out.append(f"ℹ️ Record of background work: {kept} entr{'y names' if kept == 1 else 'ies name'} {target!r} — "
+                       f"kept: {why}.{_how()}")
+
+    def _skills():
+        found = [name for name, info in skills.get_all_skills().items()
+                 if m.names(f"{name.replace('_', ' ')}. {info.get('description') or ''}")
+                 or any(m.names(ln) for ln in skills._code_of(name).split("\n"))]
+        if found:
+            out.append(f"ℹ️ NOT deleted, tell the owner: {len(found)} skill(s) name it: {', '.join(found[:10])}. "
+                       "manage_skills action='delete' removes one.")
+
+    def _tasks():
+        found = [str(rec.get("task_name") or job) for job, rec in (tasks() or {}).items() if isinstance(rec, dict)
+                 and any(m.names(str(rec.get(k) or "")) for k in ("task_name", "prompt", "check_command"))]
+        if found:
+            out.append(f"ℹ️ NOT deleted, tell the owner: {len(found)} scheduled task(s) name it and keep running: "
+                       f"{', '.join(map(repr, found[:10]))}. manage_tasks action='stop' ends one.")
+
     def _notes():
         from ..memory.scratchpad import Scratchpad, is_internal_key, is_runtime_key
         pad = scratchpad if isinstance(scratchpad, Scratchpad) else None
@@ -315,6 +379,14 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
         await _leg("Old diary entries", _narrative)
     if experience_memory is not None and hasattr(experience_memory, "set_excluded"):
         await _leg("Graded past turns", _experience)
+    if getattr(workspace_model, "activity", None) is not None:
+        await _leg("Workspace log", _workspace)
+    if hasattr(activity_log, "forget"):
+        await _leg("Record of background work", _background)
+    if target and hasattr(skills, "get_all_skills"):
+        await _leg("Skills", _skills)
+    if target and callable(tasks):
+        await _leg("Scheduled tasks", _tasks)
     if target and hasattr(scratchpad, "export_state"):
         await _leg("Scratchpad", _notes)
     if target and hasattr(session_store, "search_messages"):
