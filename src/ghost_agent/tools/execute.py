@@ -693,7 +693,7 @@ def _supervisor_files_block(command: str, workdir: str = "") -> str:
     cwd = "/workspace" if wd in ("", ".") else wd.lower()
     maybe = set()                                       # where a `cd` that may have failed would lead (`if cd …`)
     names = bool(_SUPERVISOR_ABS_RE.search(cmd)) or (cwd == "/workspace" and bool(_SUPERVISOR_REL_RE.search(cmd)))
-    home, loops = "/workspace/.services", {}
+    home = "/workspace/.services"
     env = {"HOME": "/root"}                             # the sandbox runs as root
 
     def _inside(path: str) -> bool:
@@ -720,9 +720,6 @@ def _supervisor_files_block(command: str, workdir: str = "") -> str:
                 t = _norm_shell_arg(next((a for a in args[1:] if not a.startswith("-")), "~"))
                 maybe.add(t if t.startswith("/") else os.path.normpath((cwd or "/workspace") + "/" + t))
                 continue
-            if head == "for" and args[1:2] == ["in"]:
-                loops[args[0]] = args[2:]
-                continue
             if head in ("cd", "pushd", "popd"):
                 tgt = next((a for a in args if not a.startswith("-")), None)
                 if tgt is None or "$" in tgt or tgt.startswith("~") or (not cwd and not tgt.startswith("/")):
@@ -739,11 +736,7 @@ def _supervisor_files_block(command: str, workdir: str = "") -> str:
                     and args[k - 1] not in ("!", "-not") for k, a in enumerate(args[:-1])):
                 return _SUPERVISOR_FILES_REFUSAL
             for t in list(removed) + _written_paths(head, args, raw):
-                v = re.fullmatch(r"\$\{?(\w+)\}?(.*)", t)
-                if v and v.group(1) in loops:
-                    if any(_inside(x + v.group(2)) for x in loops[v.group(1)]):
-                        return _SUPERVISOR_FILES_REFUSAL
-                elif _inside(t) or (names and t in removed and (v or t == "<unknown>")):
+                if _inside(t) or (names and t in removed and re.match(r"\$\{?\w|<unknown>$", t)):
                     return _SUPERVISOR_FILES_REFUSAL
             if head in ("python", "python3", "node", "nodejs", "perl", "ruby", "php"):
                 code = next((args[k + 1] for k, a in enumerate(args[:-1]) if a in ("-c", "-e", "--eval")), "")

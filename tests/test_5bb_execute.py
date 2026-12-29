@@ -210,6 +210,11 @@ def test_a_script_that_is_not_at_the_retry_place_runs_once(box):
     (box.host_workspace / "src").mkdir()
     run(box, project=True, command="cd src && python3 game.py")
     assert len(box.calls) == 2
+    # the script would be found, but the folder entered before it is not there
+    (d / "lib").mkdir()
+    (box.host_workspace / "root.py").write_text("print('root')\n")
+    res = run(box, project=True, command="cd lib && python3 ../root.py")
+    assert len(box.calls) == 3 and "can't open file" in res
 
 
 HEALS = ["sed -n 1,5p /workspace/game.py", "wc -l /workspace/game.py", "cd /workspace && cat game.py", "ls /workspace/src",
@@ -250,6 +255,11 @@ def test_a_test_run_with_a_failing_test_is_not_repeated(box):
     (box.host_workspace / "test_g.py").write_text("def test_a():\n    pass\n")
     run(box, project=True, command="python3 -m pytest -q test_g.py")
     assert len(box.calls) == 1 and (d / "runs").read_text() == "x"
+    # another word of the command names something only the root holds: the tests ran all the same
+    (d / "test_g.py").write_text("def test_a():\n    open('runs', 'a').write('y')\n    assert 0\n")
+    (box.host_workspace / "old").mkdir()
+    run(box, project=True, command="python3 -m pytest -q test_g.py --ignore old")
+    assert len(box.calls) == 2 and (d / "runs").read_text() == "xy"
 
 
 def test_a_search_that_finds_nothing_at_the_second_place(box):
@@ -467,7 +477,9 @@ def test_writes_into_the_run_records_are_refused(cmd):
 
 
 @pytest.mark.parametrize("cmd,refused", [
-    ("rm -rf ~/../workspace/.services", True), ("rm -rf $HOME/../workspace/.services", True), ("rm -rf ~/.services", False),
+    ("rm -rf ~/../workspace/.services", True), ("rm -rf $HOME/../workspace/.services", True),
+    ("echo x > $HOME/../workspace/.services/a", True), ("for f in .services/a b; do rm $f; done", True),
+    ("for f in a b; do rm $f; done; cat .services/web.log", False), ("rm -rf ~/.services", False),
     ("bash -c 'echo x' > .services/web.log", True), ("if cd .services; then rm web.log; fi", True),
     ("python3 -c \"from pathlib import Path; (Path('.services')/'a').open('w')\"", True),
     ("python3 -c \"from pathlib import Path; print((Path('.services')/'a').open('r').read())\"", False),
