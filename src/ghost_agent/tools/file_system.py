@@ -7917,19 +7917,14 @@ def _too_large(url, size=None) -> str:
             "or tell the user the size and the address so that they can fetch it themselves.")
 
 
-#: §5BD: the close waits for the transfer's next bytes before it can stop it: behind a body that stalls, a known answer
-#: (404, too large) waited for curl's minute and was then lost to the retries ("did not answer on 3 circuits")
-_CLOSE_WAIT_S = 1.5
-_CLOSING: set = set()
-
-
-async def _close_soon(resp) -> None:
-    """End a streaming response, waiting `_CLOSE_WAIT_S` at most; the rest of the close goes on by itself."""
-    from ..utils.helpers import aclose_curl_response
-    t = asyncio.ensure_future(aclose_curl_response(resp))
-    _CLOSING.add(t)
-    t.add_done_callback(_CLOSING.discard)
-    await asyncio.wait({t}, timeout=_CLOSE_WAIT_S)
+def _answer_of(exc):
+    """§5BD: the answer that came although no byte of its body did: a known 404, redirect or "too large" was lost to
+    the retries and told as "did not answer on 3 circuits". None: there was no answer, or it is a file that stalls."""
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", 0)
+    if not isinstance(status, int) or not status:
+        return None
+    return resp if status != 200 or (_content_length(resp.headers) or 0) > _DOWNLOAD_MAX_BYTES else None
 
 
 #: §5BD: names whose file IS a gzip: a server that sends one with `Content-Encoding: gzip` means the file itself
@@ -7985,6 +7980,7 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
     # check on the non-Tor WEB path; under Tor the SOCKS proxy already can't
     # reach link-local/metadata).
     from ..utils.helpers import url_ssrf_reason as _url_ssrf_reason
+    from ..utils.helpers import aclose_curl_response as _aclose_curl
     from ..utils.egress_guard import resolve_egress_proxy as _resolve_egress_proxy
     # 1. Clean Proxy URL. Fail-closed (§4P): under --mandatory-tor a falsy proxy
     # is replaced with the loopback Tor default so a public download never
@@ -8068,8 +8064,13 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
                     resp = None
                     for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
                         _dial[0] = cur_url
-                        resp = await client.get(cur_url, stream=True, allow_redirects=False,
-                                                headers=_as_sent_headers(filename))
+                        try:                    # returns with the first byte of the BODY, not with the headers
+                            resp = await client.get(cur_url, stream=True, allow_redirects=False,
+                                                    headers=_as_sent_headers(filename))
+                        except Exception as exc:  # noqa: BLE001
+                            resp = _answer_of(exc)
+                            if resp is None:
+                                raise
                         _note_reach(cur_url, True)                    # §4VG: the server answered
                         _next, _rerr = _download_redirect_target(
                             resp.status_code, resp.headers, cur_url, _ssrf_check)
@@ -8078,11 +8079,11 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
                         # stream_task, which async responses never set, so it
                         # silently left every hop's transfer running.
                         if _rerr:
-                            await _close_soon(resp)
+                            await _aclose_curl(resp)
                             return _rerr
                         if _next is None:
                             break  # final (non-redirect) response
-                        await _close_soon(resp)
+                        await _aclose_curl(resp)
                         cur_url = _next
                     else:
                         return "Error: too many redirects (possible redirect loop)."
@@ -8090,7 +8091,7 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
                     if resp.status_code != 200:
                         # Abort the transfer BEFORE any retry: an open streaming response pumps its body
                         # into the unbounded response queue in RAM.
-                        await _close_soon(resp)
+                        await _aclose_curl(resp)
                         if resp.status_code in _TOR_RETRY_STATUSES and mode == "TOR":
                             # ⚠ RECORD THE REFUSAL (§4FR: "Last error: None" sent the model retrying blind).
                             last_error = (f"HTTP {resp.status_code} from {_server_name(resp)} "
@@ -8105,7 +8106,7 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
 
                     _clen = _content_length(resp.headers)
                     if _clen is not None and _clen > _DOWNLOAD_MAX_BYTES:
-                        await _close_soon(resp)
+                        await _aclose_curl(resp)
                         return _too_large(url, _clen)
 
                     if name_from_url:
@@ -8120,7 +8121,7 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
                                 pass
                     _nr = _nonregular_refusal(target_path, filename)    # §4PE (F3): a FIFO target wedged the loop
                     if _nr:
-                        await _close_soon(resp)
+                        await _aclose_curl(resp)
                         return _nr
                     await _keep_final(target_path, filename)            # the landed name, before the bytes
                     try:
@@ -8131,7 +8132,7 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
                         # On the overflow break the transfer is still live —
                         # abort it instead of letting it stream into the
                         # queue until session teardown.
-                        await _close_soon(resp)
+                        await _aclose_curl(resp)
                     if _overflow:
                         return _too_large(url)
                     return append_note(_download_receipt(url, filename, target_path, _total,

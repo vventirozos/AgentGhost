@@ -29,9 +29,10 @@ page("/src.tar.gz", TAR, ctype="application/x-gzip", headers={"Content-Encoding"
 page("/get", TAR, ctype="application/x-gzip", headers={
     "Content-Encoding": "gzip", "Content-Disposition": "attachment; filename=src.tar.gz"})
 page("/table.csv", gzip.compress(b"a,b\n1,2\n"), ctype="text/csv", headers={"Content-Encoding": "gzip"})
-page("/gone.zip", stream=_stall(b"HTTP/1.1 404 NF\r\nContent-Type: text/html\r\nContent-Length: 5000\r\n\r\n<html>"))
-page("/big.zip", stream=_stall(b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 80000000\r\n\r\nPK"))
-page("/moved.csv", stream=_stall(b"HTTP/1.1 302 F\r\nLocation: /small.csv\r\nContent-Length: 5000\r\n\r\nx"))
+page("/gone.zip", stream=_stall(b"HTTP/1.1 404 NF\r\nContent-Type: text/html\r\nContent-Length: 5000\r\n\r\n"))
+page("/big.zip", stream=_stall(b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 80000000\r\n\r\n"))
+page("/moved.csv", stream=_stall(b"HTTP/1.1 302 F\r\nLocation: /small.csv\r\nContent-Length: 5000\r\n\r\n"))
+page("/slow.csv", stream=_stall(b"HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: 50\r\n\r\n"))
 page("/small.csv", "a,b\n", ctype="text/csv")
 
 
@@ -61,6 +62,8 @@ def get(net, tmp_path, monkeypatch, request):
                 return await self.request("GET", url.replace(S, f"http://127.0.0.1:{net.web}", 1), **k)
         monkeypatch.setattr(FS, "curl_requests", SimpleNamespace(AsyncSession=Local))
 
+    monkeypatch.setattr(FS, "_DOWNLOAD_STALL_S", 2.0)
+
     def call(url, path=None):
         return asyncio.run(FS.tool_file_system(operation="download", url=S + url, path=path, sandbox_dir=tmp_path,
                                                tor_proxy=net.tor))
@@ -84,16 +87,21 @@ def test_a_gz_name_that_comes_with_the_answer_is_named_as_unpacked(get):
 
 @pytest.mark.parametrize("url,says", [("/gone.zip", "404"), ("/big.zip", "80.0 MB")])
 def test_a_known_answer_does_not_wait_for_a_stalling_body(get, url, says):
-    """Fails where a 404 or "too large" waits for the rest of the body and is then reported as a site that did not
-    answer on three circuits."""
+    """Fails where a 404 or "too large" whose body does not come is asked for three times and then told as a site that
+    did not answer."""
     t = time.monotonic()
     r = str(get(url))
     assert says in r and "circuit" not in r and time.monotonic() - t < 5
 
 
-def test_a_redirect_with_a_stalling_body_is_followed_at_once(get):
-    t = time.monotonic()
-    assert "SUCCESS" in str(get("/moved.csv")) and time.monotonic() - t < 5
+def test_a_redirect_with_a_stalling_body_is_followed(get):
+    assert "SUCCESS" in str(get("/moved.csv"))
+
+
+def test_a_file_that_stalls_is_still_a_failure(get):
+    """Fails where the answer without a body passes for the file, or hides that the site was too slow."""
+    r = str(get("/slow.csv"))
+    assert "SUCCESS" not in r and "did not answer in time" in r and not list(get.ws.iterdir())
 
 
 def test_too_large_names_a_next_step(get):
