@@ -271,7 +271,7 @@ def test_a_site_host_is_listed_first_and_the_note_says_so(monkeypatch):
 def test_the_advice_agrees_with_the_behaviour():
     from ghost_agent.tools.registry import TOOL_DEFINITIONS
     desc = next(t["function"]["description"] for t in TOOL_DEFINITIONS if t["function"]["name"] == "web_search")
-    assert "returns ZERO results" not in desc and "listed first" in desc
+    assert "returns ZERO results" not in desc and "searches inside that site" in desc          # §5BL
 
 
 # ── 9. snippet-only rows ─────────────────────────────────────────────────────

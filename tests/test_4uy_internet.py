@@ -674,8 +674,9 @@ def test_fact_check_names_the_page_by_its_own_title():
 def test_the_search_descriptions_agree_and_name_no_engine():
     from ghost_agent.tools.registry import TOOL_DEFINITIONS
     defs = {d["function"]["name"]: json.dumps(d, ensure_ascii=False) for d in TOOL_DEFINITIONS}
+    assert "'site:host terms' searches inside that site" in defs["web_search"]                # §5BL
+    assert "'site:host terms' does not restrict the results" in defs["deep_research"]
     for name in ("web_search", "deep_research"):
-        assert "'site:host terms' does not restrict the results" in defs[name]
         assert not any(e in defs[name].lower() for e in S._RACE_ENGINES + ("mojeek", "brave"))
     assert "Torgle" not in defs["darkweb_search"] and "Torch" not in defs["darkweb_search"]
 
