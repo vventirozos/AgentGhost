@@ -346,6 +346,153 @@ async def test_a_lab_that_is_gone_takes_its_deploy_folder_with_it(ctx, host):
     assert inv.deploy_spec(LAB) is None
 
 
+# ------------------------------------------------------------------ which folder the app runs
+
+def _v2(ctx):
+    d = ctx.site.parent / "v2"
+    d.mkdir()
+    (d / "app.py").write_text("V2")
+    (d / "part.py").write_text("P2")
+    return d
+
+
+@pytest.mark.parametrize("end", ["lost", "internal"])
+async def test_after_a_deploy_from_a_new_folder_with_an_unknown_end_no_old_version_is_shipped(ctx, host, end):
+    """Fails where the older folder stays on record when the deploy of another one got no clear answer: the next put then
+    replaces the new version by the old one and answers OK."""
+    await _deployed(ctx, host)
+    d = _v2(ctx)
+    host.override[("POST", f"{URL}/deploy")] = (L.LabsNoAnswer("timeout") if end == "lost" else
+                                                (500, {"error": "internal", "message": "seed and link x failed"}))
+    assert (await _lab(ctx, action="deploy", params={"folder": "v2"})).status is not S.OK
+    host.override.clear()
+    host.calls.clear()
+    (d / "new.py").write_text("1")
+    out = await _put(ctx, "v2/new.py", "/app/new.py")
+    assert out.reason_code == "lab_not_published" and '{"folder": "v2"}' in out and not host.sent("/deploy")
+
+
+@pytest.mark.parametrize("answer", [
+    {"held": "installed but not started: the app is held", "hold_reason": "restore failed", "probe": {"ok": None}},
+    {"probe": {"ok": False, "alive": False, "why": "exited"}}])
+async def test_a_new_folder_that_was_installed_is_the_one_on_record(ctx, host, answer):
+    """Fails where a deploy to a held (or crashed) app leaves the older folder on record: started later, the app runs the
+    new one, and the next put brings the old one back."""
+    await _deployed(ctx, host)
+    d = _v2(ctx)
+    host.override[("POST", f"{URL}/deploy")] = (200, {"app": {**host.lab["app"], "state": "stopped"}, **answer})
+    await _lab(ctx, action="deploy", params={"folder": "v2"})
+    host.override.clear()
+    (d / "new.py").write_text("1")
+    out = await _put(ctx, "v2/new.py", "/app/new.py")
+    assert out.status is S.OK and host.live["/app/app.py"] == b"V2" and host.live["/app/new.py"] == b"1"
+
+
+@pytest.mark.parametrize("why", ["rolled_back", "refused", "unreachable"])
+async def test_a_deploy_that_changed_nothing_leaves_the_folder_on_record(ctx, host, why):
+    """Fails where a new version that was refused, never sent or rolled back takes the record away (or stays on it)."""
+    await _deployed(ctx, host)
+    _v2(ctx)
+    host.crash = why == "rolled_back"
+    if not host.crash:
+        host.override[("POST", f"{URL}/deploy")] = (L.LabsUnreachable("refused") if why == "unreachable" else
+                                                    (422, {"error": "build_failed", "message": "exit 1"}))
+    assert (await _lab(ctx, action="deploy", params={"folder": "v2"})).status is not S.OK
+    host.override.clear()
+    host.crash = False
+    (ctx.site / "part.py").write_text("p2")
+    out = await _put(ctx, "site/part.py", "/app/part.py")
+    assert out.status is S.OK and host.live == {"/app/app.py": b"v1", "/app/part.py": b"p2"}
+
+
+async def test_a_rollback_that_failed_too_leaves_no_folder_on_record(ctx, host):
+    """Fails where the older folder counts as the app's code although it could not be put back."""
+    await _deployed(ctx, host)
+    _v2(ctx)
+    host.override[("POST", f"{URL}/deploy")] = (200, {"app": host.lab["app"], "rolled_back": "exited",
+                                                      "rollback_error": "put the previous version back failed"})
+    await _lab(ctx, action="deploy", params={"folder": "v2"})
+    assert inventory_for(ctx).deploy_spec(LAB) is None
+
+
+@pytest.mark.parametrize("params", [{"subdir": "dist"}, {"app": {"subdir": "dist"}}])
+async def test_the_subfolder_really_shipped_is_the_one_repeated(ctx, host, params):
+    """Fails where a deploy with params.app.subdir is remembered without it: the next put publishes the sources."""
+    (ctx.site / "dist").mkdir()
+    (ctx.site / "dist" / "index.html").write_text("one")
+    await _deployed(ctx, host, **params)
+    (ctx.site / "dist" / "index.html").write_text("two")
+    assert (await _put(ctx, "site/dist/index.html", "/app/index.html")).status is S.OK
+    assert host.live == {"/app/index.html": b"two"}
+
+
+async def test_a_put_with_a_lost_answer_does_not_say_what_it_does_not_know(ctx, host):
+    """Fails where "NOT live" is said of a change that may well be live, or no way to find out is named."""
+    await _deployed(ctx, host)
+    (ctx.site / "app.py").write_text("v2")
+    host.override[("POST", f"{URL}/deploy")] = L.LabsNoAnswer("timeout")
+    out = await _put(ctx, "site/app.py", "/app/app.py")
+    assert out.status is S.UNRESOLVED and "NOT live" not in out and "NOT KNOWN" in out
+    assert "sha256sum /app/app.py" in out and hashlib.sha256(b"v2").hexdigest()[:12] in out
+    host.override.clear()                                       # the same folder again: still on record
+    assert (await _put(ctx, "site/app.py", "/app/app.py")).status is S.OK and host.live["/app/app.py"] == b"v2"
+
+
+@pytest.mark.parametrize("src,path,lands", [
+    ("site/items.json", "/app/items.json", "/data/items.json"), ("site/items.json", "/app/", "/data/items.json"),
+    ("site/items.json", "/app", "/data/items.json"), ("site/app.py", "/app/up/a.py", "/data/up/a.py")])
+async def test_a_file_the_app_keeps_on_data_is_put_there(ctx, host, src, path, lands):
+    """Fails where a put to a seeded file runs a deploy, which never touches it, and then names that deploy as the way."""
+    host.lab["app"]["data_seed"] = ["items.json", "up"]
+    (ctx.site / "items.json").write_text("new")
+    await _deployed(ctx, host)
+    out = await _put(ctx, src, path)
+    assert out.status is S.OK and lands in host.files and lands in out and not host.sent("/deploy")
+    assert (await _put(ctx, "site/app.py", "/app/upper.py")).status is S.OK and host.sent("/deploy")     # not `up`
+
+
+async def test_a_file_too_big_for_a_put_is_shipped_by_the_named_deploy(ctx, host, monkeypatch):
+    """Fails where a big file for the app's code gets "max 8 MB" and not the call that ships it."""
+    await _deployed(ctx, host)
+    monkeypatch.setattr(L, "PUT_MAX_BYTES", 10)
+    (ctx.site / "big.bin").write_bytes(b"x" * 11)
+    (ctx.site.parent / "big2.bin").write_bytes(b"x" * 11)
+    out = await _put(ctx, "site/big.bin", "/app/big.bin")
+    assert out.reason_code == "lab_not_published" and 'params={"folder": "site"}` ships it' in out
+    out = await _put(ctx, "big2.bin", "/app/big2.bin")
+    assert "Copy it to" in out and "site/big2.bin" in out
+    out = await _put(ctx, "site/big.bin", "/srv/big.bin")
+    assert out.status is S.REJECTED and "over 10 bytes" in out and not host.sent("/files") and not host.sent("/deploy")
+
+
+async def test_a_link_in_the_deploy_folder_is_not_written_through(ctx, host):
+    """Fails where the changed file replaces, or is compared through, a link that a deploy never ships."""
+    await _deployed(ctx, host)
+    (ctx.site.parent / "real.py").write_text("x")
+    (ctx.site / "conf.py").symlink_to(ctx.site.parent / "real.py")
+    out = await _put(ctx, "real.py", "/app/conf.py")
+    assert out.reason_code == "lab_not_published" and "is a link" in out and not host.sent("/deploy")
+    assert (ctx.site / "conf.py").is_symlink()
+
+
+async def test_a_deploy_folder_that_is_gone_is_said(ctx, host):
+    """Fails where the folder of the last deploy no longer exists and is made anew with one file in it, and shipped."""
+    await _deployed(ctx, host)
+    shutil.move(ctx.site, ctx.site.parent / "moved")
+    out = await _put(ctx, "moved/app.py", "/app/app.py")
+    assert out.reason_code == "lab_not_published" and "is gone" in out
+    assert not ctx.site.exists() and not host.sent("/deploy")
+
+
+async def test_with_no_time_for_a_deploy_the_project_stays_as_it_is(ctx, host, monkeypatch):
+    """Fails where the file is copied into the project and the deploy is then refused for want of time."""
+    await _deployed(ctx, host)
+    (ctx.site.parent / "extra.py").write_text("new")
+    monkeypatch.setattr(L, "_long_timeout", lambda *a: None)
+    out = await _put(ctx, "extra.py", "/app/extra.py")
+    assert out.reason_code == "lab_no_time" and not (ctx.site / "extra.py").exists()
+
+
 # ------------------------------------------------------------------ deploy
 
 async def test_deploy_sends_nothing_when_the_apps_subfolder_is_not_known(ctx, host):
@@ -363,6 +510,34 @@ async def test_a_folder_beside_params_is_the_folder_deployed(ctx, host, kw):
     out = await _lab(ctx, action="deploy", **kw)
     assert out.status is S.OK and set(host.live) == {"/app/app.py", "/app/part.py"}
     assert "IGNORED" not in out
+
+
+@pytest.mark.parametrize("kw", [{"path": "site"}, {"workdir": "site"}, {"path": "/workspace/site"}, {"params": {"path": "site"}}])
+async def test_a_project_folder_given_as_a_path_is_the_folder_deployed(ctx, host, kw):
+    """Fails where `lab deploy path="site"` ships the whole project without a word."""
+    (ctx.site.parent / "private.txt").write_text("notes")
+    out = await _lab(ctx, action="deploy", **kw)
+    assert out.status is S.OK and set(host.live) == {"/app/app.py", "/app/part.py"} and "IGNORED" not in out
+
+
+@pytest.mark.parametrize("kw,named", [({"path": "/app"}, "'path'"), ({"workdir": "nowhere"}, "'workdir'"),
+                                      ({"path": "other", "params": {"folder": "site"}}, "'path'"),
+                                      ({"sandbox_path": "other", "params": {"folder": "site"}}, "'sandbox_path'")])
+async def test_a_path_that_is_not_the_folder_is_named(ctx, host, kw, named):
+    """Fails where a path on the machine is taken for a folder of the project, or a second folder is dropped silently."""
+    for d in ("app", "other"):
+        (ctx.site.parent / d).mkdir()
+    out = await _lab(ctx, action="deploy", **kw)
+    assert out.status is S.OK and "IGNORED" in out and named in out
+    assert ("/app/app.py" in host.live) == ("params" in kw)
+
+
+def test_a_value_in_its_place_wins_over_a_misplaced_one():
+    """Fails where an argument beside params (or beside params.app) replaces the one given where it belongs."""
+    p, note = L.settle_params("deploy", {"folder": "a"}, {}, {"folder": "b"})
+    assert p["folder"] == "a" and "'folder'" in note
+    p, _ = L.settle_params("keep", {"app": {"name": "a", "cmd": "in"}, "cmd": "beside"}, {"cmd": "top", "member": "m"}, {})
+    assert p["app"] == {"name": "a", "cmd": "in", "member": "m"}
 
 
 async def test_an_input_no_one_reads_is_named(ctx, host):
@@ -397,9 +572,6 @@ async def test_a_temporary_sites_redeploy_removes_what_left_the_folder(ctx, host
     assert "may still be served" in await _lab(ctx, action="deploy", params={"folder": "site"})
 
 
-@pytest.mark.skipif(not (shutil.which("bash") and shutil.which("comm") and
-                         subprocess.run(["sh", "-c", "printf a | comm -z -23 - /dev/null"], capture_output=True).returncode == 0),
-                    reason="needs GNU comm -z (Linux)")
 async def test_the_removal_command_removes_exactly_the_old_files(ctx, host, tmp_path, monkeypatch):
     """Fails where the command removes a new file, misses an old one with a space in its name, or empties the site when it
     gets no list."""
@@ -407,6 +579,14 @@ async def test_the_removal_command_removes_exactly_the_old_files(ctx, host, tmp_
     (site / "old dir").mkdir(parents=True)
     for n in ("index.html", "old dir/b c.txt", "néw.html"):
         (site / n).write_text("x")
+    if subprocess.run(["sh", "-c", "printf a | comm -z -23 - /dev/null"], capture_output=True).returncode != 0:
+        (tmp_path / "bin").mkdir()                               # no GNU comm (the Mac): the same difference, by hand
+        comm = tmp_path / "bin" / "comm"
+        comm.write_text(f"#!{sys.executable}\nimport sys\nold = open(sys.argv[-1], 'rb').read().split(b'\\0')\n"
+                        "new = sys.stdin.buffer.read().split(b'\\0')\n"
+                        "sys.stdout.buffer.write(b''.join(x + b'\\0' for x in new if x and x not in old))\n")
+        comm.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:/usr/bin:/bin")
     monkeypatch.setattr(L, "STATIC_SITE_ROOT", str(site))
     await L._drop_old_files(ctx, "owner", LAB, "site", ["index.html", "néw.html"])
     body = host.sent("/exec")[0].json
@@ -448,6 +628,15 @@ async def test_keep_reads_its_inputs_where_the_model_puts_them(ctx, host, fresh,
     body = host.sent("/keep")[0].json
     assert body["app"] == {"name": "shop", "member": "app", "port": 8080, "cmd": "python3 app.py"} and body["lan"] is True
     assert "http://192.168.1.50:20001/" in out and "IGNORED" not in out
+
+
+@pytest.mark.parametrize("kw", [{"port": 0}, {"port": "0"}, {"params": {"app": {"name": "shop", "port": 0}}}])
+async def test_port_zero_is_no_port(ctx, host, fresh, kw):
+    """Fails where a keep with port 0 (how a model leaves it out) is refused or sent as a port."""
+    host.lab["template"] = "node-app"
+    host.override[("GET", "/v1/templates")] = (200, {"templates": [{"name": "node-app", "app": {"member": "app", "port": 8080, "cmd": "npm start"}}]})
+    out = await _lab(ctx, action="keep", **{"params": {"app": {"name": "shop"}}, **kw})
+    assert out.status is S.OK and host.sent("/keep")[0].json["app"] == {"name": "shop"}
 
 
 async def test_keep_says_no_to_lan_as_a_word(ctx, host, fresh):
@@ -602,6 +791,30 @@ async def test_the_line_is_for_the_owner_and_only_where_it_helps(ctx, host, make
     reg.add(name="probeapp", place=LAB, lifetime="app", command="x", port=1, owner=f"project:{PID}", origin="probe",
             backend="labs_app", backend_ref=f"{PID}/probeapp")
     assert "in other projects" not in await R.tool_run(make(pid=None, conv="conv4"), action="status")
+
+
+async def test_an_unattended_build_learns_nothing_of_other_projects(ctx, host, make, app_run):
+    """Fails where the output of a project's build step can carry the names and addresses of the owner's other apps."""
+    from ghost_agent.core.lab_waits import BUILD_KEY
+    c = make(pid="d0000000a1b2", conv="", origin="autopilot")
+    tok = BUILD_KEY.set("build1")
+    try:
+        assert "shop" not in await R.tool_run(c, action="status")
+        assert "https://labs.example" not in await R.tool_run(c, action="status", name="shop")
+    finally:
+        BUILD_KEY.reset(tok)
+
+
+async def test_two_apps_of_one_name_are_never_guessed(ctx, host, make, app_run, monkeypatch):
+    """Fails where one of two apps called `shop` answers for the other."""
+    other = "e0000000a1b2"
+    monkeypatch.setattr(Store, "get_project", lambda s, p: {"id": p, "title": "Shop", "metadata": {}, "status": "ACTIVE"}
+                        if p in (PID, other) else None)
+    registry_for(ctx).add(name="shop", place="lab_0000c0ff", lifetime="app", command="x", port=1, owner=f"project:{other}",
+                          origin="owner", backend="labs_app", backend_ref=f"{other}/shop")
+    c = make(pid=None, conv="conv5")
+    assert (await R.tool_run(c, action="url", name="shop")).reason_code == "run_unknown"
+    assert "https://labs.example" not in await R.tool_run(c, action="status", name="shop")
 
 
 @pytest.mark.parametrize("pid,conv", [(None, ""), (None, "sched"), ("d0000000a1b2", "")])

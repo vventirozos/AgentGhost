@@ -330,7 +330,8 @@ LINEAGE_ACTIONS = frozenset((KEPT_ACTIONS - READ_ACTIONS) | {"destroy"})
 #: actions that move workspace files
 FILE_ACTIONS = frozenset({"put", "get", "deploy", "screenshot"})
 #: … and of those, the ones that WRITE into the workspace (core/agent.py drops its cached workspace listing after one)
-WORKSPACE_WRITE_ACTIONS = frozenset({"get", "screenshot"})
+#: (§5BK: a `put` into a kept app's code may copy the file into the project's folder)
+WORKSPACE_WRITE_ACTIONS = frozenset({"get", "put", "screenshot"})
 #: every action is in at least one class; a new action in ACTIONS with no class fails tests/test_4ud_labs.py
 ORDER_CLASSES = {"read": READ_ACTIONS, "lineage": LINEAGE_ACTIONS, "files": FILE_ACTIONS,
                  "lab": frozenset({"create", "exec", "member", "extend", "cancel"})}
@@ -1052,22 +1053,41 @@ APP_KEYS = ("name", "member", "port", "cmd", "health", "workdir", "build", "subd
 _ANSWERED_KEYS = {"keep": ("lineage", "secret_values"), "deploy": ("app", "files", "paths", "file")}
 
 
-def settle_params(action: str, params: Any, top: Dict[str, Any], extra: Dict[str, Any]) -> Tuple[Any, str]:
+def _is_project_folder(context, path: str) -> bool:
+    """Does ``path`` name an existing folder of the workspace, as a deploy's folder may be spelled? An absolute path
+    outside /workspace is a path on the MEMBER (`/app`), never a folder here."""
+    path = path.strip()
+    if path.startswith("/") and not path.startswith("/workspace"):
+        return False
+    folder, err = _sandbox_path(context, path)
+    return not err and folder.is_dir()
+
+
+def settle_params(action: str, params: Any, top: Dict[str, Any], extra: Dict[str, Any],
+                  is_folder=lambda _path: False) -> Tuple[Any, str]:
     """(params, note): the inputs of a call where the action reads them. ``top`` = the schema's own arguments,
     ``extra`` = arguments the schema does not have. Seen: `lab deploy folder="dist"` shipped the WHOLE project and
     answered OK, and `keep` dropped params.lan and params.app.env in silence. A value inside ``params`` wins; what no
-    one reads is named in the result. A ``params`` that is no object is left to the action's own refusal."""
+    one reads is named in the result. A ``params`` that is no object is left to the action's own refusal.
+    ``is_folder(path)``: is this a folder of the project (then a deploy's `path=` / `workdir=` means params.folder)."""
     p, err = _params_of({"params": params})
     if err or p is None:
         return params, ""
     given = params
     p, extra = dict(p), {k: v for k, v in extra.items() if not str(k).startswith("_") and v is not None}
-    for k in PARAM_KEYS.get(action, ()):
-        if k in extra:
-            p.setdefault(k, extra.pop(k))
     ignored = []
-    if action == "deploy" and not p.get("folder") and str(top.get("sandbox_path") or "").strip():
-        p["folder"] = top["sandbox_path"]
+    for k in PARAM_KEYS.get(action, ()):
+        if k in extra and p.setdefault(k, extra[k]) == extra[k]:
+            extra.pop(k)                                         # (another value than in ``params``: named below)
+    if action == "deploy":
+        for k in ("sandbox_path", "path", "workdir"):
+            for where, v in (("", top.get(k)), ("params.", p.pop(k, None))):
+                if not str(v or "").strip():
+                    continue
+                if not p.get("folder") and ((k == "sandbox_path" and not where) or is_folder(str(v))):
+                    p["folder"] = v
+                elif v != p.get("folder"):
+                    ignored.append(where + k)
     if action == "keep" and isinstance(p.get("app", {}), dict):
         app = dict(p.get("app") or {})
         for k in APP_KEYS:
@@ -1078,6 +1098,8 @@ def settle_params(action: str, params: Any, top: Dict[str, Any], extra: Dict[str
                 app.setdefault(k, top[k])
         if "lan" in app:
             p.setdefault("lan", app.pop("lan"))
+        if str(app.get("port", "")).strip() in ("0", "0.0"):
+            app.pop("port")                                  # 0 = not given, as `http` reads it
         ignored += [f"params.app.{k}" for k in app if k not in APP_KEYS]
         p["app"] = {k: v for k, v in app.items() if k in APP_KEYS}
     if action in PARAM_KEYS and action != "create":          # (create's own params are the template's: the host answers)
@@ -1119,7 +1141,8 @@ async def tool_lab(context, action: str = "", lab_id: str = "", template: str = 
         return ToolOutcome(f"LAB ERROR (not_allowed): {refusal}.", status=OutcomeStatus.REJECTED,
                            reason_code="lab_not_allowed", world_changed=False)
     params, _ignored = settle_params(action, params, {"sandbox_path": sandbox_path, "member": member, "port": port,
-                                                      "cmd": cmd, "workdir": workdir}, kwargs)
+                                                      "cmd": cmd, "workdir": workdir, "path": path}, kwargs,
+                                     lambda f: _is_project_folder(context, f))
     lab_id = str(lab_id or "").strip()
     _qwall = await _question_wall(context, action, origin, lab_id)       # §4UY P5: before any argument error
     if _qwall is not None:
@@ -2394,12 +2417,26 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
         if isinstance(p.get("data_seed"), list):
             body["data_seed"] = [str(x) for x in p["data_seed"]]
         _SHIPPED.pop(lab_id, None)            # until this one is known to be up, no version is on record as live
+        # … and until the host answers, not from which folder the app runs (unless it is the same one again)
+        _given = subdir if "subdir" in p or "subdir" in _app_p else None
+        _spec = _deploy_spec(context, _root0, p, _given)
+        _put_back = _open_deploy_record(context, lab_id, _spec)
         try:
             st, out = await _long_call(context, "POST", f"/v1/labs/{lab_id}/deploy", origin, body)
         except LabsNoAnswer as e:
             return no_answer("deploy", e)
+        except (LabsUnreachable, _NoTurnTime):
+            _put_back()                       # nothing was sent
+            raise
         if st != 200:
+            # `internal` may come from before or after the swap of the code; every other refusal comes before it
+            if isinstance(out, dict) and str(out.get("error") or "internal") != "internal":
+                _put_back()
             return _service_reply(st, out, context, lab_id)
+        if not out.get("rolled_back"):
+            _note_deploy_spec(context, lab_id, _spec)     # this folder is the app's code now, up or not (held, crashed)
+        elif not out.get("rollback_error"):
+            _put_back()
         probe = out.get("probe")
         shipped = f"{folder.rstrip('/')}/{subdir}" if subdir else folder
         tail = ((f". Note: deploy ships the whole folder ({shipped}) — params.{', params.'.join(_file_keys)} is "
@@ -2468,7 +2505,8 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
             # §4UM: the version that serves now is this folder (a legacy STAGED second version never serves:
             # nothing is marked live for it)
             await _note_project_push(context, origin, lab_id, _root0, how="deploy", staged=_staged)
-            _remember_deploy(context, lab_id, _root0, p, _digest)
+            if _digest:
+                _SHIPPED[lab_id] = _digest
         if out.get("still_starting"):
             return ToolOutcome(f"{lab_id}: deployed {shipped} ({len(data)} bytes) — still starting (the host keeps "
                                f"checking): {_probe_view(probe)}. `lab status lab_id={lab_id}` shows when it is up"
@@ -2591,19 +2629,35 @@ async def _drop_old_files(context, origin: str, lab_id: str, member: str, names:
 _SHIPPED: Dict[str, str] = {}
 
 
-def _remember_deploy(context, lab_id: str, folder: Path, p: Dict[str, Any], digest: str) -> None:
-    """After a deploy that came up: from which folder, and how — the next `lab put` into the app repeats it."""
+def _deploy_spec(context, folder: Path, p: Dict[str, Any], subdir: Optional[str]) -> Optional[Dict[str, Any]]:
+    """What the next `lab put` into the app repeats of this deploy: its folder and options. ``subdir`` = the one the
+    call gave (None = the app's own, which the host keeps)."""
     try:
-        if digest:
-            _SHIPPED[lab_id] = digest
-        from ..memory.lab_inventory import inventory_for
-        inv = inventory_for(context)
         rel = Path(folder).resolve().relative_to(Path(context.sandbox_dir).resolve()).as_posix()
-        if inv is not None:
-            # (the pip/apt packages stay in the machine, and data_seed is for the first deploy: neither is repeated)
-            inv.note_deploy(lab_id, {"folder": rel, "params": {k: p[k] for k in ("subdir", "dotfiles", "build") if k in p}})
-    except Exception:  # noqa: BLE001 — without it the next put asks for the folder
-        logger.warning("deploy folder of %s not remembered", lab_id, exc_info=True)
+    except (ValueError, OSError):
+        return None
+    # (the pip/apt packages stay in the machine, and data_seed is for the first deploy: neither is repeated)
+    return {"folder": rel, "params": {**({} if subdir is None else {"subdir": subdir}),
+                                      **{k: p[k] for k in ("dotfiles", "build") if k in p}}}
+
+
+def _note_deploy_spec(context, lab_id: str, spec: Optional[Dict[str, Any]]) -> None:
+    from ..memory.lab_inventory import inventory_for
+    inv = inventory_for(context)
+    if inv is not None and spec:
+        inv.note_deploy(lab_id, spec)
+
+
+def _open_deploy_record(context, lab_id: str, spec: Optional[Dict[str, Any]]):
+    """Before a deploy is sent: another folder than the recorded one takes the record away — with no answer, which of
+    the two the app runs is not known, and the next put must not ship the old one. Returns the way back."""
+    from ..memory.lab_inventory import inventory_for
+    inv = inventory_for(context)
+    old = inv.deploy_spec(lab_id) if inv is not None else None
+    if not old or old == spec:
+        return lambda: None
+    inv.forget_deploy(lab_id)
+    return lambda: inv.note_deploy(lab_id, old)
 
 
 def _deploy_leaves_out(root: Path, rel: str, dotfiles: bool) -> bool:
@@ -2641,6 +2695,20 @@ def _is_app_code(det: Any, member: str, path: str) -> bool:
             and str(app.get("member") or "") == member and _in_app_workdir(path, app.get("workdir")))
 
 
+def _seeded_path(det: Dict[str, Any], src: Path, path: str) -> str:
+    """Where on /data a put into the app's code really goes, when the app keeps that file there (params.data_seed: the
+    code has a link to it, and a deploy never replaces what it points to). '' = it is ordinary code."""
+    app = det["app"]
+    workdir = os.path.normpath("/" + str(app.get("workdir") or "/app").strip("/"))
+    rel = os.path.relpath(os.path.normpath("/" + str(path).lstrip("/")), workdir)
+    if src.is_file() and (rel == "." or str(path).endswith("/")):
+        rel = os.path.normpath(f"{rel}/{src.name}")
+    for seed in app.get("data_seed") or []:
+        if rel == seed or rel.startswith(f"{seed}/"):
+            return f"/data/{rel}"
+    return ""
+
+
 async def _publish_put(context, origin: str, owner: str, lab_id: str, a: Dict[str, Any], src: Path,
                        det: Dict[str, Any]) -> ToolOutcome:
     """`lab put` into the code of a kept app (§5BK, the owner's decision: a kept app changes only by a full deploy, so
@@ -2648,6 +2716,7 @@ async def _publish_put(context, origin: str, owner: str, lab_id: str, a: Dict[st
     live, while the running process served the old version.
 
         the deploy folder of the last deploy …        | the put
+        whatever it has: a file the app keeps on /data | a plain put there (`_seeded_path`, before this)
         has the change already (it IS the file sent)   | a deploy of that folder; the file is checked on the app
         lacks the file                                 | the file is copied into it, then the deploy
         has ANOTHER version of the file                | nothing sent: which one is right is not known here
@@ -2725,7 +2794,9 @@ async def _publish_put(context, origin: str, owner: str, lab_id: str, a: Dict[st
         except (OSError, ValueError):
             return refuse(f"no file {shown_path(context, src)} in the workspace (or it is a link)", "Name the changed file.")
         if len(data) > PUT_MAX_BYTES:
-            return refuse(f"{shown_path(context, src)} is {len(data)} bytes (max {PUT_MAX_BYTES})", f"{call} ships it.")
+            return refuse(f"{shown_path(context, src)} is over {PUT_MAX_BYTES} bytes, the most one `lab put` sends",
+                          f"{call} ships it." if src == target else
+                          f"Copy it to {shown_path(context, target)}; then {call} ships it.")
         if src != target:
             try:
                 same = _read_inside(context, target, PUT_MAX_BYTES + 1) == data
@@ -2766,10 +2837,12 @@ async def _publish_put(context, origin: str, owner: str, lab_id: str, a: Dict[st
         return ToolOutcome(f"{out}\nBUT {on_app} on the app is not the file you sent: the app's build writes it. Change its "
                            f"source, then {call}.{copied}", status=OutcomeStatus.PARTIAL,
                            reason_code="lab_not_published", world_changed=True)
-    return _with_text(out, f"{out}\n(A kept app changes only by a full deploy, so this `lab put` "
-                      + (f"shipped the whole folder {shown_path(context, root)}." if out.status in
-                         (OutcomeStatus.OK, OutcomeStatus.PARTIAL) else
-                         "was run as one; the change is NOT live.") + copied + ")")
+    fate = (f"shipped the whole folder {shown_path(context, root)}." if out.status in (OutcomeStatus.OK, OutcomeStatus.PARTIAL)
+            else "was run as one; the change is NOT live." if out.status in (OutcomeStatus.FAILED, OutcomeStatus.REJECTED)
+            else f"was run as one; whether the change is live is NOT KNOWN: `lab status lab_id={lab_id}` shows the app"
+                 + (f", and `lab exec lab_id={lab_id} member={member} cmd=\"sha256sum {on_app}\"` its file (yours is "
+                    f"{want[:12]}…)." if want else "."))
+    return _with_text(out, f"{out}\n(A kept app changes only by a full deploy, so this `lab put` {fate}{copied})")
 
 
 async def _deploy_serves_other(context, origin, lab_id, root: Path, app) -> str:
@@ -3104,11 +3177,7 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
                 return ToolOutcome(f"LAB ERROR (bad_request): no file {shown_path(context, src)} in the workspace "
                                    "(or it is a link — `put` sends regular files only)",
                                    status=OutcomeStatus.REJECTED, reason_code="lab_bad_request", world_changed=False)
-            if len(data) > PUT_MAX_BYTES:
-                return ToolOutcome(f"LAB ERROR (bad_request): {shown_path(context, src)} is {len(data)} bytes "
-                                   f"(max {PUT_MAX_BYTES})", status=OutcomeStatus.REJECTED,
-                                   reason_code="lab_bad_request", world_changed=False)
-        det = None
+        det, _seed_note = None, ""
         try:
             _pst, _pdet = await _call(context, "GET", f"/v1/labs/{lab_id}", origin=origin, timeout=15)
         except LabsNoAnswer as e:
@@ -3121,9 +3190,20 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
         if _pst == 200 and isinstance(_pdet, dict):
             det = _pdet
         if _is_app_code(det, a["member"], a["path"]):
-            return await _publish_put(context, origin, owner, lab_id, a, src, det)
+            _on_data = _seeded_path(det, src, a["path"])
+            if not _on_data:
+                return await _publish_put(context, origin, owner, lab_id, a, src, det)
+            _seed_note = (f"\n(The app keeps this on /data: {a['path']} is a link there, so it was put to {_on_data}. It is "
+                          "live data: no deploy is needed, and none replaces it.)")
+            a = {**a, "path": _on_data}
         if src.is_dir():
-            return await _put_tree(context, origin, lab_id, a, src, det=det)      # §4UD F-C: a folder
+            out = await _put_tree(context, origin, lab_id, a, src, det=det)      # §4UD F-C: a folder
+            from .outcome import with_text as _with_text
+            return _with_text(out, f"{out}{_seed_note}") if _seed_note and out.status is OutcomeStatus.OK else out
+        if len(data) > PUT_MAX_BYTES:                            # (after the kept app's code: there a deploy ships it)
+            return ToolOutcome(f"LAB ERROR (bad_request): {shown_path(context, src)} is over {PUT_MAX_BYTES} bytes, the "
+                               "most one `lab put` sends", status=OutcomeStatus.REJECTED,
+                               reason_code="lab_bad_request", world_changed=False)
         if str(a["path"]).endswith("/") and "put_into_folder" not in await host_features(context, origin):
             # an older labs host DELETES the folder and leaves a file in its place
             return ToolOutcome(f"LAB ERROR (bad_request): name the file on the member: path={a['path']}{src.name} — "
@@ -3136,7 +3216,7 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
             return _service_reply(st, body, context, lab_id)
         _landed = str(body.get("path") or a["path"])        # the host says where: inside a folder, with the name
         return _with_put_notes(det, _landed, ToolOutcome(
-            f"[{lab_id}/{a['member']}] put {shown_path(context, src)} → {_landed} ({body.get('bytes')} bytes)",
+            f"[{lab_id}/{a['member']}] put {shown_path(context, src)} → {_landed} ({body.get('bytes')} bytes){_seed_note}",
             status=OutcomeStatus.OK, world_changed=True), body)
 
     if action == "get":

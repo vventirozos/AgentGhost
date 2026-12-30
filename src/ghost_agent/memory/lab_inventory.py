@@ -115,6 +115,14 @@ class LabInventory:
         except Exception:  # noqa: BLE001
             logger.warning("lab inventory: deploy not recorded", exc_info=True)
 
+    def forget_deploy(self, lab_id: str) -> None:
+        """Which folder the app runs is not known (a deploy from another one was sent, and has no answer yet)."""
+        try:
+            with self._lock, self._connect() as c:
+                c.execute("DELETE FROM deploys WHERE lab_id = ?", (lab_id,))
+        except Exception:  # noqa: BLE001
+            logger.warning("lab inventory: deploy record not removed", exc_info=True)
+
     def deploy_spec(self, lab_id: str) -> Optional[Dict[str, Any]]:
         try:
             with self._lock, self._connect() as c:

@@ -2301,7 +2301,7 @@ async def test_m1_a_cancel_says_killed_only_for_a_command_the_host_confirmed(tmp
 def test_m6_the_turn_loop_reads_the_lab_tool_s_own_lists():
     from ghost_agent.core import agent as A
     assert A._LAB_WS_WRITERS is L.WORKSPACE_WRITE_ACTIONS
-    assert L.ORDER_CLASSES["files"] is L.FILE_ACTIONS and L.WORKSPACE_WRITE_ACTIONS == {"get", "screenshot"}
+    assert L.ORDER_CLASSES["files"] is L.FILE_ACTIONS and L.WORKSPACE_WRITE_ACTIONS == {"get", "put", "screenshot"}
     assert L.WORKSPACE_WRITE_ACTIONS <= L.FILE_ACTIONS
     from ghost_agent.core.request_effects import call_only_reads
     for act in sorted(L.FILE_ACTIONS):          # §5AU C-1: none of them may run beside another call of its batch
@@ -2377,7 +2377,7 @@ def test_m6_the_loop_drops_its_workspace_listing_after_every_lab_action_that_wri
     got = {act for act in L.ACTIONS
            for spelled in (act, f" {act.upper()} ")
            if eval(code, {"_LAB_WS_WRITERS": A._LAB_WS_WRITERS}, {"_cname": "lab", "t_args": {"action": spelled}})}
-    assert got == {"get", "screenshot"} == set(L.WORKSPACE_WRITE_ACTIONS)
+    assert got == {"get", "put", "screenshot"} == set(L.WORKSPACE_WRITE_ACTIONS)
     assert not eval(code, {"_LAB_WS_WRITERS": A._LAB_WS_WRITERS}, {"_cname": "lab", "t_args": {}})
 
 
