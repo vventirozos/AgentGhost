@@ -85,8 +85,8 @@ class Ports:
             self._systemctl("enable", "--now", unit)
             r = self._systemctl("restart", unit)
             done = r.returncode == 0
-            if not done:
-                log.warning("%s did not restart: %s", unit, (r.stderr or "").strip()[:200])
+            if not done:            # (no LabError: `_publish_lease` tries again after any other error)
+                raise RuntimeError(f"{unit} did not restart: {(r.stderr or '').strip()[:200]}")
         finally:
             if not done:             # the settings on disk mean "runs with these": without them the next publish restarts it
                 p.unlink(missing_ok=True)

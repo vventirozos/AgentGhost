@@ -1256,10 +1256,8 @@ def test_a_forwarder_that_did_not_restart_is_restarted_next_time(env, how):  # n
             return subprocess.CompletedProcess(cmd, 1, "", "start request repeated too quickly")
         return subprocess.CompletedProcess(cmd, 0, "active", "")
     env.ports.run = run
-    try:
+    with pytest.raises(subprocess.TimeoutExpired if how == "hangs" else RuntimeError):      # no LabError: that one is not tried again
         env.ports._forward("20000", "127.0.0.1", 20000, "10.89.9.11:80")
-    except subprocess.TimeoutExpired:
-        assert how == "hangs"
     bad[0] = False
     calls.clear()
     env.ports._forward("20000", "127.0.0.1", 20000, "10.89.9.11:80")
@@ -1267,3 +1265,24 @@ def test_a_forwarder_that_did_not_restart_is_restarted_next_time(env, how):  # n
     calls.clear()
     env.ports._forward("20000", "127.0.0.1", 20000, "10.89.9.11:80")
     assert not any(c[1] == "restart" for c in calls)
+
+
+def test_a_port_whose_forwarder_failed_is_published_by_the_next_round(env):  # noqa: F811
+    """Fails where a restart that answers "failed" counts as published: the port stayed dead until the service restarted."""
+    add_lab(env, "lab_1")
+    box(env, "lab_1")
+    env.store.x("INSERT INTO ports VALUES (?,?,?,?,?,?)", (20000, "lab_1", "m1", 8080, "", 0))
+    real, bad = env.ports.run, [True]
+    env.ports.run = lambda cmd, **k: subprocess.CompletedProcess(cmd, 1, "", "no") if cmd[1] == "restart" and bad[0] else real(cmd, **k)
+    env.reconcile()
+    assert env._unpublished_ports == {20000}
+    bad[0] = False
+    env.publish_again()
+    assert env._unpublished_ports == set()
+
+
+def test_an_image_kept_for_the_way_back_is_not_offered(env):  # noqa: F811
+    """Fails where a lab can be made from the image of before a build (`-prev`, or `-held` while the build runs)."""
+    env.docker.images = SimpleNamespace(list=lambda: [SimpleNamespace(tags=[t]) for t in (
+        "ghost-lab/pg:19", "ghost-lab/pg:19-prev", "ghost-lab/pg:19-held")])
+    assert env.catalog_images() == {"ghost-lab/pg:19"}

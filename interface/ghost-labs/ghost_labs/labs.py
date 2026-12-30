@@ -793,7 +793,7 @@ class Manager:
         out = set()
         for img in self.docker.images.list():
             for t in img.tags:
-                if t.startswith("ghost-lab/") and not t.startswith(INFRA_IMAGES) and not t.endswith(cleaning.PREV):
+                if t.startswith("ghost-lab/") and not t.startswith(INFRA_IMAGES) and not t.endswith((cleaning.PREV, cleaning.HELD)):
                     out.add(t)
         return out
 

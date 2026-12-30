@@ -26,6 +26,7 @@ log = logging.getLogger("ghost_labs")
 
 #: the tag of the image a rebuild replaced: `docker tag ghost-lab/pg:19-prev ghost-lab/pg:19` goes back
 PREV = "-prev"
+HELD = "-held"          # the image from before, while its successor is built
 CACHE_KEEP_S = 30 * 86400
 
 

@@ -22,7 +22,7 @@ IMAGES = [  # build order: parents first
 
 
 #: the second tag of the image a build is about to replace
-HELD = "-held"
+HELD = cleaning.HELD
 
 
 def _call(method: str, path: str, body=None):
