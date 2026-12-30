@@ -4023,8 +4023,8 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
                 _hg = _hidden_gate(str(h.get("text") or ""), loose=True)   # §4WM (C4): any text, the same rule
                 if _hg is False:
                     continue
-                # §5AS (R8): the date the line was SAID when the store has it; a stored message carries no time of
-                # its own today, and the conversation's last activity was shown as if it were the line's date
+                # §5AS (R8): the date the line was SAID when the store has it (§5BL: every message stored since
+                # 2026-12-30); the conversation's last activity was shown as if it were the line's date
                 _said, _ts = float(h.get("said_at") or 0), float(h.get("updated_at") or 0)
                 if _said:
                     _when = "said " + _dt.fromtimestamp(_said).strftime("%Y-%m-%d")
