@@ -1243,7 +1243,7 @@ def test_a_site_restriction_is_removed_and_reported(query, sanitized, removed):
     assert _sanitize_query(query) == sanitized
     assert removed_site_operators(query) == removed
     # §5BL: `site:` is searched now and the result says how it went; the note names what is still only removed
-    left = [op for op in removed if not op.lower().startswith("site:")]
+    left = [op for op in removed if op.lower().startswith("-site:")]      # `inurl:` is in the operator note
     note = site_operator_note(query)
     assert bool(note) is bool(left)
     for op in left:

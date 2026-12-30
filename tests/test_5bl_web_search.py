@@ -576,17 +576,32 @@ def test_the_first_line_counts_the_rows_that_are_listed(web):
 def test_a_strict_search_nobody_answers_is_given_up(web, monkeypatch):
     """Fails where a hanging engine holds a `site:` search for its whole timeout, and once more for the phrase."""
     monkeypatch.setattr(S, "STRICT_WAVE_S", 0.4, raising=False)
+    monkeypatch.setattr(S, "STRICT_TURN_S", 0.3, raising=False)
     hang = lambda q: (20, g4()) if "site:" in str(q) or '"' in str(q.get("s")) else (0, g4(HSF_BLOG))
     web.says["4g"], web.says["br"] = hang, (20, sp())
     out, took = ask('site:postgresql.org "hot standby feedback" setting')
     assert took < 2.5 and HSF_BLOG[1] in out and sum("site:" in w for w in web.words("4g")) == 2
-    assert "got no answer from the engines that can do it, so the quotes were dropped and all sites were searched." in out
+    assert "got no answer from the engines that can do it, so the quotes were dropped. The search inside postgresql.org got no " \
+           "answer from the engines that can do it, so all sites were searched." in out
 
 
-def test_after_an_empty_answer_the_others_get_a_short_time(web, monkeypatch):
-    """Fails where one engine said "nothing" at once and the slowest still holds the search for its whole time."""
-    monkeypatch.setattr(S, "LOW_RELEVANCE_GRACE_S", 0.3)
-    web.says["4g"], web.says["sp"], web.says["br"] = (0, g4()), (0, sp(HSF_BLOG)), (7, sp())
+def test_an_empty_answer_does_not_hurry_the_others(web):
+    """Fails where one engine's "empty" at 1 s cuts off the engine that brings the site's 10 rows at 5 s (live: 9 of 24
+    `site:` searches lost their results)."""
+    rows = [("Hot standby feedback", f"https://www.postgresql.org/docs/{i}", "hot standby feedback setting") for i in range(10)]
+    first = []
+
+    def fourget(q):
+        first.append(q)
+        return (1, g4()) if len(first) == 1 else (5, g4(*rows))
+    web.says["4g"], web.says["br"] = fourget, (1, sp())
+    out, took = ask("site:postgresql.org hot standby feedback")
+    assert "[Limited to postgresql.org.]" in out and rows[0][1] in out and 4.5 < took < 7
+
+
+def test_a_strict_wave_ends_when_every_circuit_has_ended(web):
+    """Fails where the wave sits out its whole time although all of them have said "nothing"."""
+    web.says["4g"], web.says["br"], web.says["sp"] = (0.2, g4()), (0.2, sp()), (0, sp(HSF_BLOG))
     out, took = ask("site:postgresql.org hot standby feedback")
     assert took < 2.5 and "found nothing usable, so all sites were searched." in out
 
@@ -646,3 +661,41 @@ def test_poor_rows_beside_the_sites_page_are_still_called_poor():
     kept, low, _ = S._prune_report(q, rows + [home], ["wanted.example.org"])
     assert low and home in kept
     assert S._prune_report(q, [home], ["wanted.example.org"])[1] is False
+
+
+@pytest.mark.parametrize("query,note", [
+    ('"hot standby feedback" setting filetype:pdf', "`filetype:pdf` removed.]"),
+    ('"hot standby feedback" OR vacuum setting', "OR/AND removed.]"),
+    ("hot standby feedback setting inurl:docs", "`inurl:docs` removed.]")])
+def test_the_operator_note_says_what_was_removed_and_no_more(web, query, note):
+    """Fails where the first line says "searched for the exact phrase" and the last "phrases are not exact", or `inurl:`
+    is told twice."""
+    web.says["sp"] = (0, sp(HSF))
+    out, _ = ask(query)
+    assert out.endswith(note) and out.count("[Note:") == 1 and "not exact" not in out
+
+
+def test_a_snippet_from_the_site_counts(web):
+    """Fails where "No result is from forbes.com itself" stands above a forbes.com snippet."""
+    web.says["sp"] = (0, sp(("Rich list billionaires explained", "https://blog.example.com/r", "rich list billionaires ranking"),
+                            ("Rich list billionaires 2026", "https://www.forbes.com/rich", "rich list billionaires ranking")))
+    out, _ = ask("site:forbes.com rich list billionaires")
+    assert "https://www.forbes.com/rich" in out and "https://blog.example.com/r" in out
+    assert "No result is from" not in out and "From forbes.com itself there are only the search snippets at the end." in out
+
+
+@pytest.mark.parametrize("down", ["refused", "hangs"])
+def test_an_engine_without_a_turn_is_still_asked_for_the_site(web, monkeypatch, down):
+    """Fails where 4get, the only engine for a phrase inside a site, is down and Brave is never asked for the site."""
+    monkeypatch.setattr(S, "STRICT_WAVE_S", 0.5)
+    web.says["4g"] = None if down == "refused" else (20, g4(HSF))
+    answered = []
+
+    async def onion(query, proxy, timeout, max_results=20, **k):
+        answered.append(query)
+        return [{"title": HSF[0], "href": HSF[1], "body": HSF[2]}]
+    monkeypatch.setattr(S, "_brave_onion_search", onion)
+    out, took = ask('site:postgresql.org "hot standby feedback" setting')
+    assert answered == ["hot standby feedback setting site:postgresql.org"] and took < 2.5
+    assert all('"' in w for w in web.words("4g"))          # 4get is not asked a second time
+    assert "so the quotes were dropped. Limited to postgresql.org.]" in out and HSF[1] in out
