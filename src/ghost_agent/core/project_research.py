@@ -482,7 +482,7 @@ MAIN_LOOP_FINDINGS_MAX_RESULTS = 5
 MAIN_LOOP_FINDINGS_SNIPPET_CHARS = 200
 _FINDINGS_HEADER = (
     "# Main-loop search findings (auto)\n\n"
-    "_Raw web-search results the agent found while working on this project "
+    "_Raw web-search results and deep-research facts the agent found while working on this project "
     "in conversation — newest first, bounded. Not a brief: cite the URLs and "
     "verify claims before building on them._\n"
 )
@@ -628,6 +628,46 @@ def parse_search_results(output: str) -> List[Dict[str, str]]:
     return out
 
 
+#: §5BL: what one source of a deep_research report keeps in the findings file (its extracted facts are the
+#: result of minutes of reading; a search snippet keeps 200)
+DEEP_FINDINGS_SOURCE_CHARS = 1_200
+
+
+def parse_deep_report(output: str) -> List[Dict[str, Any]]:
+    """The sources of a deep_research report that hold facts: ``{"title", "date", "facts", "url"}``. A page that
+    failed, held nothing, or is there only as raw text is not a finding."""
+    from ..tools.search import distilled_block_has_facts, page_line_title, source_block_failed
+    out: List[Dict[str, Any]] = []
+    text = str(output or "").split("\n\nSYSTEM INSTRUCTION:", 1)[0]
+    for block in re.split(r"(?m)^(?=### SOURCE: )", text)[1:]:
+        head, mark, facts = block.partition("[EDGE EXTRACTED FACTS]:")
+        if not mark or source_block_failed(block) or not distilled_block_has_facts(block):
+            continue
+        lines = head.split("\n")
+        page = next((ln for ln in lines if ln.startswith("[PAGE] ")), "")
+        url = lines[0].split("### SOURCE:", 1)[1].strip().split(" ", 1)[0]
+        out.append({"url": url, "title": page_line_title(block) or url,
+                    "date": page.split("Date: ", 1)[-1].split(" | Title:", 1)[0].strip() if page else "",
+                    "facts": [ln.strip() for ln in facts.split("\n") if ln.strip()]})
+    return out
+
+
+def _render_deep_finding(query: str, sources: List[Dict[str, Any]], ts: float) -> str:
+    """One deep_research call as an entry of the findings file. Every fact is indented, so a page's own "## …"
+    line never opens an entry."""
+    lines = [f"## {datetime.datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M')} — {query.strip()}"]
+    for r in sources:
+        lines.append(f"- **{r['title']}**" + (f" — {r['date']}" if r["date"] else "") + f"\n  {r['url']}")
+        used = 0
+        for fact in r["facts"]:
+            if used and used + len(fact) > DEEP_FINDINGS_SOURCE_CHARS:
+                lines.append("  …")
+                break
+            lines.append("  " + fact[:DEEP_FINDINGS_SOURCE_CHARS])
+            used += len(fact)
+    return "\n".join(lines) + "\n"
+
+
 def _render_finding(query: str, results: List[Dict[str, str]], ts: float) -> str:
     iso = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
     lines = [f"## {iso} — {query.strip()}"]
@@ -653,19 +693,21 @@ def _entry_query(entry: str) -> str:
 
 
 def record_main_loop_findings(store, project_id: str, query: str, output: str,
-                              *, ts: Optional[float] = None) -> Optional[str]:
-    """Append a relevant main-loop search to the project's
+                              *, ts: Optional[float] = None, deep: bool = False) -> Optional[str]:
+    """``deep``: ``output`` is a deep_research report (§5BL). Append a relevant main-loop search to the project's
     ``research/main-loop-findings.md`` (newest first; a repeated query
     replaces its own entry; the newest ``MAIN_LOOP_FINDINGS_MAX_SEARCHES``
     survive) and keep the research index in step. Returns the project-
     relative path when written, else None. Never raises."""
     try:
         query = " ".join(str(query or "").split())
+        if deep and not query:             # pages read by address, nothing asked: their titles say what it was
+            query = "; ".join(r["title"] for r in parse_deep_report(output))[:200]
         if not query or not project_id:
             return None
         if not request_relevant_to_project(store, project_id, query):
             return None
-        results = parse_search_results(output)
+        results = parse_deep_report(output) if deep else parse_search_results(output)
         if not results:
             return None
         rdir = _research_dir(store, project_id)
@@ -681,7 +723,7 @@ def record_main_loop_findings(store, project_id: str, query: str, output: str,
             return None
         entries = [e for e in _split_findings(existing)
                    if _entry_query(e) != query.lower()]
-        entries.insert(0, _render_finding(query, results, ts))
+        entries.insert(0, (_render_deep_finding if deep else _render_finding)(query, results, ts))
         entries = entries[:MAIN_LOOP_FINDINGS_MAX_SEARCHES]
         text = _FINDINGS_HEADER + "\n" + "\n".join(entries)
         # atomic, and still never through a link: the temp file is written

@@ -395,24 +395,26 @@ class ContextManager:
             self._summaries_cache.move_to_end(cache_key)  # LRU bump
             return self._keep_outcome(msg, self._summaries_cache[cache_key])
 
-        # Heuristic compression: keep first and last lines, error lines
-        lines = content.split("\n")
-        if len(lines) <= 10:
-            return msg
+        summary = self._fold_research(tool_name, content)
+        if summary is None:
+            # Heuristic compression: keep first and last lines, error lines
+            lines = content.split("\n")
+            if len(lines) <= 10:
+                return msg
 
-        compressed_lines = []
-        compressed_lines.extend(lines[:3])  # First 3 lines (usually headers/structure)
+            compressed_lines = []
+            compressed_lines.extend(lines[:3])  # First 3 lines (usually headers/structure)
 
-        # Keep error/important lines
-        for line in lines[3:-3]:
-            lower = line.lower()
-            if any(kw in lower for kw in ("error", "exception", "fail", "warning", "result", "total", "summary")):
-                compressed_lines.append(line)
+            # Keep error/important lines
+            for line in lines[3:-3]:
+                lower = line.lower()
+                if any(kw in lower for kw in ("error", "exception", "fail", "warning", "result", "total", "summary")):
+                    compressed_lines.append(line)
 
-        compressed_lines.append(f"[... {len(lines) - 6} lines compressed]")
-        compressed_lines.extend(lines[-3:])  # Last 3 lines (usually results)
+            compressed_lines.append(f"[... {len(lines) - 6} lines compressed]")
+            compressed_lines.extend(lines[-3:])  # Last 3 lines (usually results)
 
-        summary = "\n".join(compressed_lines)
+            summary = "\n".join(compressed_lines)
         # Only use compression if it actually saves space
         if len(summary) < len(content) * 0.8:
             self._summaries_cache[cache_key] = summary
@@ -421,6 +423,49 @@ class ContextManager:
                 self._summaries_cache.popitem(last=False)  # evict oldest
             return self._keep_outcome(msg, summary)
         return msg
+
+    #: §5BL: a folded research result keeps this much of what stands under each source
+    RESEARCH_FOLD_CHARS = 400
+    _RESEARCH_TOOLS = frozenset({"deep_research", "darkweb_research", "web_search", "darkweb_search"})
+
+    #: lines of a source's block that are not its text: always kept
+    _RESEARCH_KEEP = ("[PAGE]", "URL: ", "[Source: ", "[EDGE EXTRACTED FACTS]", "READ FROM PAGES", "NOTE", "[⚠",
+                      "(saved to ")
+
+    @classmethod
+    def _fold_research(cls, tool_name, content: str) -> Optional[str]:
+        """§5BL: a research result, folded source by source: its notes, and each source's address, `[PAGE]` line
+        and first lines whole, with a note of what was cut. The keyword filter dropped the addresses between the
+        first three lines and the last, so the last source's fact stood under the first source's address.
+        None: not a research result."""
+        if str(tool_name or "").strip().lower() not in cls._RESEARCH_TOOLS:
+            return None
+        import re as _re
+        blocks = _re.split(r"(?m)^(?=### SOURCE:|### \d+\. |\[PAGE\][^\n]*\nURL: |SYSTEM INSTRUCTION:)", content)
+        if len(blocks) < 2:
+            return None
+        out = [blocks[0].rstrip()] if blocks[0].strip() else []
+        for block in blocks[1:]:
+            lines = block.rstrip().split("\n")
+            if lines[0].startswith("SYSTEM INSTRUCTION:"):
+                out.append("\n".join(lines))
+                continue
+            kept, used, cut = [lines[0]], 0, 0
+            for ln in lines[1:]:
+                if ln.startswith(cls._RESEARCH_KEEP) or not ln.strip():
+                    kept.append(ln)
+                elif not cut and used + len(ln) <= cls.RESEARCH_FOLD_CHARS:
+                    kept.append(ln)
+                    used += len(ln)
+                elif not used:                       # one long line (a snippet, raw page text): its start
+                    kept.append(ln[: cls.RESEARCH_FOLD_CHARS] + "…")
+                    used, cut = cls.RESEARCH_FOLD_CHARS, cut + len(ln) - cls.RESEARCH_FOLD_CHARS
+                else:
+                    cut += len(ln)
+            if cut:
+                kept.append(f"[… {cut:,} characters of this source folded away; read its address again for them]")
+            out.append("\n".join(kept))
+        return "\n\n".join(out)
 
     @staticmethod
     def _truncate_with_summary(text: str, max_len: int = 800) -> str:

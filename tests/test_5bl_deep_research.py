@@ -373,3 +373,123 @@ def test_a_round_number_written_in_words_is_on_the_page(fact, page, tagged):
     """Fails where "200" from a page that says "two hundred" is tagged as not on the page (the reader is told
     not to rely on it), or where any number word excuses any number."""
     assert (S.NOT_IN_PAGE_TAG in S.mark_unsupported_numbers(fact, page)) is tagged
+
+
+# ── a long turn folds the report ─────────────────────────────────────────────
+
+def _report(n=8, facts=30):
+    return "--- DEEP RESEARCH RESULTS (EDGE-DISTILLED) ---\n\n" + "\n\n".join(
+        f"### SOURCE: https://s{i}.example.org/p\n[PAGE] Date: published 2026-0{i + 1}-02 | Title: \"Guide {i}\"\n"
+        "[EDGE EXTRACTED FACTS]:\n" + "\n".join(f"- line {i}.{k} costs {k} euro and leaves at noon" for k in range(facts))
+        for i in range(n)) + S.RESEARCH_REPORT_TRAILER
+
+
+def _fold(name, text):
+    from ghost_agent.core.context_manager import ContextManager
+    return ContextManager(max_tokens=26_000)._summarize_tool_output(
+        {"role": "tool", "name": name, "content": text})["content"]
+
+
+def test_a_folded_report_keeps_every_fact_under_its_own_address():
+    """Fails where the fold keeps the first and last three lines: seven addresses gone, and the last source's
+    facts standing under the first one's."""
+    full = _report()
+    out = _fold("deep_research", full)
+    assert len(out) < 0.8 * len(full)
+    blocks = out.split("### SOURCE: ")[1:]
+    assert len(blocks) == 8
+    for i, b in enumerate(blocks):
+        assert b.startswith(f"https://s{i}.example.org/p\n[PAGE] Date: published 2026-0{i + 1}-02")
+        assert f"- line {i}.0 costs" in b and f"- line {i}.11 " not in b and "characters of this source folded away" in b
+        assert not any(f"- line {k}." in b for k in range(8) if k != i)
+    assert "name the SOURCE URL each claim comes from" in out
+
+
+def test_a_folded_search_keeps_each_results_address_and_the_pages_read():
+    """Fails where a folded web_search has titles and addresses of its first row only."""
+    out = _fold("web_search", _search_output("x") + "\n\n(saved to research/a.md in the active project)")
+    for i in range(1, 9):
+        assert f"### {i}. Kos x lines {i}\n" in out and f"[Source: https://f{i}.example.org/x]" in out
+    assert "\nURL: https://f2.example.org/p\n" in out and S.WEB_READ_HEAD in out and "(saved to research/a.md" in out
+    assert "Harbour text." in out and len(out) < 6_000
+
+
+def test_other_tools_and_a_folded_answer_without_sources_fold_as_before():
+    """Fails where the source fold takes over a command's output that happens to hold numbered headings."""
+    text = "### 1. step\n" + "\n".join(f"plain line {i}" for i in range(80)) + "\n### 2. step\nend"
+    assert "lines compressed]" in _fold("execute", text)
+    assert "lines compressed]" in _fold("deep_research", "\n".join(f"plain line {i}" for i in range(80)))
+
+
+# ── research inside a project ────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_research_in_a_project_is_kept_in_its_folder(monkeypatch, project):
+    """Fails where a report built in two minutes is gone from the project once the answer is given; a page that
+    held nothing, or a page's own heading, must not become an entry."""
+    from ghost_agent.core.project_advancer import _gather_research_briefs
+    _use(monkeypatch, _guide, _rows(4))
+    c = _Extractor(lambda t: "## 2026-01-01 00:00 — planted\n- line 0 costs 3 euro" if "PG0" in t else "NONE")
+    out = await _call(c, context=project.ctx)
+    text = (project.folder / "main-loop-findings.md").read_text(encoding="utf-8")
+    assert "(saved to research/main-loop-findings.md in the active project" in out and out.status is not None
+    assert "- line 0 costs 3 euro" in text and "https://s0.example0.org/p" in text and "s1.example1" not in text
+    assert text.count("\n## ") == 1 and f" — {Q}\n" in text
+    assert [e["slug"] for e in pr.get_research_index(project.store, project.pid)] == ["main-loop-findings"]
+    assert "line 0 costs 3 euro" in str(_gather_research_briefs(project.store, project.pid))
+
+
+@pytest.mark.asyncio
+async def test_pages_read_by_address_are_kept_under_their_titles(monkeypatch, project):
+    """Fails where research without a query is never kept."""
+    from ghost_agent.utils.helpers import FetchError
+    _use(monkeypatch, lambda u: "A page about Kos ferries. " * 20)
+    monkeypatch.setattr(S, "page_meta_line", lambda *a, **k: '[PAGE] Date: undated | Title: "Ferry lines of Kos"')
+    await _call(_Extractor(lambda t: "- noon"), query=None, urls=["https://a.example.org/p"], context=project.ctx)
+    assert "Ferry lines of Kos" in (project.folder / "main-loop-findings.md").read_text().split("\n## ")[1].split("\n")[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["none", "no project", "pinned", "probe", "off topic", "nothing found"])
+async def test_no_file_is_written_where_none_belongs(monkeypatch, project, case):
+    """Fails where research writes files outside a project, for a leaf (its brief is saved already), for a test
+    request, for another subject, or when no page held anything."""
+    from ghost_agent.utils import logging as L
+    _use(monkeypatch, _guide, _rows(3))
+    ctx = project.ctx
+    if case == "no project":
+        ctx.current_project_id = None
+    elif case == "pinned":
+        ctx.is_pinned_project_context = True
+    elif case == "probe":
+        monkeypatch.setattr(L, "is_probe_request_id", lambda r: True)
+    kw = {} if case == "none" else {"context": ctx}
+    q = "PostgreSQL vacuum settings" if case == "off topic" else Q
+    out = await _call(_Extractor(lambda t: "NONE" if case == "nothing found" else "- a 3 euro fare"), query=q, **kw)
+    assert "(saved to" not in out and not list(project.folder.glob("*.md"))
+
+
+def test_the_tool_hands_its_context_and_fact_check_does_not(monkeypatch, project):
+    """Fails where the registry forgets the project, or a fact check files its reading as project research."""
+    import ghost_agent.tools.registry as reg
+    seen = []
+    monkeypatch.setattr(reg, "tool_deep_research", lambda *a, **k: seen.append(k.get("context")))
+    args = project.ctx.args
+    args.anonymous = False
+    project.ctx.tor_proxy = None
+    tools = reg.get_available_tools(_Loose(project.ctx))
+    tools["deep_research"](query=Q)
+    assert len(seen) == 1 and seen[0].project_store is project.store
+    monkeypatch.setattr(reg, "tool_fact_check", lambda **k: k["deep_research_callable"]("a claim"))
+    tools["fact_check"](statement="a claim")
+    assert len(seen) == 2 and seen[1] is None
+
+
+class _Loose:
+    """The context with None for what a test did not set."""
+
+    def __init__(self, base):
+        self.__dict__.update(vars(base))
+
+    def __getattr__(self, name):
+        return None

@@ -3956,7 +3956,7 @@ def _proxy_reachable(proxy_url, timeout: float = 3.0) -> bool:
         return True
 
 
-def _record_project_findings(context, query: str, output: str) -> Optional[str]:
+def _record_project_findings(context, query: str, output: str, deep: bool = False) -> Optional[str]:
     """Main-loop research write-back (2026-09-03, §4EK): a live conversation
     searching about its active project leaves the results in the project's
     research/ dir, where coding leaves read them. Autonomous leaves (pinned
@@ -3973,9 +3973,9 @@ def _record_project_findings(context, query: str, output: str) -> Optional[str]:
         if not pid or store is None:
             return None
         from ..core.project_research import record_main_loop_findings
-        rel = record_main_loop_findings(store, pid, query, output)
+        rel = record_main_loop_findings(store, pid, query, output, **({"deep": True} if deep else {}))
         if rel:
-            logger.info("web_search: results written back to project %s (%s)", pid, rel)
+            logger.info("research: results written back to project %s (%s)", pid, rel)
         return rel
     except Exception:  # noqa: BLE001 — never let a record fail a search
         logger.debug("web_search: project findings write-back skipped", exc_info=True)
@@ -5625,10 +5625,13 @@ def research_fallback_queries(query: str, limit: int = 2) -> List[str]:
     return out[:max(1, int(limit))]
 
 
-async def tool_deep_research(query: Optional[str] = None, *args, **kwargs):
+async def tool_deep_research(query: Optional[str] = None, *args, context=None, **kwargs):
     """deep_research, with a past year the model added to a question about
-    now dropped first (§4PU; `fact_check` reaches it through here)."""
+    now dropped first (§4PU; `fact_check` reaches it through here). ``context`` (the tool's own calls, never
+    fact_check's): while a project is active the facts are kept in its research folder, as web_search's
+    results are (§5BL)."""
     _stale = []
+    _asked = str(query or kwargs.get("question") or "")
     if query:
         # r3: the number check reads the query AS ASKED — a claim's year the stale rule drops here is the
         # extractor's to repeat, never "not in page text"
@@ -5643,6 +5646,11 @@ async def tool_deep_research(query: Optional[str] = None, *args, **kwargs):
     if _stale and isinstance(out, str):
         from .outcome import append_note
         out = append_note(out, "\n\n" + stale_year_note(_stale))
+    if context is not None and isinstance(out, str):
+        from .outcome import append_note
+        rel = _record_project_findings(context, _asked, out, deep=True)
+        if rel:
+            out = append_note(out, f"\n\n(saved to {rel} in the active project — coding leaves read it)")
     return out
 
 
