@@ -10,8 +10,11 @@ cannot reach a locked phone. This module owns the transport:
 - Subscriptions: `$GHOST_PUSH_SUBS_FILE` (default
   `~/Data/AI/.ghost_push_subs.json`, 0600), keyed by endpoint URL —
   re-subscribing the same device is an upsert, not a duplicate.
+- The contact (`sub`) sent with every push: `$GHOST_VAPID_SUB`, else the key file's `sub`,
+  else a neutral address (`vapid_sub`). Apple refuses one on localhost or a private name.
 - `broadcast()` fans out to every subscription; a 404/410 from the push
   service means the subscription is dead and it is pruned in place.
+- `delivery_state()`: did the last send reach a device, or was every device refused?
 
 pywebpush is synchronous (requests-based) — callers on the event loop
 must use `broadcast_async` (thread offload), never `broadcast` directly.
@@ -20,6 +23,7 @@ must use `broadcast_async` (thread offload), never `broadcast` directly.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -77,8 +81,96 @@ _PUSH_TIMEOUT_S = _push_timeout_s()
 
 
 def public_key() -> Optional[str]:
+    """The public key a device subscribes with: the one that belongs to the PRIVATE key, whatever the file's
+    own field says (§5BJ: a key file put together by hand can hold two halves of different pairs; every device
+    then subscribed to a key nothing here can sign for). The field is the answer only when the PEM is unusable."""
     cfg = vapid_config()
-    return cfg["public_key_b64url"] if cfg else None
+    if cfg is None:
+        return None
+    try:
+        from cryptography.hazmat.primitives import serialization as _ser
+        raw = _vapid_key_object().public_key.public_bytes(
+            _ser.Encoding.X962, _ser.PublicFormat.UncompressedPoint)
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    except Exception:  # noqa: BLE001 — no usable private key (can_send() says so)
+        return cfg["public_key_b64url"]
+
+
+#: Names that no push service can reach. Apple refuses a `sub` on one of them with 403 BadJwtToken (§5BJ).
+_PRIVATE_TLDS = frozenset({"localhost", "local", "localdomain", "internal", "intranet", "lan", "home",
+                           "corp", "private", "invalid", "test", "example", "arpa", "onion"})
+#: The contact when none is set: names nobody, and is a public domain. The push services see this value.
+_DEFAULT_SUB = "mailto:push@example.com"
+_sub_warned = False
+_SUB_RE = re.compile(r"(?:mailto:[^\s@<>,?]+@|https://)([a-z0-9-]+(?:\.[a-z0-9-]+)+)/?", re.IGNORECASE)
+
+
+def _usable_sub(value: Any) -> Optional[str]:
+    """``value`` as a VAPID contact, or None: `mailto:name@host` or `https://host` with a public host name."""
+    m = _SUB_RE.fullmatch(value.strip()) if isinstance(value, str) else None
+    if m is None:
+        return None
+    last = m.group(1).rsplit(".", 1)[1].lower()
+    if last in _PRIVATE_TLDS or last.isdigit():
+        return None
+    return value.strip().rstrip("/")
+
+
+def vapid_sub() -> str:
+    """The contact in every send: GHOST_VAPID_SUB, else the key file's `sub`, else the neutral default."""
+    global _sub_warned
+    for where, value in (("GHOST_VAPID_SUB", os.environ.get("GHOST_VAPID_SUB")),
+                         ("the key file's `sub`", (vapid_config() or {}).get("sub"))):
+        usable = _usable_sub(value)
+        if usable:
+            return usable
+        if value and not _sub_warned:
+            _sub_warned = True
+            logger.warning("webpush: %s is not used: it must be mailto:name@host or https://host, "
+                           "with a public host name", where)
+    return _DEFAULT_SUB
+
+
+# ── does push get through? ──────────────────────────────────────────────
+#: "ok" = the last send reached a device; "refused" = every device of the last send was refused; "unknown" =
+#: nothing sent since the start, or a new device came after a refusal.
+_delivery = "unknown"
+
+
+def delivery_state() -> str:
+    return _delivery
+
+
+def _set_delivery(state: str) -> None:
+    global _delivery
+    if state != _delivery:
+        logger.info("webpush: delivery is now %s (was %s)", state, _delivery)
+    _delivery = state
+
+
+#: address -> "ok" / "refused": the last answer of its push service since the start. An outage is no answer.
+_last: Dict[str, str] = {}
+_wakes = 0
+
+
+def last_outcome(endpoint: str) -> str:
+    """What the last send to this address met: "ok", "refused" or "unknown"."""
+    return _last.get(endpoint, "unknown")
+
+
+def _note_outcome(endpoint: str, outcome: str) -> None:
+    global _wakes
+    if outcome == "sent":
+        _last[endpoint] = "ok"
+        _wakes += 1
+    elif outcome in ("refused", "mismatch"):
+        _last[endpoint] = "refused"
+
+
+def wakes() -> int:
+    """Grows with every sign that a send may work now: a page posted its address, or a send got through. The
+    notice poller, waiting after a refusal or an outage, tries at once when it has grown."""
+    return _wakes
 
 
 def can_send() -> bool:
@@ -94,11 +186,7 @@ def can_send() -> bool:
     signal was left on the weaker condition (R2 lens A)."""
     if public_key() is None:
         return False
-    try:
-        from pywebpush import webpush  # noqa: F401
-    except ImportError:
-        return False
-    return _vapid_key_object() is not None
+    return _have_pywebpush() and _vapid_key_object() is not None
 
 
 def _vapid_key_object():
@@ -327,6 +415,10 @@ def add_subscription(subscription: Dict[str, Any], page: Any = None) -> bool:
             subscription["page"] = target
         subs[endpoint] = subscription
         _save_subs(subs)
+        global _wakes
+        _wakes += 1
+        if old is None and _delivery == "refused":
+            _set_delivery("unknown")      # a device not tried yet: the sends start again
     return True
 
 
@@ -339,6 +431,9 @@ def remove_subscription(endpoint: str) -> bool:
         if endpoint in subs:
             subs.pop(endpoint)
             _save_subs(subs)
+            _last.pop(endpoint, None)
+            if not subs:
+                _set_delivery("unknown")
             return True
     return False
 
@@ -353,40 +448,127 @@ def store_is_readable() -> bool:
         return False
 
 
-def broadcast(title: str, body: str, *, url: str = "/", tag: str = "") -> int:
-    """Send to every subscription; prune dead ones. Returns sent count.
-    BLOCKING (pywebpush/requests) — use broadcast_async on the loop."""
-    cfg = vapid_config()
-    if cfg is None:
-        # ⚠ The "reached 0 of N" alarm at the bottom of this function cannot
-        # fire from here, and this is one of the two LIKELIEST ways push dies
-        # (the other is an unusable PEM below). Report at the exits too
-        # (R3 lens A).
-        if _load_subs_or_empty():
-            logger.warning("webpush: %d subscription(s) but NO VAPID config — "
-                           "push is off", len(_load_subs_or_empty()))
-        return 0
-    with _lock:
-        subs = _load_subs_or_empty()
-    if not subs:
-        return 0
+_REFUSED_STATUSES = (400, 401, 403)
+#: how the push services say "this device was subscribed with another key" (Apple, Chrome, Firefox)
+_KEY_MISMATCH_RE = re.compile(r"VapidPkHashMismatch|do not correspond to the credentials|public key mismatch",
+                              re.IGNORECASE)
+_REASON_RE = re.compile(r'"reason"\s*:\s*"([A-Za-z]{1,40})"')
+
+
+def _send_one(signer, endpoint: str, sub: Dict[str, Any], payload: str,
+              timeout: float) -> "tuple[str, str]":
+    """One push to one device: ``(outcome, detail)``.
+
+    outcome: "sent"; "gone" (the device unsubscribed); "mismatch" (it was subscribed with another key);
+    "refused" (the push service does not take our request); "failed" (anything else, worth another try)."""
+    from pywebpush import webpush, WebPushException
     try:
-        from pywebpush import webpush, WebPushException
+        webpush(
+            subscription_info={"endpoint": endpoint, "keys": sub.get("keys")},   # the address that was CHECKED
+            data=payload,
+            vapid_private_key=signer,
+            vapid_claims={"sub": vapid_sub()},
+            ttl=PUSH_TTL_S,
+            # ⚠ EXPLICIT. `webpush()`'s own default is timeout=None and it
+            # passes that INTO `WebPusher.send`, whose `kwargs.pop(
+            # "timeout", 10000)` therefore yields None -> requests.post
+            # blocks forever. One unresponsive push endpoint then stalls
+            # every later subscription in the broadcast AND parks
+            # `_notify_push_poller` permanently — no more pushes, no more
+            # watermark acks, and not one further log line (R2 lens A).
+            timeout=timeout,
+        )
+        return "sent", ""
+    except WebPushException as e:
+        resp = getattr(e, "response", None)
+        status = getattr(resp, "status_code", None)
+        if status in (404, 410):
+            return "gone", str(status)
+        body = getattr(resp, "text", "")
+        body = body if isinstance(body, str) else ""
+        said = _REASON_RE.search(body)
+        reason = f"{status}" + (f" {said.group(1)}" if said else "")
+        if status in _REFUSED_STATUSES:
+            logger.warning(f"webpush: send rejected ({reason}) for one endpoint: {e}")
+            return ("mismatch" if _KEY_MISMATCH_RE.search(body) else "refused"), reason
+        logger.warning(f"webpush: send failed ({status}): {e}")
+        return "failed", reason if status else ""
+    except Exception as e:
+        logger.warning(f"webpush: send failed: {type(e).__name__}: {e}")
+        return "failed", ""
+
+
+#: how long a push service keeps a push for a device that is off
+PUSH_TTL_S = 3600
+
+
+def _service_of(endpoint: str) -> str:
+    from urllib.parse import urlsplit
+    return next((s for s in _PUSH_HOST_SUFFIXES if (urlsplit(endpoint).hostname or "").endswith(s)), "")
+
+
+def _payload_for(sub: Dict[str, Any], title: str, body: str, url: str, tag: str, key: str) -> str:
+    # §4XY: the default click target is the page this device subscribed from
+    own = click_page(sub.get("page")) if url == "/" else url
+    data = {"title": title[:120], "body": body[:400], "url": own, "tag": tag}
+    if key:
+        data["key"] = key         # sw.js shows pushes with different keys side by side
+    return json.dumps(data)
+
+
+def _drop(endpoints: List[str]) -> None:
+    with _lock:
+        try:
+            fresh = _load_subs()
+        except SubscriptionsUnreadable:
+            return                # prune later; never rewrite from a bad read
+        for ep in endpoints:
+            fresh.pop(ep, None)
+            _last.pop(ep, None)
+        try:
+            _save_subs(fresh)
+        except OSError as e:      # the sends happened: raised, the caller took them for failed and sent again
+            logger.warning("webpush: dead subscriptions not removed: %s: %s", type(e).__name__, e)
+
+
+def _have_pywebpush() -> bool:
+    try:
+        from pywebpush import webpush  # noqa: F401
     except ImportError:
+        return False
+    return True
+
+
+def _ready_signer(subs: Dict[str, Any]):
+    """The signing key, or None with the reason in the log.
+
+    ⚠ The "reached 0 of N" alarm at the bottom of `broadcast` cannot fire from these exits, and they are
+    the LIKELIEST ways push dies. Report here too (R3 lens A)."""
+    if vapid_config() is None:
+        logger.warning("webpush: %d subscription(s) but NO VAPID config — push is off", len(subs))
+        return None
+    if not _have_pywebpush():
         logger.warning("webpush: pywebpush not installed — push disabled")
-        return 0
+        return None
     signer = _vapid_key_object()
     if signer is None:
         logger.warning("webpush: %d subscription(s) but the VAPID key is "
                        "unusable — push is off", len(subs))
+    return signer
+
+
+def broadcast(title: str, body: str, *, url: str = "/", tag: str = "", key: str = "") -> int:
+    """Send to every subscription; prune dead ones. Returns sent count.
+    ``key``: this alert's own name; alerts with one ``tag`` and different keys do not replace each other.
+    BLOCKING (pywebpush/requests) — use broadcast_async on the loop."""
+    with _lock:
+        subs = _load_subs_or_empty()
+    if not subs:
         return 0
-    def _payload(sub: Dict[str, Any]) -> str:
-        # §4XY: the default click target is the page this device subscribed from
-        own = click_page(sub.get("page")) if url == "/" else url
-        return json.dumps({"title": title[:120], "body": body[:400], "url": own, "tag": tag})
-    sent = 0
-    dead: List[str] = []
-    auth_dead: List[str] = []
+    signer = _ready_signer(subs)
+    if signer is None:
+        return 0
+    outcomes: Dict[str, str] = {}
     for endpoint, sub in subs.items():
         # The egress is the sink, so the allowlist is enforced HERE too, not
         # only at `add_subscription`. The subscriptions file predates the
@@ -397,57 +579,86 @@ def broadcast(title: str, body: str, *, url: str = "/", tag: str = "") -> int:
             logger.warning("webpush: refusing non-push-service endpoint %r",
                            endpoint[:80])
             continue
-        try:
-            webpush(
-                subscription_info={"endpoint": endpoint, "keys": sub.get("keys")},   # the address that was CHECKED
-                data=_payload(sub),
-                vapid_private_key=signer,
-                vapid_claims={"sub": cfg.get("sub", "mailto:ghost@localhost")},
-                ttl=3600,
-                # ⚠ EXPLICIT. `webpush()`'s own default is timeout=None and it
-                # passes that INTO `WebPusher.send`, whose `kwargs.pop(
-                # "timeout", 10000)` therefore yields None -> requests.post
-                # blocks forever. One unresponsive push endpoint then stalls
-                # every later subscription in the broadcast AND parks
-                # `_notify_push_poller` permanently — no more pushes, no more
-                # watermark acks, and not one further log line (R2 lens A).
-                timeout=_PUSH_TIMEOUT_S,
-            )
-            sent += 1
-        except WebPushException as e:
-            status = getattr(getattr(e, "response", None), "status_code", None)
-            if status in (404, 410):
-                dead.append(endpoint)  # unsubscribed/expired — prune
-            elif status in (401, 403):
-                # A VAPID mismatch: EITHER this endpoint is bound to a key we
-                # no longer hold (a rotated subscription — prune) OR our own
-                # VAPID config is broken (every endpoint fails — pruning
-                # would wipe the store). Decided after the loop: prune only
-                # if another endpoint in this same broadcast accepted our key.
-                auth_dead.append(endpoint)
-                logger.warning(f"webpush: send rejected ({status}) for one endpoint: {e}")
-            else:
-                logger.warning(f"webpush: send failed ({status}): {e}")
-        except Exception as e:
-            logger.warning(f"webpush: send failed: {e}")
-    if sent == 0 and subs:
+        outcomes[endpoint] = _send_one(signer, endpoint, sub,
+                                       _payload_for(sub, title, body, url, tag, key), _PUSH_TIMEOUT_S)[0]
+        _note_outcome(endpoint, outcomes[endpoint])
+    results = list(outcomes.values())
+    sent = results.count("sent")
+    if sent == 0:
         logger.warning("webpush: broadcast reached 0 of %d subscription(s) — "
                        "push is not working", len(subs))
-    if auth_dead and sent > 0:
-        dead.extend(auth_dead)
+    tried = [o for o in results if o != "gone"]
+    if sent:
+        _set_delivery("ok")
+    elif tried and all(o in ("refused", "mismatch") for o in tried):
+        _set_delivery("refused")
+    # A refusal is the device's fault only when something shows that OUR side is right. A key mismatch: any
+    # device that accepted the key. Any other refusal: a device of the SAME push service that got through —
+    # one service can refuse what another takes (Apple refused our contact address, Chrome's service did not,
+    # and the iPhone was dropped as if it were stale, §5BJ). Else nothing is pruned: it would empty the store.
+    accepted_by = {_service_of(ep) for ep, o in outcomes.items() if o == "sent"}
+    dead = [ep for ep, o in outcomes.items()
+            if o == "gone" or (o == "mismatch" and sent) or (o == "refused" and _service_of(ep) in accepted_by)]
     if dead:
-        with _lock:
-            try:
-                fresh = _load_subs()
-            except SubscriptionsUnreadable:
-                fresh = None   # prune later; never rewrite from a bad read
-            if fresh is not None:
-                for ep in dead:
-                    fresh.pop(ep, None)
-                _save_subs(fresh)
+        _drop(dead)
     return sent
 
 
+_TEST_REASONS = {
+    "gone": "The push service no longer knows this device.",
+    "mismatch": "This device was registered with another key of the server.",
+    "refused": "The push service refuses this server",
+    "failed": "The push service did not take the alert",
+    "off": "The server has no usable key for alerts.",
+    "nolib": "The server cannot send alerts: its Python package pywebpush is missing.",
+    "slow": "The push service did not answer in time.",
+}
+
+
+def _test_answer(outcome: str, detail: str = "") -> Dict[str, Any]:
+    """What the page is told about a test alert (see `POST /api/push/subscribe`)."""
+    if outcome == "sent":
+        return {"sent": True}
+    words = _TEST_REASONS[outcome]
+    if not words.endswith("."):
+        words += f" ({detail})." if detail else "."
+    return {"sent": False, "reason": words, "stale": outcome in ("gone", "mismatch")}
+
+
+def send_test(endpoint: str) -> Dict[str, Any]:
+    """One alert to THIS stored address; the answer says whether the push service took it. BLOCKING."""
+    with _lock:
+        subs = _load_subs_or_empty()
+    sub = subs.get(endpoint)
+    if not isinstance(sub, dict) or not _push_endpoint_allowed(endpoint):
+        return _test_answer("gone")
+    signer = _ready_signer({endpoint: sub})
+    if signer is None:
+        return _test_answer("off" if _have_pywebpush() else "nolib")
+    outcome, detail = _send_one(
+        signer, endpoint, sub,
+        _payload_for(sub, "Ghost", "Alerts work on this device.", "/", "ghost-test", ""),
+        min(_PUSH_TIMEOUT_S, TEST_TIMEOUT_S))
+    _note_outcome(endpoint, outcome)
+    if outcome == "sent":
+        _set_delivery("ok")
+    elif outcome == "refused" and len(subs) == 1:
+        _set_delivery("refused")              # with other devices stored it says nothing about them
+    elif outcome in ("gone", "mismatch"):
+        _drop([endpoint])                     # the page subscribes anew and posts the new address
+    return _test_answer(outcome, detail)
+
+
+#: a test alert is waited for by a page: all of it, connecting included, ends after this long
+TEST_TIMEOUT_S = 9.0
+
+
+async def send_test_async(endpoint: str) -> Dict[str, Any]:
+    job = asyncio.ensure_future(asyncio.to_thread(send_test, endpoint))
+    done, _ = await asyncio.wait({job}, timeout=TEST_TIMEOUT_S)
+    return job.result() if done else _test_answer("slow")
+
+
 async def broadcast_async(title: str, body: str, *, url: str = "/",
-                          tag: str = "") -> int:
-    return await asyncio.to_thread(broadcast, title, body, url=url, tag=tag)
+                          tag: str = "", key: str = "") -> int:
+    return await asyncio.to_thread(broadcast, title, body, url=url, tag=tag, key=key)

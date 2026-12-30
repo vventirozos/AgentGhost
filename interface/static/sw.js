@@ -9,12 +9,13 @@
 // Only its /static/ entries are stored (see `storable`).
 //
 // Routing (fetch): GET, same-origin only.
-//   "/"          network only; when the network fails, a small offline page.
+//   "/", "/dash" network only; when the network fails, a small offline page.
 //                The document carries the API key in an inline script, so it
 //                is never stored: a stored copy outlived the cookie and was
 //                served with no check.
 //   "/static/*"  cache-first (assets are immutable per ?v=; the build stamp
-//                retires the whole cache when anything ships), filled on miss.
+//                covers every shipped file, versioned or not, and retires
+//                the whole cache when one changes), filled on miss.
 //   everything else (/api/*, /ws, /manifest, /sw.js) is NOT intercepted.
 //
 // Updates: install no longer calls skipWaiting() — that swapped the worker
@@ -31,12 +32,12 @@ const OFFLINE_HTML = '<!doctype html><html lang="en"><head><meta charset="utf-8"
     + 'background:#000;color:#e6e9ef;font:15px/1.5 -apple-system,Inter,system-ui,sans-serif;text-align:center;padding:24px}'
     + 'code{font-family:JetBrains Mono,monospace;color:#b894ff}</style></head>'
     + '<body><div><p><strong>Ghost is unreachable.</strong></p>'
-    + '<p>You are offline, or the tailnet is not up yet. Nothing was sent.</p>'
+    + '<p>You are offline, the tailnet is not up yet, or Ghost is restarting. Nothing was sent.</p>'
     + '<p><a href="" style="color:#b894ff">Try again</a></p></div></body></html>';
 
 // Which handler owns a same-origin GET path. Pure; executed under node.
 function routeFor(pathname) {
-    if (pathname === '/') return 'shell';
+    if (pathname === '/' || pathname === '/dash') return 'shell';
     // §4XY: the dashboard's files are revalidated by the server on every load; kept here they
     // came back stale after a hard reload
     if (pathname.startsWith('/static/dash/')) return null;
@@ -161,7 +162,9 @@ self.addEventListener('fetch', (event) => {
 });
 
 // Web push (2026-08-01). Payload is JSON from webpush_notify.broadcast:
-// {title, body, url, tag}. iOS REQUIRES a visible notification per push
+// {title, body, url, tag, key}. `key` = this alert's own name: two alerts of
+// one kind (`tag`) stand side by side; without it the later one took the place
+// of the earlier, silently. The page is told the kind (`tag`) on a click. iOS REQUIRES a visible notification per push
 // (silent pushes revoke the subscription) — always show one, even for an
 // unparseable payload.
 self.addEventListener('push', (event) => {
@@ -170,10 +173,10 @@ self.addEventListener('push', (event) => {
     const title = data.title || 'Ghost';
     event.waitUntil(self.registration.showNotification(title, {
         body: data.body || 'Ghost has news.',
-        tag: data.tag || 'ghost',
+        tag: data.key ? (data.tag || 'ghost') + '-' + data.key : data.tag || 'ghost',
         icon: '/static/icons/icon-192.png?v=2',
         badge: '/static/icons/icon-192.png?v=2',
-        data: { url: data.url || '/' },
+        data: { url: data.url || '/', tag: data.tag || 'ghost' },
     }));
 });
 
@@ -209,7 +212,7 @@ self.addEventListener('pushsubscriptionchange', (event) => {
 self.addEventListener('notificationclick', (event) => {
     event.notification.close();
     const url = (event.notification.data && event.notification.data.url) || null;
-    const tag = event.notification.tag || null;
+    const tag = (event.notification.data && event.notification.data.tag) || event.notification.tag || null;
     event.waitUntil((async () => {
         const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
         const target = pickClient(clients, url);

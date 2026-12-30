@@ -118,6 +118,15 @@
   </ul>
 
   <h2>Request timeouts</h2>
+  <p id="restart-5bj"><strong>Restart (§5BJ).</strong> On a stop signal uvicorn closes the port and waits for the running
+  replies to end, without a limit: a certificate renewal during a long reply left the page unreachable until the reply was
+  done. Do not start it with <code>--timeout-graceful-shutdown</code>: when the web server drops its connection the agent
+  cancels the turn (<code>_client_left</code> in <code>routes.py</code>), so the limit would end long work. The renewal waits for a
+  moment without a turn instead (<a href="#tls-renewal">below</a>). A reply cut by a hard stop has no end marker, so a page does
+  not take it for a whole one; the next server answers <code>exists: false</code> for its task, and the page reads the stored
+  conversation. An agent that is away is said in words ("The agent is unreachable; it may be restarting."), in the chat and
+  on every proxied route. The server's log (<code>ghost-client.err</code>, held open by launchd) no longer gets a line per
+  question to the agent: they were 96&nbsp;% of it.</p>
   <p>Chat proxying to the agent backend uses a split <code>httpx.Timeout</code> built by <code>_chat_timeout()</code>, applied to the shared pooled client, the streaming <code>client.stream()</code> call, and the non-streaming <code>client.post()</code> call.</p>
   <ul>
     <li><strong>Read / write / pool: <code>CHAT_TIMEOUT_S</code> (env <code>GHOST_CHAT_TIMEOUT</code>, default 1800s / 30 min; production 14400 s since §4RA, so a coding request's extensions are not cut by the interface).</strong> This is the ceiling that matters for long turns. httpx's read timeout is the <em>max gap between received bytes</em>, not total wall-clock — a long agent turn (deep browser automation, many sequential tool calls) can run for minutes without flushing any SSE bytes. The old flat <code>timeout=600.0</code> fired the read timeout at 600s, aborted the stream, and the UI rendered a bare <em>"No response"</em> because no assistant tokens had arrived yet. Raising this prevents that premature cut.</li>
@@ -293,8 +302,8 @@
     drained" is NOT proof: a locked phone's dead socket swallows the tail into TCP
     buffers), every subscribed device gets a push with a preview of the request; (b) the
     agent's notify-severity ledger via a 30&nbsp;s poller under its own watermark
-    consumer <code>web-push</code> (≤5 pushes/cycle; overflow is acked unpushed and
-    stays in the bell). <code>sw.js</code> shows a notification per push (iOS revokes
+    consumer <code>web-push</code> (of a burst the 5 newest are pushed, the others as one line "and N more
+    in the bell"). <code>sw.js</code> shows a notification per push (iOS revokes
     subscriptions on silent pushes) and opens the KEYED url on click.
     Endpoints: <code>GET /api/push/vapid</code>, <code>POST /api/push/subscribe</code>
     (upsert by endpoint; §4XY: the row keeps the page that posted last, from <code>page</code> in the
@@ -303,7 +312,33 @@
     (404/410) are pruned on send. Hardening from the same-day review: pywebpush gets a
     <code>py_vapid.Vapid</code> INSTANCE built from the PEM (passing PEM text dies inside
     <code>Vapid.from_string</code> — push was silently dead until the real-crypto test
-    existed); a user-cancelled turn sets <code>cancelled</code> and never pushes; the
+    existed). <strong>§5BJ, does an alert get through?</strong>
+    <ul>
+      <li><strong>Contact.</strong> Every push names a contact (<code>sub</code>): <code>GHOST_VAPID_SUB</code>
+      (<code>mailto:name@host</code> or <code>https://host</code>), else the key file's <code>sub</code>, else
+      <code>mailto:push@example.com</code>, which names nobody. One on localhost or a private name is not used:
+      Apple answers it with 403 <code>BadJwtToken</code>, and it had refused every alert to an iPhone or a Mac.</li>
+      <li><strong>State.</strong> <code>GET /api/push/vapid</code> also gives <code>delivery</code>: <code>ok</code>
+      (the last send reached a device), <code>refused</code> (every device of the last send was refused) or
+      <code>unknown</code> (nothing sent since the start, or a new device came after a refusal). A refused test says
+      <code>refused</code> only when it is the one stored device. <code>POST /api/push/subscribe</code> answers
+      <code>last</code>, the same three words for that address alone; an outage changes neither. The public key given
+      is computed from the private key.</li>
+      <li><strong>Test.</strong> <code>POST /api/push/subscribe</code> with <code>"test": true</code> sends one alert
+      to that address only and answers <code>test: {"sent": true}</code> or <code>{"sent": false, "reason": …,
+      "stale": …}</code> within 10&nbsp;s. <code>stale</code> = this address is dead or belongs to another key; it is
+      removed here and the page subscribes again.</li>
+      <li><strong>Notices.</strong> While every send is refused the poller asks the agent once an hour only, so the agent
+      names <code>web-push</code> as a client that will show a notice for at most 5 minutes of each hour. A page that
+      posts its address, or a send that worked, ends the pause (within 30&nbsp;s). When no push service answers, a notice
+      is tried again after 30&nbsp;s, then with doubling pauses of at most 10 minutes. A notice is sent once, under its own name (<code>key</code> in the payload, so
+      two of them stand side by side), and one that fails holds back no other. A notice older than 12 hours is not
+      pushed; it is in the bell, and the log says how many were given up. When the agent refuses the question or the
+      acknowledgement, or does not answer, the log has one warning, and one line when it answers again.</li>
+      <li><strong>Pruning.</strong> 404 and 410 always. A refusal that names another key: when any device took ours.
+      Any other refusal: when a device of the same push service got through.</li>
+    </ul>
+    A user-cancelled turn sets <code>cancelled</code> and never pushes; the
     client compares its subscription's <code>applicationServerKey</code> against
     <code>/api/push/vapid</code> and re-binds on VAPID rotation; the notify poller keeps
     a last-acked watermark (no 30&nbsp;s <code>notify_consumers.json</code> mtime churn);
@@ -337,6 +372,11 @@
     <li><strong>Validate before install.</strong> The new pair must parse, name the domain, have a
     matching key and outlive the current cert. Any failure leaves the live files untouched and
     exits 1; the next day retries. The previous pair is kept as <code>*.prev</code>.</li>
+    <li><strong>Waits for a running turn (§5BJ).</strong> A restart of the page cancels the agent's turn that a page waits
+    for. After the install the script asks the agent (<code>GET /api/turns</code>) every 30&nbsp;s, for up to 4 hours; an
+    answer it does not understand counts as busy, an agent that is not there as idle. Still busy: the restart is put off, and
+    the next daily run makes up for it, because it compares the certificate on the wire with the file. Once the served
+    certificate has under 14 days left (<code>GHOST_CERT_FORCE_DAYS</code>) it restarts without waiting.</li>
     <li><strong>Restart.</strong> TERMs the <code>:8080</code> listener only after its argv proves it
     is the web client's uvicorn serving this cert; the wrapper exits and launchd KeepAlive respawns
     <code>com.local.ghost-client</code>. Success is logged only when the NEW listener (different pid)
@@ -346,8 +386,7 @@
     <li><strong>By hand.</strong> <code>~/Data/AI/bin/renew-ghost-cert.sh</code> — to force a renewal now, set <code>GHOST_CERT_RENEW_DAYS</code> above the cert's current
     days left but under ~89 (<code>--min-validity</code> cannot exceed the CA's 90-day lifetime).</li>
     <li><strong>Tests.</strong> <code>tests/test_cert_renewal.py</code> executes the real script
-    against a stub <code>tailscale</code> and a fake web client under a respawn loop (19 tests; 9/9
-    mutants killed).</li>
+    against a stub <code>tailscale</code> and a fake web client under a respawn loop, with a fake agent.</li>
   </ul>
 
   <h2>Static assets</h2>
@@ -1200,13 +1239,13 @@
     <li><strong>Service worker, rewritten.</strong> <code>GET /sw.js</code> is rendered by
     <code>_render_sw()</code>: <code>_sw_precache_list()</code> collects "/", every <code>?v=</code> asset
     index.html / app.js / workspace.js reference, the two sanitizer vendors and the icons;
-    <code>_sw_build_stamp()</code> hashes that list plus each file's size+mtime, so an edit that forgot
-    its bump still retires the old cache (<code>ghost-shell-&lt;stamp&gt;</code>) on activate. Fetch:
-    "/" is network-first (a 200 is cached under the bare path; on failure the cached copy, then a small
-    offline page); <code>/static/*</code> is cache-first, filled on miss, except <code>/static/dash/</code>,
+    <code>_sw_build_stamp()</code> hashes that list plus the size+mtime of every file under
+    <code>/static</code> except <code>dash/</code> (§5BJ: files loaded without <code>?v=</code>, such as the vendored
+    three.js, count too), so an edit that forgot its bump still retires the old cache (<code>ghost-shell-&lt;stamp&gt;</code>) on activate. Fetch:
+    "/" and "/dash" come from the network only, with a small offline page when it fails (the document may hold the
+    key and is never stored); <code>/static/*</code> is cache-first, filled on miss, except <code>/static/dash/</code>,
     which the worker leaves to the server (§4XY); nothing else is intercepted.
-    The cached document carries the injected key, which the page cookie and the installed app's
-    start_url already persist on the device — no new audience. <em>Install no longer calls
+    <em>Install no longer calls
     skipWaiting()</em>: app.js watches <code>updatefound</code>, offers "A new version of the console is
     ready — Reload" as a system bubble, posts <code>SKIP_WAITING</code> on click and reloads on
     <code>controllerchange</code> (after the running turn, if any). The dashboard has no such line: at its
@@ -1231,9 +1270,9 @@
     <li><strong><code>/api/push/vapid</code> accepts the page cookie</strong>
     (<code>verify_interface_key_or_page_cookie</code>, that ONE read-only route — it returns the public
     VAPID key every subscription already carries). Every writing route keeps the header-only rule; pinned
-    by grepping the decorators. <code>webpush_notify.broadcast</code> now prunes 401/403 endpoints too,
-    but only when another endpoint in the same broadcast accepted our key — all-rejected means OUR VAPID
-    config is wrong and pruning would wipe the store.</li>
+    by grepping the decorators. <code>webpush_notify.broadcast</code> prunes refused endpoints too,
+    but only when another endpoint shows that our side is right (the rule: "Pruning" under Web push above) —
+    all-rejected means OUR VAPID config is wrong and pruning would wipe the store.</li>
     <li><strong>The face pauses while hidden.</strong> <code>matrix_graph.setAnimationPaused(paused)</code>
     cancels the frame / restarts the loop (only once <code>init()</code> built a renderer; idempotent
     while running); <code>animate()</code> guards itself; a <code>visibilitychange</code> listener drives
@@ -1689,7 +1728,7 @@
   <li><strong>Replies cannot draw forms or fetch from anywhere.</strong> <code>_PURIFY_CONFIG</code> forbids form controls and every tag or attribute that fetches when rendered: <code>srcset</code>, <code>style</code> (a CSS background), <code>poster</code>, <code>background</code>, <code>&lt;picture&gt;/&lt;source&gt;</code>, <code>&lt;audio&gt;/&lt;video&gt;</code>, and SVG <code>&lt;image&gt;/&lt;use&gt;</code>. A fresh reader found seven such routes still open after the first fix. marked emits <code>align</code>, never <code>style</code>, so tables keep their alignment. <code>_neutraliseRemoteImages</code> turns any image that is neither ours nor inline data into a link: "🖼 alt (not loaded)". It keeps only GFM task-list checkboxes (disabled) among inputs.</li>
   <li><strong>No CDN at runtime.</strong> three.js r160 is served from <code>/static/vendor/three/</code> (the same files the uConsole uses), and Google Fonts are gone (the system fonts take over). Before this, every page load reached unpkg and Google from the owner's address. A compromised unpkg would have run beside the key, and an unreachable one broke the whole UI.</li>
   <li><strong>An error is not a reply.</strong> After an <code>event: error</code> frame the client ignores the content chunk in which the agent echoes the error. It used to be saved as the assistant's turn and sent back as context.</li>
-  <li><strong>Web pushes are acked only when delivered</strong>, with bounded retries. A broadcast that reached 0 subscriptions leaves the records pending, for up to 10 cycles (5 min). After that they are acked with a warning, so one unreachable subscription cannot freeze the consumer. The records stay in the bell.</li>
+  <li><strong>Web pushes are acked only when delivered</strong>, with bounded retries. A broadcast that reached 0 subscriptions leaves the records pending until they are 12 hours old (§5BJ; before, 5 minutes). After that they are acked with a warning, so one unreachable subscription cannot freeze the consumer. The records stay in the bell.</li>
   <li><strong>Cache-bust:</strong> <code>app.js</code> 13.6 → 13.7 (with <code>matrix_graph.js</code>, which moves with it) and <code>style.css</code> 6.4 → 6.5. Without the bump, a browser that had loaded the page before kept the old <code>app.js</code> for a year, and none of these fixes reached it.</li>
   <li><strong>The turn caption follows this tab's own turn.</strong> Every corridor header seen since send is remembered as <code>{tag, rid8}</code>. The caption adopts the one whose id matches the <code>X-Request-ID</code> the proxy returned.</li>
   <li>Open, the operator's call: the server binds <code>0.0.0.0:8080</code>. Scanners reached it from the internet before 09-25 (the key held). Binding to localhost and the tailnet address would close it, but the uConsole reaches <code>:8080</code> directly over the tailnet.</li>

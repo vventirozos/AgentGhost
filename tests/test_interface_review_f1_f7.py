@@ -949,7 +949,7 @@ _SUB = {"endpoint": "https://web.push.apple.com/elena-phone", "keys": {"p256dh":
 
 async def test_unsubscribe_tells_not_there_from_could_not_look(monkeypatch):
     async with _iface() as c:
-        assert (await c.post("/api/push/subscribe", json={"subscription": _SUB})).json() == {"ok": True, "count": 1}
+        assert (await c.post("/api/push/subscribe", json={"subscription": _SUB})).json() == {"ok": True, "count": 1, "test": None, "last": "unknown"}
         r = await c.post("/api/push/unsubscribe", json={"endpoint": "https://web.push.apple.com/markos-phone"})
         assert (r.status_code, r.json()) == (200, {"ok": True, "removed": False})
         webpush_notify._SUBS_FILE.write_text("{broken")
