@@ -1495,7 +1495,11 @@ def check_reply_append(reply: str, tools_run, messages) -> Tuple[str, dict]:
     f.finish()
     claims = f.failed_claims(sources)
     line = closing_line(claims)
-    return f.text() + ("\n```" if line and in_fence else "") + line, {"failed": len(claims), "markers": len(f.markers)}
+    stats = {"failed": len(claims), "markers": len(f.markers)}
+    quotes = [q for q, _pos, abandoned in f.markers if q and not abandoned][:QUOTES_KEPT]
+    if quotes:                       # §5BL: which pages the answer rests on was only known for replies not streamed
+        stats["found_quotes"] = quotes
+    return f.text() + ("\n```" if line and in_fence else "") + line, stats
 
 
 async def filter_sse(gen, tools_run, messages, on_result=None):

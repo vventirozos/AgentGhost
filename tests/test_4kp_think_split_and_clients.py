@@ -349,7 +349,7 @@ def test_speech_chunks_speak_the_cleaned_text(app_js):
     got = eval_js(fn, "_speechChunks(" + json.dumps("**Bold** first. Second, `code`! Third? ...") + ")")
     assert got == ["Bold first.", "Second, code! Third?"]          # the first sentence alone, then grouped
     # §4UY N7: the appended source list is never spoken (both heads)
-    for head in ("Sources:", "Search results used (pages not opened):"):
+    for head in ("Sources:", "Search results used (pages not opened):", "Pages read:"):
         text = "Elena won the award on Friday.\n\n" + head + "\n- https://news.example/a\n- https://b.example/x"
         got = eval_js(fn, "_speechChunks(" + json.dumps(text) + ")")
         assert got == ["Elena won the award on Friday."], got
@@ -377,7 +377,7 @@ def test_the_store_keeps_the_prefix_length_and_the_model_never_sees_it(tmp_path)
     store = SessionStore(tmp_path)
     assert store.append_turn("s1", [{"role": "user", "content": "q"}], "BANNER answer", prefix_len=6)
     msgs = store.get("s1").messages
-    assert msgs[-1] == {"role": "assistant", "content": "BANNER answer", "prefixLen": 6}
+    assert {k: v for k, v in msgs[-1].items() if k != "at"} == {"role": "assistant", "content": "BANNER answer", "prefixLen": 6}
     # a later turn reloads + rewrites the file: the key survives
     store.append_turn("s1", [{"role": "user", "content": "q2"}], "plain")
     msgs = store.get("s1").messages

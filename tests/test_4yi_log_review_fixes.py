@@ -146,7 +146,9 @@ def test_the_sources_line_names_the_page_the_quote_stands_in():
         assert "a.example" in got and L.SOURCES_SNIPPET_HEAD.strip() not in got
     # pages that were read are never replaced by one that was only listed
     got = L.sources_note(reply, [run, {**srch, "content": srch["content"].replace("a.example/one", "c.example/z")}], "", ["last boat is at nine"])
-    assert "a.example" in got and "c.example" not in got
+    # §5BL: nor do they hide the one the quote stands in: "Sources:" named only pages without the quoted sentence
+    read, listed = got.split(L.SOURCES_SNIPPET_HEAD)
+    assert L.PAGES_READ_HEAD in read and "a.example" in read and "c.example" in listed and "a.example" not in listed
     both = L.sources_note(reply, [run], "", [])
     assert "a.example" in both and "b.example" in both
 

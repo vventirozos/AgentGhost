@@ -551,8 +551,13 @@ def test_r8_a_line_is_dated_as_what_it_is(tmp_path):
     """World where it fails: "[last active 2026-12-27 · …]" in front of a line said weeks earlier read as the day
     it was said."""
     st = _store(tmp_path, SHORT_TURNS)
-    out = _recall("grinding noise", session_store=st)
     day = time.strftime("%Y-%m-%d")
+    assert f"[said {day} · " in _recall("grinding noise", session_store=st)     # §5BL: the store knows it now
+    for f in st.root.glob("*.json"):                                             # one stored before that
+        d = json.loads(f.read_text())
+        d["messages"] = [{k: v for k, v in m.items() if k != "at"} for m in d["messages"]]
+        f.write_text(json.dumps(d))
+    out = _recall("grinding noise", session_store=st)
     assert f"[conversation last active {day}, the line itself is undated · " in out
     said = SimpleNamespace(search_messages=lambda q, n, exclude_session_id="": [
         {"text": "my car makes a grinding noise", "role": "user", "title": "car", "session_id": "s-1",

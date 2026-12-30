@@ -119,6 +119,12 @@
     <li><strong>Outside content:</strong> output is quoted only for <code>execute</code> and for file reads, and never when the call or the request read something from outside. After outside content the call's text arguments are left out too.</li>
     <li><strong>Limits:</strong> at most 24 calls and 8,000 characters, for 64 conversations and 6 hours, in memory only: a restart forgets it.</li>
   </ul>
+  <h2 id="5bl">Where an answer came from (&sect;5BL, 2026-12-30)</h2>
+  <p>"9.4.1", then "where did you get that?": the record above held only <code>web_search() &rarr; 548 characters</code>. A request that looked something up now leaves a second record, shown as <strong>LAST WEB LOOKUP IN THIS CONVERSATION</strong>: the question, up to five of the model's own search queries (120 characters each) and up to five addresses, the pages the answer quoted first. It holds no word of any page.</p>
+  <ul>
+    <li><strong>Two days</strong> (<code>LOOKUP_TTL_S</code>) instead of six hours, because the question is also asked the next day and an address does not age. A later request that looks nothing up does not replace it; the next lookup does.</li>
+    <li>In memory only, owner only. Clearing or deleting the conversation removes it, and any "forget" (the tool, a profile value, or "Forget it" on the page) removes both records of every conversation.</li>
+  </ul>
 </main>
 </body>
 </html>

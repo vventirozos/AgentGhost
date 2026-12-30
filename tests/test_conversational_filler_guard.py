@@ -32,7 +32,7 @@ from ghost_agent.core.agent import _filler_promised_tool
 
 TOOL_NAMES = [
     "execute", "file_system", "knowledge_base", "forget",
-    "deep_think", "deep_research", "image_generation",
+    "deep_research", "image_generation",
     "self_play", "manage_tasks", "learn_skill",
 ]
 

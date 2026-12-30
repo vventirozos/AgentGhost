@@ -1,6 +1,6 @@
 // The dashboard's line to the agent: which cube a tool belongs to, the steps of a turn, and the reply stream.
 // No page code here; tests/test_interface_dash.py runs this file under node.
-import { _httpError } from './shared.js?v=5';
+import { _httpError } from './shared.js?v=6';
 
 /** Every registered tool -> its cube (a test walks the agent's tool list). */
 export const CUBE = {

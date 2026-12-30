@@ -25384,7 +25384,7 @@ class GhostAgent:
                                 pass
 
                             # Format 7: Single-argument pure text fallback
-                            if not args_val and func_name in ["image_generation", "vision_analysis", "deep_research", "deep_think"]:
+                            if not args_val and func_name in ["image_generation", "vision_analysis", "deep_research"]:
                                         # Extract text between <function> and </function>
                                         raw_content_match = re.search(r'<function[^>]*>(.*?)</function>', block_content, re.DOTALL | re.IGNORECASE)
                                         if raw_content_match:
@@ -25396,7 +25396,7 @@ class GhostAgent:
                                                 elif func_name == "vision_analysis":
                                                     args_val["target"] = raw_text
                                                     args_val["action"] = "describe_picture"
-                                                elif func_name == "deep_research" or func_name == "deep_think":
+                                                elif func_name == "deep_research":
                                                     args_val["query"] = raw_text
 
                         t_data = {"name": func_name, "arguments": args_val}
@@ -25475,13 +25475,13 @@ class GhostAgent:
                                     if b.group(1).lower() not in [func_fallback.lower(), 'tool_call']:
                                         args_fallback[b.group(1)] = b.group(2).strip('\r\n')
 
-                                if not args_fallback and func_fallback in ["image_generation", "vision_analysis", "deep_research", "deep_think"]:
+                                if not args_fallback and func_fallback in ["image_generation", "vision_analysis", "deep_research"]:
                                     if inner_content and not inner_content.startswith('<') and not inner_content.startswith('{'):
                                         if func_fallback == "image_generation": args_fallback["prompt"] = inner_content
                                         elif func_fallback == "vision_analysis":
                                             args_fallback["target"] = inner_content
                                             args_fallback["action"] = "describe_picture"
-                                        elif func_fallback in ["deep_research", "deep_think"]: args_fallback["query"] = inner_content
+                                        elif func_fallback == "deep_research": args_fallback["query"] = inner_content
 
                                 t_data = {"name": func_fallback, "arguments": args_fallback}
 
@@ -25581,7 +25581,7 @@ class GhostAgent:
                                     })
                                     continue
 
-                            elif tool_name_fallback in ['vision_analysis', 'image_generation', 'deep_research', 'deep_think']:
+                            elif tool_name_fallback in ['vision_analysis', 'image_generation', 'deep_research']:
                                 target_match = re.search(r'<(target|prompt|query)>(.*?)</\1>', block_content, re.DOTALL | re.IGNORECASE)
                                 if not target_match:
                                     target_match = re.search(r'(?:"|\')(?:target|prompt|query)(?:"|\')\s*:\s*(?:"|\')(.*?)(?:"|\')', block_content, re.DOTALL)
@@ -29914,6 +29914,8 @@ class GhostAgent:
         # invented deep link or onion address is removed (link_grounding).
         try:
             from . import link_grounding as _lg
+            _lg_sid = str((body or {}).get("session_id") or "") if isinstance(body, dict) else ""
+            _lg_before = _step_memory.recall_lookup(_lg_sid) if not requester_is_member() and not reply_is_public() else ""
             if (final_ai_content and _lg.enabled()
                     and any(isinstance(t, dict) and t.get("name") in _lg.RESEARCH_TOOLS
                             for t in (tools_run_this_turn or []))):
@@ -29922,6 +29924,8 @@ class GhostAgent:
                 # "cite only what was fetched" list applies to a continued report file
                 _hay = _lg.haystack_from(messages, (
                     _lg.tool_row_text(t) for t in tools_run_this_turn if isinstance(t, dict)))
+                if _lg_before:              # §5BL: shown to the model, so an address of the lookup before may be named
+                    _hay += "\n" + _lg.haystack_from((), [_lg_before])
                 _grounded, _removed = _lg.ground_links(final_ai_content, _hay)
                 if _removed:
                     pretty_log("Link Grounding",
@@ -30007,6 +30011,8 @@ class GhostAgent:
                                                              else " · marks hidden")),
                            icon=Icons.BRAIN_CTX, durable_only=True)
                 _src_quotes = _qb_stats.pop("found_quotes", None)        # §4YI: for the sources line
+                if not requester_is_member() and not reply_is_public():               # §5BL: and for the lookup's record
+                    _step_memory.note_quotes((body or {}).get("session_id"), _src_quotes)
                 _fc_quote_stats = _qb_stats
             except Exception as _qb_exc:  # noqa: BLE001
                 logger.warning("quote-bound check skipped: %s", _qb_exc)
@@ -35281,6 +35287,8 @@ class GhostAgent:
                     # resolution; minute precision keeps the block byte-stable
                     # across the turns of a single request so the cache holds.
                     _ds_parts.append(("time", f"### DYNAMIC SYSTEM STATE\nCURRENT TIME: {_clock_text()}\n\n"))
+                    if isinstance(body, dict) and isinstance(body.get("_ghost_pause_note"), str):
+                        _ds_parts.append(("pause", body["_ghost_pause_note"]))           # §5BL
                     if _rows_left_out:
                         _ds_parts.append(("earlier_messages", EARLIER_MESSAGES_NOTE))     # §5AU (B-2, B-7)
                     _ds_parts.append(("scrapbook", f"SCRAPBOOK:\n{scratch_data}\n\n"))
@@ -35307,6 +35315,8 @@ class GhostAgent:
                         if _sow_sid and not requester_is_member() and not reply_is_public():   # §4XR
                             _ds_parts.append(("last_work", _step_memory.render_last_work(
                                 _step_memory.recall_last_work(_sow_sid))))
+                            _ds_parts.append(("last_lookup", _step_memory.render_lookup(          # §5BL
+                                _step_memory.recall_lookup(_sow_sid))))
                     except Exception:  # noqa: BLE001 — a state block never breaks a turn
                         pass
                     # §4MW: an operator probe's candidate rule under test (probes only)
@@ -36413,6 +36423,11 @@ class GhostAgent:
                             _sow_runs, ask=str(locals().get("last_user_content") or ""),
                             outside=bool(_outside_seen(req_id) or _outside_seen(request_id_context.get())),
                             at=datetime.datetime.now().strftime("%H:%M")))
+                if _sow_sid and _held_lock and not requester_is_member() and not reply_is_public():   # §5BL
+                    _step_memory.note_lookup(_sow_sid, _step_memory.lookup_text(
+                        _sow_runs, ask=str(locals().get("last_user_content") or ""),
+                        at=datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                        quotes=_step_memory.take_quotes(_sow_sid)))
                 if _held_lock:                                                     # §5AU
                     self.context._sow_shown_sid = ""                               # reader 3 m1: a queued Stop raises before the start block
                 _frs(req_id); _frs(request_id_context.get())            # the registry may uniquify req_id

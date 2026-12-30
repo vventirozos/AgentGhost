@@ -275,7 +275,7 @@ def test_a_short_or_form_fixed_answer_gets_no_list():
     assert LG.sources_note("Η τιμή είναι 91.000 δολάρια.", [ws]) == ""
     long_reply = "The price is 91,000 USD according to the market page, as of this morning."
     assert LG.sources_note(long_reply, [ws])                                    # the control
-    for req in ("Reply only with the number", "answer in JSON", "give me the price, no links please",
+    for req in ("Reply only with the number", "give me the price, no links please",
                 "Answer only with the year", "Find the price of Bitcoin, just the number", "no citations"):
         assert LG.sources_note(long_reply, [ws], req) == "", req
     # review r2: words that shape the CONTENT do not fix the reply's form (reviewer's requests)
@@ -286,6 +286,8 @@ def test_a_short_or_form_fixed_answer_gets_no_list():
                 "Find reviews of the Framework laptop, just give me a quick overview",
                 "Research why there are no sources of lithium in Greece"):
         assert LG.sources_note(long_reply, [ws], req), req
+    # §5BL: a format named in the request counts when the reply has it: "how do I export this as CSV?" lost its sources
+    assert LG.sources_note(long_reply, [ws], "answer in JSON")
     assert LG.sources_note('{"price": 91000, "currency": "USD", "source": "market page", "ok": true}', [ws]) == ""
 
 

@@ -1,7 +1,7 @@
 {
   "app.js": {
-    "sha": "52375e3e37b240bb",
-    "version": "19.51"
+    "sha": "dd805a33233447bc",
+    "version": "19.52"
   },
   "bargein.js": {
     "sha": "4273c8c6a1d39c71",
@@ -17,7 +17,7 @@
   },
   "matrix_graph.js": {
     "sha": "aea8ab7652c792ac",
-    "version": "19.51"
+    "version": "19.52"
   },
   "notifications.js": {
     "sha": "5feddebec9a42bb8",

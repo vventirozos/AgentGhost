@@ -115,9 +115,10 @@ class Session:
             **({"kind": self.kind} if self.kind else {}),
         }
 
-    def to_dict(self) -> dict:
+    def to_dict(self, times: bool = False) -> dict:
+        """What a client gets; ``times``: the file's own copy, with the time of each message (`AT_KEY`)."""
         d = self.summary()
-        d["messages"] = self.messages
+        d["messages"] = self.messages if times else _without(self.messages, (AT_KEY,))
         return d
 
 
@@ -147,11 +148,17 @@ def _clean_messages(messages) -> List[dict]:
         _pl = m.get(PREFIX_LEN_KEY)
         if role == "assistant" and type(_pl) is int and 0 < _pl <= utf16_len(content if isinstance(content, str) else ""):
             keep[PREFIX_LEN_KEY] = _pl
+        _at = m.get(AT_KEY)
+        if type(_at) in (int, float) and _at > 0:
+            keep[AT_KEY] = _at
         out.append(keep)
     return out
 
 
 PREFIX_LEN_KEY = "prefixLen"
+#: §5BL: when a message was said (epoch seconds), in the stored file only: never sent to the model or to a client,
+#: never taken from one. Messages stored before 2026-12-30 have none.
+AT_KEY = "at"
 
 
 def utf16_len(text: str) -> int:
@@ -162,10 +169,19 @@ def utf16_len(text: str) -> int:
 
 
 def model_messages(messages) -> List[dict]:
-    """§4KP: the stored conversation as the model sees it — the client-only
-    keys removed. Messages without one are returned as the same objects."""
-    return [({k: v for k, v in m.items() if k != PREFIX_LEN_KEY}
-             if isinstance(m, dict) and PREFIX_LEN_KEY in m else m)
+    """§4KP: the stored conversation as the model sees it — the store's and the
+    clients' own keys removed. Messages without one are returned as the same objects."""
+    return _without(messages, (PREFIX_LEN_KEY, AT_KEY))
+
+
+def without_times(messages) -> List[dict]:
+    """What a client sent, without a time of its own."""
+    return _without(messages, (AT_KEY,))
+
+
+def _without(messages, keys: tuple) -> List[dict]:
+    return [({k: v for k, v in m.items() if k not in keys}
+             if isinstance(m, dict) and any(k in m for k in keys) else m)
             for m in (messages or [])]
 
 
@@ -181,6 +197,47 @@ def derive_title(messages) -> str:
             if text:
                 return text[:MAX_TITLE_CHARS]
     return "New conversation"
+
+
+#: §5BL: a pause this long is named to the model
+PAUSE_S = 6 * 3600.0
+
+
+def pause_note(messages, now: Optional[float] = None) -> str:
+    """§5BL: one line about the last long pause before a message of the user, "" without one. Nothing told the model
+    that the "89 euros right now" above the question was three days old. Only from known times (`AT_KEY`); the newest
+    message, not stored yet, is said now. ``messages``: the merged conversation, before `model_messages`."""
+    rows = [m for m in (messages or []) if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
+    if not rows or rows[-1].get("role") != "user":
+        return ""
+    now = _now() if now is None else now
+    pause_i, pause_at, last_i, last_at = -1, 0.0, -1, 0.0          # last: the newest row with a known time
+    for i, m in enumerate(rows):
+        at = now if i == len(rows) - 1 else m.get(AT_KEY)      # an unanswered question sent again is asked now
+        if not at:
+            continue
+        if last_at and m["role"] == "user" and at - last_at >= PAUSE_S:
+            pause_i, pause_at = last_i, last_at
+        last_i, last_at = i, at
+    if not pause_at:
+        return ""
+    said = time.strftime("%Y-%m-%d %H:%M", time.localtime(pause_at))
+    nxt = next(i for i in range(pause_i + 1, len(rows)) if rows[i]["role"] == "user")
+    if nxt == len(rows) - 1:
+        what = f"The previous message in this conversation is from {said}."
+    else:
+        words = " ".join(re.findall(r"[^\W_]+", _content_words(rows[nxt].get("content")))[:6])
+        what = (f"The messages of this conversation before the user's \"{words}…\" are from {said} or earlier."
+                if words else f"The older messages of this conversation are from {said} or earlier.")
+    return (f"{what} Prices, versions, schedules and news stated up to then may have changed: look them up again "
+            "before you repeat them.\n\n")
+
+
+def _content_words(content) -> str:
+    """The words of a message's content, also of one made of parts."""
+    if isinstance(content, list):
+        return " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+    return str(content or "")
 
 
 def _coerce_messages(seq) -> List[dict]:
@@ -766,7 +823,7 @@ class SessionStore:
                 # §4M (Lens A MINOR): fsync before the rename so power
                 # loss can't promote a torn/empty session file.
                 with open(tmp, "w", encoding="utf-8") as fh:
-                    fh.write(json.dumps(sess.to_dict(), ensure_ascii=False))
+                    fh.write(json.dumps(sess.to_dict(times=True), ensure_ascii=False))
                     fh.flush()
                     os.fsync(fh.fileno())
                 os.replace(tmp, path)
@@ -931,6 +988,7 @@ class SessionStore:
                             "title": title or "untitled",
                             "role": m["role"],
                             "updated_at": meta.get("updated_at") or 0.0,   # §4NG: recall dates its hits
+                            "said_at": m.get(AT_KEY) or 0.0,               # §5BL: the line's own date
                             "text": (("…" if start else "")
                                      + content[start:start + self._SNIPPET_CHARS]),
                             "score": score,
@@ -988,7 +1046,7 @@ class SessionStore:
             sess = Session(id=str(session_id), kind=_clean_kind(kind))
         elif sess.kind and not _clean_kind(kind):
             sess.kind = ""          # the owner wrote into it: it is the owner's from here on
-        new_msgs = _clean_messages(user_messages)
+        new_msgs = _without(_clean_messages(user_messages), (AT_KEY,))
         if type(base_len) is int and 0 <= base_len < len(sess.messages):
             # stored since this turn loaded the session (a second request in it)
             # Each stored row removes ONE replayed copy, and never this turn's own
@@ -1022,8 +1080,12 @@ class SessionStore:
         # turn) are kept; only TRAILING ones are dropped.
         while new_msgs and new_msgs[-1].get("role") == "assistant":
             new_msgs.pop()
+        # §5BL: only this turn's own message has a known time; what a client sends again of a lost turn has none
+        if new_msgs and new_msgs[-1].get("role") == "user":
+            _asked = _now() - (max(0.0, time.monotonic() - started_at) if started_at is not None else 0.0)
+            new_msgs[-1] = {**new_msgs[-1], AT_KEY: _asked}
         if assistant_content:
-            _reply = {"role": "assistant", "content": str(assistant_content)}
+            _reply = {"role": "assistant", "content": str(assistant_content), AT_KEY: _now()}
             if type(prefix_len) is int and 0 < prefix_len <= utf16_len(_reply["content"]):
                 _reply[PREFIX_LEN_KEY] = prefix_len       # §4KP
             new_msgs.append(_reply)

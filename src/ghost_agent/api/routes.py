@@ -1396,6 +1396,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
     # value would be stored as history (forged rows) or crash the persist
     body.pop("_queued_delivered", None)
     body.pop("_history_refresh", None)      # §5AU: likewise the route's own (below)
+    body.pop("_ghost_pause_note", None)     # §5BL: likewise
 
     # ---- request validation (HTTP boundary) ---------------------------
     # Stops three classes of garbage from reaching `agent.handle_chat`:
@@ -1661,9 +1662,10 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             # every turn, and when the lengths matched it produced an empty
             # tail, so `_persist_session` early-returned and the user's
             # message and the reply were SILENTLY NEVER PERSISTED.
-            _sent = list(messages)
+            from ..core.sessions import model_messages, pause_note, without_times
+            _sent = without_times(messages)                          # §5BL: only the store says when
             _merged, _new_msgs = merge_history_detail(_stored, _sent)
-            from ..core.sessions import model_messages
+            body["_ghost_pause_note"] = pause_note(_merged)          # §5BL: read before the times go
             # §4KP: client keys never reach the model. §5AU: copies — the turn writes its own
             # system prompt into the message it is given, and that was stored as the client's
             _merged = [dict(m) for m in model_messages(_merged)]
@@ -1706,6 +1708,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                         return
                     _again, _tail = merge_history_detail(_now.messages, _sent)
                     body["messages"] = [dict(m) for m in model_messages(_again)]
+                    body["_ghost_pause_note"] = pause_note(_again)
                 except Exception:  # noqa: BLE001 — the history as it was read on arrival stands
                     _log_internal_error("session re-read")
                     return
@@ -4888,6 +4891,8 @@ async def memory_delete(request: Request):
         return _store_timeout_response(e)
     if not ok:
         return JSONResponse({"ok": False, "error": detail}, 409)
+    from ..core.step_memory import forget_all_records
+    forget_all_records()                    # §5BL: as the forget tool does; a kept question or query may name it
     return {"ok": True, **detail}
 
 

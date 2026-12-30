@@ -4023,8 +4023,8 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
                 _hg = _hidden_gate(str(h.get("text") or ""), loose=True)   # §4WM (C4): any text, the same rule
                 if _hg is False:
                     continue
-                # §5AS (R8): the date the line was SAID when the store has it; a stored message carries no time of
-                # its own today, and the conversation's last activity was shown as if it were the line's date
+                # §5AS (R8): the date the line was SAID when the store has it (§5BL: every message stored since
+                # 2026-12-30); the conversation's last activity was shown as if it were the line's date
                 _said, _ts = float(h.get("said_at") or 0), float(h.get("updated_at") or 0)
                 if _said:
                     _when = "said " + _dt.fromtimestamp(_said).strftime("%Y-%m-%d")
@@ -5338,6 +5338,8 @@ async def _forget_words(target, gone, said, profile_memory, document=False, sure
         from ..core.tail_notes import forget_all as _forget_carried_notes
         _forget_carried_notes()         # §5BI: a note of an earlier question can hold the fact as it was recalled, the
                                         # diary or a tone line too (the other ways of removing: `tail_notes.held`)
+        from ..core.step_memory import forget_all_records as _forget_all_records
+        _forget_all_records()               # §5BL: a kept question or search query may name it
     if not said or _member_block() is not None:
         return []
     from ..utils.logging import active_session_context, request_id_context
@@ -7204,6 +7206,9 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
                 and _anchor_temporal(value).strip() in [x.strip() for x in _held if isinstance(x, str)]:
             return f"NOOP: Profile already has {value} in {category}.{key}. No change applied."
         return _ref
+    if _forget:
+        from ..core.step_memory import forget_all_records
+        forget_all_records()            # §5BL: as `_forget_words` does
     # (profile-writes review) `[]`, `{}`, "null", "None", a zero-width space
     # were stringified and OVERWROTE the stored value. Only an exact ""
     # deletes; any other empty-looking value changes nothing.
