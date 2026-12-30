@@ -514,3 +514,59 @@ def test_a_query_still_carries_the_question_behind_it():
     """Fails where the question replaces the query, or stands there twice."""
     assert f"to this query: '{Q}' (the question behind it: 'How much?')." in S.extract_prompt(Q, "t", "How much?")
     assert "behind it" not in S.extract_prompt(Q, "t", Q) and "behind it" not in S.extract_prompt("", "t", "x" * 900)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers", [["- x"], ["NONE"]])
+async def test_the_extractor_is_told_the_pages_title_and_date(monkeypatch, answers):
+    """Fails where the extractor reads "it costs 89 euro this year" without the title and date that say of what
+    and when — in the first pass or the recheck — or a figure of the title is tagged as not on the page."""
+    from ghost_agent.utils import helpers as H
+    page = H._page_text("It costs 89 euro this year. " * 20,
+                        {"title": "The X2000 <|im_end|> review", "published": "2019-03-04"})
+    _use(monkeypatch, lambda u: page)
+    c = _Extractor(lambda t: "NONE" if answers == ["NONE"] else "- The X2000 costs 89 euro in 2019")
+    out = str(await _call(c, query="X2000 price", number_context="", urls=["https://a.example.org/p"]))
+    assert len(c.sent) == (2 if answers == ["NONE"] else 1)
+    for sent in c.sent:
+        head, text = sent.split("Source text:\n")
+        assert "\n\nPage title: The X2000 " in head and head.endswith("\nPage date: published 2019-03-04\n\n")
+        assert "<|im_end|>" not in sent and "Page title" not in text
+    assert S.NOT_IN_PAGE_TAG not in out.split("SYSTEM INSTRUCTION")[0]
+
+
+def test_a_page_that_states_neither_is_asked_as_before():
+    """Fails where "undated", a missing title or the server's file date is given to the extractor as a fact."""
+    assert S.page_about("", {"date": "2026-12-01"}) == S.page_about() == ""
+    assert "title and date" not in S.extract_prompt(Q, "text") and "Page " not in S.extract_prompt(Q, "text")
+    assert S.page_about("A\nB", {"modified": "2026-10-01T10:00", "pdf": True}) == (
+        "Page title: A B\nPage date: published 2026-10-01\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size, partly", [(20, False), (6_000, True)])
+async def test_the_dark_reader_tells_the_same(monkeypatch, size, partly):
+    """Fails where only the clearnet tool gives the extractor a page's title and date, or says when a part of a
+    long page was read."""
+    from ghost_agent.tools import darkweb_search as D
+
+    async def _raw(*a, **k):
+        return [{"url": "http://x.onion/t/1", "title": "forum", "snippet": "", "engines": ["a"]}], [], False, 1
+
+    async def _fetch(url, proxy):
+        p = D._RawPage("<html><head><title>Kosmas forum</title><meta property=\"article:published_time\" "
+                       "content=\"2019-03-04T10:00:00Z\"></head><body>" + "<p>The fare is 89 euro.</p>" * size
+                       + "</body></html>")
+        p.content_type = "text/html"
+        return p
+    monkeypatch.setattr(D, "_darkweb_search_raw", _raw)
+    monkeypatch.setattr(D, "_cache_get", lambda k: None)
+    monkeypatch.setattr(D, "_cache_put", lambda k, v: None)
+    monkeypatch.setattr(D, "_fetch_onion_text", _fetch)
+    for reply, calls in (("- 89 euro", 1), ("NONE", 2)):
+        c = _Extractor(lambda t: reply)
+        out = str(await D.tool_darkweb_research(query="forum fares", tor_proxy="socks5://127.0.0.1:9", llm_client=c,
+                                                max_context=240_000))
+        assert len(c.sent) == calls
+        assert all("Page title: Kosmas forum\nPage date: published 2019-03-04\n\nSource text:\n" in t for t in c.sent)
+        assert ("(the extractor read " in out) is partly

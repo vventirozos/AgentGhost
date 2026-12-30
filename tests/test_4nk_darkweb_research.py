@@ -227,8 +227,9 @@ async def test_both_tools_send_the_one_extractor_prompt(monkeypatch):
     await _deep(monkeypatch, c1, n=1, page="ZFS page text. " * 40)
     c2 = _Client()
     await _research(monkeypatch, [_row("http://s0.onion/thread/0")], lambda u: PAGE, c2)
-    assert c1.sent[0].startswith(S.extract_prompt("openzfs vs btrfs reliability", "")[:-1].split("Source text:")[0])
-    assert c2.sent[0].startswith(S.extract_prompt("mh370 theories", "").split("Source text:")[0])
+    assert c1.sent[0].startswith(S.extract_prompt("openzfs vs btrfs reliability", "")[:-1].split(" One fact per line.")[0])
+    assert c2.sent[0].startswith(S.extract_prompt("mh370 theories", "").split(" One fact per line.")[0])
+    # §5BL: after that sentence the page's own title and date may be named, so the two are compared up to it
     assert c1.sent[0].split("Source text:")[0] != c2.sent[0].split("Source text:")[0]   # the query is in it
 
 

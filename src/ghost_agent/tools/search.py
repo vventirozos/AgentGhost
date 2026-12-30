@@ -5122,17 +5122,33 @@ NO_FACTS_BANNER_HEAD = "[⚠ NO RELEVANT FACTS:"
 NO_QUERY_TOPIC = "the main facts and news this page reports"
 
 
-def extract_prompt(query: str, safe_text: str, question: str = "") -> str:
+def page_about(title: str = "", meta: Optional[dict] = None) -> str:
+    """§5BL: a page's title and the dates it states, as two lines for the extractor: "Page title: …" and
+    "Page date: published …". "" when it states neither. The server's own date is not one: it says when the
+    file was last touched."""
+    line = page_meta_line(title, {k: v for k, v in (meta if isinstance(meta, dict) else {}).items()
+                                  if k in ("title", "published", "modified")})
+    t = page_line_title("\n" + line)
+    date = line.split("Date: ", 1)[1].split(" | Title:", 1)[0]
+    return (f"Page title: {t}\n" if t else "") + (f"Page date: {date}\n" if date != "undated" else "")
+
+
+def extract_prompt(query: str, safe_text: str, question: str = "", about: str = "") -> str:
     """The extractor's prompt — one text for deep_research and darkweb_research (§4NK). It stays strict
     ("ONLY the hard facts explicitly relevant": §4NK measured two looser variants on 72 judged pages, both
     pulled 15–24× more "facts" from off-topic pages for no clear gain on relevant ones). §4UN-deep M3 added:
     the question behind the search words when the caller gave one (M6), the source text as the only source
     (numbers, names and dates copied exactly, nothing added), a fact's as-of date kept with it (M2), and ONE
-    exact answer for "nothing relevant" (`NONE`) instead of a refusal sentence in the worker's own words."""
+    exact answer for "nothing relevant" (`NONE`) instead of a refusal sentence in the worker's own words.
+    §5BL: ``about`` (`page_about`) stands before the source text — "It costs 89 euro" of a page titled
+    "X200 review" is a fact about the X200, and "this year" on a page of 2019 is 2019."""
     # §5BD M4: the page is text inside a user message here, so its role tags are made inert as in a tool result
     # (a plain-text file now keeps every "<…>" it holds)
     from ..utils.prompt_safety import defuse_text
     safe_text = defuse_text(str(safe_text or ""), tool="deep_research")
+    about = defuse_text(str(about or ""), tool="deep_research")
+    named = ("The page's title and date stand before the text: use them only to say which thing or which year a "
+             "fact is about. " if about else "")
     q = " ".join(str(query or "").split())
     ask = " ".join(str(question or "").split())
     # §5BL: pages named without a query were read for "relevant to this query: ''", and the answer was NONE
@@ -5141,9 +5157,9 @@ def extract_prompt(query: str, safe_text: str, question: str = "") -> str:
     return (f"Extract ONLY the hard facts explicitly relevant to this query: '{q}'{behind}. "
             f"Use only the source text below: copy numbers, names and dates exactly as written there, and "
             f"add nothing that is not in it. When the text says when a fact was true (an 'as of' date, a year, "
-            f"a version), keep that with the fact. One fact per line. Ignore all other boilerplate. "
+            f"a version), keep that with the fact. One fact per line. {named}Ignore all other boilerplate. "
             f"If the text has nothing relevant, answer with exactly: NONE\n\n"
-            f"Source text:\n{safe_text}")
+            + (f"{about}\n" if about else "") + f"Source text:\n{safe_text}")
 
 
 #: §4UN-deep M1: the window a long page is cut into before the windows that carry the query are chosen
@@ -5396,7 +5412,7 @@ async def recheck_all_none(page_contents: list, urls: list, texts: dict, query: 
                            llm_client, model_name: str, *, deadline: float, slot_wait: float,
                            per_call_s: float = 65.0,
                            label: str = "web summary recheck",
-                           prompt_fn: Optional[Callable[[str, str], str]] = None,
+                           prompt_fn: Optional[Callable[[str, str, str], str]] = None,
                            finish_fn: Optional[Callable[[str, str], str]] = None) -> "RecheckResult":
     """§4NK: when EVERY loaded source's extraction said "nothing relevant",
     re-extract the largest page once with the identical request. Facts on the
@@ -5411,10 +5427,10 @@ async def recheck_all_none(page_contents: list, urls: list, texts: dict, query: 
     the sources left with a possibly-faulty "nothing relevant" (r1 MAJOR: the
     caller must say so, and must not cache the report).
 
-    §4UN-deep: ``prompt_fn(query, text)`` is the caller's extractor prompt
+    §4UN-deep: ``prompt_fn(query, text, url)`` is the caller's extractor prompt
     (default `extract_prompt`), ``finish_fn(content, url)`` its post-processing
     of an answer; a rebuilt block keeps the original block's `[PAGE]` line."""
-    _prompt = prompt_fn or extract_prompt
+    _prompt = prompt_fn or (lambda q, t, _url: extract_prompt(q, t))
     seen, idx = set(), []
     for i, c in enumerate(page_contents):
         if (isinstance(c, str) and not source_block_failed(c) and "[EDGE EXTRACTED FACTS]" in c
@@ -5439,7 +5455,7 @@ async def recheck_all_none(page_contents: list, urls: list, texts: dict, query: 
         budget = max(1.0, min(float(per_call_s), deadline - time.monotonic() - 2.0))
         # r3: a hard bound — `total_budget` alone has overshot before (R5)
         r = await _wait_for(llm_client.chat_completion(
-            {"model": model_name, "messages": [{"role": "user", "content": _prompt(query, safe_text)}],
+            {"model": model_name, "messages": [{"role": "user", "content": _prompt(query, safe_text, urls[i])}],
              "temperature": 0.0, "max_tokens": tokens},
             use_worker=True, off_main_only=True, timeout=budget, slot_wait=slot_wait,
             total_budget=budget, task_label=label), budget + 2.0)
@@ -6034,8 +6050,11 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
     _page_texts: dict = {}     # url -> (text sent to the extractor, max_tokens) — §4NK recheck
     _full_texts: dict = {}     # url -> the whole page text, for the number check (§4UN-deep M3)
 
-    def _extract_prompt(q, safe_text):
-        return extract_prompt(q, safe_text, question or "")
+    def _about(url):
+        return page_about(_result_titles.get(url, ""), _page_meta.get(url))
+
+    def _extract_prompt(q, safe_text, url):
+        return extract_prompt(q, safe_text, question or "", about=_about(url))
 
     def _finish_extract(content, url):
         """§4UN-deep: an onion address the page does not hold is dropped (the
@@ -6047,7 +6066,7 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
         except Exception:  # noqa: BLE001
             pass
         try:
-            content = mark_unsupported_numbers(content, _full_texts.get(url, ""), context=_number_context)
+            content = mark_unsupported_numbers(content, _full_texts.get(url, ""), context=f"{_number_context} {_about(url)}")
         except Exception:  # noqa: BLE001
             pass
         return content
@@ -6211,7 +6230,7 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
         _page_texts[url] = (safe_text, _tokens, getattr(plan, "predicted_s", 0.0))   # §4NK recheck
         payload = {
             "model": model_name,
-            "messages": [{"role": "user", "content": _extract_prompt(query, safe_text)}],
+            "messages": [{"role": "user", "content": _extract_prompt(query, safe_text, url)}],
             "temperature": 0.0,
             "max_tokens": _tokens
         }

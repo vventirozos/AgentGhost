@@ -2938,7 +2938,8 @@ async def _darkweb_research_core(
         _page_texts[url] = (safe_text, _tokens, getattr(plan, "predicted_s", 0.0))   # §4NK recheck
         payload = {
             "model": model_name,
-            "messages": [{"role": "user", "content": _search.extract_prompt(_topic, safe_text, question)}],
+            "messages": [{"role": "user", "content": _search.extract_prompt(
+                _topic, safe_text, question, about=_search.page_about("", _page_meta.get(url)))}],
             "temperature": 0.0,
             "max_tokens": _tokens,
         }
@@ -3127,7 +3128,8 @@ async def _darkweb_research_core(
             page_contents, urls, _page_texts, _topic, llm_client, model_name,
             deadline=_phase_deadline, slot_wait=_QUEUE_ALLOWANCE_S,
             per_call_s=_WEB_SUMMARY_TIMEOUT_S, label="onion summary recheck",
-            prompt_fn=lambda q, t: _search.extract_prompt(q, t, question))
+            prompt_fn=lambda q, t, u: _search.extract_prompt(
+                q, t, question, about=_search.page_about("", _page_meta.get(u))))
         page_contents = _recheck.contents
         # §4UN-dark: the recheck's summaries pass the same verbatim-address filter as the first ones
         page_contents = [_filter_block_onions(c, u, _page_texts) for c, u in zip(page_contents, urls)] + \
