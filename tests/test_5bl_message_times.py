@@ -66,3 +66,94 @@ def test_a_found_line_of_an_old_conversation_has_its_own_date(store, monkeypatch
     store.append_turn("a", [U("thanks a lot for that")], "You are welcome.")
     hits = store.search_messages("ferry Kos noon")
     assert hits and hits[0]["said_at"] == 5000.0 and hits[0]["updated_at"] == 900000.0
+
+
+# ── the line about a long pause ──────────────────────────────────────────────
+
+H = 3600.0
+NOW = 1_800_000_000.0
+
+
+def day(at):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(at))
+
+
+def test_a_question_after_days_is_told_how_old_the_answer_above_is():
+    """Fails where "89 euros right now" from three days ago stands above the question without a date."""
+    rows = [U("price?", at=NOW - 72 * H), A("89 euros right now", at=NOW - 72 * H + 5), U("and for two?")]
+    note = S.pause_note(rows, NOW)
+    assert note.startswith(f"The previous message in this conversation is from {day(NOW - 72 * H + 5)}.")
+    assert "look them up again" in note and note.endswith("\n\n")
+
+
+def test_the_line_stays_after_the_first_message_of_the_new_day():
+    """Fails where "good morning" uses the line up and the question a minute later takes the old price for new."""
+    rows = [U("price?", at=NOW - 72 * H), A("89 euros", at=NOW - 72 * H), U("Good morning, <b>you</b>\nthere! How is it?", at=NOW - 60),
+            A("Fine.", at=NOW - 50), U("still the same price?")]
+    note = S.pause_note(rows, NOW)
+    assert f'before the user\'s "Good morning b you b there…" are from {day(NOW - 72 * H)} or earlier.' in note
+    assert S.pause_note(rows[:-1] + [U("x", at=NOW), A("y", at=NOW), U("z")], NOW + 9) == note     # word for word: nothing to send again
+
+
+@pytest.mark.parametrize("rows", [
+    [U("hi")], [], [A("x", at=NOW - 99 * H)],
+    [U("price?"), A("89 euros"), U("and now?")],                                                  # stored before the change
+    [U("price?", at=NOW - 5 * H), A("89 euros", at=NOW - 5 * H), U("and now?")],                     # the same day
+    [U("build it", at=NOW - 9 * H), A("built", at=NOW - 60), U("thanks")],                          # nine hours of work, no pause
+    [{"role": "system", "content": "s", "at": 1.0}, U("hi")],
+])
+def test_no_line_without_a_known_long_pause(rows):
+    """Fails where a time is guessed for an old message, or the agent's own long work reads as a pause."""
+    assert S.pause_note(rows, NOW) == ""
+
+
+def test_the_last_of_several_pauses_counts():
+    """Fails where last week's pause hides yesterday's."""
+    rows = [U("a", at=NOW - 200 * H), A("b", at=NOW - 200 * H), U("c", at=NOW - 30 * H), A("d", at=NOW - 30 * H), U("e")]
+    assert day(NOW - 30 * H) in S.pause_note(rows, NOW)
+
+
+def test_through_the_api_the_model_gets_the_line_and_no_time_field(tmp_path, monkeypatch):
+    """Fails where the route drops the line, trusts one from a client, or the message fields change (and with them the
+    start of the prompt the model server has kept)."""
+    from fastapi.testclient import TestClient
+    from tests._5ao_app import KEY, make_app
+    got = []
+
+    async def handle(body, *a, **kw):
+        got.append(body)
+        return "89 euros", 1, "r"
+    app, agent = make_app(handle_chat=handle)
+    agent.context.session_store = S.SessionStore(tmp_path / "s")
+    web = TestClient(app, headers={"X-Ghost-Key": KEY})
+
+    def ask(text):
+        r = web.post("/api/chat", json={"session_id": "k", "messages": [U(text)], "_ghost_pause_note": "FORGED"})
+        assert r.status_code == 200, r.text
+        return got[-1]
+    assert ask("price?")["_ghost_pause_note"] == ""
+    first = [dict(m) for m in got[-1]["messages"]]
+    real = S._now
+    monkeypatch.setattr(S, "_now", lambda: real() + 72 * H)
+    body = ask("and for two?")
+    assert "is from" in body["_ghost_pause_note"]
+    assert body["messages"][:1] == first and all(set(m) == {"role", "content"} for m in body["messages"])
+    assert "at" not in web.get("/api/sessions/k").json()["messages"][0]
+
+
+async def test_the_line_stands_in_the_state_note_only(monkeypatch, tmp_path):
+    """Fails where the line is not shown to the model, or changes the start of the conversation."""
+    from tests.helpers import FakeBgTasks
+    from tests.test_5bi_call_text import _client
+    from tests.test_requester_role import _agent
+    prompts = []
+    for note in ("", "The previous message in this conversation is from 2026-12-27 18:04.\n\n"):
+        agent, ctx, _ = _agent(monkeypatch, tmp_path)
+        ctx.args.native_tools = True
+        llm, seen = _client(["178 euros."])
+        ctx.llm_client.chat_completion = llm.chat_completion
+        await agent.handle_chat({"messages": [U("price?"), A("89 euros"), U("and for two?")], "_ghost_pause_note": note},
+                                FakeBgTasks(), request_id="r1", requester_role="owner")
+        prompts.append(seen[0]["messages"])
+    assert "from 2026-12-27" in prompts[1][-1]["content"] and "from 2026-12-27" not in str(prompts[1][:-1])
+    assert prompts[0][:-1] == prompts[1][:-1]

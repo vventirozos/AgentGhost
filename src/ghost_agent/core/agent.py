@@ -35293,6 +35293,8 @@ class GhostAgent:
                     # resolution; minute precision keeps the block byte-stable
                     # across the turns of a single request so the cache holds.
                     _ds_parts.append(("time", f"### DYNAMIC SYSTEM STATE\nCURRENT TIME: {_clock_text()}\n\n"))
+                    if isinstance(body, dict) and isinstance(body.get("_ghost_pause_note"), str):
+                        _ds_parts.append(("pause", body["_ghost_pause_note"]))           # §5BL
                     if _rows_left_out:
                         _ds_parts.append(("earlier_messages", EARLIER_MESSAGES_NOTE))     # §5AU (B-2, B-7)
                     _ds_parts.append(("scrapbook", f"SCRAPBOOK:\n{scratch_data}\n\n"))

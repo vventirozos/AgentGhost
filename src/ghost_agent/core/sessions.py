@@ -194,6 +194,47 @@ def derive_title(messages) -> str:
     return "New conversation"
 
 
+#: §5BL: a pause this long is named to the model
+PAUSE_S = 6 * 3600.0
+
+
+def pause_note(messages, now: Optional[float] = None) -> str:
+    """§5BL: one line about the last long pause before a message of the user, "" without one. Nothing told the model
+    that the "89 euros right now" above the question was three days old. Only from known times (`AT_KEY`); the newest
+    message, not stored yet, is said now. ``messages``: the merged conversation, before `model_messages`."""
+    rows = [m for m in (messages or []) if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
+    if not rows or rows[-1].get("role") != "user":
+        return ""
+    now = _now() if now is None else now
+    pause, last = None, None                    # last: (index, time) of the newest row with a known time
+    for i, m in enumerate(rows):
+        at = m.get(AT_KEY) or (now if i == len(rows) - 1 else 0)
+        if not at:
+            continue
+        if last and m["role"] == "user" and at - last[1] >= PAUSE_S:
+            pause = last
+        last = (i, at)
+    if pause is None:
+        return ""
+    said = time.strftime("%Y-%m-%d %H:%M", time.localtime(pause[1]))
+    nxt = next(i for i in range(pause[0] + 1, len(rows)) if rows[i]["role"] == "user")
+    if nxt == len(rows) - 1:
+        what = f"The previous message in this conversation is from {said}."
+    else:
+        words = " ".join(re.findall(r"[^\W_]+", _content_words(rows[nxt].get("content")))[:6])
+        what = (f"The messages of this conversation before the user's \"{words}…\" are from {said} or earlier."
+                if words else f"The older messages of this conversation are from {said} or earlier.")
+    return (f"{what} Prices, versions, schedules and news stated up to then may have changed: look them up again "
+            "before you repeat them.\n\n")
+
+
+def _content_words(content) -> str:
+    """The words of a message's content, also of one made of parts."""
+    if isinstance(content, list):
+        return " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+    return str(content or "")
+
+
 def _coerce_messages(seq) -> List[dict]:
     """Keep only dict-shaped messages. The module contract is "never raises
     into a request", and `merge_history_detail` broke it: a str/None entry
