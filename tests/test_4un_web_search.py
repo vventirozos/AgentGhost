@@ -148,7 +148,7 @@ def test_the_blocked_rerun_can_win(monkeypatch):
 def test_a_real_empty_is_reworded_once_and_judged_against_the_original(monkeypatch):
     judged = []
     real = S._prune_report
-    monkeypatch.setattr(S, "_prune_report", lambda q, rows: (judged.append(q), real(q, rows))[1])
+    monkeypatch.setattr(S, "_prune_report", lambda q, rows, *_sites: (judged.append(q), real(q, rows))[1])
     hit = [{"title": "Canberra is the capital of Australia", "body": "capital australia canberra",
             "href": "https://atlas.example/au"}]
     def script(q, wave, stats, kw):

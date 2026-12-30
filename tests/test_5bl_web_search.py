@@ -427,6 +427,7 @@ def test_a_very_long_report_keeps_both_ends():
     long = "".join(f"line {i} of the report\n" for i in range(9000))
     in_context = long[:45000] + "\n...[TRUNCATED]...\n" + long[-45000:]
     assert "line 8999" not in _asked_again([_tool(in_context)], long)[1]
+    assert "line 8999" in _asked_again([_tool(long[:90000])], long)[1]              # its end is gone
     again = _asked_again([], long)[1]
     assert "line 0 " in again and "line 8999" in again and len(again) < fetch_memo.WHOLE_CHARS + 1000
 
@@ -457,6 +458,25 @@ def test_a_page_of_the_wanted_site_is_never_off_topic(web):
     assert "[Limited to museum.example.org.]" in out and home[0] in out and S.LOW_RELEVANCE_NOTE not in out
 
 
+@pytest.mark.parametrize("words,row", [
+    ("opening hours tickets", ("Welcome", "https://museum.example.org/", "Plan your visit")),
+    ("moving house checklist", ("Relocation to-do list", "https://museum.example.org/", "Plan your visit"))])
+def test_a_batch_of_the_wanted_site_wins_at_once(web, words, row):
+    """Fails where the site's answer holds no word of the question: it was thrown away, or waited 3 s for a better one."""
+    web.says["4g"] = (0, g4(row))
+    web.says["br"] = (6, sp())
+    out, took = ask(f"site:museum.example.org {words}")
+    assert "[Limited to museum.example.org.]" in out and "Plan your visit" in out and took < 2.0
+
+
+def test_the_sites_unmatched_pages_stand_last():
+    """Fails where a page that matches no word stands above those that answer."""
+    rows = [{"title": "Welcome", "href": "https://port.example.org/", "body": "Plan your visit"}]
+    rows += [{"title": f"kos ferry timetable {i}", "href": f"https://port.example.org/{i}", "body": ""} for i in range(4)]
+    kept = S._prune_report("kos ferry timetable", rows, ["port.example.org"])[0]
+    assert [r["title"] for r in kept][-1] == "Welcome" and len(kept) == 5
+
+
 def test_other_sites_are_still_judged():
     """Fails where a `site:` in the query lets every off-topic row through."""
     rows = [{"title": f"kos ferry timetable {i}", "href": f"https://e.example.com/{i}", "body": ""} for i in range(3)]
@@ -480,10 +500,11 @@ def test_a_name_with_a_dot_is_found_joined():
     assert _passes("asp.net session timeout default value setting", {"title": "ASPNET timeout", "href": "https://x.example.com/", "body": ""})
     assert not _passes("latest stable node.js version", {"title": "Garden nodes", "href": "https://x.example.com/", "body": "a node of the plant"})
     assert not _passes("latest stable node.js version", {"title": "Renodejsing", "href": "https://x.example.com/", "body": ""})
+    assert not _passes("latest stable node.js version", {"title": "Renodejs", "href": "https://x.example.com/", "body": ""})
 
 
 @pytest.mark.parametrize("query,names", [("node.js 26", ["node.js"]), ("python 3.14 e.g. now", []), ("kos v1.2 end. next", []),
-                                         ("ASP.NET core", ["asp.net"]), ("vue.js vs next.js", ["vue.js", "next.js"])])
+                                         ("ubuntu 2026.12 notes", []), ("ASP.NET core", ["asp.net"]), ("vue.js vs next.js", ["vue.js", "next.js"])])
 def test_what_is_a_dotted_name(query, names):
     """Fails where a version number or the end of a sentence is read as a name."""
     assert S._dotted_names(query) == names
