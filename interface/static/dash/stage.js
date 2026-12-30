@@ -4,7 +4,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { createCloud } from './cloud.js?v=7';
-import { initUI } from './ui.js?v=49';
+import { initUI } from './ui.js?v=50';
 import { plainClick } from './live.js?v=23';
 
 const FAIL = new THREE.Color('#ff4150');

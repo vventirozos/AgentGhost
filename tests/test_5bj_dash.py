@@ -3,6 +3,7 @@ reply over in one piece). What is written arrives in pieces, a connection can be
 selects meanwhile. The 3D scene is the stub of the other page tests."""
 import io
 import json
+import random
 import re
 import sys
 import threading
@@ -20,6 +21,12 @@ from test_interface_dash_sessions import STAGE, browser  # noqa: E402,F401
 STATIC = Path(__file__).resolve().parents[1] / "interface" / "static"
 DONE = "data: [DONE]\n\n"
 KINDS = {".js": "text/javascript", ".html": "text/html", ".css": "text/css", ".png": "image/png"}
+
+
+def _page_file(path) -> bytes:
+    with open(path, "rb") as fh:
+        return fh.read()
+
 
 
 def text(t):
@@ -118,7 +125,7 @@ class Web:
                 said += (json.loads(x[6:]).get("choices") or [{"delta": {}}])[0]["delta"].get("content", "")
         if task["cancelled"]:
             task["buf"].append('data: {"ghost":{"stopped":true}}\n\n' + DONE)
-        else:
+        elif not body.get("member"):                            # the agent stores nothing of a member's conversation
             self.sessions[body["session_id"]] = body["messages"] + [{"role": "assistant", "content": said}]
         task["done"] = True
 
@@ -137,7 +144,9 @@ class Web:
             return h.raw(STAGE.encode(), "text/javascript")
         if path.startswith("/static/"):
             f = STATIC / path[8:]
-            return h.raw(f.read_bytes(), KINDS.get(f.suffix, "application/octet-stream")) if f.is_file() else h.js({}, 404)
+            if not f.is_file():
+                return h.js({}, 404)
+            return h.raw(_page_file(f), KINDS.get(f.suffix, "application/octet-stream"))
         if path == "/api/sessions":
             limit = int((re.search(r"limit=(\d+)", h.path) or [0, 50])[1])          # as the agent: 50 unless told, 200 at most
             rows = [{"id": k, "title": str(v[0]["content"])[:60], "updated_at": 1e9 - i, "message_count": len(v)} for i, (k, v) in enumerate(self.sessions.items())]
@@ -159,7 +168,7 @@ class Web:
             return h.js({"messages": []})
         if path == "/api/chat":
             self.n += 1
-            tid, sent = f"t{self.n}", json.loads(body)
+            tid, sent = f"t{self.n}", {**json.loads(body), "member": h.headers.get("X-Ghost-Requester") == "member"}
             task = self.tasks[tid] = {"buf": [], "done": False, "cancelled": False}
             threading.Thread(target=self.work, args=(sent, task), daemon=True).start()
             return self.stream(h, task, tid)
@@ -198,6 +207,7 @@ def opened(web, browser):  # noqa: F811
         pg.set_default_timeout(15000)
         pg.bad = []
         pg.on("pageerror", lambda e: pg.bad.append(str(e)))
+        pg.on("console", lambda m: pg.bad.append(m.text) if m.type == "error" and ("drawn whole" in m.text or "Error:" in m.text) else None)      # caught, and still a fault
         if before:
             pg.add_init_script(before)
         pg.goto(web.url)
@@ -490,6 +500,142 @@ def test_a_reply_in_pieces_ends_as_the_same_page_as_one_drawn_at_once(web, opene
     assert pieces == pg.evaluate(look)
 
 
+A, B = "/api/download/a.png", "/api/download/b.png"
+FORMS = {
+    "pictures in a list": f"Here they are:\n\n- ![one]({A})\n\n- ![two]({B})\n\nThat is all.",
+    "pictures with a line under each": f"1. ![one]({A})\n\n   The first plot.\n2. ![two]({B})\n\n   The second.\n\nEnd.",
+    "a raw picture, then words": f'<img src="{A}"> a caption here\n\nEnd.',
+    "charts in a list": "- ![c](/api/download/x.chart.png)\n\n- ![d](/api/download/y.chart.png)\n\nEnd.",
+    "links to charts in a list": "[chart](/api/download/x.chart.json)\n\nthen\n\n- [chart](/api/download/y.chart.json)\n\n- b\n",
+    "a picture that becomes a heading": f"![p]({A})\n---\n\nTitle\n===\nmore\n---\n* a\n* b\n***\nend",
+    "a picture in a quote and in a list": f"> ![p]({A})\n\n![p]({A})\ntext\n\n- a\n\n  ![q]({B})\n- b",
+    "a table with pictures": f"| a | b |\n|:--|--:|\n| ![p]({A}) | `x` |\n| 2 | ![p]({B}) |\n\nEnd",
+    "a picture in a link": f"[![p]({A})](https://example.org) x\n\n- a [f](/api/download/x.txt)\n- b\n\nend",
+    "raw html": "<div align=\"center\">\n\n**hi** <b>x\n\n</div>\n\n<table><tr><td>1<td>2</table>\n\n<details open><summary>s</summary>\n\nt\n\n</details>\n\nEnd",
+}
+# ids are counted over the life of a page, and every load of a picture has its own address
+LOOK = r"""[...document.querySelectorAll('.say')].map(e => e.innerHTML.replace(/blob:[^"]+/g, 'B').replace(/[\w-]*c\d+[\w-]*/g, 'ID'))"""
+
+
+def _files(web):
+    chart = json.dumps({"type": "bar", "title": "X", "categories": ["a", "b"], "series": [{"name": "s", "y": [1, 2]}]}).encode()
+    png = _page_file(STATIC / "icons" / "ghost-180.png")
+    for f in "ab":
+        web.over[f"GET /api/download/{f}.png"] = lambda h: h.raw(png, "image/png")
+    for f in "xy":
+        web.over[f"GET /api/download/{f}.chart.json"] = lambda h: h.raw(chart, "application/json")
+
+
+@pytest.mark.parametrize("size", [1, 4])
+@pytest.mark.parametrize("form", FORMS)
+def test_a_picture_that_moves_while_the_text_grows_stops_nothing(web, opened, form, size):
+    """Fails where an element of ours stands at the very place where the next one is put: the page stopped until it was loaded again."""
+    doc = FORMS[form]
+
+    def chat(body):
+        if len(body["messages"]) > 1:
+            yield text("The second answer. ")
+            yield 1.5
+            yield text("Its end.")
+        else:
+            for i in range(0, len(doc), size):
+                yield text(doc[i:i + size])
+                yield .025 if size == 1 else .07
+        yield DONE
+    web.chat = chat
+    _files(web)
+    pg = opened()
+    ask(pg)
+    idle(pg)
+    ask(pg, "And then?")
+    pg.wait_for_function("[...document.querySelectorAll('.say')].at(-1).textContent.includes('The second answer.')", timeout=1400)
+    idle(pg)
+    pg.wait_for_timeout(300)
+    pieces = pg.evaluate(LOOK)
+    pg.reload()
+    ready(pg)
+    pg.wait_for_function("document.querySelectorAll('.msg.bot .say').length === 2")
+    pg.wait_for_timeout(400)
+    assert pieces == pg.evaluate(LOOK)
+
+
+def _texts(seed, n):
+    """Made-up replies: blocks of every kind in any order, and places to cut them at."""
+    rnd = random.Random(seed)
+    word = ["rain", "**bold**", "*it*", "`x < 1`", "[l](https://example.org/a)", "~~old~~", "a_b_c", "&amp;", "<b>raw</b>", "$5", f"![p]({A})", f"![q]({B})", "https://example.org/b", "\\*", "**", "`", "["]
+
+    def line():
+        return " ".join(rnd.choice(word) for _ in range(rnd.randint(1, 5)))
+    blocks = [line, lambda: "# " + line(), lambda: "\n".join("- " + line() for _ in range(3)), lambda: "\n\n".join(f"{i}. " + line() for i in (1, 2, 3)),
+              lambda: "- " + line() + "\n\n  " + line() + "\n  - " + line(), lambda: "> " + line() + "\n> - " + line(), lambda: "```py\n" + line() + "\n```", lambda: line() + "\n---",
+              lambda: "| a | b |\n|---|--:|\n| " + line() + " | 2 |\n| 3 | " + line() + " |", lambda: "<details><summary>s</summary>\n\n" + line() + "\n\n</details>", lambda: "<div>" + line() + "</div>", lambda: "***"]
+    out = []
+    for _ in range(n):
+        doc = "".join(rnd.choice(blocks)() + rnd.choice(["\n\n", "\n\n", "\n"]) for _ in range(rnd.randint(1, 6)))
+        out.append([doc, sorted(rnd.sample(range(1, len(doc)), min(len(doc) - 1, rnd.randint(3, 25))))])
+    return out
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_what_was_changed_step_by_step_is_what_is_drawn_at_once(opened, seed):
+    """Fails where a text cut at some place leaves the page in another state than the same text drawn in one go, or makes a picture anew."""
+    pg = opened()
+    wrong = pg.evaluate("""async texts => {
+      const { patch, stands, settle, h } = await import('/static/dash/dom.js?v=3'), { renderMarkdown } = await import('/static/dash/shared.js?v=5');
+      const make = (text, own) => { const t = document.createElement('template'), nth = {}; t.innerHTML = renderMarkdown(text);
+        for (const i of t.content.querySelectorAll('img')) { const s = i.getAttribute('src'), k = s + '#' + (nth[s] = (nth[s] || 0) + 1); let e = own.get(k); if (!e) { e = h('div', 'made', k); own.set(k, e); } i.replaceWith(stands(e)); }
+        return t.content; };
+      for (const [text, cuts] of texts) { const body = h('div'), own = new Map();
+        for (const n of [...cuts, text.length]) { const part = text.slice(0, n), once = h('div'); once.append(settle(make(part, new Map())));
+          try { patch(body, make(part, own)); } catch (e) { return [String(e), part]; }
+          if (body.innerHTML !== once.innerHTML) return [part, body.innerHTML, once.innerHTML]; } }
+      return null; }""", _texts(seed, 400))
+    assert wrong is None, wrong
+
+
+def test_a_reply_that_cannot_be_changed_is_drawn_whole(web, opened):
+    """Fails where an error in the drawing of one reply ends the page's work: no status, no next reply."""
+    web.chat = lambda body: (x for x in [text("One **two** "), .3, text("three. "), .3, text("Four."), .3, DONE])
+    pg = opened()
+    pg.evaluate("(() => { CharacterData.prototype.replaceData = () => { throw new Error('made up'); }; })()")
+    ask(pg)
+    pg.wait_for_function("document.querySelector('.say').textContent.trim() === 'One two three.'")
+    idle(pg)
+    assert pg.inner_text(".say") == "One two three. Four." and pg.locator(".say strong").count() == 1
+    assert pg.bad and all("drawn whole" in b for b in pg.bad)
+    pg.bad.clear()
+
+
+def test_one_bad_frame_is_not_the_last_one(web, opened):
+    """Fails where an error of any kind in a frame of the page means that no other frame follows."""
+    web.chat = lambda body: (x for x in [.3, text("All is well."), DONE])
+    pg = opened()
+    pg.evaluate("(() => { const p = CSSStyleDeclaration.prototype, f = p.setProperty; p.setProperty = function () { p.setProperty = f; throw new Error('made up'); }; })()")
+    pg.wait_for_timeout(200)
+    ask(pg)
+    pg.wait_for_function("document.querySelector('.say').textContent.includes('All is well.')", timeout=3000)
+    idle(pg)
+    assert len(pg.bad) == 1 and "made up" in pg.bad[0]
+    pg.bad.clear()
+
+
+def test_the_list_of_steps_stays_where_it_was_opened(web, opened):
+    """Fails where the steps one opened to read them are pushed away by the words that go on arriving."""
+    def chat(body):
+        for i in range(1, 16):
+            yield "data: " + json.dumps({"ghost": {"progress": {"seq": i, "label": "Run", "summary": "Ran it", "tools": {"run": 1}, "text": "Did a thing"}}}) + "\n\n"
+        yield from words(160, .015)
+        yield DONE
+    web.chat = chat
+    pg = opened()
+    ask(pg)
+    pg.wait_for_function("document.querySelector('.say')?.textContent.includes('word20')")
+    pg.click(".fold span")
+    here = pg.evaluate(AT)
+    idle(pg)
+    assert pg.evaluate(AT) == here and pg.evaluate(REST) > 100
+
+
 def test_an_address_that_became_one_of_ours_is_not_opened_in_a_new_tab(web, opened):
     """Fails where what an earlier state of the text set stays: half of the address of a file here is a link to somewhere else."""
     link = web.url.replace("/dash", "/api/download/a.png")
@@ -599,6 +745,7 @@ def test_a_connection_that_went_silent_is_read_again(web, opened):
     web.chat = lambda body: words(60, .002)
     web.cuts = [(20, "silent"), None]
     pg = opened()
+    pg.evaluate("(() => { const p = ReadableStreamDefaultReader.prototype, f = p.cancel; window.__let = 0; p.cancel = function (...a) { window.__let++; return f.apply(this, a); }; })()")
     pg.clock.install()
     ask(pg)
     pg.wait_for_function("document.querySelector('.say').textContent.includes('word5')")
@@ -611,18 +758,51 @@ def test_a_connection_that_went_silent_is_read_again(web, opened):
         if pg.get_attribute("#go", "title") == "Send":
             break
     assert pg.inner_text(".say").split() == [f"word{i}" for i in range(60)]
+    assert pg.evaluate("window.__let") == 1, "the dead one is let go: a browser has six connections for a server"
 
 
-def test_stop_ends_a_request_the_web_server_never_answered(web, opened):
-    """Fails where Stop before the first sign of the web server waits for that sign for ever."""
-    web.over["POST /api/chat"] = lambda h: time.sleep(9)
+NOT_SURE = "Stop was not confirmed. Ghost may still be working."
+
+
+def _late(web, secs):
+    """The web server takes the request and is slow to answer."""
+    def slow(h):
+        time.sleep(secs)
+        return False
+    web.over["POST /api/chat"] = slow
+
+
+def test_stop_without_an_answer_is_not_said_to_have_worked(web, opened):
+    """Fails where Stop before the first sign of the web server waits for ever, says "Stopped" of a request that then runs, or lets it run."""
+    web.chat = lambda body: (x for x in [text("Working "), 9, DONE])
+    _late(web, 7)
     pg = opened()
-    pg.fill("#ask", "Hello")
-    pg.keyboard.press("Enter")
-    pg.wait_for_function("document.querySelector('#go').title === 'Stop'")
+    ask(pg, "Hello")
     pg.click("#go")
-    pg.wait_for_function("document.querySelector('#go').title === 'Send'", timeout=7500)
-    assert "Stopped." in pg.inner_text("#log")
+    pg.wait_for_function("document.querySelector('#go').title === 'Send'", timeout=6500)
+    assert NOT_SURE in pg.inner_text("#log") and "Stopped" not in pg.inner_text("#log")
+    pg.wait_for_function("document.querySelector('#log').textContent.includes('Stopped.')", timeout=5000)
+    assert web.tasks["t1"]["cancelled"] and NOT_SURE not in pg.inner_text("#log")
+    pg.reload()
+    ready(pg)
+    pg.wait_for_timeout(200)
+    assert pg.is_hidden("#queue") and pg.locator(".msg").count() == 0, "it was stopped, as asked"
+
+
+@pytest.mark.parametrize("answer", ["refused", "not confirmed"])
+def test_a_stop_that_was_not_confirmed_leaves_the_way_back(web, opened, answer):
+    """Fails where the page says "Stopped" of a request that goes on, and a reload does not find it."""
+    web.chat = lambda body: (x for x in [text("Working. "), 5, text("Done."), DONE])
+    web.over["POST /api/chat/cancel/t1"] = lambda h: h.js({"detail": "no"}, 502) if answer == "refused" else h.js({"agent": {"cancelled": False}})
+    pg = opened()
+    ask(pg, "Hello")
+    pg.wait_for_function("document.querySelector('.say').textContent.includes('Working.')")
+    pg.click("#go")
+    pg.wait_for_function("document.querySelector('#go').title === 'Send'")
+    assert NOT_SURE in pg.inner_text("#log") and "Stopped" not in pg.inner_text("#log")
+    pg.reload()
+    ready(pg)
+    pg.wait_for_function("document.querySelector('#log').textContent.includes('Done.')", timeout=9000)
 
 
 # ---------- 8, the vanished question, unsent text ----------
@@ -692,6 +872,45 @@ def test_a_question_that_is_there_or_was_stopped_does_not_come_back(web, opened,
     assert pg.is_hidden("#queue")
 
 
+@pytest.mark.parametrize("arrived", [False, True])
+def test_a_question_sent_just_before_a_reload_is_there_once(web, opened, arrived):
+    """Fails where the text leaves the box before the web server has the request, and a reload in between loses it; or where it comes twice."""
+    if arrived:
+        web.over["POST /api/chat"] = lambda h: (web.sessions.__setitem__(json.loads(web.log[-1][2])["session_id"], [{"role": "user", "content": "A long question"}, {"role": "assistant", "content": "Its answer"}]), time.sleep(9))
+    else:
+        web.over["POST /api/chat"] = lambda h: time.sleep(9)
+    pg = opened()
+    ask(pg, "A long question")
+    pg.wait_for_timeout(300)
+    pg.reload()
+    ready(pg)
+    if arrived:
+        pg.wait_for_function("document.querySelector('#log').textContent.includes('Its answer')")
+        pg.wait_for_timeout(200)
+    else:
+        pg.wait_for_selector("#queue .q")
+    assert pg.locator("#queue .q").count() + pg.locator(".msg.user").count() == 1 and pg.input_value("#ask") == ""
+
+
+def test_a_question_that_was_refused_outlives_a_reload_until_it_is_sent(web, opened):
+    """Fails where the web server is away for a moment, and what was written goes with the page."""
+    web.over["POST /api/chat"] = lambda h: h.js({"detail": "away"}, 503)
+    pg = opened()
+    ask(pg, "A long question")
+    pg.wait_for_selector(".again")
+    pg.reload()
+    ready(pg)
+    pg.wait_for_selector("#queue .q")
+    web.over.clear()
+    pg.click("#queue button:has-text('Send')")
+    pg.wait_for_selector(".msg.bot .acts")
+    idle(pg)
+    pg.reload()
+    ready(pg)
+    pg.wait_for_timeout(200)
+    assert pg.is_hidden("#queue") and pg.locator(".msg.user").count() == 1
+
+
 def test_unsent_text_survives_a_reload_and_is_gone_once_sent(web, opened):
     """Fails where a phone drops the page in the background and the half-written message with it."""
     pg = opened()
@@ -739,6 +958,20 @@ def test_unsent_text_stays_with_its_conversation(web, opened):
     assert pg.input_value("#ask") == "For the first"
     _open_first(pg, 2)
     assert pg.input_value("#ask") == "", "it went along"
+
+
+def test_text_typed_after_a_members_answer_has_a_way_back(web, opened):
+    """Fails where only an empty conversation hands its text over: no list has a member's conversation, so the text is lost with it."""
+    pg = opened()
+    pg.select_option("#who", "member")
+    ask(pg, "Hello")
+    idle(pg)
+    pg.fill("#ask", "One more thing")
+    pg.select_option("#who", "owner")
+    pg.click("#tab")
+    pg.click("#slist .open:has-text('One more thing')")
+    pg.wait_for_selector("#queue .q")
+    assert pg.input_value("#who") == "member" and pg.inner_text("#queue b") == "One more thing"
 
 
 @pytest.mark.parametrize("first,then", [("owner", "member"), ("member", "owner")])
@@ -837,11 +1070,13 @@ def _row(pg):
     return pg.inner_text("#notices .push")
 
 
-@pytest.mark.parametrize("delivery,status,on", [("ok", 200, True), ("unknown", 200, True), (None, 200, True), ("refused", 200, False), ("ok", 400, False)])
-def test_alerts_are_on_only_when_they_are(web, opened, delivery, status, on):
-    """Fails where the row reads the browser's permission alone. ``None``: a server that does not know the field yet."""
+@pytest.mark.parametrize("delivery,last,status,on", [
+    ("ok", None, 200, True), ("unknown", None, 200, True), (None, None, 200, True), ("refused", None, 200, False), ("ok", None, 400, False),
+    ("ok", "refused", 200, False), ("refused", "ok", 200, True), ("refused", "unknown", 200, False), ("ok", "unknown", 200, True)])
+def test_alerts_are_on_only_when_they_are(web, opened, delivery, last, status, on):
+    """Fails where the row reads the browser's permission alone, or another device's result for this one's. ``None``: a server that does not know the field yet."""
     _vapid(web, **({"delivery": delivery} if delivery else {}))
-    web.over["POST /api/push/subscribe"] = lambda h: h.js({"ok": True} if status == 200 else {"detail": "Malformed push subscription."}, status)
+    web.over["POST /api/push/subscribe"] = lambda h: h.js({"ok": True, **({"last": last} if last else {})} if status == 200 else {"detail": "Malformed push subscription."}, status)
     pg = opened(PUSH % "granted")
     row = _row(pg)
     assert ("Alerts are on" in row) is on and ("do not get through" in row) is not on, row
@@ -858,7 +1093,7 @@ def test_alerts_are_on_only_when_they_are(web, opened, delivery, status, on):
 def test_turning_alerts_on_sends_one_and_believes_its_result(web, opened, answers, on, tests):
     """Fails where "Alerts are on" follows a click though nothing arrives, or a dead address is tried without end."""
     left = list(answers)
-    _vapid(web, delivery="unknown")
+    _vapid(web, delivery="unknown" if answers[0] is None else "refused")                      # of an earlier address: the test is newer
 
     def take(h):
         a = left.pop(0) if left and '"test": true' in json.dumps(web.asked("/api/push/subscribe")[-1]) else None

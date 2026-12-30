@@ -1,8 +1,8 @@
 // The dashboard's chat, tool tiles and voice. stage.js owns the 3D scene; live.js talks to the agent.
 import { api, call, cubesOf, landStep, lastSaid, mindOf, newlySaid, readStream, runSecs, stepHead, taskTitle, thoughtMs } from './live.js?v=23';
 import { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _isCleanReply, _holdWordIn, composeUploadRequest } from './shared.js?v=5';
-import { $, h, icon, I, store, uuid } from './dom.js?v=2';
-import { initExtras } from './extras.js?v=19';
+import { $, h, icon, I, store, uuid, stands, patch, settle as placed } from './dom.js?v=3';
+import { initExtras } from './extras.js?v=20';
 import { createConversation, endsReading, endWord, isEcho, likeStop, talkedOver, TALK } from './converse.js?v=11';
 import { openMic } from './mic.js?v=2';
 import { isStopWord, isWordless } from '../bargein.js?v=1.6';
@@ -156,7 +156,7 @@ export function initUI(stage){
   const userMsg=(t,entry)=>{ log.append(userEl(t,entry)); bottom(true); };
   function replyBar(m,entry,text,req,once=true){ els.set(entry,m); m.append(X.actions({copy:()=>text,redo:()=>redo(entry),memory:m,req,key:once?`${sid}|${text.length}|${hash(text)}`:''})); }
   const sysMsg=t=>{ log.append(h('div','msg sys',t)); bottom(); if(!pinned||!stage.reading()) say(t,10); };      // to somebody who reads further up, or has the text put away, it is said under the stage
-  function botMsg(){ const m=h('div','msg bot'), fold=h('button','fold'), steps=h('div','steps'), cv=h('canvas','talk'), body=h('div','say'), wait=h('div','wait','Thinking'); fold.type='button'; fold.hidden=steps.hidden=cv.hidden=true; fold.setAttribute('aria-expanded','false'); fold.onclick=()=>{ steps.hidden=!steps.hidden; fold.setAttribute('aria-expanded',!steps.hidden); }; m.append(fold,steps,cv,body,wait); log.append(m); bottom(true); return {m,fold,stepsEl:steps,cv,body,wait}; }
+  function botMsg(){ const m=h('div','msg bot'), fold=h('button','fold'), steps=h('div','steps'), cv=h('canvas','talk'), body=h('div','say'), wait=h('div','wait','Thinking'); fold.type='button'; fold.hidden=steps.hidden=cv.hidden=true; fold.setAttribute('aria-expanded','false'); fold.onclick=()=>{ steps.hidden=!steps.hidden; if(!steps.hidden) pinned=false;      /* it is opened to be read */ fold.setAttribute('aria-expanded',!steps.hidden); }; m.append(fold,steps,cv,body,wait); log.append(m); bottom(true); return {m,fold,stepsEl:steps,cv,body,wait}; }
   const pics=new Map();                                              // our files need the key: fetched here, shown from memory
   const oldPics=[];                                                  // §4YG: pictures of earlier turns — still on screen, never served to a new reply
   function freshPics(){ oldPics.push(...pics.values()); pics.clear(); }
@@ -182,29 +182,18 @@ export function initUI(stage){
     if(!done) return;                                                   // a table still being written would be drawn anew at every word
     for(const tb of root.querySelectorAll('table')){ const base=fromTableEl(tb), f=base&&kept(body,nth('t'+hash(tableKey(tb))),()=>tableChartEl(base,()=>bottom())); if(f) tb.after(stands(f)); }
     for(const code of root.querySelectorAll('pre>code.language-csv')){ const base=fromCsv(code.textContent), f=base&&kept(body,nth('c'+hash(code.textContent)),()=>tableChartEl(base,()=>bottom())); if(f) code.parentNode.after(stands(f)); } }
-  // A reply that grows changes only where its text did: what already stands keeps its elements, and with them a selection, a click under way, a
-  // code block scrolled sideways, a screen reader's place. An element of ours (a picture, a chart) is never moved: `stands` holds its place in the new text.
-  const own_=new WeakMap(), ours=new WeakSet(), stands=el=>{ const s=h('i'); own_.set(s,el); ours.add(el); return s; };
-  function patch(to,from){ let a=to.firstChild;
-    for(const n of [...from.childNodes]){ const b=own_.get(n)||n;
-      if(a===b){ a=a.nextSibling; continue; }
-      if(b===n&&a&&a.nodeName===b.nodeName&&!ours.has(a)){
-        if(a.nodeType===3){ if(a.data!==b.data){ let i=0; while(i<a.length&&a.data[i]===b.data[i]) i++; a.replaceData(i,a.length-i,b.data.slice(i)); } }
-        else if(a.nodeType===1){ for(const x of b.attributes) if(a.getAttribute(x.name)!==x.value) a.setAttribute(x.name,x.value); for(const x of [...a.attributes]) if(x.name!=='open'&&!b.hasAttribute(x.name)) a.removeAttribute(x.name); patch(a,b); }      // open: a <details> the reader opened
-        a=a.nextSibling; continue; }
-      for(const x of b.querySelectorAll?.('i')||[]) if(own_.has(x)) x.replaceWith(own_.get(x));
-      to.insertBefore(b,a); if(b===n&&a&&!ours.has(a)){ const old=a; a=a.nextSibling; old.remove(); } }
-    while(a){ const old=a; a=a.nextSibling; old.remove(); } }
   // what is drawn above the place being read (a table's chart, when the reply has ended) does not push it away
   function steady(body,change){ if(pinned){ change(); return; } const top=log.getBoundingClientRect().top, at=[...body.children].find(e=>e.getBoundingClientRect().bottom>top), was=at?.getBoundingClientRect().top; change();
     if(at?.isConnected){ const by=at.getBoundingClientRect().top-was; if(was<top+log.clientHeight&&Math.abs(by)>=1){ log.scrollTop+=by; wasAt=log.scrollTop; } } }
-  function draw(body,text,done=true){ const t=document.createElement('template'); t.innerHTML=renderMarkdown(text); for(const c of t.content.querySelectorAll('td')) if(c.textContent.length>24) c.classList.add('long'); charts(body,t.content,done);
+  // An error here must not stop the page: this reply is then drawn whole, and the next words try again
+  function draw(body,text,done=true){ try{ steady(body,()=>patch(body,made(body,text,done))); }catch(e){ console.error('A reply was drawn whole:',e); try{ body.replaceChildren(placed(made(body,text,done))); }catch{ body.textContent=text; } } }
+  function made(body,text,done){ const t=document.createElement('template'); t.innerHTML=renderMarkdown(text); for(const c of t.content.querySelectorAll('td')) if(c.textContent.length>24) c.classList.add('long'); charts(body,t.content,done);
     const nth=new Map();
     for(const at of t.content.querySelectorAll('img')){ const u=_ownApiUrl(at.getAttribute('src'),'/api/download/'); if(!u) continue; const path=u.pathname+u.search, n=nth.get(path)||0, name=fileName(u.pathname); nth.set(path,n+1);
       const box=kept(body,`p${path}#${n}`,()=>{ const i=h('img'); i.alt=at.alt; zoomable(i,name); i.onload=()=>bottom(); return closable(i,name); }), img=box.querySelector('img'); at.replaceWith(stands(box));
       file(path).then(b=>{ if(img.src!==b) img.src=b; },()=>box.replaceWith(h('span','','The picture could not be loaded.'))); }
     for(const a of t.content.querySelectorAll('a[href]')) if(!_ownApiUrl(a.getAttribute('href'),'/api/download/')){ a.target='_blank'; a.rel='noopener noreferrer'; }
-    steady(body,()=>patch(body,t.content)); }
+    return t.content; }
   log.addEventListener('click',async e=>{ const a=e.target.closest('a[href]'), u=a&&_ownApiUrl(a.getAttribute('href'),'/api/download/'); if(!u) return; e.preventDefault(); try{ const d=h('a'); d.href=await file(u.pathname+u.search); d.download=fileName(u.pathname); d.click(); }catch(x){ sysMsg('The file could not be downloaded: '+x.message); } });
   // ----- the Mind: the agent's own thinking and its account of the work. It has no shape: the pointer resting on the cloud opens its card -----
   const MIND=stage.id('Mind'), own=i=>i>=0&&i===MIND, ofTurn=()=>turn||all[all.length-1]||null, count=n=>`${n} ${n===1?'step':'steps'}`; let thinkOn=false;
@@ -330,14 +319,15 @@ export function initUI(stage){
   function lastOnes(l){ let a=Math.max(0,Math.ceil((l.length-SEND_LAST)/SEND_BLOCK)*SEND_BLOCK); while(a<l.length-1&&l[a].role!=='user') a++; return l.slice(a); }
   async function storedReply(T){ if(trimmed.has(T.text.trim())) return null; try{ const m=(await api.session(sid,8000))?.messages||[]; let j=m.length-1; if(j<1||m[j].role!=='assistant') return null; let k=j-1; while(k>=0&&m[k].role==='user'&&plain(m[k].content).trim()!==T.text.trim()) k--; if(k<0||m[k].role!=='user') return null;
       const count=l=>l.filter(x=>x.role==='user'&&plain(x.content).trim()===T.text.trim()).length; if(count(m)<count(history)) return null;   /* the same question asked before: that reply is the earlier one's */ const text=plain(m[j].content); return text?{text,prefix:Number(m[j].prefixLen)||0}:null; }catch{ return null; } }
-  function finish(T,clean,error){ if(!clean||T.stopped||T.failed) chat=false; T.ended=Date.now(); T.good=T.sure&&!T.failed&&!T.stopped&&_isCleanReply(T.acc); if(clean&&!T.failed) T.took?.(); T.undo?.(); if(T.dirty||T.acc) flush(T); if(T.stopped) replies=0; const text=visible(T);
+  const UNSURE='Stop was not confirmed. Ghost may still be working.';
+  function finish(T,clean,error){ const unsure=T.unsure&&!clean; if(unsure){ if(T.task) T.kept=true; say(UNSURE,8); }      /* a reload finds the request, if it goes on */ if(!clean||T.stopped||T.failed) chat=false; T.ended=Date.now(); T.good=T.sure&&!T.failed&&!T.stopped&&_isCleanReply(T.acc); if(clean&&!T.failed) T.took?.(); T.undo?.(); if(T.dirty||T.acc) flush(T); if(T.stopped) replies=0; const text=visible(T);
     if(T.voiced&&clean&&!T.failed&&!T.cut&&!T.catch) speak(T.held?_heldSpeech(T.speech,T.acc,T.prefix,T.first):_speechChunks(T.speech,T.first));
-    if(!text){ T.wait.remove(); if(T.stopped) T.body.append(h('p','','Stopped.')); else if(error) sysMsg(error); else if(!T.failed) T.body.append(h('p','','The agent finished without a written reply.')); if(!T.steps.length&&!T.body.childNodes.length) T.m.remove(); seen(T); }
-    else{ T.wait.remove(); T.reply={role:'assistant',content:_historyContent(T.acc,T.prefix)}; history.push(T.reply); if(T.stopped) T.body.append(h('p','wait','Stopped here.')); else if(!clean&&error) sysMsg('The reply was cut off: '+error); if(!clean||T.failed) seen(T); replyBar(T.m,T.reply,text,T.nolabel?null:T.req); }
+    if(!text){ T.wait.remove(); if(T.stopped) T.body.append(T.line=h('p','',unsure?UNSURE:'Stopped.')); else if(error) sysMsg(error); else if(!T.failed) T.body.append(h('p','','The agent finished without a written reply.')); if(!T.steps.length&&!T.body.childNodes.length) T.m.remove(); seen(T); }
+    else{ T.wait.remove(); T.reply={role:'assistant',content:_historyContent(T.acc,T.prefix)}; history.push(T.reply); if(T.stopped) T.body.append(T.line=h('p','wait',unsure?UNSURE:'Stopped here.')); else if(!clean&&error) sysMsg('The reply was cut off: '+error); if(!clean||T.failed) seen(T); replyBar(T.m,T.reply,text,T.nolabel?null:T.req); }
     if(T.byVoice&&!T.stopped&&(!clean||T.failed||!text)) fails();
     if((!clean||T.failed||T.stopped||!text)&&!T.kept&&T.ask&&history.includes(T.ask)){ const r=h('div','again'), b=h('button','','Try again'); b.type='button'; b.onclick=()=>{ const read=history.slice(history.indexOf(T.ask)+1).filter(m=>m.role==='user').map(m=>plain(m.content)); if(redo(T.ask)) for(const t of read) putBack(t,'Ghost read this in the try before'); }; r.append(b); log.append(r); }
     if(clean&&!T.failed&&text) arrived(T);
-    for(const s of T.steps) if(!s.done){ s.done=true; s.cut=true; } foldLine(T); sync(T); mind(null); if(!T.kept) flight.drop(l=>l.task===T.task); stage.think(0); if(turn===T) turn=null; if(!T.answering) show(true); else bottom(); T.cv.hidden=!talking(); spoken=T; buttons(); if(!drawer.hidden) readSessions(); if(T.typed.length||Q.some(q=>q.state==='later')) settle(T,T.sure&&_isCleanReply(T.acc)); }
+    for(const s of T.steps) if(!s.done){ s.done=true; s.cut=true; } foldLine(T); sync(T); mind(null); if(!T.kept&&(T.task||clean)) flight.drop(l=>l.task===T.task); stage.think(0); if(turn===T) turn=null; if(!T.answering) show(true); else bottom(); T.cv.hidden=!talking(); spoken=T; buttons(); if(!drawer.hidden) readSessions(); if(T.typed.length||Q.some(q=>q.state==='later')) settle(T,T.sure&&_isCleanReply(T.acc)); }
   // the web server sends an alert to the owner's devices unless the page says the reply arrived: that is so when it is in view, or when this browser told of it itself
   const unseen=new Set(), arrived=async T=>{ if(!T.task) return; if(!document.hidden||await X.replied()||!document.hidden) api.ack(T.task); else unseen.add(T.task); };
   document.addEventListener('visibilitychange',()=>{ if(document.hidden) return; for(const t of unseen) api.ack(t); unseen.clear(); });
@@ -347,12 +337,15 @@ export function initUI(stage){
     const ask={role:'user',content:text}; userMsg(text,ask); const bubble=log.lastElementChild; history.push(ask); const T=begin(text,byVoice,false); T.ask=ask; T.byVoice=byVoice||!!q&&!q.typed;
     // the web server takes a request before the agent has it: a waiting message is let go only at the agent's first sign of work
     if(q){ T.took=()=>{ T.took=T.undo=null; dropQ(q); }; T.undo=()=>{ T.took=T.undo=null; if(T.stopped){ setQ(q,'back','You stopped this one'); return; } history=history.filter(m=>m!==ask); bubble.remove(); setQ(q,'back','The request failed before Ghost started on it'); }; }
-    const n=times(text); run(T,async()=>{ const r=await api.chat(lastOnes(history),sid,X.effort(),guest()); T.task=r.headers.get('X-Task-ID'); if(T.task&&!T.stopped&&!T.ended) flight.set({task:T.task,sid,text,at:T.began,n}); if(T.stopped&&T.task) T.stopping=cancel(T); return r; }); return true; }
-  async function cancel(T){ try{ const r=await api.stop(T.task); if(Array.isArray(r.agent?.undelivered)) T.unread.push(...r.agent.undelivered); if(r.agent&&r.agent.cancelled===false&&!T.ended&&T.m.isConnected) sysMsg('The agent did not confirm the stop. It may still be working.'); }catch(e){ if(T.m.isConnected) sysMsg('Stop did not reach the agent: '+e.message); } }
+    // Written down before the web server has answered: until it names the request, a reload finds the question here (pickUp). A waiting message is still in its list
+    const n=times(text), id=sid, fly=task=>{ if(turn===T||!turn) flight.set({task,sid:id,text,at:T.began,n}); }; if(!q) fly(null);
+    run(T,async()=>{ const r=await api.chat(lastOnes(history),id,X.effort(),guest()); T.task=r.headers.get('X-Task-ID'); if(T.task) fly(T.task); if(T.stopped&&T.task) T.stopping=cancel(T); return r; }); return true; }
+  async function cancel(T){ try{ const r=await api.stop(T.task); if(Array.isArray(r.agent?.undelivered)) T.unread.push(...r.agent.undelivered); if(r.agent?.cancelled===false){ T.unsure=!T.ended||T.unsure; return; }
+      flight.drop(l=>l.task===T.task); if(T.unsure&&T.line) T.line.textContent='Stopped.'; T.unsure=false; }catch(e){ T.unsure=true; if(T.m.isConnected) sysMsg('Stop did not reach the agent: '+e.message); } }
   // the owner gives up what they said and is not sent yet, wherever it waits
   const drop_=()=>{ toned=false; const n=C.drop(); buttons(); return n; };
   // at: when the word "stop" was said; without it, a button or a key
-  async function halt(at){ if(at===undefined) drop_(); else C.forget(at); const T=turn; chat=cutIn=false; hush(); if(!T||T.stopped) return; T.stopped=true; say('Stopping',4); if(!T.task) await nap(5000); if(!T.task){ if(!T.ended) finish(T,false,''); return; }      /* the web server never answered; if it still does, the request is stopped there (send) */ T.stopping??=cancel(T); await T.stopping; await nap(1500); if(!T.ended) finish(T,false,''); }
+  async function halt(at){ if(at===undefined) drop_(); else C.forget(at); const T=turn; chat=cutIn=false; hush(); if(!T||T.stopped) return; T.stopped=true; say('Stopping',4); if(!T.task) await nap(5000); if(!T.task){ if(!T.ended){ T.unsure=true; finish(T,false,''); } return; }      /* the web server has not answered; if it still does, the request is stopped there (send) */ T.stopping??=cancel(T); await T.stopping; await nap(1500); if(!T.ended) finish(T,false,''); }
   // ----- messages typed while a request runs. Each one is in the list over the composer until the agent's own answer says
   // it was read: one shown twice is fine, one lost is not. States: sending, taken (in the agent's inbox), maybe (the agent
   // did not answer), later (goes out as its own request after this reply), back (waits for a click) -----
@@ -525,7 +518,7 @@ export function initUI(stage){
   const times=t=>history.filter(m=>m.role==='user'&&plain(m.content).trim()===t.trim()).length;
   // a request of this conversation that was still running when the page was left
   async function pickUp(mine){ const f=flight.get(); if(!f||f.sid!==mine||turn||sid!==mine) return;
-    try{ const st=await api.state(f.task); if(turn||sid!==mine) return; if(!st.exists||st.cancelled){ flight.drop(l=>l.task===f.task);
+    try{ const st=f.task?await api.state(f.task):{exists:false}; if(turn||sid!==mine) return; if(!st.exists||st.cancelled){ flight.drop(l=>l.task===f.task);
         // nobody has the request any more, and the conversation does not have its question: it is not lost, it waits for a click
         if(!st.exists&&times(f.text)<(f.n||1)&&!Q.some(q=>q.text===f.text)) putBack(f.text,'There is no answer to this. Ghost may have read it');
         return; }
@@ -538,5 +531,5 @@ export function initUI(stage){
       if(!(last?.role==='user'&&plain(last.content)===f.text)){ const u={role:'user',content:f.text}; userMsg(f.text,u); history.push(u); }
       const T=begin(f.text,false,true); T.task=f.task; T.ask=history[history.length-1]; T.began=f.at||T.began; run(T,()=>api.resume(f.task)); }catch(e){ say('The running request could not be picked up: '+e.message,8); return e; } }
   X=initExtras({wake:()=>setWake(!wanted),form,input,say,sysMsg,changed:buttons,busy,sid:()=>sid,member:guest,history:()=>history,adopt(messages){ if(guest()) leave(uuid()); else anew(); fill(messages); show(true); }});
-  show(false); setSound(); mode(); unbox(true); if(store.get(WAKES)==='1') setWake(true,false); buttons(); window.__dashUI=true; return {step,hover:i=>{ if(i!==over){ over=i; rest=0; } if(i!==quiet) quiet=-1; },toggle:flip,relayout:()=>{ if(stage.split?.()&&!stage.reading()&&log.childElementCount) show(true); relayout(); buttons(); },boot,lively:()=>!!turn||cards.length>0||talking()||!!rec||asking||C.capturing()};
+  show(false); setSound(); mode(); unbox(true); if(store.get(WAKES)==='1') setWake(true,false); buttons(); window.__dashUI=true; return {step:dt=>{ try{ step(dt); }catch(e){ console.error(e); } },hover:i=>{ if(i!==over){ over=i; rest=0; } if(i!==quiet) quiet=-1; },toggle:flip,relayout:()=>{ if(stage.split?.()&&!stage.reading()&&log.childElementCount) show(true); relayout(); buttons(); },boot,lively:()=>!!turn||cards.length>0||talking()||!!rec||asking||C.capturing()};
 }
