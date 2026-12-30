@@ -254,6 +254,80 @@ def _hour(text: Any, half: Optional[str]) -> int:
     return h
 
 
+#: §5BL: the other ways files write a date. Read as plain labels, a bank export (newest row first) was drawn from the
+#: 28th back to the 1st, and February 2024 stood beside January 2025.
+_CLOCK_TAIL = r"(?:[ T,:]+(\d{1,2}:\d\d.*))?\Z"
+_YEAR_MONTH_RE = re.compile(r"(\d{4})[-/](\d{1,2})\Z")
+_YEAR_FIRST_RE = re.compile(r"(\d{4})([/.])(\d{1,2})\2(\d{1,2})" + _CLOCK_TAIL)
+_YEAR_LAST_RE = re.compile(r"(\d{1,2})([/.-])(\d{1,2})\2(\d{4})" + _CLOCK_TAIL)
+_YEAR_SHORT_RE = re.compile(r"(\d{1,2})(/)(\d{1,2})/(\d\d)" + _CLOCK_TAIL)
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_MONTH = (r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?"
+          r"|nov(?:ember)?|dec(?:ember)?)\.?")
+_DAY_NAMED_RE = re.compile(r"(?:(\d{1,2})[ /-])?" + _MONTH + r"[ /-](\d{4})" + _CLOCK_TAIL, re.I)
+_NAMED_DAY_RE = re.compile(_MONTH + r" (\d{1,2}),? (\d{4})" + _CLOCK_TAIL, re.I)
+
+
+def _iso(cell: Any, day_first: Optional[bool]) -> Any:
+    """``cell`` as 2026-03-28 (with its clock time) when it is a date in another common form, else ``cell`` itself.
+    ``day_first`` says how 28/03/2026 and 3/28/2026 are read; None = not known, such a cell stays as it is."""
+    s = re.sub(r"\s+", " ", str(cell if cell is not None else "")).strip()
+    clock = None
+    if m := _YEAR_MONTH_RE.match(s):
+        y, mo, d = m.group(1), m.group(2), 1
+    elif m := _YEAR_FIRST_RE.match(s):
+        y, mo, d, clock = m.group(1), m.group(3), m.group(4), m.group(5)
+    elif m := _DAY_NAMED_RE.match(s):
+        y, mo, d, clock = m.group(3), _MONTHS.index(m.group(2)[:3].lower()) + 1, m.group(1) or 1, m.group(4)
+    elif m := _NAMED_DAY_RE.match(s):
+        y, mo, d, clock = m.group(3), _MONTHS.index(m.group(1)[:3].lower()) + 1, m.group(2), m.group(4)
+    elif (m := _YEAR_LAST_RE.match(s) or _YEAR_SHORT_RE.match(s)) and day_first is not None:
+        d, mo = (m.group(1), m.group(3)) if day_first else (m.group(3), m.group(1))
+        y, clock = m.group(4) if len(m.group(4)) == 4 else f"20{m.group(4)}", m.group(5)
+    else:
+        return cell
+    if clock and clock[1] == ":":
+        clock = "0" + clock
+    out = f"{y}-{int(mo):02d}-{int(d):02d}" + (f" {clock}" if clock else "")
+    return out if _time_of(out) else cell
+
+
+def _dates_in(cells: list, col: str) -> Tuple[list, Optional[bool]]:
+    """(the cells with their dates as 2026-03-28, day_first), or the cells as they are when they are no dates.
+    Raises ChartError when 05/03/2026 can be the 5th of March and the 3rd of May."""
+    text = [re.sub(r"\s+", " ", str(c)).strip() for c in cells if not _blank(c)]
+    pairs = [(int(m.group(1)), int(m.group(3))) for m in (_YEAR_LAST_RE.match(t) or _YEAR_SHORT_RE.match(t) for t in text) if m]
+    day_first = None
+    if pairs and len(pairs) > len(text) * 0.8:
+        if any(max(p) > 31 or min(p) > 12 or not min(p) for p in pairs):
+            return cells, None                                   # no dates: 40/100/2026
+        first, second = any(a > 12 for a, _ in pairs), any(b > 12 for _, b in pairs)
+        if first and second:
+            raise ChartError(f"column '{col}' mixes day/month and month/day dates. Write them as 2026-03-28.")
+        if not first and not second:
+            raise ChartError(f"column '{col}' holds dates like {text[0]!r}, which can be read as day/month or as month/day. "
+                             "Write them as 2026-03-28 in the data file, then try again.")
+        day_first = first
+    months = [m for m in map(_YEAR_MONTH_RE.match, text) if m]
+    if len(months) > 1 and len(months) == len(text) and all((int(m.group(1)) + 1) % 100 == int(m.group(2)) for m in months):
+        return cells, None                                       # 2009-10, 2010-11: seasons, not months
+    out = [c if _blank(c) else _iso(c, day_first) for c in cells]
+    n = sum(_time_of(c) is not None for c in out if not _blank(c))
+    return (out, day_first) if n > len(text) * 0.8 else (cells, None)
+
+
+_PERIOD_RE = re.compile(r"(?:(\d{4})[ -]?([QW])(\d{1,2})|([QW])(\d{1,2})[ -/]?(\d{4}))\Z", re.I)
+
+
+def _in_time_order(names: list) -> list:
+    """Quarters and weeks (2025-Q1, Q1 2025, 2025-W07) oldest first; any other labels as they are."""
+    found = [_PERIOD_RE.match(str(n)) for n in names]
+    if not names or not all(found) or len({(m.group(2) or m.group(4)).upper() for m in found}) > 1:
+        return names
+    key = {n: (int(m.group(1) or m.group(6)), int(m.group(3) or m.group(5))) for n, m in zip(names, found)}
+    return sorted(names, key=key.__getitem__)
+
+
 def _zone_of(cell: Any) -> str:
     m = _DT_RE.match(str(cell if cell is not None else "").strip())
     return (m.group(9) or "") if m else ""
@@ -261,9 +335,9 @@ def _zone_of(cell: Any) -> str:
 
 def _x_axis(cells: list, col: str) -> Tuple[str, list]:
     """('time' | 'clock' | 'number' | 'category', values). One odd cell never turns a time axis into labels unnoticed."""
-    present = [c for c in cells if not _blank(c)]
     if not any(not _empty(c) for c in cells):
         raise ChartError(f"column '{col}' is empty.")
+    present = [c for c in cells if not _blank(c)]
     if present and _DATE_NAME_RE.search(col) and all(_DAY_NUMBER_RE.match(str(c).strip()) for c in present):
         cells = [None if _blank(c) else "{0[0]}{0[1]}{0[2]}{0[3]}-{0[4]}{0[5]}-{0[6]}{0[7]}".format(str(c).strip())
                  for c in cells]                                 # 20260131 in a date column
@@ -402,7 +476,8 @@ def build_chart(spec: Any, read: Callable[[str], bytes]) -> Dict[str, Any]:
         raise ChartError(f"'y' is missing: the column(s) to draw. {short} has: {', '.join(list(table)[:40])}.")
     xcol = _need_column(table, s["x"], short, "x")
     ycols = [_need_column(table, c, short, "y") for c in s["y"]]
-    kind, xs = _x_axis(table[xcol], xcol)
+    cells, day_first = (table[xcol], None) if typ == "pie" else _dates_in(table[xcol], xcol)      # a pie's x are only names
+    kind, xs = _x_axis(cells, xcol)
     raw = _labels(table[xcol])
     if kind == "category":
         xs = [v or None for v in raw]
@@ -450,7 +525,7 @@ def build_chart(spec: Any, read: Callable[[str], bytes]) -> Dict[str, Any]:
             rng = re.split(r"\s*(?:,|\bto\b|\.\.|–)\s*", rng.strip("[] "))
         if not isinstance(rng, (list, tuple)) or len(rng) != 2:
             raise ChartError("'x_range' is [from, to].")
-        lo, hi = (_x_point(v, kind, seen, "x_range") for v in rng)
+        lo, hi = (_x_point(_iso(v, day_first) if kind == "time" else v, kind, seen, "x_range") for v in rng)
         if not lo < hi:
             raise ChartError(f"'x_range' must run from low to high ({rng[0]} to {rng[1]})"
                              + (f"; the data runs from {_show_x(min(seen), kind)} to {_show_x(max(seen), kind)}, so give the dates "
@@ -482,12 +557,20 @@ def build_chart(spec: Any, read: Callable[[str], bytes]) -> Dict[str, Any]:
         places = _lines(out, typ, series, kind, notes, xcol, raw)
 
     if typ != "pie":
-        out["marks"] = _marks(s.get("marks"), kind, seen, places, "x")
+        _say_flat(series, notes)
+        out["marks"] = _marks(s.get("marks"), kind, seen, places, "x",
+                              (lambda v: _iso(v, day_first)) if kind == "time" else None)
         out["limits"] = _marks(s.get("limits"), "number", [], None, "y")
     elif s.get("marks") or s.get("limits"):
         notes.append("marks and limits do not apply to a pie chart")
     out["title"] = s.get("title", "")
     out["caption"] = s.get("caption", "")
+    if typ in ("bar", "stacked_bar") and kind == "time" and len(places) > 1:
+        # the bars' names leave out the year (or the day) they share: it has to stand somewhere
+        year, words = str(places[0].year), (out["title"], out["caption"], out["x_label"], *out["categories"])
+        if not any(year in w for w in words):
+            when = f"{places[0]:%Y-%m-%d}" if len({t.date() for t in places}) == 1 else year
+            out["x_label"] = f"{out['x_label']} ({when})" if out["x_label"] else when
     cols = ", ".join(ycols) + (f" by {gcol}" if s.get("group") else "")
     out["source"] = (f"{s['source'].rstrip('. ')} ({short}, {cols})" if s.get("source") else f"{short} ({cols})")
     out["facts"] = facts
@@ -555,7 +638,7 @@ def _lines(out: dict, typ: str, series: list, kind: str, notes: list, xcol: str,
     out["kind"] = kind
     cats = None
     if kind == "category":
-        cats = _merged([a for _, a, _, _ in series], rows)
+        cats = _in_time_order(_merged([a for _, a, _, _ in series], rows))
         if len(cats) > MAX_CATEGORIES:
             raise ChartError(f"the x column '{xcol}' holds {len(cats)} or more different labels, not numbers or times (limit "
                              f"{MAX_CATEGORIES}), for example {cats[0][:40]!r}. Write times as 2026-12-15 01:30:00.")
@@ -590,13 +673,14 @@ def _bars(out: dict, typ: str, series: list, kind: str, notes: list, xcol: str, 
     if kind == "number":
         series = [(n, w, b, w) for n, _, b, w in series]          # names, not amounts: years, versions, ports
     places = (sorted({x for _, a, _, _ in series for x in a}) if kind in ("time", "clock")
-              else _merged([a for _, a, _, _ in series], rows))
+              else _in_time_order(_merged([a for _, a, _, _ in series], rows)))
     if kind == "number" and all(re.fullmatch(r"[-+]?\d+", p) for p in places):
         places.sort(key=int)                                      # years and hours; versions (3.9, 3.10) keep the file's order
     if len(places) > MAX_CATEGORIES:
         raise ChartError(f"{len(places)} bars is too many (limit {MAX_CATEGORIES}): use a line chart, or aggregate first.")
     out["kind"] = "category"
     out["categories"] = _bar_times(places, kind) if kind in ("time", "clock") else list(places)
+    _say_gaps(places, kind, notes)
     out["series"] = []
     for n, a, b, _ in series:
         if len(set(a)) != len(a):
@@ -612,6 +696,38 @@ def _bars(out: dict, typ: str, series: list, kind: str, notes: list, xcol: str, 
         out["type"] = "bar"
         notes.append("one series has nothing to stack: drawn as plain bars")
     return places
+
+
+def _say_gaps(places: list, kind: str, notes: list) -> None:
+    """Bars stand side by side: the 3rd beside the 20th looks like the next day. Said to the model, which can say it."""
+    if kind == "number" and all(re.fullmatch(r"(?:19|20)\d\d", p) for p in places):
+        at = [int(p) for p in places]
+    elif kind in ("time", "clock"):
+        at = [(p - _CLOCK_DAY).total_seconds() for p in places]
+    else:
+        return
+    steps = [b - a for a, b in zip(at, at[1:])]
+    if len(steps) < 2:
+        return
+    usual = sorted(steps)[(len(steps) - 1) // 2]
+    wide = [i for i, d in enumerate(steps) if d > usual * 1.6
+            and not (kind == "time" and usual == 86_400 and d == 3 * 86_400 and places[i].weekday() == 4)]      # a weekend
+    if wide:
+        i = max(wide, key=steps.__getitem__)
+        a, b = (places[i], places[i + 1]) if kind == "number" else (_show_x(places[i], kind), _show_x(places[i + 1], kind))
+        more = f", and {len(wide) - 1} more such gap(s)" if len(wide) > 1 else ""
+        notes.append(f"the file has nothing between {a} and {b}{more}, but the bars stand side by side: say so in the "
+                     "caption, or add the missing rows")
+
+
+def _say_flat(series: list, notes: list) -> None:
+    """A series a hundred times smaller than another is a line along zero: nothing of it can be read."""
+    top = {n: max((abs(v) for v in b if v is not None), default=0) for n, _, b, _ in series}
+    most = max(top, key=top.__getitem__)
+    flat = [n for n, v in top.items() if 0 < v < top[most] / 100]
+    if flat:
+        notes.append(f"{', '.join(repr(n) for n in flat[:4])} cannot be read beside {most!r} (at most {fmt(max(top[n] for n in flat))} "
+                     f"against {fmt(top[most])}): it is drawn as a flat line at zero. Give it a chart of its own")
 
 
 def _bar_times(times: list, kind: str) -> list:
@@ -652,7 +768,8 @@ def _pie(out: dict, series: list, notes: list) -> None:
     out["series"] = [{"name": name, "y": [p[1] for p in parts]}]
 
 
-def _marks(raw: Any, kind: str, shown: list, places: Optional[list], axis: str) -> list:
+def _marks(raw: Any, kind: str, shown: list, places: Optional[list], axis: str,
+           read: Optional[Callable[[Any], Any]] = None) -> list:
     """[{at, label}]; on a label axis (``places``) `at` is the position. Refused when it would land elsewhere or outside."""
     if not raw:
         return []
@@ -670,6 +787,7 @@ def _marks(raw: Any, kind: str, shown: list, places: Optional[list], axis: str) 
             val, label = m, ""
         if val is None:
             raise ChartError(f"each entry of '{what}' needs '{axis}' (where) and 'label' (the text).")
+        val = read(val) if read else val
         if places is not None:
             if kind in ("time", "clock"):
                 v = _x_point(val, kind, shown, what)

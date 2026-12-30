@@ -69,13 +69,18 @@ p img, td img, li img { max-width: 100%; max-height: 60mm; vertical-align: middl
 table { border-collapse: collapse; width: 100%; margin: 6pt 0 12pt; font-size: 9.5pt; line-height: 1.35; }
 table.short, tr { break-inside: avoid; }
 th { text-align: left; border-bottom: 1pt solid #888; padding: 4pt 7pt; vertical-align: bottom; }
-td { border-bottom: .5pt solid #ddd; padding: 4pt 7pt; vertical-align: top; overflow-wrap: anywhere; }
+td { border-bottom: .5pt solid #ddd; padding: 4pt 7pt; vertical-align: top; }
 th.n, td.n { text-align: right; font-variant-numeric: tabular-nums; } td.n { white-space: nowrap; }
 code { font-family: "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 9pt; background: #f3f3f3; padding: 0 2.5pt; }
 pre { background: #f6f6f6; border: .5pt solid #e2e2e2; padding: 7pt 9pt; margin: 4pt 0 10pt; white-space: pre-wrap;
       overflow-wrap: anywhere; line-height: 1.35; } pre code { background: none; padding: 0; font-size: 8.5pt; }
 blockquote { margin: 6pt 0 9pt; padding: 1pt 0 1pt 10pt; border-left: 2.5pt solid #ccc; color: #444; }
 hr { border: 0; border-top: .5pt solid #ccc; margin: 12pt 0; }
+@page wide { size: A4 landscape; }
+.wide { page: wide; } .cut { overflow-x: clip; }
+table.small { font-size: 7.5pt; } table.small th, table.small td { padding: 3pt 4pt; }
+table.least { font-size: 6pt; } table.least th, table.least td { padding: 2pt 2.5pt; }
+li.task { list-style: none; margin-left: -13pt; }
 .gone { color: #666; border: .5pt dashed #aaa; padding: 6pt 9pt; font-size: 9pt; }
 """
 
@@ -98,6 +103,7 @@ class Report:
     pictures: List[Tuple[str, bytes]] = field(default_factory=list)     # (mime, bytes)
     facts: List[str] = field(default_factory=list)                      # what each figure shows, for the model
     missing: List[str] = field(default_factory=list)                    # pictures left out
+    cut: List[str] = field(default_factory=list)                        # tables wider than even a landscape page
     figures: int = 0
     toc: bool = False
 
@@ -109,6 +115,7 @@ class _Builder:
         self.errors: List[str] = []
         self._seen: Dict[str, int] = {}
         self._bytes = 0
+        self._listed = False
 
     # ---- files
 
@@ -128,6 +135,9 @@ class _Builder:
             return raw
         hint = (" Files under /tmp are not in the workspace: have the script write it into the working folder."
                 if path.startswith("/tmp") else "")
+        if cap == MAX_DATA_BYTES and not self._listed:
+            self._listed = True                                  # once: every chart of the call names its own miss
+            hint += data_files_hint(self.dir)
         raise ChartError(f"{path} is not in the workspace.{hint}")
 
     def picture(self, src: str, base: str = "") -> Tuple[Optional[int], str]:
@@ -214,6 +224,7 @@ class _Builder:
         out = rebuild(typed, lambda a: (f'<img alt="{_esc(a.get("alt") or a.get("title"))}" '
                                                 f'src="{_esc(a.get("src"))}">'))
         out = re.sub(r"<(/?)h[12]>", r"<\1h3>", out)
+        out = re.sub(r"<li>(\s*(?:<p>)?)(?=[\u2610\u2611] )", r'<li class="task">\1', out)      # the box stands for the bullet
 
         def inline(m):
             if m.group(2).startswith(("{{PIC:%s:" % self.r.nonce, "{{CHART:%s:" % self.r.nonce)):
@@ -347,6 +358,50 @@ def _take_charts(md: str, nonce: str) -> Tuple[str, List[str], List[str]]:
     return "\n".join(out), specs, raw
 
 
+_LONG_RUN_RE = re.compile(r"(?:&[#\w]+;|[^\s<>&]){25,}")
+_RUN_UNIT_RE = re.compile(r"&[#\w]+;|.", re.S)
+
+
+def _breakable(cell: str) -> str:
+    """A cell in which an address or another run of 25 signs and more may be broken, at its own signs if it has any.
+    Ordinary words are never broken ("Certificate / s" in a table of vendors)."""
+    def run(m):
+        out, since = [], 0
+        for u in _RUN_UNIT_RE.findall(m.group(0)):
+            out.append(u)
+            since += 1
+            if since >= 20 or (since >= 6 and u in ("/", "_", ".", "-", "?", "=", ",", ":", ";", "&amp;")):
+                out.append("<wbr>")
+                since = 0
+        return "".join(out)
+    return "".join(p if p.startswith("<") else _LONG_RUN_RE.sub(run, p) for p in re.split(r"(<[^>]*>)", cell))
+
+
+def data_files_hint(sandbox_dir: Path) -> str:
+    """The data files that ARE in the workspace, as one sentence ("" = none): a guessed name is corrected in one call."""
+    from ..utils.host_paths import scoped_dir_refusal, walk_in_sandbox, within_sandbox
+    try:
+        if scoped_dir_refusal(sandbox_dir):
+            return ""
+        root, found, seen = Path(sandbox_dir).resolve(), [], 0
+        for d, _ds, names in walk_in_sandbox(sandbox_dir, root):
+            for n in names:
+                seen += 1
+                p = Path(d) / n
+                if n.lower().endswith((".csv", ".tsv", ".json", ".jsonl")) and not n.endswith(".chart.json"):
+                    rel = p.relative_to(root)
+                    if (not any(x.startswith(".") or x == "node_modules" for x in rel.parts) and len(rel.parts) < 5
+                            and within_sandbox(p, sandbox_dir) and p.is_file()):
+                        found.append(rel.as_posix())
+            if seen > 10_000:
+                break
+        found.sort(key=lambda f: (not f.lower().endswith((".csv", ".tsv")), f.count("/"), f))
+        return (f" The data files there are: {', '.join(found[:15])}" + (f" and {len(found) - 15} more" if len(found) > 15 else "")
+                + ".") if found else ""
+    except Exception:  # noqa: BLE001 — a hint must never break the tool
+        return ""
+
+
 def _align_table(m) -> str:
     """Number columns sit right under a right-aligned name; a short table is kept on one page."""
     text = m.group(0)
@@ -364,9 +419,10 @@ def _align_table(m) -> str:
 
         def cell(cm):
             i = next(col)
-            return f"<{cm.group(1)}{cm.group(2)} class=\"n\">{cm.group(3)}</{cm.group(1)}>" if i in numeric else cm.group(0)
+            kind = " class=\"n\"" if i in numeric else ""
+            return f"<{cm.group(1)}{cm.group(2)}{kind}>{_breakable(cm.group(3))}</{cm.group(1)}>"
         return _CELL_RE.sub(cell, rm.group(0))
-    text = _ROW_RE.sub(row, text) if numeric else text
+    text = _ROW_RE.sub(row, text)
     return text.replace("<table>", "<table class=\"short\">", 1) if len(rows) <= 14 else text
 
 
@@ -430,6 +486,8 @@ def compose(title: str, subtitle: str, author: str, summary: str, sections: List
     parts, names = [], []
     for n, sec in enumerate(sections):
         name, text, base = str(sec.get("heading") or "").strip(), str(sec.get("body") or ""), str(sec.get("base") or "")
+        if name and not names and " ".join(name.split()).lower() == " ".join(title.split()).lower():
+            name = ""                                            # a file's own "# Title": it stands above already
         if name:
             first, _, rest = text.lstrip().partition("\n")
             if first[:1] == "#" and first.strip().strip("#").strip().lower() == name.lower():
@@ -564,7 +622,12 @@ def render_in_sandbox(r: Report, manager: Any) -> Tuple[bytes, List[dict]]:
         pdf = read_in_sandbox(root, job / "out.pdf", MAX_PDF_BYTES + 1)
         if len(pdf) > MAX_PDF_BYTES or not pdf.startswith(b"%PDF-"):
             raise SandboxRenderError("the printed file is not a usable PDF")
-        return pdf, list(json.loads(ok.group(1)).get("failed") or [])
+        said = json.loads(ok.group(1))
+        for t in said.get("cut") or []:
+            r.cut.append(f"a table{' under ' + repr(str(t.get('under'))) if t.get('under') else ''} is cut at the right edge: "
+                         f"{t.get('shown')} of its {t.get('columns')} columns are whole. Split it into two tables, or "
+                         "turn its rows and columns around")
+        return pdf, list(said.get("failed") or [])
     except SandboxRenderError:
         raise
     except Exception as e:  # noqa: BLE001
@@ -610,10 +673,50 @@ def _number_contents(doc) -> None:
             break
 
 
+#: the basic engine cannot turn a page: a wide table gets smaller letters there, as small as it takes
+_BASIC_SIZES = {"b8": "8pt; padding: 3pt", "b6": "6pt; padding: 2pt", "b5": "5pt; padding: 1pt"}
+_BASIC_WIDTH, _BASIC_CODE = 495, 82          # points between the margins; letters of code in that width
+
+
+def _basic_fit(page: str, css: str, cut: List[str]) -> str:
+    """Tables and code lines made to fit the basic engine's page, which cuts them at the right edge without a word."""
+    import pymupdf
+
+    def table(m):
+        for size in ("", *_BASIC_SIZES):
+            t = re.sub(r"\A<table[^>]*>", f'<table class="{size}">' if size else "<table>", m.group(0))
+            more, box = pymupdf.Story(html=f"<style>{css}</style>{t}").place(pymupdf.Rect(0, 0, _BASIC_WIDTH, 100_000))
+            if not more and box[2] <= _BASIC_WIDTH + 1:
+                return t
+        head = re.findall(r"<h[2-6][^>]*>(.*?)</h[2-6]>", page[:m.start()], re.S)
+        name = html.unescape(re.sub(r"<[^>]+>", "", head[-1]))[:80] if head else ""
+        cut.append(f"a table{f' under {name!r}' if name else ''} is cut at the right edge. Split it into two tables, or turn "
+                   "its rows and columns around")
+        return t
+
+    def code(m):
+        out = []
+        for ln in m.group(2).split("\n"):
+            text = html.unescape(re.sub(r"<[^>]+>", "", ln))
+            if len(text) <= _BASIC_CODE:
+                out.append(ln)
+                continue
+            while len(text) > _BASIC_CODE:
+                at = text.rfind(" ", _BASIC_CODE // 2, _BASIC_CODE) + 1 or _BASIC_CODE
+                out.append(html.escape(text[:at], quote=False))
+                text = text[at:]
+            out.append(html.escape(text, quote=False))
+        return m.group(1) + "\n".join(out) + m.group(3)
+    page = re.sub(r"(<pre>(?:<code>)?)(.*?)((?:</code>)?</pre>)", code, page, flags=re.S)
+    return re.sub(r"<table.*?</table>", table, page, flags=re.S)
+
+
 def basic_html(r: Report, css: str) -> Tuple[str, Any, List[str]]:
     """(html, pymupdf.Archive, what it cannot show) for the engine that needs no sandbox: pictures, but no charts."""
     import pymupdf
     archive, lost = pymupdf.Archive(), []
+    r.cut.clear()                                                # what the sandbox's own page had cut
+    css += "".join(f".{k} th, .{k} td {{ font-size: {v}; }}\n" for k, v in _BASIC_SIZES.items())
     out = re.sub(r"<style>.*?</style>", "", r.html, count=1, flags=re.S)
     out = re.sub(r"<title>.*?</title>", "", out, count=1, flags=re.S)
     out = re.sub(r"<nav class=\"toc\">.*?</nav>", "", out, count=1, flags=re.S)
@@ -634,4 +737,4 @@ def basic_html(r: Report, css: str) -> Tuple[str, Any, List[str]]:
         out = out.replace(token, name)
     out = re.sub(r"</?figure[^>]*>", "", out)
     out = out.replace("<figcaption>", "<p class=\"meta\">").replace("</figcaption>", "</p>")
-    return f"<style>{css}</style>" + out, archive, lost
+    return f"<style>{css}</style>" + _basic_fit(out, css, r.cut), archive, lost

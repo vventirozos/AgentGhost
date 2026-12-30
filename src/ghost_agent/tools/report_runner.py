@@ -13,6 +13,7 @@ import math
 import os
 import sys
 import time
+import unicodedata
 from datetime import datetime
 
 SURFACE, INK, INK2, GRID = "#ffffff", "#191919", "#666666", "#e4e4e4"
@@ -80,14 +81,47 @@ def _ticks(axis, names=False):
     axis.set_major_formatter(Ticks())
 
 
+FONTS = ("Liberation Sans", "DejaVu Sans", "WenQuanYi Zen Hei", "FreeSans", "FreeSerif")
+_KNOWN = {}
+
+
+def _has_glyph(ch):
+    """Can one of the chart fonts draw it? (matplotlib has no colour emoji: it drew a box.)"""
+    if "all" not in _KNOWN:
+        from matplotlib import font_manager as fm
+        known = set()
+        for name in FONTS:
+            try:
+                known |= set(fm.get_font(fm.findfont(name, fallback_to_default=False)).get_charmap())
+            except Exception:  # noqa: BLE001 — a font that is not installed
+                continue
+        _KNOWN["all"] = known
+    return not _KNOWN["all"] or ord(ch) in _KNOWN["all"]
+
+
+def _drawable(text, named=False):
+    """The text without the signs no font here can draw; ``named``: with their names instead ("large red circle")."""
+    if text.isascii():
+        return text
+    out = []
+    for ch in text:
+        if ch.isalnum() or ch.isspace() or _has_glyph(ch):
+            out.append(ch)
+        elif named and unicodedata.category(ch) == "So":
+            out.append(f" {unicodedata.name(ch, '').lower()} ")
+    return " ".join("".join(out).split()) or (text if named else _drawable(text, True))
+
+
 def _clean(label, cap=80):
-    text = " ".join(str(label).split())
+    text = _drawable(" ".join(str(label).split()))
     return text if len(text) <= cap else text[:cap - 1] + "…"
 
 
 def _fit(labels, width):
     """Long names cut in the MIDDLE (their ends tell them apart); no two names may end up the same."""
     clean = [_clean(v, 200) for v in labels]
+    if len(set(clean)) < len({" ".join(str(v).split()) for v in labels}):       # two names that differ only in their emoji
+        clean = [" ".join(_drawable(str(v), True).split())[:200] for v in labels]
     while True:
         tail = width // 2
         out = [v if len(v) <= width else v[:width - tail - 1].rstrip() + "…" + v[-tail:].lstrip() for v in clean]
@@ -102,7 +136,7 @@ def _style():
     import matplotlib
     matplotlib.use("Agg")
     matplotlib.rcParams.update({
-        "font.family": ["Liberation Sans", "DejaVu Sans", "WenQuanYi Zen Hei"], "font.size": 8.5, "text.color": INK,
+        "font.family": list(FONTS), "font.size": 8.5, "text.color": INK,
         "text.parse_math": False, "axes.labelcolor": INK2, "axes.labelsize": 8.5, "xtick.color": INK2,
         "ytick.color": INK2, "axes.edgecolor": "#b8b8b8", "axes.linewidth": 0.7, "axes.spines.top": False,
         "axes.spines.right": False, "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.6, "axes.axisbelow": True,
@@ -150,6 +184,15 @@ def _limits(ax, limits, horizontal=False):
         else:
             ax.annotate(_clean(lim["label"]), (0, lim["at"]), xycoords=("axes fraction", "data"), xytext=(4, 3),
                         textcoords="offset points", color=INK, fontsize=8, bbox=NOTE_BOX)
+
+
+def _turn_if_tight(fig, ax):
+    """Names on the x axis that touch their neighbour are turned: "2025-012025-022025-03" cannot be read."""
+    import matplotlib.pyplot as plt
+    fig.canvas.draw()
+    box = [t.get_window_extent() for t in ax.get_xticklabels() if t.get_text() and t.get_visible()]
+    if any(b.x0 - a.x1 < fig.dpi * 4 / 72 for a, b in zip(box, box[1:])):
+        plt.setp(ax.get_xticklabels(), rotation=30, ha="right")
 
 
 def _marks(ax, marks, place):
@@ -212,6 +255,8 @@ def _draw_xy(c):
         ax.set_xticks(range(0, len(labels), step), labels[::step])
         if max(len(v) for v in labels) * min(len(labels), 12) > 90:
             plt.setp(ax.get_xticklabels(), rotation=30, ha="right")
+        else:
+            _turn_if_tight(fig, ax)
     else:
         if all(x == int(x) for s in c["series"] for x in s["x"]):
             ax.xaxis.set_major_locator(MaxNLocator(9, integer=True))      # no year 2021.5
@@ -275,6 +320,8 @@ def _draw_bars(c):
         ax.set_xticks(range(0, n, step), cats[::step])
         if longest * min(n, 16) > 95:
             plt.setp(ax.get_xticklabels(), rotation=30, ha="right")
+        else:
+            _turn_if_tight(fig, ax)
         ax.grid(axis="x", visible=False)
         ax.yaxis.set_major_locator(MaxNLocator(5))
         _ticks(ax.yaxis)
@@ -326,7 +373,51 @@ def _launch(p):
             time.sleep(1.5)
 
 
+#: §5BL: a table wider than the page was cut at its right edge and nobody was told (and Chromium printed the WHOLE report
+#: smaller for it). Each table is measured at the width of the paper: one that does not fit gets smaller letters, then a
+#: landscape page of its own (with the heading and the short line that introduce it), smaller again if it must; one that
+#: is still too wide is named to the caller. (A script of ours: the page's own stay off.)
+_FIT_TABLES = """([tall, wide]) => {
+  const body = document.body, cut = [], over = (t, w) => t.getBoundingClientRect().width > w + 1;
+  const room = (t, w) => { let gone = 0; for (let p = t.parentElement; p && p !== body; p = p.parentElement) {
+    const s = getComputedStyle(p); gone += ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth',
+      'marginLeft', 'marginRight'].reduce((n, k) => n + (parseFloat(s[k]) || 0), 0); } return w - gone; };
+  body.style.width = tall + 'px';
+  for (const t of [...document.querySelectorAll('table')].filter((t) => !t.parentElement.closest('table') && over(t, room(t, tall)))) {
+    t.classList.add('small');
+    if (!over(t, room(t, tall))) continue;
+    t.classList.remove('small');
+    const box = document.createElement('div'), first = [];
+    for (let p = t.previousElementSibling; p && first.length < 4; p = p.previousElementSibling) {
+      const head = /^H[1-6]$/.test(p.tagName);
+      if (!head && !(p.tagName === 'P' && !first.length && p.textContent.length < 300 && !p.querySelector('img'))) break;
+      first.unshift(p);
+    }
+    while (first.length && !/^H[1-6]$/.test(first[0].tagName) && !/:\\s*$/.test(first[0].textContent)) first.shift();
+    t.before(box); box.append(...first, t); box.className = 'wide';
+    body.style.width = wide + 'px';
+    if (over(t, room(t, wide))) t.classList.add('small');
+    if (over(t, room(t, wide))) t.classList.add('least');
+    if (over(t, room(t, wide))) {
+      box.className = 'wide cut';
+      const edge = body.getBoundingClientRect().left + wide, row = [...t.rows].sort((a, b) => b.cells.length - a.cells.length)[0];
+      let head = null;
+      for (const h of document.querySelectorAll('h2, h3, h4, h5, h6'))
+        if (h.compareDocumentPosition(t) & Node.DOCUMENT_POSITION_FOLLOWING) head = h;
+      cut.push({ under: head ? head.textContent.slice(0, 80) : '', columns: row.cells.length,
+                 shown: [...row.cells].filter((c) => c.getBoundingClientRect().right <= edge + 1).length });
+    }
+    body.style.width = tall + 'px';
+  }
+  body.style.width = '';
+  return cut;
+}"""
+#: A4 less the side margins of the page (18 mm each), in CSS pixels
+_TALL, _WIDE = 174 / 25.4 * 96, 261 / 25.4 * 96
+
+
 def print_page(html, footer, out):
+    """Prints it; returns the tables that are cut at the right edge."""
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         browser = _launch(p)
@@ -335,8 +426,13 @@ def print_page(html, footer, out):
             ctx.route("**/*", lambda r: r.abort())
             page = ctx.new_page()
             page.set_content(html, wait_until="load", timeout=60_000)
+            cut = []
+            if "<table" in html:
+                page.emulate_media(media="print")
+                cut = page.evaluate(_FIT_TABLES, [_TALL, _WIDE])
             page.pdf(path=out, prefer_css_page_size=True, print_background=True, display_header_footer=True,
                      header_template="<span></span>", footer_template=footer, outline=True, tagged=True)
+            return cut
         finally:
             browser.close()
 
@@ -364,8 +460,8 @@ def main():
             failed.append({"chart": i, "why": f"{type(e).__name__}: {e}"[:300]})
             uri = ""
         html = html.replace("{{CHART:%s:%d}}" % (job["nonce"], i), uri)
-    print_page(html, job["footer"], os.path.join(job_dir, "out.pdf"))
-    print("[REPORT_OK] " + json.dumps({"failed": failed}))
+    cut = print_page(html, job["footer"], os.path.join(job_dir, "out.pdf"))
+    print("[REPORT_OK] " + json.dumps({"failed": failed, "cut": cut}))
 
 
 if __name__ == "__main__":

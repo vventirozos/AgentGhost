@@ -277,6 +277,18 @@ def _sections_from_files(sandbox_dir: Path, files: Any) -> tuple[list[dict], lis
     return out, missing
 
 
+def _joined(text: Any) -> str:
+    """A text given as a list of paragraphs or lines, as one text (`str()` printed "['one', 'two']")."""
+    if not isinstance(text, (list, tuple)):
+        return str(text)
+    out = ""
+    for part in (str(p) for p in text if p is not None):
+        # the rows of one table and the points of one list stay together
+        near = any(re.match(kind, part) and re.match(kind, out.rsplit("\n", 1)[-1]) for kind in (r"\s*\|", r"\s*(?:[-*+]|\d+[.)])\s"))
+        out += ("" if not out else "\n" if near else "\n\n") + part
+    return out
+
+
 def _normalise_sections(sections: Any, body: Any, content: Any) -> list[dict]:
     """Coerce whatever the LLM passed into ``[{heading, body}, ...]``.
 
@@ -314,9 +326,7 @@ def _normalise_sections(sections: Any, body: Any, content: Any) -> list[dict]:
         for i, s in enumerate(sections):
             if isinstance(s, dict):
                 heading = str(s.get("heading") or s.get("title") or s.get("name") or "").strip()
-                bdy = s.get("body") or s.get("content") or s.get("text") or ""
-                if not isinstance(bdy, str):
-                    bdy = str(bdy)
+                bdy = _joined(s.get("body") or s.get("content") or s.get("text") or "")
                 sec = {"heading": heading, "body": bdy}
                 for key, names in (("charts", ("charts", "chart", "graphs")), ("images", ("images", "image", "pictures", "figures"))):
                     val = next((s[n] for n in names if s.get(n)), None)
@@ -632,6 +642,9 @@ def _lost_in(got: Any) -> str:
             for group in _ONE_OF:
                 there = [k for k in group if s.get(k)]
                 lost += [k for k in there[1:] if str(s[k]).strip() != str(s[there[0]]).strip()]
+            text = next((s[k] for k in _ONE_OF[1] if s.get(k)), "")
+            if isinstance(text, dict) or (isinstance(text, (list, tuple)) and any(isinstance(p, (dict, list)) for p in text)):
+                return "the body of a section is not text but data; write it as markdown"
             if lost:
                 return f"a section holds {', '.join(map(repr, lost))[:120]}, which would not be printed; put it in its body"
         elif s is not None and not isinstance(s, str):
@@ -791,7 +804,7 @@ async def tool_generate_pdf(
         kwargs.get("content") or kwargs.get("markdown") or kwargs.get("text"),
     )
 
-    summary = str(summary or kwargs.get("abstract") or kwargs.get("executive_summary") or "").strip()
+    summary = _joined(summary or kwargs.get("abstract") or kwargs.get("executive_summary") or "").strip()
     _extra = {k: v for k, v in (
         ("charts", kwargs.get("charts") or kwargs.get("chart") or kwargs.get("graphs")),
         ("images", kwargs.get("images") or kwargs.get("image") or kwargs.get("pictures") or kwargs.get("figures"))) if v}
@@ -1012,12 +1025,12 @@ async def tool_generate_pdf(
     if _basic and sandbox_manager is not None:
         _text += "\n\n(Printed with the basic layout: the sandbox could not print this one.)"
     _gone = list(dict.fromkeys(report.missing)) + _lost
-    if _gone:
-        _text += "\n\nNOT IN THE PDF:\n- " + "\n- ".join(_gone[:20])
+    if _gone or report.cut:
+        _text += "\n\nNOT IN THE PDF:\n- " + "\n- ".join((_gone + report.cut)[:20])
     pretty_log("PDF Report", f"{final_name}: {pages} page(s), {report.figures} figure(s)"
-               + (f", {len(_gone)} left out" if _gone else "") + (", basic layout" if _basic else ""),
+               + (f", {len(_gone)} left out" if _gone else "") + (f", {len(report.cut)} table(s) cut" if report.cut else "") + (", basic layout" if _basic else ""),
                icon=Icons.REPORT_PDF)
-    if file_missing or _pdf_truncated or _gone:
+    if file_missing or _pdf_truncated or _gone or report.cut:
         # an INCOMPLETE report is not a success (§4LZ B4): declared partial,
         # and the head says so — the user must be told what is missing
         from .outcome import ToolOutcome
@@ -1025,6 +1038,7 @@ async def tool_generate_pdf(
             "PARTIAL: the PDF was generated but is INCOMPLETE — "
             + ("source files were skipped; " if file_missing else "")
             + (f"{len(_gone)} picture(s) or chart(s) are missing; " if _gone else "")
+            + (f"{len(report.cut)} table(s) are cut at the right edge; " if report.cut else "")
             + ("the 200-page cap truncated it; " if _pdf_truncated else "")
             + "tell the user exactly what is missing.\n\n" + _text,
             reason_code="report_incomplete")

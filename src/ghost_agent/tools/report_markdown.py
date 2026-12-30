@@ -63,12 +63,64 @@ def _prepare(text: str) -> Tuple[str, Dict[str, str]]:
     return "\n".join(out), notes
 
 
+_ADDRESS_RE = re.compile(r"https?://[^\s<>\"\u201c\u201d\u2018\u2019`]+", re.I)
+_BOX_RE = re.compile(r"\[([ xX])\](?=[ \t])")
+_ALERT_RE = re.compile(r"(<blockquote>\n<p>)\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(?:<br>\n)?", re.I)
+
+
+def _address_in(m) -> str:
+    """The address of a match, without the punctuation of the sentence around it."""
+    url = m.group(0)
+    while url:
+        last = url[-1]
+        if last in ".,;:!?'*_~|" or (last in ")]}" and url.count(last) > url.count("([{"[")]}".index(last)])):
+            url = url[:-1]
+        else:
+            break
+    return url if re.match(r"https?://\w", url, re.I) else ""
+
+
+def _addresses_and_boxes(state) -> None:
+    """On the finished text pieces (never code, never inside a link): a bare address becomes a link, as on GitHub,
+    and `[ ]` / `[x]` at the start of a list item a box."""
+    from markdown_it.token import Token
+    for i, block in enumerate(state.tokens):
+        if block.type != "inline" or not block.children:
+            continue
+        first = block.children[0]
+        if i > 1 and state.tokens[i - 2].type == "list_item_open" and first.type == "text":
+            first.content = _BOX_RE.sub(lambda m: "\u2610" if m.group(1) == " " else "\u2611", first.content, count=1) \
+                if _BOX_RE.match(first.content) else first.content
+        out, inside = [], 0
+        for t in block.children:
+            if t.type in ("link_open", "link_close"):
+                inside += t.nesting
+            elif t.type == "html_inline":
+                inside += bool(re.match(r"<a[\s>]", t.content, re.I)) - bool(re.match(r"</a\s*>", t.content, re.I))
+            if t.type != "text" or inside > 0 or "://" not in t.content:
+                out.append(t)
+                continue
+            at = 0
+            for m in _ADDRESS_RE.finditer(t.content):
+                url = _address_in(m)
+                if not url:
+                    continue
+                out.append(Token("text", "", 0, content=t.content[at:m.start()]))
+                out.append(Token("link_open", "a", 1, attrs={"href": url}))
+                out.append(Token("text", "", 0, content=url))
+                out.append(Token("link_close", "a", -1))
+                at = m.start() + len(url)
+            out.append(Token("text", "", 0, content=t.content[at:]))
+        block.children = out
+
+
 def to_html(text: str) -> str:
     """Raises ImportError when markdown-it-py is missing."""
     from markdown_it import MarkdownIt
     md = MarkdownIt("commonmark", {"html": True, "breaks": True, "xhtmlOut": False}).enable(["table", "strikethrough"])
     md.validateLink = lambda url: True                            # `report_html` decides on links, the layout on pictures
     md.options["maxNesting"] = 100                                # 20 loses the text of a list nested ten deep
+    md.core.ruler.push("addresses_and_boxes", _addresses_and_boxes)
     used: List[str] = []
     text, notes = _prepare(text)
 
@@ -88,7 +140,7 @@ def to_html(text: str) -> str:
 
     if notes:
         md.inline.ruler.before("link", "note_ref", ref)
-    out = md.render(text)
+    out = _ALERT_RE.sub(lambda m: f"{m.group(1)}<strong>{m.group(2).capitalize()}</strong><br>\n", md.render(text))
     if notes:
         def note(label):
             if "\n" not in notes[label]:
