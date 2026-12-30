@@ -14,6 +14,7 @@ import io
 import json
 import math
 import re
+from calendar import monthrange
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -255,17 +256,23 @@ def _hour(text: Any, half: Optional[str]) -> int:
 
 
 #: §5BL: the other ways files write a date. Read as plain labels, a bank export (newest row first) was drawn from the
-#: 28th back to the 1st, and February 2024 stood beside January 2025.
+#: 28th back to the 1st, and February 2024 stood beside January 2025. In doubt a label stays a label: 2024.1.4 is a
+#: version, 1001-02 a part, 3/2/20 a score.
 _CLOCK_TAIL = r"(?:[ T,:]+(\d{1,2}:\d\d.*))?\Z"
-_YEAR_MONTH_RE = re.compile(r"(\d{4})[-/](\d{1,2})\Z")
-_YEAR_FIRST_RE = re.compile(r"(\d{4})([/.])(\d{1,2})\2(\d{1,2})" + _CLOCK_TAIL)
-_YEAR_LAST_RE = re.compile(r"(\d{1,2})([/.-])(\d{1,2})\2(\d{4})" + _CLOCK_TAIL)
+_YEAR = r"((?:19|20)\d\d)"
+_YEAR_MONTH_RE = re.compile(_YEAR + r"[-/](\d\d)\Z")
+_YEAR_FIRST_RE = re.compile(_YEAR + r"(?:/(?=\d\d?/)|\.(?=\d\d\.\d\d(?!\d)))(\d\d?)[/.](\d\d?)" + _CLOCK_TAIL)
+_YEAR_LAST_RE = re.compile(r"(\d{1,2})([/.-])(\d{1,2})\2" + _YEAR + _CLOCK_TAIL)
 _YEAR_SHORT_RE = re.compile(r"(\d{1,2})(/)(\d{1,2})/(\d\d)" + _CLOCK_TAIL)
 _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 _MONTH = (r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?"
           r"|nov(?:ember)?|dec(?:ember)?)\.?")
-_DAY_NAMED_RE = re.compile(r"(?:(\d{1,2})[ /-])?" + _MONTH + r"[ /-](\d{4})" + _CLOCK_TAIL, re.I)
-_NAMED_DAY_RE = re.compile(_MONTH + r" (\d{1,2}),? (\d{4})" + _CLOCK_TAIL, re.I)
+_DAY_NAMED_RE = re.compile(r"(?:(\d{1,2})[ /-])?" + _MONTH + r"[ /-]" + _YEAR + _CLOCK_TAIL, re.I)
+_NAMED_DAY_RE = re.compile(_MONTH + r" (\d{1,2}),? " + _YEAR + _CLOCK_TAIL, re.I)
+#: columns whose 2025-07 is the 7th week, and whose 2024.01.04 or 2024-01 is a version or a number of something
+_WEEK_NAME_RE = re.compile(r"week|(?:^|[_\W])(?:wk|kw|cw|yw)(?:$|[_\W])", re.I)
+_NUMBERED_NAME_RE = re.compile(r"version|release|build|issue|invoice|ticket|batch|(?:^|[_\W])(?:ver|v|part|sku|model|item|code|id"
+                               r"|ref|no|nr|num|number|lot|case|order|tag)(?:$|[_\W])", re.I)
 
 
 def _iso(cell: Any, day_first: Optional[bool]) -> Any:
@@ -276,7 +283,7 @@ def _iso(cell: Any, day_first: Optional[bool]) -> Any:
     if m := _YEAR_MONTH_RE.match(s):
         y, mo, d = m.group(1), m.group(2), 1
     elif m := _YEAR_FIRST_RE.match(s):
-        y, mo, d, clock = m.group(1), m.group(3), m.group(4), m.group(5)
+        y, mo, d, clock = m.group(1), m.group(2), m.group(3), m.group(4)
     elif m := _DAY_NAMED_RE.match(s):
         y, mo, d, clock = m.group(3), _MONTHS.index(m.group(2)[:3].lower()) + 1, m.group(1) or 1, m.group(4)
     elif m := _NAMED_DAY_RE.match(s):
@@ -296,24 +303,53 @@ def _dates_in(cells: list, col: str) -> Tuple[list, Optional[bool]]:
     """(the cells with their dates as 2026-03-28, day_first), or the cells as they are when they are no dates.
     Raises ChartError when 05/03/2026 can be the 5th of March and the 3rd of May."""
     text = [re.sub(r"\s+", " ", str(c)).strip() for c in cells if not _blank(c)]
-    pairs = [(int(m.group(1)), int(m.group(3))) for m in (_YEAR_LAST_RE.match(t) or _YEAR_SHORT_RE.match(t) for t in text) if m]
+    dated = bool(_DATE_NAME_RE.search(col))
+    months = [m for m in map(_YEAR_MONTH_RE.match, text) if m]
+    if months and _WEEK_NAME_RE.search(col):
+        return cells, None
+    if (_NUMBERED_NAME_RE.search(col) and not dated and "month" not in col.lower()
+            and (months or any(map(_YEAR_FIRST_RE.match, text)))):
+        return cells, None
+    last = [m for m in map(_YEAR_LAST_RE.match, text) if m]
+    # 3/2/20 is a score as well: a year of two digits needs a column named like a date, or a clock time beside it
+    last += [m for m in map(_YEAR_SHORT_RE.match, text) if m and (dated or m.group(5))]
     day_first = None
-    if pairs and len(pairs) > len(text) * 0.8:
+    if last and len(last) > len(text) * 0.8:
+        pairs = [(int(m.group(1)), int(m.group(3))) for m in last]
         if any(max(p) > 31 or min(p) > 12 or not min(p) for p in pairs):
             return cells, None                                   # no dates: 40/100/2026
         first, second = any(a > 12 for a, _ in pairs), any(b > 12 for _, b in pairs)
         if first and second:
             raise ChartError(f"column '{col}' mixes day/month and month/day dates. Write them as 2026-03-28.")
-        if not first and not second:
+        if not first and not second and any(m.group(2) != "." for m in last):       # 05.03.2026 is the 5th of March
             raise ChartError(f"column '{col}' holds dates like {text[0]!r}, which can be read as day/month or as month/day. "
                              "Write them as 2026-03-28 in the data file, then try again.")
-        day_first = first
-    months = [m for m in map(_YEAR_MONTH_RE.match, text) if m]
-    if len(months) > 1 and len(months) == len(text) and all((int(m.group(1)) + 1) % 100 == int(m.group(2)) for m in months):
+        day_first = not second
+    if months and len(months) == len(text) and all((int(m.group(1)) + 1) % 100 == int(m.group(2)) for m in months):
         return cells, None                                       # 2009-10, 2010-11: seasons, not months
     out = [c if _blank(c) else _iso(c, day_first) for c in cells]
     n = sum(_time_of(c) is not None for c in out if not _blank(c))
-    return (out, day_first) if n > len(text) * 0.8 else (cells, None)
+    if n <= len(text) * 0.8 or (n < len(text) and any(map(_month_of, text))):       # 2025-13 or "Total" among months: names
+        return cells, None
+    return out, day_first
+
+
+def _month_of(cell: Any) -> Optional[Tuple[int, int]]:
+    """(year, month) of a cell that names a whole month: 2025-03, Mar 2025."""
+    s = re.sub(r"\s+", " ", str(cell if cell is not None else "")).strip()
+    if m := _YEAR_MONTH_RE.match(s):
+        return (int(m.group(1)), int(m.group(2))) if 1 <= int(m.group(2)) <= 12 else None
+    m = _DAY_NAMED_RE.match(s)
+    return (int(m.group(3)), _MONTHS.index(m.group(2)[:3].lower()) + 1) if m and not m.group(1) and not m.group(4) else None
+
+
+def _range_end(cell: Any, day_first: Optional[bool], last: bool) -> Any:
+    """An end of x_range on a time axis. A month or a year means all of it: up to 2025-06 takes June in."""
+    year = re.fullmatch(_YEAR, str(cell).strip())
+    y, first, final = (int(year.group(1)), 1, 12) if year else ((*m, m[1]) if (m := _month_of(cell)) else (0, 0, 0))
+    if not y:
+        return _iso(cell, day_first)
+    return f"{y}-{final:02d}-{monthrange(y, final)[1]} 23:59:59.999999" if last else f"{y}-{first:02d}-01"
 
 
 _PERIOD_RE = re.compile(r"(?:(\d{4})[ -]?([QW])(\d{1,2})|([QW])(\d{1,2})[ -/]?(\d{4}))\Z", re.I)
@@ -525,7 +561,8 @@ def build_chart(spec: Any, read: Callable[[str], bytes]) -> Dict[str, Any]:
             rng = re.split(r"\s*(?:,|\bto\b|\.\.|–)\s*", rng.strip("[] "))
         if not isinstance(rng, (list, tuple)) or len(rng) != 2:
             raise ChartError("'x_range' is [from, to].")
-        lo, hi = (_x_point(_iso(v, day_first) if kind == "time" else v, kind, seen, "x_range") for v in rng)
+        lo, hi = (_x_point(_range_end(v, day_first, last) if kind == "time" else v, kind, seen, "x_range")
+                  for v, last in zip(rng, (False, True)))
         if not lo < hi:
             raise ChartError(f"'x_range' must run from low to high ({rng[0]} to {rng[1]})"
                              + (f"; the data runs from {_show_x(min(seen), kind)} to {_show_x(max(seen), kind)}, so give the dates "

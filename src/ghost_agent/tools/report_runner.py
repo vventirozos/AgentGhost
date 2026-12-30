@@ -404,7 +404,7 @@ _FIT_TABLES = """([tall, wide]) => {
     if (over(t, room(t, wide))) t.classList.add('least');
     if (over(t, room(t, wide))) {
       box.className = 'wide cut';
-      const edge = body.getBoundingClientRect().left + wide, row = [...t.rows].sort((a, b) => b.cells.length - a.cells.length)[0];
+      const edge = t.getBoundingClientRect().left + room(t, wide), row = [...t.rows].sort((a, b) => b.cells.length - a.cells.length)[0];
       let head = null;
       for (const h of document.querySelectorAll('h2, h3, h4, h5, h6'))
         if (h.compareDocumentPosition(t) & Node.DOCUMENT_POSITION_FOLLOWING) head = h;

@@ -80,7 +80,7 @@ hr { border: 0; border-top: .5pt solid #ccc; margin: 12pt 0; }
 .wide { page: wide; } .cut { overflow-x: clip; }
 table.small { font-size: 7.5pt; } table.small th, table.small td { padding: 3pt 4pt; }
 table.least { font-size: 6pt; } table.least th, table.least td { padding: 2pt 2.5pt; }
-li.task { list-style: none; margin-left: -13pt; }
+ul > li.task { list-style: none; margin-left: -13pt; }
 .gone { color: #666; border: .5pt dashed #aaa; padding: 6pt 9pt; font-size: 9pt; }
 """
 
@@ -470,6 +470,10 @@ def _as_list(v: Any) -> list:
     return [v] if isinstance(v, dict) else list(v) if isinstance(v, (list, tuple)) else []
 
 
+def _same(a: str, b: str) -> bool:
+    return " ".join(a.split()).lower() == " ".join(b.split()).lower()
+
+
 def compose(title: str, subtitle: str, author: str, summary: str, sections: List[dict], sandbox_dir: Path, md_to_html,
             toc: Optional[bool] = None, today: Optional[datetime] = None) -> Report:
     """The report's html. Raises ChartError (all chart problems at once) before anything is printed."""
@@ -486,12 +490,13 @@ def compose(title: str, subtitle: str, author: str, summary: str, sections: List
     parts, names = [], []
     for n, sec in enumerate(sections):
         name, text, base = str(sec.get("heading") or "").strip(), str(sec.get("body") or ""), str(sec.get("base") or "")
-        if name and not names and " ".join(name.split()).lower() == " ".join(title.split()).lower():
+        first, _, rest = text.lstrip().partition("\n")
+        said = re.match(r"#{1,6}\s*(.*?)(?:\s+#+)?\s*\Z", first)
+        if said and said.group(1) and (_same(said.group(1), name) or (n == 0 and _same(said.group(1), title))):
+            text = rest                                          # the heading (or the title) repeated as the body's first line
+        if not names and _same(name, title):
             name = ""                                            # a file's own "# Title": it stands above already
         if name:
-            first, _, rest = text.lstrip().partition("\n")
-            if first[:1] == "#" and first.strip().strip("#").strip().lower() == name.lower():
-                text = rest                                      # the heading repeated as the body's first line
             names.append((n, name))
             parts.append(f"<h2 id=\"sec-{n}\">{_esc(name)}</h2>")
         parts.append(b.body(text, base))
@@ -678,14 +683,14 @@ _BASIC_SIZES = {"b8": "8pt; padding: 3pt", "b6": "6pt; padding: 2pt", "b5": "5pt
 _BASIC_WIDTH, _BASIC_CODE = 495, 82          # points between the margins; letters of code in that width
 
 
-def _basic_fit(page: str, css: str, cut: List[str]) -> str:
+def _basic_fit(page: str, css: str, cut: List[str], archive: Any) -> str:
     """Tables and code lines made to fit the basic engine's page, which cuts them at the right edge without a word."""
     import pymupdf
 
     def table(m):
         for size in ("", *_BASIC_SIZES):
             t = re.sub(r"\A<table[^>]*>", f'<table class="{size}">' if size else "<table>", m.group(0))
-            more, box = pymupdf.Story(html=f"<style>{css}</style>{t}").place(pymupdf.Rect(0, 0, _BASIC_WIDTH, 100_000))
+            more, box = pymupdf.Story(html=f"<style>{css}</style>{t}", archive=archive).place(pymupdf.Rect(0, 0, _BASIC_WIDTH, 100_000))
             if not more and box[2] <= _BASIC_WIDTH + 1:
                 return t
         head = re.findall(r"<h[2-6][^>]*>(.*?)</h[2-6]>", page[:m.start()], re.S)
@@ -737,4 +742,4 @@ def basic_html(r: Report, css: str) -> Tuple[str, Any, List[str]]:
         out = out.replace(token, name)
     out = re.sub(r"</?figure[^>]*>", "", out)
     out = out.replace("<figcaption>", "<p class=\"meta\">").replace("</figcaption>", "</p>")
-    return f"<style>{css}</style>" + _basic_fit(out, css, r.cut), archive, lost
+    return f"<style>{css}</style>" + _basic_fit(out, css, r.cut, archive), archive, lost

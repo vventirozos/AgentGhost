@@ -117,6 +117,53 @@ def test_words_of_a_table_are_not_broken(tmp_path, chromium):
     assert address in "".join(text.split()) and doc[0].rect.width < doc[0].rect.height
 
 
+def cells_of(page_):
+    return [w for w in page_.get_text("words", clip=pymupdf.INFINITE_RECT()) if ".50" in w[4]]
+
+
+def test_the_smallest_letters_come_before_a_cut(tmp_path, chromium):
+    """Fails where a table of 21 columns is cut although a smaller letter still holds it whole."""
+    cut, doc = printed(tmp_path, [{"heading": "A", "body": table(20)}])
+    assert cut == [] and max(w[2] for w in cells_of(doc[0])) <= 791 and "12,364.50" in doc[0].get_text()
+
+
+@pytest.mark.parametrize("columns", [10, 11, 12])
+def test_a_table_in_the_summary_stays_in_its_box(tmp_path, chromium, columns):
+    """Fails where a table is measured against the page and not against the box, list or quote it stands in."""
+    cut, doc = printed(tmp_path, [{"heading": "A", "body": "y"}], summary="All fine.\n\n" + table(columns))
+    assert cut == []
+    for p in doc:
+        assert all(w[2] <= p.rect.width - 51 - 12 + 1 for w in cells_of(p))        # 18 mm of page, 12 pt of box
+
+
+def test_a_table_cut_in_the_summary_counts_the_columns_its_box_shows(tmp_path, chromium):
+    """Fails where a table is cut and the answer says that 23 of its 23 columns are whole."""
+    seen = set()
+    for n in (21, 22, 23, 24):
+        cut, _ = printed(tmp_path, [{"heading": "A", "body": "y"}], summary="x\n\n" + table(n))
+        assert all(t["shown"] < t["columns"] == n + 1 for t in cut)
+        seen.update(t["shown"] for t in cut)
+    assert len(seen) == 1                                        # the box is as wide each time
+
+
+def test_a_script_in_the_page_does_not_run(tmp_path, chromium):
+    """Fails where a script that reached the page changes the report while it is printed."""
+    out = tmp_path / "s.pdf"
+    page_ = "<html><body><p id='a'>as written</p>{}<script>document.getElementById('a').textContent = 'changed'</script></body></html>"
+    for more in ("", "<table><tr><td>1</td></tr></table>"):
+        RR.print_page(page_.format(more), "<span></span>", str(out))
+        text = pymupdf.open(out)[0].get_text()
+        assert "as written" in text and "changed" not in text
+
+
+def test_a_numbered_step_with_a_box_keeps_its_number(tmp_path, chromium):
+    """Fails where "1. [ ] step" prints the box and loses the 1."""
+    _, doc = printed(tmp_path, [{"heading": "A", "body": "1. [ ] first\n2. [x] second\n\n- [ ] plain\n"}])
+    text = " ".join(doc[0].get_text().split())
+    assert "1. \u2610 first" in text and "2. \u2611 second" in text
+    assert "\u2022" not in text and "\u2610 plain" in text        # there the box stands for the bullet
+
+
 # ------------------------------------------------------------------ what the caller is told
 
 def test_a_cut_table_makes_the_report_partial(tmp_path):
@@ -138,6 +185,21 @@ def test_the_basic_engine_fits_tables_and_code_or_says_so(tmp_path):
     assert {"12,356.50", "the_end", "<"} <= {w[4] for w in words}
     out = str(make(tmp_path, Box(tmp_path, fails=True), sections=[{"heading": "Costs & more", "body": table(40)}]))
     assert out.startswith("PARTIAL") and "'Costs & more' is cut at the right edge" in out
+
+
+def test_the_basic_engine_measures_a_table_with_its_picture(tmp_path):
+    """Fails where a picture pushes the last column off the page and the fallback says SUCCESS."""
+    def report(width):
+        pic = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, width, 60))
+        pic.clear_with(120)
+        pic.save(tmp_path / "p.png")
+        out = str(make(tmp_path, Box(tmp_path, fails=True), sections=[
+            {"heading": "Parts", "body": "| a | pic | address |\n|---|---|---|\n| 1 | ![x](p.png) | lastcolumn |\n"}]))
+        return out, "lastcolumn" in pymupdf.open(tmp_path / "r.pdf")[0].get_text()
+    out, there = report(900)
+    assert not there and out.startswith("PARTIAL") and "'Parts' is cut at the right edge" in out
+    out, there = report(100)
+    assert there and out.startswith("SUCCESS")
 
 
 def test_long_runs_get_places_to_break_and_nothing_else():
@@ -214,6 +276,66 @@ def test_what_is_no_date_stays_a_name():
     assert chart("s,v\n10/40/2000,1\n20/50/2000,2\n", x="s", y="v")["kind"] == "category"
     assert chart("s,v\nJan,1\nFeb,2\nMar,3\n", x="s", y="v")["categories"] == ["Jan", "Feb", "Mar"]
     assert set(chart("s,v\n05/03/2026,1\n06/03/2026,2\n", type="pie", x="s", y="v")["categories"]) == {"05/03/2026", "06/03/2026"}
+
+
+@pytest.mark.parametrize("col, cells", [
+    ("x", ["2024.3.1", "2024.2.3", "2024.1.4"]),                 # versions
+    ("version", ["2024.10.12", "2024.02.03"]),
+    ("release", ["2024-10", "2024-02"]),
+    ("part_no", ["2024-02", "2024-01"]),
+    ("x", ["1001-02", "1001-01"]),
+    ("x", ["2101-12", "2101-10"]),
+    ("x", ["4000/1", "4000/2"]),
+    ("x", ["2024/3", "2024/1"]),
+    ("x", ["2010-11"]),                                          # one season
+    ("week", [f"2025-{w:02d}" for w in range(10, 0, -1)]),
+    ("cw", ["2025-03", "2025-02"]),
+    ("x", [f"2025-{w:02d}" for w in range(14, 0, -1)]),          # not all of them fit a month
+    ("month", [f"2025-{m:02d}" for m in range(12, 0, -1)] + ["Total"]),
+    ("m", ["Feb 2025", "Jan 2025", "Dec 2024", "Nov 2024", "Oct 2024", "Total"]),
+    ("grade", ["20/10/10", "10/20/10"]),                         # fertiliser
+    ("game", ["3/2/20", "6/4/10"]),
+    ("game", ["13/2/20", "6/4/10"]),
+])
+def test_in_doubt_a_label_stays_a_label(col, cells):
+    """Fails where version 2024.1.4 is drawn as "04 Jan" and part 1001-02 as "Feb 1001", or where a score is refused."""
+    c = chart(f"{col},v\n" + "".join(f"{x},{i}\n" for i, x in enumerate(cells)), type="bar", x=col, y="v")
+    assert c["categories"] == cells and c["x_label"] == ""
+
+
+@pytest.mark.parametrize("col, cells, first", [
+    ("Date", ["28/03/26", "01/03/26"], "2026-03-01"),
+    ("x", ["07.03.2026", "05.03.2026"], "2026-03-05"),           # dots: the day first
+    ("x", ["3.28.2026", "3.2.2026"], "2026-03-02"),
+    ("x", ["2024.02.04", "2024.02.03"], "2024-02-03"),
+    ("release_date", ["2024.02.04", "2024.02.03"], "2024-02-03"),
+    ("order month", ["2024-02", "2024-01"], "2024-01-01"),
+    ("week", ["2025/01/13", "2025/01/06"], "2025-01-06"),        # the week that begins on
+])
+def test_what_is_clearly_a_date_is_read_as_one(col, cells, first):
+    """Fails where the care for versions and scores leaves a plain date a name, or asks about 05.03.2026."""
+    c = chart(f"{col},v\n" + "".join(f"{x},{i}\n" for i, x in enumerate(cells)), x=col, y="v")
+    assert c["kind"] == "time" and xs(c)[0] == f"{first} 00:00:00"
+
+
+def test_a_short_year_in_a_date_column_is_still_asked_about():
+    """Fails where 3/2/26 under "Date" is guessed."""
+    with pytest.raises(RC.ChartError, match="day/month or as month/day"):
+        chart("Date,v\n3/2/26,1\n4/2/26,2\n", x="Date", y="v")
+
+
+@pytest.mark.parametrize("ends, first, last", [
+    (["2025-01", "2025-03"], "2025-01-05", "2025-03-31 18:00:00"),
+    ("Feb 2025 to Feb 2025", "2025-02-10", "2025-02-28 23:30:00"),
+    (["2025", "2025"], "2025-01-05", "2025-12-31 23:00:00"),
+    ([2024, 2025], "2024-12-31", "2025-12-31 23:00:00"),
+    (["2025-02-10", "2025-03-01"], "2025-02-10", "2025-02-28 23:30:00"),
+])
+def test_a_month_or_year_at_the_end_of_the_range_is_shown_whole(ends, first, last):
+    """Fails where x_range 2025-01 to 2025-03 stops at the 1st of March, and where 2025 is no range at all."""
+    rows = ("2024-12-31", "2025-01-05", "2025-02-10", "2025-02-28 23:30", "2025-03-31 18:00", "2025-12-31 23:00", "2026-01-01")
+    c = chart("t,v\n" + "".join(f"{r},{i}\n" for i, r in enumerate(rows)), x="t", y="v", x_range=ends)
+    assert xs(c)[0][:10] == first and xs(c)[-1] == last
 
 
 def test_quarters_and_weeks_run_forward():
@@ -324,6 +446,27 @@ def test_the_title_is_not_printed_twice(tmp_path):
     assert ">T</h2>" in out                                                                  # a later section is a section
 
 
+def test_the_title_is_not_printed_twice_by_the_text_either(tmp_path):
+    """Fails where the heading and the first line both say the title, or a lone text starts with "# Title"."""
+    text = "# Quarterly review\n\nIntro.\n"
+    for secs in ([{"heading": "Quarterly review", "body": text}], [{"heading": "", "body": text}],
+                 [{"heading": "Overview", "body": text}], RP._normalise_sections(text, None, None),
+                 RP._normalise_sections(None, text, None)):
+        out = page(tmp_path, secs, title="Quarterly Review").html
+        assert out.lower().count("quarterly review") == 2 and "Intro." in out                 # <title> and <h1>
+    out = page(tmp_path, [{"heading": "", "body": "# Other\n\nx"}, {"heading": "B", "body": "# T\n\nx"}]).html
+    assert ">Other</h3>" in out and ">T</h3>" in out                                         # these say something new
+    out = page(tmp_path, [{"heading": "Learning C#", "body": "## Learning C#\n\nx"}]).html
+    assert out.count("Learning C#") == 1
+
+
+def test_a_code_block_given_line_by_line_stays_one_block(tmp_path):
+    """Fails where a body given as a list of lines doubles every line break of its code."""
+    lines = ["Run:", "```sh", "cd app", "", "# a comment", "make", "```", "Then wait.", "~~~", "a", "```", "b", "~~~", "End."]
+    assert RP._joined(lines) == ("Run:\n\n```sh\ncd app\n\n# a comment\nmake\n```\n\nThen wait.\n\n~~~\na\n```\nb\n~~~\n\nEnd.")
+    assert RP._joined(["```\na\n```", "x", "```one line```", "y"]) == "```\na\n```\n\nx\n\n```one line```\n\ny"
+
+
 def test_a_body_given_as_a_list_is_text(tmp_path):
     """Fails where the page shows ['one', 'two']."""
     got = RP._normalise_sections([{"heading": "A", "body": ["one", "two", "| a |", "|---|", "| 1 |", "- p", "- q"]}], None, None)
@@ -352,3 +495,28 @@ def test_a_report_counts_as_a_change_of_the_workspace():
     """Fails where the request goes on with a listing and pages from before the PDF was written."""
     from ghost_agent.core.request_effects import may_change_workspace
     assert may_change_workspace("report_pdf", {"title": "T"}, False) and not may_change_workspace("recall", {}, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool, listings", [("report_pdf", 2), ("recall", 1)])
+async def test_the_next_turn_lists_the_workspace_again_after_a_report(tool, listings):
+    """Fails where the model still sees the listing from before r.pdf was written, and says there is no such file."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from tests.helpers import make_agent
+    call = {"choices": [{"message": {"content": None, "tool_calls": [{
+        "id": "c1", "type": "function", "function": {"name": tool, "arguments": json.dumps({"title": "T", "query": "q"})}}]}}]}
+    done = {"choices": [{"message": {"content": "Done.", "tool_calls": []}}]}
+    turns = []
+
+    async def model(payload, **kw):
+        turns.append(payload)
+        return call if len(turns) == 1 else done
+    agent = make_agent()
+    agent.context.llm_client.chat_completion = model
+    agent.available_tools[tool] = AsyncMock(return_value="SUCCESS: done")
+    listing = AsyncMock(return_value="no files")
+    with patch("ghost_agent.tools.file_system.tool_list_files", new=listing), patch("ghost_agent.core.agent.pretty_log"):
+        await agent.handle_chat({"messages": [{"role": "user", "content": "Write a python script, then a PDF report"}],
+                                 "model": "m"}, background_tasks=MagicMock())
+    assert agent.available_tools[tool].await_count == 1 and len(turns) >= 2
+    assert listing.await_count == listings
