@@ -761,6 +761,23 @@ def test_a_connection_that_went_silent_is_read_again(web, opened):
     assert pg.evaluate("window.__let") == 1, "the dead one is let go: a browser has six connections for a server"
 
 
+@pytest.mark.parametrize("who,cuts", [("owner", [20, 10]), ("owner", [20, 10, 12, 8]), ("member", [20, 10, 12, 8])], ids=["then whole", "always, stored", "always, not stored"])
+def test_half_a_reply_never_stands_as_the_whole_one(web, opened, who, cuts):
+    """Fails where a finished reply is read again, that line is cut as well, and the part that came is shown as all there is."""
+    web.chat = lambda body: words(60, .001)
+    web.cuts = [(n, "cut") for n in cuts]
+    pg = opened()
+    pg.select_option("#who", who)
+    ask(pg)
+    idle(pg)
+    said, log = pg.inner_text(".say").split(), pg.inner_text("#log")
+    if who == "member":                                         # nobody has the rest: then it says so
+        assert "cut off" in log and pg.locator(".again").count() == 1
+        assert said[:8] == [f"word{i}" for i in range(8)]
+    else:
+        assert said == [f"word{i}" for i in range(60)] and "cut off" not in log
+
+
 NOT_SURE = "Stop was not confirmed. Ghost may still be working."
 
 

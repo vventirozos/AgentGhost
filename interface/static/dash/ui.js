@@ -306,11 +306,13 @@ export function initUI(stage){
   async function run(T,first){ let clean=false, error='';
     try{ T.sure=clean=await readStream(await first(),handlers(T)); }catch(e){ error=e.message||String(e); } if(leaving) return;
     // the line dropped while the agent still works: the server keeps the whole stream, so read it again from the start
-    let lost=Date.now(), gone=false;
+    let lost=Date.now(), gone=false, short=0;
     for(let n=0;!clean&&!T.stopped&&!T.failed&&!T.ended&&T.task;n++){ if(Date.now()-lost>RETRY_MS){ T.kept=true; error='The connection was lost and did not come back. Ghost may still be working: reload the page to pick the request up.'; break; }
       T.gap=true; say('Reconnecting',3); await nap(Math.min(8000,700*2**Math.min(n,5))); if(T.stopped||T.ended) break;
       try{ const st=await api.state(T.task); if(!st.exists||st.cancelled){ error=st.exists?'The request was stopped.':'The agent no longer has this request.'; gone=!st.exists; break; }
-        const r=await api.resume(T.task), since=Date.now(); lostAt(T); const was=T.answering; let quiet=0; try{ T.sure=clean=await readStream(r,handlers(T)); }catch(e){ quiet=e.quiet||0; throw e; } finally{ if(Date.now()-since-quiet>30000){ lost=Date.now(); n=-1; } } error=''; if(!clean&&st.done){ clean=was||!!visible(T); break; } }catch(e){ error=e.message||String(e); } }
+        const r=await api.resume(T.task), since=Date.now(); lostAt(T); let quiet=0; try{ T.sure=clean=await readStream(r,handlers(T)); }catch(e){ quiet=e.quiet||0; throw e; } finally{ if(Date.now()-since-quiet>30000){ lost=Date.now(); n=-1; } } error=''; 
+        // over at the agent, and yet the end mark did not come: this line was cut too. Read again; after three times the agent's stored copy is the reply (below)
+        if(!clean&&!T.failed&&st.done&&++short>2){ gone=true; error='It did not come through whole.'; break; } }catch(e){ error=e.message||String(e); } }
     if(T.ended) return;
     // the web server forgot the request (it restarted, or the reply is older than it keeps): what the agent stored is the reply
     if(gone&&!T.stopped){ const kept=await storedReply(T); if(T.ended) return; if(kept){ lostAt(T); T.acc=kept.text; T.prefix=kept.prefix; T.dirty=true; T.speech+=unsaid(T,''); clean=_isCleanReply(kept.text); error=clean?'':'The request was interrupted. This is what Ghost had written.'; } }
