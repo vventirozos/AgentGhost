@@ -840,7 +840,9 @@ TOOL_DEFINITIONS.append({
                         "type": "object",
                         "properties": {
                             "heading": {"type": "string", "description": "Section heading. May be empty."},
-                            "body": {"type": "string", "description": "Markdown: paragraphs, lists, tables, code."},
+                            "body": {"type": "string", "description": "Markdown: paragraphs, lists, tables, code. Formulas "
+                                                                        "are not drawn: write them in words or plain signs (x² + y²), "
+                                                                        "not LaTeX."},
                             "charts": {
                                 "type": "array",
                                 "description": "Charts shown after the body, drawn from a file in the workspace.",
