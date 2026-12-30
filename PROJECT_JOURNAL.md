@@ -65334,3 +65334,7 @@ Each of the five parts was "not ready" at its first reading; all were ready at t
 - Page at /: a reply could land in the conversation opened during the second between two attempts.
 - Labs service: Docker answers exit 0 with empty output under load; a put that had worked was reported as failed.
 - Labs, agent's side: after a deploy whose answer was lost, the next put shipped the OLD folder.
+
+Open after the second reading: on the page at `/`, a conversation left in the second after a cut and opened again while its request still runs shows neither the question nor any sign of work until the request ends (ask `/api/turns` when a conversation is opened). On /dash the row "There is no answer to this" stays until the conversation is read again.
+
+Deployed 12-30: labs host first (backup `/opt/ghost-labs-backups/pre-5bj.tgz`, images `static` and `web` rebuilt, the first `-prev` images ever made there; integration tests 40 of 40 on the machine), then the agent, the page and the Slack bot.
