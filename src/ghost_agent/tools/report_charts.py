@@ -271,8 +271,10 @@ _DAY_NAMED_RE = re.compile(r"(?:(\d{1,2})[ /-])?" + _MONTH + r"[ /-]" + _YEAR + 
 _NAMED_DAY_RE = re.compile(_MONTH + r" (\d{1,2}),? " + _YEAR + _CLOCK_TAIL, re.I)
 #: columns whose 2025-07 is the 7th week, and whose 2024.01.04 or 2024-01 is a version or a number of something
 _WEEK_NAME_RE = re.compile(r"week|(?:^|[_\W])(?:wk|kw|cw|yw)(?:$|[_\W])", re.I)
-_NUMBERED_NAME_RE = re.compile(r"version|release|build|issue|invoice|ticket|batch|(?:^|[_\W])(?:ver|v|part|sku|model|item|code|id"
+_NUMBERED_NAME_RE = re.compile(r"(?:version|release|build|issue|invoice|ticket|batch)(?!d)|(?:^|[_\W])(?:ver|v|part|sku|model|item|code|id"
                                r"|ref|no|nr|num|number|lot|case|order|tag)(?:$|[_\W])", re.I)
+#: more columns in which 28/03/26 is a day and no score
+_SHORT_DATE_NAME_RE = re.compile(r"(?:^|[_\W])(?:posted|booked|booking|transaction|when|valuta)(?:$|[_\W])", re.I)
 
 
 def _iso(cell: Any, day_first: Optional[bool]) -> Any:
@@ -307,12 +309,12 @@ def _dates_in(cells: list, col: str) -> Tuple[list, Optional[bool]]:
     months = [m for m in map(_YEAR_MONTH_RE.match, text) if m]
     if months and _WEEK_NAME_RE.search(col):
         return cells, None
-    if (_NUMBERED_NAME_RE.search(col) and not dated and "month" not in col.lower()
-            and (months or any(map(_YEAR_FIRST_RE.match, text)))):
+    if (_NUMBERED_NAME_RE.search(col) and not dated and not re.search("month|year", col, re.I)
+            and (months or any(t[4] == "." for t in text if _YEAR_FIRST_RE.match(t)))):
         return cells, None
     last = [m for m in map(_YEAR_LAST_RE.match, text) if m]
     # 3/2/20 is a score as well: a year of two digits needs a column named like a date, or a clock time beside it
-    last += [m for m in map(_YEAR_SHORT_RE.match, text) if m and (dated or m.group(5))]
+    last += [m for m in map(_YEAR_SHORT_RE.match, text) if m and (dated or m.group(5) or _SHORT_DATE_NAME_RE.search(col))]
     day_first = None
     if last and len(last) > len(text) * 0.8:
         pairs = [(int(m.group(1)), int(m.group(3))) for m in last]

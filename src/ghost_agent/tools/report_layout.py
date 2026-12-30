@@ -77,7 +77,7 @@ pre { background: #f6f6f6; border: .5pt solid #e2e2e2; padding: 7pt 9pt; margin:
 blockquote { margin: 6pt 0 9pt; padding: 1pt 0 1pt 10pt; border-left: 2.5pt solid #ccc; color: #444; }
 hr { border: 0; border-top: .5pt solid #ccc; margin: 12pt 0; }
 @page wide { size: A4 landscape; }
-.wide { page: wide; } .cut { overflow-x: clip; }
+.wide { page: wide; } .cut { overflow-x: clip; } .wide .summary { break-inside: auto; }
 table.small { font-size: 7.5pt; } table.small th, table.small td { padding: 3pt 4pt; }
 table.least { font-size: 6pt; } table.least th, table.least td { padding: 2pt 2.5pt; }
 ul > li.task { list-style: none; margin-left: -13pt; }
@@ -663,6 +663,7 @@ def finish_pdf(pdf: bytes, r: Report, title: str, author: str) -> Tuple[bytes, i
 def _number_contents(doc) -> None:
     """Chromium links each contents line to its heading; the page it lands on is written at the line's end."""
     import pymupdf
+    found = False                                                # a long summary may stand on pages of its own before
     for p in range(min(doc.page_count, 6)):
         page = doc[p]
         done = False
@@ -673,8 +674,8 @@ def _number_contents(doc) -> None:
             text = str(target + 1)
             page.insert_text((box.x1 - pymupdf.get_text_length(text, "helv", 10), box.y1 - box.height * 0.3), text,
                              fontname="helv", fontsize=10, color=(0.4, 0.4, 0.4))
-            done = True
-        if not done and p:
+            done = found = True
+        if found and not done:
             break
 
 

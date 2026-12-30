@@ -137,6 +137,25 @@ def test_a_table_in_the_summary_stays_in_its_box(tmp_path, chromium, columns):
         assert all(w[2] <= p.rect.width - 51 - 12 + 1 for w in cells_of(p))        # 18 mm of page, 12 pt of box
 
 
+def test_a_long_summary_with_a_wide_table_starts_under_the_title(tmp_path, chromium):
+    """Fails where the title stands alone on page 1, and where the contents after a long summary have no page numbers."""
+    text = "\n\n".join(["Some ordinary text about the service and its load in the last quarter. " * 6] * 4)
+    r = page(tmp_path, [{"heading": f"Part {i}", "body": text} for i in range(6)], summary=f"{text}\n\n{table(14, 12)}\n\n{text}",
+             toc=True)
+    out = tmp_path / "long.pdf"
+    assert RR.print_page(r.html, r.footer, str(out)) == []
+    doc = pymupdf.open(stream=RL.finish_pdf(out.read_bytes(), r, "T", "")[0])
+    assert "Some ordinary text" in doc[0].get_text()
+    at = next(p for p in doc if "Contents" in p.get_text())
+    assert at.number > 1                                         # pages without contents stand before it
+    lines = [ln.split() for ln in at.get_text().split("Contents")[1].splitlines()]
+    starts = [next(p.number + 1 for p in doc if p.number >= at.number and any(
+        s["size"] > 12 and s["text"].strip() == f"Part {i}" for b in p.get_text("dict")["blocks"]
+        for ln in b.get("lines", []) for s in ln["spans"])) for i in range(6)]
+    numbers = [int(ln[0]) for ln in lines if len(ln) == 1 and ln[0].isdigit()]
+    assert numbers[-6:] == starts
+
+
 def test_a_table_cut_in_the_summary_counts_the_columns_its_box_shows(tmp_path, chromium):
     """Fails where a table is cut and the answer says that 23 of its 23 columns are whole."""
     seen = set()
@@ -297,6 +316,8 @@ def test_what_is_no_date_stays_a_name():
     ("grade", ["20/10/10", "10/20/10"]),                         # fertiliser
     ("game", ["3/2/20", "6/4/10"]),
     ("game", ["13/2/20", "6/4/10"]),
+    ("Transactions", ["13/2/20", "6/4/10"]),
+    ("invoice", ["2025-03", "2025-02"]),
 ])
 def test_in_doubt_a_label_stays_a_label(col, cells):
     """Fails where version 2024.1.4 is drawn as "04 Jan" and part 1001-02 as "Feb 1001", or where a score is refused."""
@@ -312,6 +333,18 @@ def test_in_doubt_a_label_stays_a_label(col, cells):
     ("release_date", ["2024.02.04", "2024.02.03"], "2024-02-03"),
     ("order month", ["2024-02", "2024-01"], "2024-01-01"),
     ("week", ["2025/01/13", "2025/01/06"], "2025-01-06"),        # the week that begins on
+    ("issued", ["2025-03", "2025-02"], "2025-02-01"),
+    ("invoiced", ["2025-03", "2025-02"], "2025-02-01"),
+    ("Released on", ["2025-03", "2025-02"], "2025-02-01"),
+    ("model year", ["2025-03", "2025-02"], "2025-02-01"),
+    ("released", ["2025/03/28", "2025/03/02"], "2025-03-02"),
+    ("Order", ["2025/03/28", "2025/03/02"], "2025-03-02"),
+    ("Posted", ["28/03/26", "01/03/26"], "2026-03-01"),
+    ("Booked on", ["28/03/26", "01/03/26"], "2026-03-01"),
+    ("Booking", ["28/03/26", "01/03/26"], "2026-03-01"),
+    ("Transaction", ["28/03/26", "01/03/26"], "2026-03-01"),
+    ("When", ["3/28/26", "3/1/26"], "2026-03-01"),
+    ("valuta", ["28/03/26", "01/03/26"], "2026-03-01"),
 ])
 def test_what_is_clearly_a_date_is_read_as_one(col, cells, first):
     """Fails where the care for versions and scores leaves a plain date a name, or asks about 05.03.2026."""
@@ -476,6 +509,12 @@ def test_a_body_given_as_a_list_is_text(tmp_path):
     assert "not text but data" in out and not (tmp_path / "r.pdf").exists()
     make(tmp_path, sections=[{"heading": "A", "body": "x"}], summary=["first", "second"])
     assert "['first'" not in pymupdf.open(tmp_path / "r.pdf")[0].get_text()
+
+
+def test_a_note_given_line_by_line_is_one_quote():
+    """Fails where "> [!NOTE]" and its text, two lines of a list, print as two quotes."""
+    joined = RP._joined(["Before.", "> [!NOTE]", "> Hot.", "After."])
+    assert joined == "Before.\n\n> [!NOTE]\n> Hot.\n\nAfter." and RM.to_html(joined).count("<blockquote>") == 1
 
 
 def test_a_missing_data_file_names_those_that_are_there(tmp_path):

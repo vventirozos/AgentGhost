@@ -283,8 +283,8 @@ def _joined(text: Any) -> str:
         return str(text)
     out = fence = ""
     for part in (str(p) for p in text if p is not None):
-        # the lines of one code block, the rows of one table and the points of one list stay together
-        near = fence or any(re.match(kind, part) and re.match(kind, out.rsplit("\n", 1)[-1]) for kind in (r"\s*\|", r"\s*(?:[-*+]|\d+[.)])\s"))
+        # the lines of one code block, the rows of one table and the points of one list or quote stay together
+        near = fence or any(re.match(kind, part) and re.match(kind, out.rsplit("\n", 1)[-1]) for kind in (r"\s*\|", r"\s*>", r"\s*(?:[-*+]|\d+[.)])\s"))
         out += ("" if not out else "\n" if near else "\n\n") + part
         for mark, more in re.findall(r"^\s*(`{3,}|~{3,})(.*)$", part, re.M):
             if not fence:
