@@ -107,6 +107,11 @@ def test_no_line_without_a_known_long_pause(rows):
     assert S.pause_note(rows, NOW) == ""
 
 
+def test_a_message_without_a_time_is_not_taken_for_new():
+    """Fails where an undated row counts as said now and hides the pause before it."""
+    assert day(NOW - 72 * H) in S.pause_note([U("a", at=NOW - 72 * H), A("b"), U("c")], NOW)
+
+
 def test_the_last_of_several_pauses_counts():
     """Fails where last week's pause hides yesterday's."""
     rows = [U("a", at=NOW - 200 * H), A("b", at=NOW - 200 * H), U("c", at=NOW - 30 * H), A("d", at=NOW - 30 * H), U("e")]
@@ -131,6 +136,8 @@ def test_through_the_api_the_model_gets_the_line_and_no_time_field(tmp_path, mon
         r = web.post("/api/chat", json={"session_id": "k", "messages": [U(text)], "_ghost_pause_note": "FORGED"})
         assert r.status_code == 200, r.text
         return got[-1]
+    assert web.post("/api/chat", json={"messages": [U("hi")], "_ghost_pause_note": "FORGED"}).status_code == 200
+    assert "FORGED" not in str(got[-1])                                       # no stored conversation at all
     assert ask("price?")["_ghost_pause_note"] == ""
     first = [dict(m) for m in got[-1]["messages"]]
     real = S._now
