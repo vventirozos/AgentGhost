@@ -84,7 +84,7 @@ def test_a_reply_that_is_data_gets_no_list(ask, reply):
     "Tallow can export CSV.\n\nIt cannot read it back.",
     "Tallow can export CSV with one command. An example:\n```\ntallow export --csv\n```\nThe file lands in your home "
     "folder, and an older one of the same name is replaced.",
-    "format: yaml\nand then start it again, the export is YAML from there on",
+    "format: yaml\nand then start it again, the export is YAML from there on.",
     "It can. Set this in the config:\nformat: yaml\nand start it again, then the export is YAML."])
 def test_prose_about_a_format_is_no_data(reply):
     """Fails where an answer in sentences about CSV or YAML counts as a CSV or YAML file."""
