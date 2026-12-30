@@ -23,6 +23,7 @@ errors (the tool must work with the inventory unavailable).
 """
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
@@ -47,6 +48,11 @@ CREATE TABLE IF NOT EXISTS labs (
     leftovers    TEXT NOT NULL DEFAULT '',
     leaf         TEXT NOT NULL DEFAULT '',
     expires_hard REAL
+);
+CREATE TABLE IF NOT EXISTS deploys (
+    lab_id TEXT PRIMARY KEY,
+    spec   TEXT NOT NULL,
+    at     REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS labs_owner ON labs(owner);
 """
@@ -95,8 +101,28 @@ class LabInventory:
             with self._lock, self._connect() as c:
                 c.execute("UPDATE labs SET destroyed_at = ?, destroyed_by = ? WHERE lab_id = ? "
                           "AND destroyed_at IS NULL", (time.time(), by or "", lab_id))
+                c.execute("DELETE FROM deploys WHERE lab_id = ?", (lab_id,))
         except Exception:  # noqa: BLE001
             logger.warning("lab inventory: destroy not recorded", exc_info=True)
+
+    def note_deploy(self, lab_id: str, spec: Dict[str, Any]) -> None:
+        """§5BK: how a kept app was last deployed (``folder`` relative to the workspace, and the deploy's own params):
+        a later `lab put` into its code repeats exactly that deploy."""
+        try:
+            with self._lock, self._connect() as c:
+                c.execute("INSERT OR REPLACE INTO deploys (lab_id, spec, at) VALUES (?,?,?)",
+                          (lab_id, json.dumps(spec), time.time()))
+        except Exception:  # noqa: BLE001
+            logger.warning("lab inventory: deploy not recorded", exc_info=True)
+
+    def deploy_spec(self, lab_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            with self._lock, self._connect() as c:
+                r = c.execute("SELECT spec FROM deploys WHERE lab_id = ?", (lab_id,)).fetchone()
+            spec = json.loads(r["spec"]) if r else None
+            return spec if isinstance(spec, dict) else None
+        except Exception:  # noqa: BLE001
+            return None
 
     def set_expiry(self, lab_id: str, expires_hard: Optional[float]) -> None:
         """§4UD F10: the hard expiry of a live row; None clears it (`lab keep`: a kept machine has none)."""

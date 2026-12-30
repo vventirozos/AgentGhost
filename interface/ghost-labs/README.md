@@ -109,6 +109,7 @@ lab new python-pg      # any template; --no-shell to only create
 lab ls | lab templates
 lab sh [LAB] [MEMBER]  # bash -l in a member;  lab psql [LAB] [-- ARGS]
 lab keep LAB NAME      # kept database, reachable over the tailnet (prints the psql line)
+lab secret APP NAME    # sets a secret of a kept app of any project: asks for the value (or reads it from a pipe)
 lab rm LAB [--kept]    # a kept lab needs --kept + its id typed, and drops its data
 ```
 
