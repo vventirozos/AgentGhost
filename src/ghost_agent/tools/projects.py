@@ -8245,12 +8245,17 @@ async def tool_manage_projects(
             results = await research_project(
                 context, project_id, topics=topics, max_topics=max_topics)
             ok_results = [r for r in results if r.ok]
+            failed = [{"topic": r.topic, "error": r.error} for r in results if not r.ok]   # §5BL: told, not dropped
+            if failed and not ok_results:
+                return _err("research failed, nothing was saved: "
+                            + "; ".join(f"{f['topic']}: {f['error']}" for f in failed)[:900])
             return _ok({
                 "researched": [
                     {"topic": r.topic, "path": r.path, "sources": len(r.sources)}
                     for r in ok_results
                 ],
                 "count": len(ok_results),
+                **({"failed": failed} if failed else {}),
                 "agent_instruction": (
                     "Auto-derived and researched the topics above; each brief is "
                     "saved in research/ in the project workspace and surfaced "

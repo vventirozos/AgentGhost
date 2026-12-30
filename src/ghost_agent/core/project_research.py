@@ -240,7 +240,7 @@ def _extract_sources(search_output: str) -> List[str]:
     # §4PG (R3-5): only a marker the TOOL wrote — at the start of its own
     # line — counts; a snippet carrying "[Source: …]" could plant a source
     for m in re.findall(r"^\s*\[Source:\s*([^\]\n]+)\]", search_output, flags=re.MULTILINE):
-        u = m.strip()
+        u = m.strip().split(" — ", 1)[0]          # §5BL: "<url> — Wikipedia" is the url and a tag
         if u and u != "#" and u not in seen:
             seen.append(u)
     return seen
@@ -619,7 +619,7 @@ def parse_search_results(output: str) -> List[Dict[str, str]]:
     dicts. Anything else (error strings, empty output) parses to []."""
     out: List[Dict[str, str]] = []
     for m in _SEARCH_BLOCK_RE.finditer(output or ""):
-        url = m.group("url").strip()
+        url = m.group("url").strip().split(" — ", 1)[0]
         if not url or url == "#":
             continue
         out.append({"title": " ".join(m.group("title").split()),
@@ -836,10 +836,53 @@ async def _llm_complete(context, prompt: str, *, max_tokens: int,
         return ""
 
 
+#: §5BL: the most of a topic's search output the summariser reads, over all its queries (it was the first
+#: 6,000 characters: the pages web_search had opened, and a whole second query, were cut off)
+SUMMARY_INPUT_CHARS = 30_000
+#: what a small context keeps back for the instructions and the answer, in tokens
+_SUMMARY_RESERVE_TOKENS = 2_500
+
+
+def _summary_room(context) -> int:
+    """How many characters of search output fit the configured context (two characters a token: the safe side)."""
+    try:
+        ctx = int(getattr(getattr(context, "args", None), "max_context", 0) or 0)
+    except (TypeError, ValueError):
+        ctx = 0
+    if ctx <= 0:
+        return SUMMARY_INPUT_CHARS
+    return max(1_000, min(SUMMARY_INPUT_CHARS, (ctx - _SUMMARY_RESERVE_TOKENS) * 2))
+
+
+def _pages_first(output: str) -> str:
+    """One search's output with the pages the tool OPENED before the snippets: a cut takes the snippets."""
+    try:
+        from ..tools.search import without_read_section
+        listing = without_read_section(output)
+    except Exception:  # noqa: BLE001 — the order is a nicety
+        return output
+    pages = output[len(listing):].strip()
+    return f"{pages}\n\nSEARCH SNIPPETS:\n{listing.strip()}" if pages and listing.strip() else output
+
+
+def summary_input(outputs: List[str], limit: int) -> str:
+    """The searches of one topic as the summariser reads them: at most ``limit`` characters, split evenly; what
+    a short one leaves goes to the longer ones."""
+    parts = [_pages_first(str(o)) for o in outputs if str(o or "").strip()]
+    room, left = max(0, int(limit) - 2 * max(0, len(parts) - 1)), len(parts)
+    cut: Dict[int, str] = {}
+    for i in sorted(range(len(parts)), key=lambda k: len(parts[k])):
+        cut[i] = parts[i][: room // left]
+        room -= len(cut[i])
+        left -= 1
+    return "\n\n".join(cut[i] for i in range(len(parts)))
+
+
 async def _summarize(context, topic: str, proj: Dict[str, Any],
                      search_output: str,
                      llm_summarizer: Optional[Callable[..., Awaitable[str]]],
-                     *, background: bool = False) -> str:
+                     *, background: bool = False, outputs: Optional[List[str]] = None) -> str:
+    """``outputs``: the searches ``search_output`` was joined from, when there were several."""
     if llm_summarizer is not None:
         from .llm import BackgroundDeferred
         try:
@@ -860,7 +903,7 @@ async def _summarize(context, topic: str, proj: Dict[str, Any],
             "(3-5 sentences) and '## Key findings' (3-7 bullet points). Be "
             "factual and specific; do NOT invent facts or sources. Output "
             "ONLY the Markdown.\n\n"
-            f"SEARCH RESULTS:\n{search_output[:6000]}"
+            f"SEARCH RESULTS:\n{summary_input(outputs or [search_output], _summary_room(context))}"
         )
         out = await _llm_complete(context, prompt, max_tokens=1500,
                                   temperature=0.3, timeout=120,
@@ -877,6 +920,7 @@ async def _persist(context, project_id: str, topic: str, search_output: str, *,
                    llm_summarizer: Optional[Callable[..., Awaitable[str]]] = None,
                    background: Optional[bool] = None,
                    slug: Optional[str] = None,
+                   outputs: Optional[List[str]] = None,
                    ) -> ResearchResult:
     """Summarise an already-fetched search output and write the brief.
 
@@ -904,7 +948,7 @@ async def _persist(context, project_id: str, topic: str, search_output: str, *,
         return ResearchResult(False, topic, error="no workspace for project")
 
     summary_md = await _summarize(context, topic, proj, search_output,
-                                  llm_summarizer, background=background)
+                                  llm_summarizer, background=background, outputs=outputs)
     sources = _extract_sources(search_output)[:12]
     # §4QA: the task's declared research/<name>.md names the file — kept
     # EXACTLY when it is a plain name (recursion_depth stays snake_case, or
@@ -1019,7 +1063,8 @@ async def research_topic(context, project_id: str, topic: str, *,
     ``queries`` overrides the search terms (defaults to the topic itself).
     Falls back to the tool registry for search when ``tool_runner`` is
     omitted; with no runner available it still writes a (sourceless) brief
-    so the topic is recorded. ``background=None`` auto-detects the
+    so the topic is recorded. When no search returned anything usable the
+    result is ``ok=False`` with the reason, and nothing is written. ``background=None`` auto-detects the
     invocation context ONCE, up front — before the searches — so a run
     that started idle keeps parking its LLM calls behind a user turn that
     arrives mid-run (see :func:`_idle_invocation`).
@@ -1031,7 +1076,11 @@ async def research_topic(context, project_id: str, topic: str, *,
     runner = _resolve_runner(context, tool_runner)
     from .llm import BackgroundDeferred
     chunks: List[str] = []
+    refused = ""
     if runner is not None:
+        # §5BL: the advancer's two checks — a failed or off-topic search is not a finding. Its error text was
+        # summarised, saved and listed as research already done
+        from .project_advancer import _looks_like_failure, _research_output_usable
         for q in (queries or [topic])[:2]:
             try:
                 out = await runner("web_search", {"query": str(q)[:200]})
@@ -1039,12 +1088,18 @@ async def research_topic(context, project_id: str, topic: str, *,
                 raise
             except Exception as e:
                 logger.warning("research search failed: %s", e)
+                refused = str(e) or type(e).__name__
                 continue
-            if out and isinstance(out, str):
+            if isinstance(out, str) and not _looks_like_failure(out) and _research_output_usable(out):
                 chunks.append(out)
+            else:
+                refused = str(out or "") or "the search returned nothing"
+        if not chunks:
+            return ResearchResult(False, topic, error="no usable search result, so no note was written: "
+                                  + " ".join(refused.split())[:300])
     return await _persist(context, project_id, topic, "\n\n".join(chunks),
                           task_id=task_id, llm_summarizer=llm_summarizer,
-                          background=background)
+                          background=background, outputs=chunks)
 
 
 # ------------------------------------------------------------------ topic discovery
