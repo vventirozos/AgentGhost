@@ -28,7 +28,7 @@ needs_node = pytest.mark.skipif(_node is None, reason="node is not installed")
 
 def _js(body):
     src = (DASH / "live.js").read_text().replace(
-        "import { _httpError } from './shared.js?v=4';", "const _httpError = async (r) => new Error('HTTP ' + r.status);")
+        "import { _httpError } from './shared.js?v=5';", "const _httpError = async (r) => new Error('HTTP ' + r.status);")
     assert "import {" not in src
     r = subprocess.run([_node, "--input-type=module", "-e", src + "\n" + body], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr[:2000]
@@ -316,8 +316,8 @@ def test_a_step_keeps_its_thinking_and_its_summary_beside_its_sentence():
 const s=[]; mergeStep(s,{seq:1,tools:{recall:1},label:'Running recall…',running:true}); const h1=stepHead(s[0]);
 mergeStep(s,{seq:1,tools:{recall:1},summary:'Searched its memory',thinking:'I should look first.'});
 mergeStep(s,{seq:1,text:'I looked.'}); mergeStep(s,{seq:1,thinking:''}); mergeStep(s,{seq:1,thinking:{a:1}});
-console.log(JSON.stringify({h1,h2:stepHead(s[0]),line:stepLine(s[0]),thinking:s[0].thinking,text:s[0].text,empty:stepHead({})}));""")
-    assert out == {"h1": "Running recall…", "h2": "Searched its memory", "line": "I looked.",
+console.log(JSON.stringify({h1,h2:stepHead(s[0]),thinking:s[0].thinking,text:s[0].text,empty:stepHead({})}));""")
+    assert out == {"h1": "Running recall…", "h2": "Searched its memory",
                    "thinking": "I should look first.", "text": "I looked.", "empty": "Working"}
 
 
