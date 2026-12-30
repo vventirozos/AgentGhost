@@ -71,7 +71,7 @@
   <div class="scroll"><table>
     <thead><tr><th>Function</th><th>Effect</th></tr></thead>
     <tbody>
-      <tr><td><code>async research_topic(context, project_id, topic, *, tool_runner=None, llm_summarizer=None, queries=None, task_id=None)</code></td><td>Research ONE topic: run web search(es), summarise, persist the brief. Falls back to the tool registry for search and to <code>context.llm_client</code> for summarisation; with neither it still writes a (sourceless) brief so the topic is recorded.</td></tr>
+      <tr><td><code>async research_topic(context, project_id, topic, *, tool_runner=None, llm_summarizer=None, queries=None, task_id=None)</code></td><td>Research ONE topic: run web search(es), summarise, persist the brief. Falls back to the tool registry for search and to <code>context.llm_client</code> for summarisation; with no search runner at all it still writes a (sourceless) brief so the topic is recorded. When every search failed, was off-topic or came back empty, the result is <code>ok=False</code> with the reason and nothing is written (&sect;5BL; a refused search used to be summarised and listed as research done). One usable query is enough.</td></tr>
       <tr><td><code>async research_project(context, project_id, *, topics=None, max_topics=5, ...)</code></td><td>Research several topics. When <code>topics</code> is empty, auto-derives them via <code>propose_topics</code>.</td></tr>
       <tr><td><code>async propose_topics(context, project_id, n=5, ...)</code></td><td>LLM-derive up to <em>n</em> distinct topics from the project goal + open tasks. Fallback when no LLM: the open task descriptions, then the goal.</td></tr>
       <tr><td><code>async persist_research_from_output(context, project_id, topic, search_output, *, task_id=None)</code></td><td>Turn a search output already in hand into a brief — used by the autoadvancer so it doesn't search twice.</td></tr>
@@ -130,7 +130,7 @@
   never mistaken for a build target the model must grow.</p>
 
   <h2>Robustness</h2>
-  <p>Every path degrades and never raises into the caller: missing LLM → heuristic summary (the top result titles); missing search runner → sourceless brief; missing workspace → a clean <code>ok=False</code> result. The autoadvance hook is wrapped so a research failure can't break a tick.</p>
+  <p>Every path degrades and never raises into the caller: missing LLM → heuristic summary (the top result titles); missing search runner → sourceless brief; no usable search result → <code>ok=False</code>, no file, and <code>manage_projects action=research</code> names the topics that failed; missing workspace → a clean <code>ok=False</code> result. The autoadvance hook is wrapped so a research failure can't break a tick.</p>
   <p>The summariser and topic-proposer issue a <strong>no-think</strong> utility completion (<code>_llm_complete</code>): a plain foreground <code>chat_completion</code> with thinking disabled — the <code>/no_think</code> soft-switch + <code>chat_template_kwargs:{enable_thinking:false}</code> hard-switch + a system nudge, mirroring <a href="../memory/dream.html">core.dream</a>. This matters because the upstream runs as a reasoning model (this note dates from <code>--deep-reason</code>, now a no-op, §4NN): a utility call with thinking left ON burns the entire token budget inside <code>&lt;think&gt;</code> and returns an <em>empty</em> <code>content</code> (verified live: <code>finish_reason=length</code>, all completion tokens spent on <code>reasoning_content</code>), which silently dropped the summary to the title-list fallback. Responses are still defensively cleaned — <code>_strip_think</code> removes any stray <code>&lt;think&gt;</code> block and <code>_message_text</code> salvages <code>reasoning_content</code> if <code>content</code> is empty. The index <code>summary_preview</code> skips Markdown headings so it reads as a real sentence. Covered by <code>tests/test_project_research.py</code> and <code>tests/test_project_advancer.py</code>. &sect;4SC-b (2026-10-29): on the user's turn the call is a side call on main (<code>side_main=not is_background, task_label="research-summary"</code>) &mdash; it does not open with the head, so the conversation in the main slot is saved to disk first (📼 "saved to disk before this request's research-summary call") and the turn's next head call restores it; before, it displaced the conversation unsaved. In the background (the idle summariser below) it parks behind the owner as before. &sect;4SC-c: the restore line names the call (📀 "restored the head before this request after its own research-summary call"; it said "picture look" for every side call). See <a href="../performance/head_saves.html#4sc-b">head_saves</a>; pins in <code>tests/test_4sc_cut_write_slot.py</code>.</p>
 
   <h2>Idle summariser yields to the user <span class="tag">2026-07-22</span></h2>
@@ -150,6 +150,7 @@
 
   <footer><a href="../../index.html">← Back to index</a></footer>
 
+  <p><strong>What the summariser reads</strong> (<code>summary_input</code>, &sect;5BL): up to <code>SUMMARY_INPUT_CHARS</code> = 30,000 characters, split evenly between the topic's queries (what a short one leaves goes to the longer ones), each with the pages web_search opened before its snippets. With a small <code>--max-context</code> the text is sized to fit it. It was the first 6,000 characters of everything, so the opened pages and a second query were cut off.</p>
   <h2 id="main-loop-writeback">Main-loop research write-back <span class="tag">2026-09-03 · §4EK</span></h2>
   <p>
     Live (request <code>463111ad</code>): the main loop ran six web searches about the active project and
@@ -166,6 +167,12 @@
     <code>main-loop-findings</code> entry, and <code>_gather_research_briefs</code> — what the coding
     executor reads — picks the file up unchanged (it sorts before <code>research-*.md</code> and its head
     is the newest search). The tool output tells the model where the results now live.
+  </p>
+  <p>
+    <strong>deep_research is kept there too</strong> (&sect;5BL): each source that held facts, with its
+    title, date, address and up to <code>DEEP_FINDINGS_SOURCE_CHARS</code> (1,200) characters of its facts,
+    under the same relevance rule and exclusions. Pages that failed, held nothing or are there only as raw
+    text are left out. Outside a project no file is written, and a fact check writes none.
   </p>
   <p>
     <b>Who writes, who does not.</b> The hook sits in <code>tool_search</code>, which the registry now

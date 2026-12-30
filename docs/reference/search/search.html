@@ -560,7 +560,7 @@
     <li><strong>Fetch and distill are separate steps.</strong> Pages are fetched 3 at a time as before (<code>_fetch_bounded</code> → <code>process_url</code>, which now returns the page text). The distill follows in <code>_distill</code>, through the worker's queue (<code>DistillWave</code>): <code>GHOST_DISTILL_WIDTH</code> at a time (default 1), best search rank first among the pages that are ready.</li>
     <li><strong>Each page is sized when its turn comes</strong>, from the time the phase has left (less <code>RESEARCH_ASSEMBLY_S</code>) shared among the pages still waiting, at most <code>_WEB_SUMMARY_TIMEOUT_S</code>. When the share is below the smallest useful distill, the best-ranked pages get that smallest size while it fits and the rest stay raw text.</li>
     <li><strong>Bounds.</strong> The phase deadline and a caller's <code>deadline_s</code> (fact_check) hold: a distill's time limit never reaches past the deadline less the reserve, and the call to the worker has a hard limit 2&nbsp;s above it. A page that is fetched and not distilled is in the report as raw text, as before.</li>
-    <li><strong>The recheck</strong> (<code>recheck_all_none</code>) takes the same queue; its <code>fanout</code> argument is no longer read.</li>
+    <li><strong>The recheck</strong> (<code>recheck_all_none</code>) takes the same queue.</li>
     <li><strong>Duration.</strong> By the plan arithmetic at the bench rates, eight pages that load take about 150&ndash;175&nbsp;s and are all distilled, with larger extracts (simulated in the tests, not yet measured live). <code>GHOST_RESEARCH_PHASE_S</code> shortens the call.</li>
     <li><strong>Pins:</strong> <code>tests/test_4uz_research_distill.py</code>; mutants in <code>scripts/mutate_4uz.py</code>. Changed pins: <code>tests/test_distill_budget_sizing.py</code> (the declared width, the queue allowance, the per-URL budget spread), <code>tests/test_4nk_darkweb_research.py</code> (the recheck's width), <code>tests/test_4un_darkres.py</code> (a late page's remaining time).</li>
   </ul>
@@ -643,6 +643,17 @@
     <li><strong>Charset.</strong> The declared one when the bytes fit it, else UTF-8 when they fit that, else the declared one with the odd bytes marked. Codecs that are no page charset (<code>punycode</code>, <code>unicode_escape</code>, and byte codecs such as <code>bz2</code>, which would unpack a small answer into hundreds of megabytes) are read as UTF-8.</li>
     <li><strong>The library.</strong> A web page is cut into passages by size (<code>recursive_split_text</code>); only a Markdown file (by type or name) is cut at its <code>#</code> headings.</li>
     <li><strong>Pins:</strong> <code>tests/test_5bd_search_reading.py</code>.</li>
+  </ul>
+  <h2 id="5bl">deep_research, end to end <span class="tag">2026-12-30 &sect;5BL</span></h2>
+  <ul>
+    <li><strong>Repeats</strong> (<code>tidy_extract</code>). Two fact lines are the same only when they are equal but for the bullet mark, case, spacing and a closing full stop. Digits count, a list number too: "2021: Elena won" and "2022: Elena won" are two facts. The same words under another heading are another fact.</li>
+    <li><strong>A page read in part.</strong> When the extractor saw only some of a long page, its <code>[PAGE]</code> line says "(the extractor read 20,000 of 180,000 characters)". On the <code>Loaded, nothing relevant</code> line such a page carries "(read in part)", and the NO RELEVANT FACTS note counts them. darkweb_research has the <code>[PAGE]</code> mark too.</li>
+    <li><strong>Pages that held nothing</strong> are followed by the results left over (<code>run_research_slots(refill=…)</code>). It happens once every slot is done, and only for as many pages as can still be fetched in full and distilled in the time the phase has left (<code>refill_count</code>), so the call's limit is the same. When no page held anything, the recheck keeps its time first. Such a page is not reported as a replacement, and if it fails to load no source counts as lost. darkweb_research does not do this.</li>
+    <li><strong>Named pages do not wait for the search.</strong> The pages of <code>urls</code> are fetched beside the first search wave, and a query no engine answers is not reworded when pages were named. A stop ends those fetches as well.</li>
+    <li><strong>The extractor's question.</strong> With no query the prompt asks for the question, or else for "the main facts and news this page reports" (it asked for facts relevant to an empty string). The page's title and the dates it states stand before the source text (<code>page_about</code>); the server's file date does not. A figure from them is not tagged "[not in page text]".</li>
+    <li><strong>Numbers in words.</strong> A page's "two hundred", "1.5 million" and the like count as 200 and 1500000 in the number check (English words with hundred, thousand, million, billion).</li>
+    <li><strong>In a project</strong> the facts of a report are kept in the project's <a href="../projects/project_research.html#main-loop-writeback">research folder</a>, as web_search's results are. Outside a project no file is written.</li>
+    <li><strong>Pins:</strong> <code>tests/test_5bl_deep_research.py</code>.</li>
   </ul>
 </body>
 </html>

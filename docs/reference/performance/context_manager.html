@@ -61,13 +61,15 @@
     <thead><tr><th>Level</th><th>Used-token ratio</th><th>Effect</th><th>Full-fidelity turns</th></tr></thead>
     <tbody>
       <tr><td>L0</td><td>&lt; 60 %</td><td>No compression.</td><td>all</td></tr>
-      <tr><td>L1</td><td>&lt; 75 %</td><td>Summarize tool outputs (keep first &amp; last 3 lines, error markers).</td><td>last 6</td></tr>
+      <tr><td>L1</td><td>&lt; 75 %</td><td>Summarize tool outputs (keep first &amp; last 3 lines, error markers; a research or search result source by source, below).</td><td>last 6</td></tr>
       <tr><td>L2</td><td>&lt; 85 %</td><td>Collapse verbose assistant messages.</td><td>last 4</td></tr>
       <tr><td>L3</td><td>&lt; 95 %</td><td>Compress user messages too.</td><td>last 2</td></tr>
       <tr><td>L4</td><td>≥ 95 %</td><td>Emergency prune — keep only system + last user + last tool output.</td><td>1</td></tr>
     </tbody>
   </table></div>
   <p>Tool results that arrived after the model's last reply are not summarized by L1 to L3, however many there are (<code>first_unread</code>, &sect;5AU): with nine results in one step and a tail of six, the first three used to be cut before the model had read them.</p>
+
+  <p><strong>Research results</strong> (<code>_fold_research</code>, &sect;5BL): the output of <code>deep_research</code>, <code>darkweb_research</code>, <code>web_search</code> and <code>darkweb_search</code> is folded source by source. The notes at its head, each source's address and <code>[PAGE]</code> date line, and the first <code>RESEARCH_FOLD_CHARS</code> = 400 characters under it stay; a line says how much of that source was cut. First-and-last-three-lines left the last source's fact under the first source's address.</p>
 
   <h2>API</h2>
   <div class="scroll"><table>
@@ -77,7 +79,7 @@
       <tr><td><code>compress_if_needed(messages, llm_summarizer=None, max_level=4) -&gt; List[dict]</code></td><td>Apply progressive compression if used / max &gt; 60 %.</td></tr>
       <tr><td><code>_estimate_tokens(messages)</code></td><td>Rough sum across messages.</td></tr>
       <tr><td><code>_emergency_prune(messages)</code></td><td>L4 emergency strategy.</td></tr>
-      <tr><td><code>_summarize_tool_output(msg)</code></td><td>L1 — keep error / first-3 / last-3 lines.</td></tr>
+      <tr><td><code>_summarize_tool_output(msg)</code></td><td>L1 — keep error / first-3 / last-3 lines; research results source by source.</td></tr>
     </tbody>
   </table></div>
 

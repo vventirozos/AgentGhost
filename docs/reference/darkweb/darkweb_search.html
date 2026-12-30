@@ -354,6 +354,7 @@ every thin search), using <code>utils.aio.wait_for</code>.</p>
     <li><strong>One reader.</strong> The charset (<code>helpers.decode_page</code>, a <code>&lt;meta&gt;</code> charset too), the main text with its tables and code, and the text/binary decision (<code>content_check.body_form</code>) are the clearnet reader's.</li>
     <li><strong>Long pages.</strong> The raw text and the extractor's text are the parts that carry the query (<code>focus_page_text</code>). <code>question</code>, new and optional as in <code>deep_research</code>, says what is asked when only <code>urls</code> are given; it is never sent to an engine. <code>[...truncated...]</code> stands only under a page that was cut.</li>
     <li><strong>Cached answers</strong> of both tools end with a <code>[cached: …]</code> line.</li>
+    <li><strong>Shared with deep_research since &sect;5BL:</strong> fact lines that differ in a figure are all kept, the <code>[PAGE]</code> line says when the extractor read only a part of the page, and the extractor is given the page's title and stated dates (<a href="../search/search.html#5bl">search</a>).</li>
     <li><strong>Pins:</strong> <code>tests/test_5bd_search_reading.py</code>.</li>
   </ul>
 </body>
