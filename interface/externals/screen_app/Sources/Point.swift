@@ -6,11 +6,15 @@ import SwiftUI
 struct Point: Equatable {
     let x: Double, y: Double            // 0 to 1, from the top left of the picture
     let label: String
+    var row = ""                        // the line of text it stands in: tells one "error" in a log from another
 
-    /// Asked with every question that has a picture (this wording was measured: 29 of 30 places, none invented).
+    /// Asked with every question that has a picture (this wording was measured, with the pictures of §5BO and §5BQ: change it only with a new measurement).
     static let request = "\n\n(My app can draw a circle on my screen. If the answer is a place in this picture, end your reply with one line: "
         + "[point: x, y, label] where x and y are the middle of that place, from 0 to 1000 of the picture's width and height, and label is at most four words. "
         + "If the answer is not a place in the picture, leave that line out. Do not mention the line.)"
+    /// And with a screen that had to be made much smaller, where its aim is no use: which text it means, for this Mac to find.
+    /// (Not with every picture: on small windows it drew rings nobody asked for, 2 of 12.)
+    static let text = "\n(When the place is a word or a line of text, label is that text exactly as written, followed by | and the whole line it stands in.)"
 
     private static let line = #/[ \t>*`]*\[point:(?<inside>[^\n]*)\][ \t.*`]*(?=\n|$)/#.ignoresCase()
 
@@ -19,14 +23,17 @@ struct Point: Equatable {
         guard let m = reply.matches(of: line).last else { return nil }
         let p = m.inside.split(separator: ",", maxSplits: 2, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
         guard p.count >= 2, let x = Double(p[0]), let y = Double(p[1]), (0...1000).contains(x), (0...1000).contains(y) else { return nil }
-        return Point(x: x / 1000, y: y / 1000, label: p.count > 2 ? String(p[2].trimmingCharacters(in: CharacterSet(charactersIn: "\"“”'")).prefix(40)) : "")
+        let marks = CharacterSet(charactersIn: "\"“”' "), t = (p.count > 2 ? p[2] : "").split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: marks) }
+        return Point(x: x / 1000, y: y / 1000, label: String((t.first ?? "").prefix(300)), row: t.count > 1 ? String(t[1].prefix(300)) : "")
     }
     /// The reply without the line, also while it is still being written.
     static func without(_ reply: String) -> String {
         var t = reply.replacing(line, with: "")
+        // (the line of a log it copies may hold brackets of its own)
+        if let r = t.range(of: "[point:", options: [.backwards, .caseInsensitive]), !t[r.lowerBound...].contains("\n") { t = String(t[..<r.lowerBound]) }
         if let r = t.range(of: "[", options: .backwards), !t[r.lowerBound...].contains("\n") {
             let tail = t[r.lowerBound...].lowercased()
-            if "[point:".hasPrefix(tail) || (tail.hasPrefix("[point:") && !tail.contains("]")) { t = String(t[..<r.lowerBound]) }
+            if "[point:".hasPrefix(tail) { t = String(t[..<r.lowerBound]) }
         }
         guard t != reply else { return reply }
         while let c = t.last, c.isWhitespace { t.removeLast() }
@@ -97,7 +104,44 @@ extension Shot {
     var pixels: CGImage? { image?.cgImage(forProposedRect: nil, context: nil, hints: nil) }
 }
 
+extension Shot {
+    /// The place, on the text the model named. In a picture that was not made much smaller the model's own aim is good, and
+    /// better than the text beside a checkbox or a field. nil: it is a text that is not found, and then the guess is worth nothing.
+    func exact(_ p: Point) async -> (Point, Words.Hit?)? {
+        guard shrunk else { return (p, nil) }
+        guard let h = Words.find(p.label, row: p.row, by: CGPoint(x: p.x, y: p.y), in: await lines?.value ?? []) else { return p.row.isEmpty ? (p, nil) : nil }
+        return (Point(x: h.box.midX, y: h.box.midY, label: p.label, row: p.row), h)
+    }
+}
+
 extension Watcher {
+    /// Where on the screen an answer points now: at the place it had, or, when its text has moved on (a log that runs),
+    /// at the same line where it stands by now.
+    func find(_ guess: Point, in shot: Shot) async -> CGPoint? {
+        let begun = epoch
+        guard let (p, hit) = await shot.exact(guess), epoch == begun else { return nil }
+        // a text is read again, not compared as a picture: two lines of a log look alike to that
+        guard let hit else { return await spot(p, in: shot) }
+        guard !locked, let place = shot.place else { return nil }
+        var f = place.frame
+        if let id = place.window { guard let w = Watcher.windows().first(where: { $0.id == id }) else { return nil }; f = w.frame }
+        /// What stands in this part of the screen now, and where the text is in it.
+        func look(_ part: CGRect, _ hit: Words.Hit, well: Bool) async -> CGPoint? {
+            var id: CGDirectDisplayID = 0, n: UInt32 = 0
+            guard CGGetDisplaysWithPoint(CGPoint(x: part.midX, y: part.midY), 1, &id, &n) == .success, n > 0 else { return nil }
+            let screen = CGDisplayBounds(id), r = part.intersection(screen)
+            guard r.width > 8, r.height > 8, let now = try? await Watcher.picture(of: { $0.displays.first { $0.displayID == id } }, area: r.offsetBy(dx: -screen.minX, dy: -screen.minY), fit: { $0 }).image, epoch == begun,
+                  let b = Words.again(hit, in: await Words.read(now, well: well)), epoch == begun, !locked else { return nil }
+            return CGPoint(x: r.minX + b.midX * r.width, y: r.minY + b.midY * r.height)
+        }
+        // first where it stood: its line, and a little above and below
+        let was = CGRect(x: f.minX + hit.box.minX * f.width, y: f.minY + hit.box.minY * f.height, width: hit.box.width * f.width, height: hit.box.height * f.height)
+        let strip = was.insetBy(dx: -300, dy: -14).intersection(f)
+        var here = hit; here.box = CGRect(x: (was.minX - strip.minX) / strip.width, y: (was.minY - strip.minY) / strip.height, width: was.width / strip.width, height: was.height / strip.height)
+        if hit.known, let at = await look(strip, here, well: false), abs(at.y - was.midY) < 10, abs(at.x - was.midX) < 10 { return at }
+        guard epoch == begun else { return nil }
+        return await look(f, hit, well: true)
+    }
     /// The place on the screen now, or nil when something else is there: scrolled, covered, closed, resized. The screen
     /// is looked at once more for it, only around the place; that picture is compared and thrown away.
     func spot(_ p: Point, in shot: Shot) async -> CGPoint? {
@@ -190,7 +234,7 @@ struct RingView: View {
             if !label.isEmpty {
                 HStack(spacing: 6) {
                     Ghost().fill(.white).frame(width: 14, height: 14)
-                    Text(verbatim: label).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                    Text(verbatim: label.count > 40 ? label.prefix(40) + "…" : label).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
                 }
                 .padding(.horizontal, 12).frame(height: 28).background(Capsule().fill(Look.accent).shadow(color: .black.opacity(0.4), radius: 5))
                 .fixedSize()

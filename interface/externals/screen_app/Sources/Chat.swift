@@ -46,7 +46,7 @@ final class Chat: ObservableObject {
 
     init(watcher: Watcher) {
         self.watcher = watcher
-        picture = { try await watcher.now(target: $0) }
+        picture = { try await watcher.now(target: $0, read: true) }
         watcher.onForget.append { [weak self] in self?.dropPictures() }
     }
 
@@ -205,7 +205,7 @@ final class Chat: ObservableObject {
     func ended(_ exchange: UUID) { if turn?.exchange == exchange { turn = nil } }
 
     /// `aloud`: asked by voice. It is told all of the answer so far (without the line for the ring), and last how it ended.
-    func ask(_ text: String? = nil, instruction: String = "", aloud: ((Heard) -> Void)? = nil) {
+    func ask(_ text: String? = nil, instruction: String = "", short: Bool = true, aloud: ((Heard) -> Void)? = nil) {
         let q = (text ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         guard ready else { settings(); return }                 // the question stays where it was typed
@@ -221,7 +221,7 @@ final class Chat: ObservableObject {
         let sent = Wire.withPictures(exchanges)                 // pictures too old to be sent again are not kept
         for i in exchanges.indices where !sent.contains(exchanges[i].id) { exchanges[i].shots = []; exchanges[i].seen = nil }
         var e = Exchange(question: q, shots: [], status: "Looking…", quote: quote, instruction: instruction)
-        e.aloud = aloud != nil
+        e.aloud = aloud != nil && short
         quote = nil; quoteFrom = ""
         exchanges.append(e)
         job = Task {
@@ -265,7 +265,7 @@ final class Chat: ObservableObject {
             let now: Shot
             if let pin { now = pin } else { now = try await picture(aim) }
             let shots = Chat.toSend(now, last: last), t = Date()
-            edit(id) { $0.shots = shots.map { ($0, $0.caption(now: t)) }; $0.seen = now; $0.points = true }
+            edit(id) { $0.shots = shots.map { ($0, $0.caption(now: t)) }; $0.seen = now; $0.points = true; $0.large = now.shrunk }
             last = now
         } catch {
             edit(id) { $0.error = Task.isCancelled ? "Stopped." : error.localizedDescription; $0.status = "" }

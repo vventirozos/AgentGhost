@@ -8,6 +8,12 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-30 — Type in the reply window; pointing at words works on large screens
+
+- The Mac app's reply window has a field to type in. The eye beside it shows whether the message goes with a picture of your screen; "look at my screen, …" works there too.
+- "Point to the word error" drew no ring, or one far off, on a large screen: Ghost sees it made smaller and could only guess where the word is. Now Ghost says which text it means and the Mac finds it, exactly.
+- In a log that runs on, the ring goes to where the line is by the time the answer comes. (§5BQ)
+
 ## 2026-12-30 — "Hey Ghost, look at my screen"
 
 - In the Mac app, say "Hey Ghost, look at my screen, what is this error?". Ghost takes one picture, reads the answer aloud and points at the place. Follow-ups need no phrase: "and the one below it?".

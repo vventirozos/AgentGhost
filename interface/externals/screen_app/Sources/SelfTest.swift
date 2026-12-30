@@ -330,7 +330,35 @@ enum SelfTest {
                 check("Esc stops the question on the agent, and what waited is dropped", !v.working && v.note == "Stopped." && fake.seen("POST /api/turn/cancel").count == c0 + 1 && !sight.working && fake.seen("POST /api/chat ").count == n2)
                 await hears("Hey Ghost, look at my screen, what now?"); await rest()
                 check("after Esc the next question goes through", v.answer == "Hi there")
-                let u0 = unpoints; v.newConversation(); check("a new conversation forgets the questions about the screen, and the ring", unpoints > u0 && sight.exchanges.isEmpty && !v.seeing)
+                // the field itself: clicked, typed in, Return
+                do {
+                    final class Asks: BarPanel { var asks = 0; override func makeKey() { asks += 1; super.makeKey() } }      // (a bare program is not given the keyboard: --check-capture looks at that)
+                    let kb = Asks(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+                    kb.isReleasedWhenClosed = false; kb.becomesKeyOnlyIfNeeded = true; kb.alphaValue = 0.02; kb.field = { v.fieldAt }; var escs = 0; kb.onEsc = { escs += 1 }
+                    let h = NSHostingController(rootView: VoiceBarView(voice: v)); h.sizingOptions = .preferredContentSize; kb.contentViewController = h
+                    v.open = true; kb.layoutIfNeeded(); kb.setFrameTopLeftPoint(NSPoint(x: 100, y: (NSScreen.main?.visibleFrame.maxY ?? 800) - 50)); kb.orderFrontRegardless(); await wait(400)
+                    func press(_ x: CGFloat, _ y: CGFloat) { for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] { kb.sendEvent(NSEvent.mouseEvent(with: t, location: NSPoint(x: x, y: kb.frame.height - y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: kb.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!) } }
+                    func tap(_ s: String, _ code: UInt16) { for t in [NSEvent.EventType.keyDown, .keyUp] { kb.sendEvent(NSEvent.keyEvent(with: t, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: kb.windowNumber, context: nil, characters: s, charactersIgnoringModifiers: s, isARepeat: false, keyCode: code)!) } }
+                    press(v.fieldAt.midX, 40); let early = kb.asks; v.open = true; await wait(200)
+                    press(v.fieldAt.midX, v.fieldAt.midY); await wait(200)
+                    check("a click in the field takes the keyboard, a click on the bar does not", early == 0 && kb.asks == 1 && v.fieldAt.width > 300)
+                    tap("h", 4); tap("i", 34); await wait(150); let written = v.draft
+                    v.withScreen = false; tap("\r", 36); await wait(100); let gone = v.said; await rest()
+                    check("what is typed there is sent with Return", written == "hi" && gone == "hi" && v.draft.isEmpty)
+                    tap("\u{1b}", 53); check("Esc in it is the bar's", escs == 1); kb.close()
+                }
+                // typed under the reply
+                let w0 = taken, r0 = v.trace?.count ?? 0
+                v.open = true; v.withScreen = false; v.draft = " Look at my screen, where-now? "; v.type(); await rest()
+                check("typed, the opening takes a picture too, and the next one is about the screen as well", taken == w0 + 1 && v.draft.isEmpty && v.withScreen && v.seeing && v.said == "Look at my screen, where-now?" && v.trace?.dropFirst(r0).contains("look: Look at my screen, where-now?") == true)
+                v.draft = "and below?"; v.type(); await rest()
+                check("a typed follow-up goes with a new picture while the eye is on", taken == w0 + 2 && screens().last?.body.contains("and below?") == true)
+                let n9 = screens().count
+                v.withScreen = false; v.draft = "What time is it?"; v.type(); await rest()
+                check("with the eye off it is an ordinary message", taken == w0 + 2 && screens().count == n9 && fake.seen("POST /api/chat ").last?.body.contains("What time is it?") == true && !v.withScreen)
+                v.draft = "look at my screen"; v.type()
+                check("the opening alone, typed, switches the eye on and asks what", v.withScreen && v.draft.isEmpty && !v.working && v.note.contains("What do you want to know") && taken == w0 + 2)
+                v.draft = "half"; let u0 = unpoints; v.newConversation(); check("a new conversation forgets the questions about the screen, and the ring", unpoints > u0 && sight.exchanges.isEmpty && !v.seeing && v.draft.isEmpty)
                 v.wake = false; (Settings.address, Settings.keyForCheck, Settings.dashboard, Settings.speak) = ws
             }
             check("a locked Mac is not looked at", await {
@@ -540,6 +568,41 @@ enum SelfTest {
         check("a scrolled table is not, whichever row comes to the place \(scrolled)", scrolled.isEmpty)
         check("plain places are told apart by their colour", still(table(0, plain: 0.91), 400, 300, table(0, plain: 0.9)) && !still(table(0, plain: 0.2), 400, 300, table(0, plain: 0.9)) && !still(table(0, plain: 1)))
         check("the place that is compared stays inside the window", Patch.around(CGPoint(x: 5, y: 5), in: desk0) == CGRect(x: 0, y: 0, width: 480, height: 160) && Patch.around(CGPoint(x: 50, y: 20), in: CGRect(x: 0, y: 0, width: 90, height: 40)) == CGRect(x: 0, y: 0, width: 90, height: 40))
+        // text is found where it stands, read on this Mac: the crowded table, then the same one scrolled by three rows
+        let read0 = await Words.read(table(0)), read3 = await Words.read(table(63))
+        // Row 12 ("2220 Elena Naxos ..."): the middle of its name is about 134 points from the left and 262 from the top
+        let hit = Words.find("Elena", row: "2220 Elena Naxos", by: CGPoint(x: 0.9, y: 0.9), in: read0)
+        let moved = hit.flatMap { Words.again($0, in: read3) }
+        check("a name is found by the line it stands in, however far off the guess was", hit.map { abs($0.box.midX * 900 - 134) < 12 && abs($0.box.midY * 600 - 264) < 5 && $0.right.first == "naxos" && $0.left.first == "2220" } == true)
+        check("scrolled on, the same line is found again, not another one with that name", hit != nil && moved.map { abs(($0.midY - hit!.box.midY) * 600 + 63) < 4 } == true)
+        func aline(_ s: String, _ y: Double) -> Words.Line { Words.Line(words: Words.split(s).enumerated().map { Words.Word(text: $1, box: CGRect(x: Double($0) * 0.1, y: y, width: 0.08, height: 0.01)) }) }
+        let l0 = [aline("18:20 ferry late error at pier two", 0.1), aline("18:21 ferry late error at pier two", 0.2), aline("Save", 0.5)]
+        let e1 = Words.find("error", row: "18:21 ferry late error at pier two", by: CGPoint(x: 0.3, y: 0.1), in: l0)
+        check("one error of many: the line decides, then the guess", e1?.box.minY == 0.2 && Words.find("error", by: CGPoint(x: 0.3, y: 0.1), in: l0)?.box.minY == 0.1)
+        check("lines that differ in a number are different lines; a gone one is not found", Words.again(e1!, in: [l0[0]]) == nil && Words.again(e1!, in: [aline("late error at pier two", 0.05)])?.minY == 0.05)
+        let sv = Words.find("save", by: CGPoint(x: 0.04, y: 0.5), in: l0)
+        check("a word alone is known only alone", sv != nil && Words.again(sv!, in: [aline("Save as a copy", 0.5)]) == nil && Words.again(sv!, in: [aline("Save", 0.55)]) != nil)
+        check("another button with the same word, far away or one of two, is not taken for it", Words.again(sv!, in: [aline("Save", 0.9)]) == nil && Words.again(sv!, in: [aline("Save", 0.5), aline("Save", 0.56)]) == nil)
+        let an = Words.find("error", by: .zero, in: [aline("ferry anna error at pier two", 0.1)])!
+        check("rows that differ in one name are different rows, a slip of the reading is not", Words.again(an, in: [aline("ferry maria error at pier two", 0.1)]) == nil && Words.again(an, in: [aline("fcrry anna error at pier two", 0.3)])?.minY == 0.3)
+        let long = "Connection to the harbour database was refused by the server", lp = Point.find("[point: 5, 5, \(long) | \(long)]")!
+        check("a whole line as the label is found, also with a word read differently", Words.find(lp.label, row: lp.row, by: .zero, in: [aline("Save", 0.1), aline(long, 0.3)])?.box.minY == 0.3
+              && Words.find(lp.label, row: lp.row, by: .zero, in: [aline("Connection to the harbour databose was refused by the server", 0.4)])?.box.minY == 0.4)
+        var gone = shot(0, 1); gone.shrunk = true; gone.lines = Task { l0 }
+        let lost = await gone.exact(Point(x: 0.3, y: 0.1, label: "certificate", row: "certificate has expired")) == nil, icon = await gone.exact(Point(x: 0.3, y: 0.1, label: "trash can"))?.0.x == 0.3
+        check("a text that is not found gets no ring", lost && icon)
+        let secret = "It is there.\n\n[point: 500, 300, error | 10:02:07 [ERROR] ferry [x] late]"
+        check("the line stays hidden while it is written, with brackets in it too", (14...secret.count).allSatisfy { Point.without(String(secret.prefix($0))) == "It is there." || $0 < 15 && !Point.without(String(secret.prefix($0))).contains("[") })
+        let cut = [aline("y error at pier six", 0.2), aline("y error at pier two", 0.4)]
+        check("of lines that were read in part the best match is taken, not the nearest", Words.find("error", row: "10:19:07 ferry error at pier two", by: CGPoint(x: 0.2, y: 0.2), in: cut)?.box.minY == 0.4)
+        check("a place may bring the line it stands in", Point.find("There.\n[point: 10, 20, error | 18:20 late, error | x]") == Point(x: 0.01, y: 0.02, label: "error", row: "18:20 late, error | x"))
+        var sx = shot(0, 1); sx.lines = Task { l0 }; let g0 = Point(x: 0.3, y: 0.12, label: "error")
+        let small = await sx.exact(g0)!.0; sx.shrunk = true; let large = await sx.exact(g0)!.0
+        check("a picture sent in full size keeps the model's aim, a shrunken one gets the text's place", small == g0 && abs(large.y - 0.105) < 0.001)
+        let bigOne = CGContext(data: nil, width: 6144, height: 3456, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!, less = Pixels.smaller(bigOne)
+        check("the model's picture is the smaller one", CGFloat(less.width * less.height) <= Pixels.budget && less.width > 2300 && Pixels.smaller(less) === less)
+        var xl = Exchange(question: "q", shots: []); xl.points = true; let usual = xl.asked; xl.large = true
+        check("only a large screen is asked for the line of text", !usual.contains("whole line") && xl.asked == usual + Point.text)
         let ring = Pointer(); ring.show(CGPoint(x: 300, y: 300), label: "Here", shared: false); let up = ring.visible; ring.hide()
         check("the ring comes and goes", up && !ring.visible)
 

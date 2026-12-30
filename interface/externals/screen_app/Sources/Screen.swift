@@ -11,6 +11,8 @@ struct Shot: Identifiable {
     var whole = false           // the whole display, with that window in front
     var area = false            // a part of the screen the owner marked
     var place: Place?           // where that was on the screen, to point at something in it
+    var lines: Task<[Words.Line], Never>?      // its text, read in full size while the model works; it goes with the picture
+    var shrunk = false          // the model got it much smaller than it was
 
     let image: NSImage?        // decoded once, for the thumbnails
 
@@ -33,6 +35,12 @@ enum Pixels {
         NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: quality])
     }
 
+    static func smaller(_ i: CGImage) -> CGImage {
+        let s = fit(CGSize(width: i.width, height: i.height))
+        guard Int(s.width) < i.width, let c = CGContext(data: nil, width: Int(s.width), height: Int(s.height), bitsPerComponent: 8, bytesPerRow: 0, space: i.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return i }
+        c.interpolationQuality = .high; c.draw(i, in: CGRect(origin: .zero, size: CGSize(width: Int(s.width), height: Int(s.height))))
+        return c.makeImage() ?? i
+    }
     /// The picture a question is about: as many pixels as the model reads (4,096 tokens of 28 × 28), never enlarged.
     static let budget: CGFloat = 3_100_000
     static func fit(_ size: CGSize, pixels: CGFloat = budget) -> CGSize {
@@ -142,14 +150,14 @@ final class Watcher {
 
     /// The display the window is on, without the hidden apps and ourselves.
     /// `without` are the apps left out: a caption must not name one of them.
-    static func display(holding f: Win) async throws -> (image: CGImage, without: Set<pid_t>, frame: CGRect) {
+    static func display(holding f: Win, full: Bool = false) async throws -> (image: CGImage, without: Set<pid_t>, frame: CGRect) {
         var frame = CGRect.null
         let p = try await picture(of: { c in
             func shared(_ d: SCDisplay) -> CGFloat { let r = d.frame.intersection(f.frame); return r.isNull ? 0 : r.width * r.height }
             let d = c.displays.max(by: { shared($0) < shared($1) })
             frame = d?.frame ?? .null
             return d
-        }, fit: { Pixels.fit($0) })
+        }, fit: { full ? $0 : Pixels.fit($0) })
         return (p.image, p.without, frame)
     }
 
@@ -223,16 +231,22 @@ final class Watcher {
     }
 
     /// The picture for a question: the front window in full detail, or the whole screen.
-    func now(wholeScreen: Bool = Settings.wholeScreen, target: Target = .front) async throws -> Shot {
+    /// `read`: for a question. It is taken in full size, its text is read, and the model gets it smaller.
+    func now(wholeScreen: Bool = Settings.wholeScreen, target: Target = .front, read: Bool = false) async throws -> Shot {
+        func made(_ i: CGImage, _ s: (Data) -> Shot) throws -> Shot {
+            guard let j = Pixels.jpeg(read ? Pixels.smaller(i) : i, quality: 0.8) else { throw ScreenError.nothing }
+            var x = s(j); if read, CGFloat(i.width * i.height) > Pixels.budget * 1.8 { x.shrunk = true; x.lines = Task { await Words.read(i, well: true) } }
+            return x
+        }
+        func fit(_ s: CGSize) -> CGSize { read ? s : Pixels.fit(s) }
         guard !locked, !Watcher.sessionLocked else { throw ScreenError.locked }       // (a voice can ask at a locked Mac)
         guard CGPreflightScreenCaptureAccess() else { throw ScreenError.noPermission }
         let begun = epoch
         if case .display(let id) = target {
-            let p = try await Watcher.picture(of: { $0.displays.first { $0.displayID == id } }, fit: { Pixels.fit($0) })
+            let p = try await Watcher.picture(of: { $0.displays.first { $0.displayID == id } }, fit: fit)
             guard epoch == begun else { throw ScreenError.unsettled }
-            guard let j = Pixels.jpeg(p.image, quality: 0.8) else { throw ScreenError.nothing }
             let name = Watcher.displays().count > 1 ? Watcher.displays().first { $0.id == id }?.name ?? "" : ""
-            return Shot(at: Date(), app: "Screen", title: name, jpeg: j, whole: true, place: Place(frame: CGDisplayBounds(id)))
+            return try made(p.image) { Shot(at: Date(), app: "Screen", title: name, jpeg: $0, whole: true, place: Place(frame: CGDisplayBounds(id))) }
         }
         let whole = wholeScreen && target == .front, chosenOne = target != .front
         for attempt in 0..<3 {
@@ -244,7 +258,7 @@ final class Watcher {
             if Hidden.window(f, among: before) { throw target == .front ? ScreenError.hiding(f) : ScreenError.gone }
             let image: CGImage, place: Place, kids = !Hidden.pids(before).contains(f.pid)
             if whole {
-                let d = try await Watcher.display(holding: f)
+                let d = try await Watcher.display(holding: f, full: read)
                 if d.without.contains(f.pid) { throw ScreenError.hidden(f.app, "another of its windows must not be captured") }      // it would be a picture without it
                 image = d.image; place = Place(frame: d.frame)
             } else {
@@ -253,7 +267,7 @@ final class Watcher {
                 guard let w = c.windows.first(where: { $0.windowID == f.id }) else { if target == .front { continue }; throw ScreenError.gone }
                 let filter = SCContentFilter(desktopIndependentWindow: w)
                 let k = CGFloat(filter.pointPixelScale)
-                image = try await Watcher.capture(filter, Pixels.fit(CGSize(width: w.frame.width * k, height: w.frame.height * k)),
+                image = try await Watcher.capture(filter, fit(CGSize(width: w.frame.width * k, height: w.frame.height * k)),
                                                   children: kids)     // a pop-up of its hidden window
                 place = Place(frame: w.frame, window: f.id)
                 try await Task.sleep(for: .milliseconds(120))
@@ -266,8 +280,7 @@ final class Watcher {
             if !settled && attempt < 2 { continue }
             if !whole, kids, Hidden.pids(after).contains(f.pid) { continue }      // one opened while we looked
             if Hidden.window(g, among: after) { throw target == .front ? ScreenError.hiding(g) : ScreenError.gone }
-            guard let j = Pixels.jpeg(image, quality: 0.8) else { throw ScreenError.nothing }
-            return Shot(at: Date(), app: f.app, title: settled ? f.title : "", jpeg: j, whole: whole, place: place)
+            return try made(image) { Shot(at: Date(), app: f.app, title: settled ? f.title : "", jpeg: $0, whole: whole, place: place) }
         }
         throw ScreenError.unsettled
     }

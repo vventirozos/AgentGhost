@@ -232,6 +232,7 @@ struct PopoverView: View {
 /// to the whole reply in writing.
 struct VoiceBarView: View {
     @ObservedObject var voice: Voice
+    @FocusState private var typing: Bool
     private var show: (label: String, text: String, color: Color) {
         if !voice.note.isEmpty { return ("Ghost AI", voice.note, .orange) }
         if voice.state == .hearing { return (voice.dictate != nil ? "Hearing your question" : "Hearing you", "…", .red) }
@@ -303,6 +304,26 @@ struct VoiceBarView: View {
                     .onChange(of: voice.said) { voice.following = true; scroll.scrollTo("end", anchor: .bottom) }
                     .onAppear { voice.following = true; scroll.scrollTo("end", anchor: .bottom) }
                 }
+                Divider()
+                HStack(alignment: .bottom, spacing: 8) {
+                    Button { voice.withScreen.toggle() } label: { Image(systemName: voice.withScreen ? "eye.fill" : "eye.slash") }.buttonStyle(RoundButton(filled: voice.withScreen))
+                        .help(voice.withScreen ? "Goes with a picture of your screen, and is not remembered. Click for an ordinary message" : "An ordinary message. Click to send a picture of your screen with it")
+                        .accessibilityLabel(voice.withScreen ? "With a picture of the screen" : "Without a picture of the screen")
+                    TextField(voice.withScreen ? "Ask about your screen" : "Type a message", text: $voice.draft, axis: .vertical)
+                        .textFieldStyle(.plain).font(.system(size: 14)).lineLimit(1...5).focused($typing).padding(.vertical, 5).accessibilityLabel("Message")
+                        .onKeyPress(keys: [.return], phases: .down) { k in
+                            guard k.modifiers.contains(.shift) else { return .ignored }
+                            NSApp.sendAction(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), to: nil, from: nil)
+                            return .handled
+                        }
+                        .onSubmit { voice.type() }
+                    let empty = voice.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    Button { voice.type() } label: { Image(systemName: "arrow.up") }.buttonStyle(RoundButton(filled: !empty)).disabled(empty).help("Send (Return)").accessibilityLabel("Send")
+                }
+                .padding(.horizontal, 14).padding(.vertical, 8).contentShape(Rectangle())
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { voice.fieldAt = $0 }
+                .onDisappear { voice.fieldAt = .zero }
+                .onChange(of: voice.askFocus) { typing = true }
                 if !voice.answer.isEmpty {
                     Divider()
                     HStack { CopyButton(text: voice.answer, label: "Copy reply"); Spacer(); Text(voice.seeing ? "About your screen: not kept in the conversation" : "Kept in this conversation on the dashboard").font(.system(size: 10)).foregroundStyle(.secondary) }

@@ -334,7 +334,7 @@ final class Voice: ObservableObject {
         // with nothing going on, the bar leaves by itself: soon when it is small, later when the reply is open in it
         if idle, open || recent {
             let now = Date()
-            if idleSince == nil || pointerOnBar() { idleSince = now }
+            if idleSince == nil || pointerOnBar() || open && !draft.isEmpty { idleSince = now }
             if let t = idleSince, now.timeIntervalSince(t) > (open ? Voice.staysOpen : Voice.stays) { idleSince = nil; recent = false; open = false }
         } else { idleSince = nil }
         let s = State(rawValue: rules?.call("state")?.toString() ?? "") ?? .off
@@ -393,7 +393,7 @@ final class Voice: ObservableObject {
 
     /// For the self-test's pictures of the bar: a moment of a conversation, made up.
     func pose(_ s: State, working w: Bool = false, speaking sp: Bool = false, said q: String = "", reply a: String = "", left l: Double? = nil, level lv: Double = 0, looks: String? = nil) {
-        seeing = looks != nil; step = looks ?? ""
+        seeing = looks != nil; withScreen = seeing; step = looks ?? ""
         state = s; working = w; speaking = sp; said = q; reply = a; left = l; level = lv; answer = a
         let seed: Double = sp ? 5 : 2
         trail = (0..<22).map { (i: Int) -> Double in
@@ -423,9 +423,24 @@ final class Voice: ObservableObject {
         if speaking { voiced = false; hush() } else if listened { rules?.call("drop") } else if working { cancel() }
         note = ""; refresh()
     }
-    func newConversation() { rules?.call("forget"); rules?.call("fresh"); unpoint(); eyes?.restart(); seeing = false; failTone = false; cancel(); hush(); history = []; session = UUID().uuidString; said = ""; reply = ""; lastReply = ""; answer = ""; past = []; open = false; recent = false }
+    func newConversation() { rules?.call("forget"); rules?.call("fresh"); unpoint(); eyes?.restart(); seeing = false; withScreen = false; draft = ""; failTone = false; cancel(); hush(); history = []; session = UUID().uuidString; said = ""; reply = ""; lastReply = ""; answer = ""; past = []; open = false; recent = false }
     /// A typed or dictated request from elsewhere in the app, in the same conversation.
-    func ask(_ t: String) { if working { add(t) } else { send(t, spoken: false) } }
+    @Published var draft = ""                           // typed under the written reply
+    @Published var withScreen = false                   // and it goes with a picture of the screen, the private way
+    @Published private(set) var askFocus = 0            // the field is to be typed in
+    var fieldAt = CGRect.zero                           // where it is in the bar, from the top left
+    private var typing = false
+    func type() {
+        let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        guard ready else { say("Set the dashboard's address and the key in Settings first."); return }
+        dictate = nil; dictating = false                // (the question box waited for spoken words: these are not for it)
+        typing = true; defer { typing = false }
+        let went = rules?.call("typed", t, withScreen)?.toBool() ?? false
+        draft = ""
+        if went { note = "" } else { withScreen = true; say("What do you want to know about your screen?") }
+        askFocus += 1; refresh()
+    }
     /// One sentence read aloud on request (an answer about the screen).
     func readAloud(_ t: String) { hush(); reply = ""; aside = true; open = false; speakText(rules?.speech(t, first: false, final: true).chunks ?? [], always: true) }
 
@@ -471,7 +486,7 @@ final class Voice: ObservableObject {
             "wasRead": flag { [weak self] in self?.read ?? false },
             "aloud": word { [weak self] in self?.speaker.aloud.joined(separator: " ") ?? "" },
             "lastReply": word { [weak self] in self?.lastReply ?? "" },
-            "began": moment, "send": asked { [weak self] t, eyes in self?.send(t, eyes: eyes) }, "add": asked { [weak self] t, eyes in self?.byVoice = true; self?.add(t, eyes: eyes) },
+            "began": moment, "send": asked { [weak self] t, eyes in guard let self else { return }; self.send(t, spoken: !self.typing, eyes: eyes) }, "add": asked { [weak self] t, eyes in guard let self else { return }; self.byVoice = !self.typing; self.add(t, eyes: eyes) },
             "note": take { [weak self] t in self?.say(t) },
             "cancel": on { [weak self] in self?.cancel() }, "hush": on { [weak self] in self?.hush() },
             "mute": on { [weak self] in guard let self, self.working, self.speaker.busy || self.fetching > 0 || !self.text.isEmpty else { return }; self.cut = true; self.pending = "" },
@@ -517,10 +532,10 @@ final class Voice: ObservableObject {
     /// `follow`: asked by the app itself right after a reply (words that waited): that reply goes on being read.
     private func send(_ t: String, follow: Bool = false, spoken: Bool = true, eyes look: Bool = false) {
         if dictated(t) { return }
-        if look, let eyes { see(t, eyes, follow: follow); return }
+        if look, let eyes { see(t, eyes, follow: follow, spoken: spoken); return }
         guard let base = Settings.interfaceURL, !Settings.key.isEmpty else { say("Set the dashboard's address and the key in Settings first."); return }
         trace?.append("send: " + t)
-        begin(t, follow: follow, spoken: spoken); seeing = false
+        begin(t, follow: follow, spoken: spoken); seeing = false; withScreen = false
         history.append(["role": "user", "content": t])
         if history.count > 40 { history.removeFirst(history.count - 40) }
         let messages = history, id = session, turn = voiceTurn
@@ -556,10 +571,10 @@ final class Voice: ObservableObject {
         voiced = speak; cut = false; held = false; added = 0; answer = ""; recent = false
     }
     /// A question about the screen: the question box's way, private, with a picture of now, and the answer read aloud.
-    private func see(_ t: String, _ eyes: Chat, follow: Bool) {
+    private func see(_ t: String, _ eyes: Chat, follow: Bool, spoken: Bool) {
         guard eyes.ready else { say("Set the agent's address and the key in Settings first."); return }
         trace?.append("look: " + t)
-        begin(t, follow: follow, spoken: true); seeing = true; given = ""; step = sight()
+        begin(t, follow: follow, spoken: spoken); seeing = true; withScreen = true; given = ""; step = sight()
         let turn = voiceTurn
         job = Task {
             for _ in 0..<60 where eyes.working { try? await Task.sleep(for: .milliseconds(50)) }       // one that was stopped is still ending
@@ -567,7 +582,7 @@ final class Voice: ObservableObject {
             guard !eyes.working else { finish("The last question about the screen has not ended yet. Ask again."); return }
             if Date().timeIntervalSince(seenAt) > Voice.remembers { eyes.restart() }
             var refused = ""
-            eyes.ask(t) { [weak self] h in
+            eyes.ask(t, short: spoken || speak) { [weak self] h in
                 guard let self, self.voiceTurn == turn else { return }
                 switch h {
                 case .text(let whole): self.step = ""; self.take(whole)

@@ -1,5 +1,6 @@
 import AppKit
 import ScreenCaptureKit
+import SwiftUI
 
 /// `open -n "Ghost AI.app" --args --check-capture report.txt`: what only a Mac with the permission can show.
 /// It writes numbers, never a picture. A magenta window stands for "must not be in a picture": ours, and one of a
@@ -89,6 +90,49 @@ enum CaptureCheck {
             p.terminate(); p.waitUntilExit()
         }
 
+        // the field under a reply gets the keyboard when it is clicked, though the bar never takes it by itself
+        do {
+            let v = Voice(), kb = BarPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+            kb.isReleasedWhenClosed = false; kb.becomesKeyOnlyIfNeeded = true; kb.level = .statusBar; kb.field = { v.fieldAt }
+            v.pose(.off, said: "check", reply: "check"); v.open = true
+            let h = NSHostingController(rootView: VoiceBarView(voice: v)); h.sizingOptions = .preferredContentSize; kb.contentViewController = h
+            kb.layoutIfNeeded(); kb.setFrameOrigin(spot.origin); kb.orderFrontRegardless(); try? await Task.sleep(for: .milliseconds(400))
+            let before = kb.isKeyWindow
+            for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                if let e = NSEvent.mouseEvent(with: t, location: NSPoint(x: v.fieldAt.midX, y: kb.frame.height - v.fieldAt.midY), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: kb.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) { kb.sendEvent(e) }
+            }
+            try? await Task.sleep(for: .milliseconds(200))
+            note("the field under a reply gets the keyboard when it is clicked", !before && kb.isKeyWindow && kb.firstResponder is NSTextView)
+            kb.close()
+        }
+
+        // a word in small type in another app's window, found on the whole display from a guess that is far off; then the text
+        // scrolls by three lines, as a log does, and it is found again
+        let prepared = Date(); await Words.ready.value
+        let took = Date().timeIntervalSince(prepared), log = Process()
+        log.executableURL = other; log.arguments = ["--marker", "ghost check log", "\(spot.minX)", "\(spot.minY)", "\(spot.width)", "\(spot.height)"]
+        if (try? log.run()) != nil, let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber).map({ CGDirectDisplayID($0.uint32Value) }) {
+            for _ in 0..<30 where !Watcher.windows().contains(where: { $0.pid == log.processIdentifier && $0.title == "ghost check log" }) { try? await Task.sleep(for: .milliseconds(100)) }
+            try? await Task.sleep(for: .milliseconds(300))
+            let w = Watcher(), word = Point(x: 0.02, y: 0.97, label: "error", row: LogView.text(9)), t = Date()
+            if let win = Watcher.windows().first(where: { $0.pid == log.processIdentifier }), var s = try? await w.now(target: .display(id), read: true) {
+                func off(_ q: CGPoint?, _ up: CGFloat) -> Double { q.map { let r = LogView.place(9, up: up); return hypot($0.x - win.frame.minX - r.x, $0.y - (win.frame.maxY - r.y)) } ?? 9999 }
+                let n = await s.lines?.value.count ?? 0; s.shrunk = true
+                note("the text of the display is read", n > 5, String(format: "%d lines in %.1f s, prepared in %.1f s ", n, Date().timeIntervalSince(t), took) + Words.trouble)
+                let d = off(await w.find(word, in: s), 0); note("a word in small type is found on the screen", d < 5, String(format: "%.1f points off", d))
+                if d >= 5 {                                      // (only the made-up window's own lines are written down)
+                    for l in await s.lines?.value ?? [] where win.frame.contains(CGPoint(x: s.place!.frame.minX + l.box.midX * s.place!.frame.width, y: s.place!.frame.minY + l.box.midY * s.place!.frame.height)) {
+                        lines.append("       \(Int(l.box.midX * s.place!.frame.width - win.frame.minX)), \(Int(win.frame.maxY - l.box.midY * s.place!.frame.height)): " + l.words.map(\.text).joined(separator: " "))
+                    }
+                    lines.append("       window \(win.frame) in \(s.place!.frame), picture \(s.image?.size ?? .zero), in front of it: \(Watcher.windows().prefix { $0.id != win.id }.filter { $0.frame.intersects(win.frame) }.map { "\($0.app)/\($0.layer)" })")
+                    lines.append("       wanted \(LogView.place(9, up: 0)): \(LogView.text(9))")
+                }
+                try? await Task.sleep(for: .seconds(max(0, LogView.scrolls + 1 - Date().timeIntervalSince(t))))
+                let e = off(await w.find(word, in: s), LogView.by); note("and again after its window scrolled", e < 5, String(format: "%.1f points off", e))
+            } else { note("a picture of the log window", false) }
+            log.terminate(); log.waitUntilExit()
+        } else { note("a window with text", false) }
+
         for whole in [false, true] {
             let t = Date()
             do {
@@ -128,6 +172,10 @@ enum CaptureCheck {
     static func marker(_ title: String, _ r: NSRect) {
         NSApplication.shared.setActivationPolicy(.accessory)
         kept = window(title, r)
+        if title.hasSuffix("log"), let w = kept {
+            let v = LogView(frame: NSRect(origin: .zero, size: r.size)); w.contentView = v
+            Task { try? await Task.sleep(for: .seconds(LogView.scrolls)); v.up = LogView.by; v.needsDisplay = true }
+        }
         Task { try? await Task.sleep(for: .seconds(20)); exit(0) }
     }
 
@@ -142,5 +190,18 @@ enum CaptureCheck {
         var n = 0
         for i in stride(from: 0, to: px.count, by: 4) where px[i] > 225 && px[i + 1] < 70 && px[i + 2] > 225 { n += 1 }
         return Double(n) / Double(w * h)
+    }
+}
+
+/// A made-up log in small type that scrolls once.
+private final class LogView: NSView {
+    static let scrolls: TimeInterval = 9, by: CGFloat = 45, font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    var up: CGFloat = 0
+    static func text(_ i: Int) -> String { "10:\(10 + i):07 ferry \(i % 4 == 1 ? "error" : "ready") at pier \(["two", "six", "ten"][i % 3])" }
+    /// The middle of "error" in line i, from the bottom left of the window.
+    static func place(_ i: Int, up: CGFloat) -> CGPoint { CGPoint(x: 10 + 17.5 * font.maximumAdvancement.width, y: 280 - CGFloat(i) * 15 + up + 7) }
+    override func draw(_ r: NSRect) {
+        NSColor.white.setFill(); bounds.fill()
+        for i in 0..<22 { NSAttributedString(string: LogView.text(i), attributes: [.font: LogView.font, .foregroundColor: NSColor.black]).draw(at: NSPoint(x: 10, y: 280 - CGFloat(i) * 15 + up)) }
     }
 }

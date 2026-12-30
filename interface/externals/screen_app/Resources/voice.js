@@ -141,6 +141,17 @@ function createVoice(host) {
     /** Esc while Ghost reads through loudspeakers, where words cannot: the reading ends and Ghost listens for what is
      *  wanted instead, as after "stop" said over it. Whatever the agent works on goes on. */
     interrupt() { if (!host.speaking()) return; if (C.asleep()) cutIn = true; chat = false; host.silence(); host.hush(); host.changed(); },
+    /** Typed under the reply. eyes: with a picture of the screen, as the button beside the field says; the opening always
+     *  is. Nothing is listened to after it: who types does not talk. False: only the opening was typed, the question is missing. */
+    typed(t, eyes) {
+      const own = afterWake(t); if (own !== null && looksAt(own)) t = own;
+      if (onlyLooks(t)) return false;
+      if (C.left() != null) C.close(false);      // the time to answer by voice is over
+      eyes = !!eyes || looksAt(t); look = eyes; phrase = wants = chat = false; armed = 0;
+      const working = host.working(); host.mute(); host.hush();
+      if (working) host.add(t, eyes); else host.send(t, eyes);
+      return true;
+    },
     /** A new conversation: what is said next is not about the screen. */
     fresh() { look = wants = false; armed = 0; },
     /** The request was stopped: nobody waits for an answer, so nothing is listened to after it, least of all for the screen. */

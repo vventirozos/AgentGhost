@@ -5,7 +5,17 @@ import SwiftUI
 
 /// Takes the keyboard without bringing the app to the front: the window being asked about stays in front.
 /// The voice bar: it may take the keyboard, and does only when text in it is selected.
-final class BarPanel: NSPanel { override var canBecomeKey: Bool { true } }
+class BarPanel: NSPanel {
+    var field: () -> CGRect = { .zero }                 // the place to type, from the top left
+    var onEsc: () -> Void = {}
+    override var canBecomeKey: Bool { true }
+    /// A click where one types takes the keyboard; a click anywhere else in the bar leaves it where it is.
+    override func sendEvent(_ e: NSEvent) {
+        if e.type == .leftMouseDown, field().contains(CGPoint(x: e.locationInWindow.x, y: frame.height - e.locationInWindow.y)) { makeKey() }
+        if e.type == .keyDown, e.keyCode == UInt16(kVK_Escape), (firstResponder as? NSTextInputClient)?.hasMarkedText() != true { if !e.isARepeat { onEsc() }; return }
+        super.sendEvent(e)
+    }
+}
 
 final class AskPanel: NSPanel {
     var onClose: () -> Void = {}
@@ -57,7 +67,7 @@ final class App: NSObject, NSApplicationDelegate {
     let shell = Shell()
     private var item: NSStatusItem!
     private var popover: AskPanel!
-    private var bar: NSPanel!
+    private var bar: BarPanel!
     private var barTop: NSPoint?                       // the middle of the bar's top edge, on the screen it was shown on
     private var dash: NSWindow?
     private var talkHotkey: EventHotKeyRef?
@@ -112,6 +122,7 @@ final class App: NSObject, NSApplicationDelegate {
         NSApp.servicesProvider = self; NSUpdateDynamicServices()
         registerHotkey()
         watcher.start()
+        _ = Words.ready                                 // the system prepares its text reading now, not at the first question
         voice.onActive = { [weak self] in self?.showBar() }
         voice.onState = { [weak self] in self?.icon() }
         voice.onEsc = { [weak self] on in self?.escKey(on) }
@@ -233,6 +244,8 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func buildBar() {
         bar = BarPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        bar.field = { [weak self] in self?.voice.fieldAt ?? .zero }
+        bar.onEsc = { [weak self] in self?.voice.stopNow() }
         bar.becomesKeyOnlyIfNeeded = true                   // only to select text of the written reply
         bar.isOpaque = false; bar.backgroundColor = .clear; bar.hasShadow = true
         bar.level = .statusBar; bar.hidesOnDeactivate = false; bar.isReleasedWhenClosed = false
@@ -342,7 +355,7 @@ final class App: NSObject, NSApplicationDelegate {
         guard let p = e.point, let s = e.seen else { return }
         let begun = watcher.epoch
         Task {
-            let at = await watcher.spot(p, in: s)
+            let at = await watcher.find(p, in: s)
             guard watcher.epoch == begun, panel.isVisible, !(itself && chat.working) else { return }       // closed, or asked on, meanwhile
             if let at {
                 let q = NSPoint(x: at.x, y: (NSScreen.screens.first?.frame.height ?? 0) - at.y), home = NSScreen.screens.first { NSMouseInRect(q, $0.frame, false) }
@@ -353,7 +366,10 @@ final class App: NSObject, NSApplicationDelegate {
                     return
                 }
             }
-            if itself { chat.notice = "The screen has changed since. “Show where” marks the place in the picture." } else { enlarge(s, e.shots.first?.caption ?? s.caption(now: Date()), mark: p) }
+            let known = await s.exact(p)?.0
+            guard watcher.epoch == begun, panel.isVisible else { return }
+            if itself { chat.notice = known == nil ? App.unread(p) : "The screen has changed since. “Show where” marks the place in the picture." }
+            else if known == nil { chat.notice = App.unread(p) } else { enlarge(s, e.shots.first?.caption ?? s.caption(now: Date()), mark: known) }
         }
     }
 
@@ -362,9 +378,13 @@ final class App: NSObject, NSApplicationDelegate {
         guard let p = e.point, let s = e.seen else { return }
         let begun = watcher.epoch, mine = pointing
         Task {
-            let at = await watcher.spot(p, in: s)
+            let at = await watcher.find(p, in: s)
             guard watcher.epoch == begun, pointing == mine, !eyes.working else { return }
-            guard let at else { voice.say("The screen has changed since, so the place is not marked. Ask again."); return }
+            guard let at else {
+                let known = await s.exact(p) != nil
+                guard watcher.epoch == begun, pointing == mine else { return }
+                voice.say(known ? "The screen has changed since, so the place is not marked. Ask again." : App.unread(p)); return
+            }
             let q = NSPoint(x: at.x, y: (NSScreen.screens.first?.frame.height ?? 0) - at.y)
             if let v = NSScreen.screens.first(where: { NSMouseInRect(q, $0.frame, false) })?.visibleFrame {
                 if bar.isVisible, let to = Pointer.aside(bar.frame, from: q, in: v), to != bar.frame.origin {
@@ -375,6 +395,8 @@ final class App: NSObject, NSApplicationDelegate {
             pointer.show(at, label: p.label, shared: panel.inScreenshots)
         }
     }
+
+    private static func unread(_ p: Point) -> String { "“\(p.label.prefix(40))” could not be found on the screen, so nothing is marked." }
 
     private func enlarge(_ s: Shot, _ caption: String, mark: Point? = nil) {
         guard let img = s.image, let r = img.representations.first, let screen = panel.screen ?? NSScreen.main else { return }
@@ -450,7 +472,7 @@ final class App: NSObject, NSApplicationDelegate {
                 let app = Unmanaged<App>.fromOpaque(me!).takeUnretainedValue()
                 var id = EventHotKeyID()
                 GetEventParameter(ev, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
-                MainActor.assumeIsolated { if id.id == 3 { app.voice.esc(); app.escToOwnWindow() } else if id.id == 2 { app.voice.talk() } else { app.toggle() } }
+                MainActor.assumeIsolated { if id.id == 3 { let typing = app.bar.isKeyWindow; app.voice.esc(); if !typing { app.escToOwnWindow() } } else if id.id == 2 { app.voice.talk() } else { app.toggle() } }
                 return noErr
             }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
         }

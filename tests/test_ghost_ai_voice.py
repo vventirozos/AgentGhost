@@ -282,3 +282,14 @@ def test_a_kept_follow_up_does_not_lose_its_mark_to_a_later_hey_ghost():
 def test_with_hey_ghost_switched_off_the_whole_phrase_is_understood():
     out = run("V.talk(); await quiet(400); await say('Hey Ghost, look at my screen, what is this?');")
     assert out["log"] == ["eyes:Look at my screen, what is this?"]
+
+
+def test_typed_messages_go_where_the_button_says_and_nothing_is_listened_to_after_them():
+    """Operator 12-30: a field under the reply, "look at my screen should work there as well"."""
+    out = run(WAKE + "V.typed('What time is it?', false);" + ANSWERED + "log.push(V.state()); V.typed('And this?', true);" + ANSWERED + "log.push(V.state()); V.typed('Hey Ghost, look at my screen, what is it?', false); log.push(String(V.typed('Look at my screen.', false)));")
+    assert out["log"] == ["send:What time is it?", "waiting", "eyes:And this?", "waiting", "eyes:Look at my screen, what is it?", "false"]
+
+
+def test_typing_ends_the_time_to_answer_by_voice():
+    out = run(WAKE + "await say('Hey Ghost, what is this?');" + ANSWERED + "log.push(V.state()); V.typed('Tell me more', false); log.push(V.state()); await say('Dinner is ready.');")
+    assert out["log"] == ["send:What is this?", "chime up", "listening", "send:Tell me more", "waiting"], out["log"]
