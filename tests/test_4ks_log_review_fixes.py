@@ -1270,7 +1270,7 @@ def test_the_site_note_is_not_an_error_line():
         assert error_line("### 1. r\n[Source: https://a/]\n\n" + note, tool="web_search") == ""
 
 
-async def test_web_search_tells_the_model_its_site_filter_was_dropped(monkeypatch):
+async def test_web_search_tells_the_model_its_exclusion_was_dropped(monkeypatch):
     from ghost_agent.tools import search as search_mod
     asked = []
 
@@ -1279,9 +1279,10 @@ async def test_web_search_tells_the_model_its_site_filter_was_dropped(monkeypatc
         return "### 1. quic-go\nA QUIC implementation in Go\n[Source: https://github.com/quic-go/quic-go]"
 
     monkeypatch.setattr(search_mod, "tool_search_ddgs", fake_ddgs)
-    out = await search_mod.tool_search("site:blogs.lupyd.com postgres with quic")
+    # §5BL: `site:` is searched now (the result says how it went); only an exclusion is still removed
+    out = await search_mod.tool_search("-site:blogs.lupyd.com postgres with quic")
     assert "quic-go" in out
-    assert "`site:blogs.lupyd.com` was removed" in out and "NOT limited to" in out
+    assert "`-site:blogs.lupyd.com` was removed" in out and "NOT limited to" in out
     plain = await search_mod.tool_search("postgres with quic")
     assert "[Note:" not in plain
 
@@ -1295,7 +1296,7 @@ async def test_the_note_keeps_a_failed_searchs_status(monkeypatch):
                                   reason_code="search_empty")
 
     monkeypatch.setattr(search_mod, "tool_search_ddgs", failed)
-    out = await search_mod.tool_search("site:lupyd.com postgres quic")
+    out = await search_mod.tool_search("-site:lupyd.com postgres quic")
     assert out.status == OutcomeStatus.FAILED and "[Note:" in out
 
 

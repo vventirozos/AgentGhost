@@ -100,7 +100,7 @@ def scrub_query(text: Optional[str]) -> str:
     s = re.sub(r"[?!.…]+\s*$", "", s).strip()
     # Remove standalone politeness tokens (strip surrounding light punct).
     # §5BL: never inside quotes, an exact phrase is searched as it is ("connection lost, please try again").
-    parts = re.split(r'("[^"]*")', s)
+    parts = re.split(r'((?:(?<=\s)|^)"[^"]*"(?!\w))', s)
     parts[::2] = [" ".join(t for t in part.split() if t.strip(",.;:!?") not in _POLITE_TOKENS) for part in parts[::2]]
     s = re.sub(r"\s+", " ", " ".join(parts)).strip()
     # Trailing gratitude is politeness; leading/interior gratitude is

@@ -367,12 +367,16 @@ _OTHER_OPERATOR_RE = re.compile(r'(?<!\w)-?(?:inurl|intitle|filetype|ext)\s*:\s*
 _QUOTED_PHRASE_RE = re.compile(r'"[^"]{2,}"|“[^”]{2,}”')
 
 
+#: a phrase's opening mark follows a space, its closing one does not touch a word: 27" monitor 32" holds none
+_EXACT_PHRASE_RE = re.compile(r'(?:(?<=\s)|^)["“][^"“”]{1,300}["”](?!\w)')
+
+
 def exact_phrases(query: str) -> List[str]:
     """§5BL: the quoted phrases of a query that are searched as exact phrases: two words or more. The quotes of a
     single word are only dropped (the engines look for the word anyway, and models quote ordinary ones); a phrase
     holding an operator ("hot standby site:x.org") is none."""
     out: List[str] = []
-    for m in _QUOTED_PHRASE_RE.finditer(str(query or "")):
+    for m in _EXACT_PHRASE_RE.finditer(str(query or "")):
         p = " ".join(m.group(0)[1:-1].split())
         if len(re.findall(r"\w+", p)) > 1 and " " in p and p not in out \
                 and not re.search(r"(?<!\w)(?:site|inurl|intitle|filetype|ext)\s*:", p, re.I):
@@ -2930,7 +2934,7 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
     _engines = raced_engines(tor_proxy)
     if strict:
         _engines = strict_engines(strict, _engines)
-    _probed = probed_engines() & frozenset(_engines)                            # r1: benched engines this wave races as a probe
+    _probed = probed_engines() & frozenset(_engines)     # r1: benched engines this wave races as a probe
     for engine in _engines:
         for _c in range(max(1, int(_engine_spec(engine).circuits))):
             _launch(engine, _c)

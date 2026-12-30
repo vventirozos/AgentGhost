@@ -79,7 +79,9 @@ def test_clearnet_verdicts_skip_expected_blocked_and_unheard():
     tally = {"yandex": {"win": 5}, "duckduckgo": {"blocked": 30}, "brave": {"win": 1},
              "yahoo": {"unfinished": 9}, "wikipedia": {"added": 3}, "brave_onion": {"timeout": 4}}
     v = sc.clearnet_verdicts(tally)
-    assert set(v) == {"yandex", "brave", "brave_onion"} and v["brave_onion"]["results"] == 0
+    # §5BL: four timeouts of an engine that faster ones cut off are no evidence; ten are
+    assert set(v) == {"yandex", "brave"}
+    assert sc.clearnet_verdicts({"brave_onion": {"timeout": 10}}) == {"brave_onion": {"results": 0, "tried": 10}}
 
 
 def test_redirect_target_needs_two_v3_onions():
