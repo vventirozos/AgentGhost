@@ -5048,12 +5048,10 @@ def _opens_a_list(line: str, following: str) -> bool:
         bool(_BULLET_RE.match(following).group(0).strip()) or _names_a_list(following))
 
 
-def _numbered_again(line: str, before: str) -> bool:
-    """Is ``line`` a list item that repeats the line directly before it under the next number? (An extractor in a
-    loop wrote one sentence 39 times, numbered.) Names that come back later in a ranking are not."""
-    mark = _BULLET_RE.match(line).group(0)
-    same = _fact_key(line[len(mark):])
-    return any(c.isdigit() for c in mark) and bool(same) and same == _fact_key(_BULLET_RE.sub("", before))
+def _numbered_again(line: str, before: List[str]) -> bool:
+    """Does ``line`` repeat both of the two lines directly ``before`` it, their list numbers aside? (An extractor
+    in a loop wrote one sentence 39 times, numbered.) Twice is kept: the same name can win two years running."""
+    return len(before) == 2 and len({_fact_key(_BULLET_RE.sub("", ln)) for ln in (line, *before)}) == 1
 
 
 def tidy_extract(text: str) -> str:
@@ -5074,7 +5072,6 @@ def tidy_extract(text: str) -> str:
     seen = set()
     heading: tuple = ("", frozenset())
     since: Dict[str, set] = {}                 # heading → the headings after its last appearance
-    before: set = set()                        # every heading so far
     held: Dict[str, str] = {}                  # headings that came back, not written yet
     stands, nth = "", -1                       # the heading the last written line stands under
     for ln in lines:
@@ -5086,18 +5083,17 @@ def tidy_extract(text: str) -> str:
         nth += 1
         k = _fact_key(ln)
         if k and _opens_a_list(ln, content[nth + 1] if nth + 1 < len(content) else ""):
-            heading = (k, frozenset(since.get(k, before)))
+            heading = (k, frozenset(since.get(k, ())))
             for others in since.values():
                 others.add(k)
             since[k] = set()
-            before.add(k)
             if heading in seen:
                 held.pop(k, None)
                 held[k] = ln
                 continue
             seen.add(heading)
         elif k:
-            if (heading, k) in seen or (nth and _numbered_again(ln, content[nth - 1])):
+            if (heading, k) in seen or _numbered_again(ln, content[max(0, nth - 2):nth]):
                 continue
             seen.add((heading, k))
         if next(iter(held), None) == stands:

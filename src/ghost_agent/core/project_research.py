@@ -732,26 +732,32 @@ def _entry_in(entry: str, room: int) -> str:
     return "\n".join(out)
 
 
+#: the file's own warning (`_FINDINGS_HEADER`), short, for an excerpt that has no room for the header
+_FINDINGS_WARNING = "_Not a brief: cite the URLs and verify claims before building on them._"
+
+
 def findings_excerpt(text: str, limit: int) -> str:
     """§5BL: the head of the findings file as a coding leaf reads it. The newest entry and the newest
     deep_research entry share the room, each spread over its sources (a plain cut showed two sources of eight);
-    what they leave goes to the next entries that fit whole."""
+    what they leave goes to the next entries, the last of them spread too. The file's warning stands first."""
     entries = _split_findings(text)
     if len(text) <= limit or not entries:
         return text[:limit].rstrip()
     first = [0] + [i for i, e in enumerate(entries) if _entry_is_deep(e)][:1]
     first = sorted(set(first))
-    left, out = limit, {}
+    left, out = limit - len(_FINDINGS_WARNING) - 2, {}
     for n, i in enumerate(sorted(first, key=lambda i: len(entries[i]))):
         out[i] = _entry_in(entries[i], left // (len(first) - n) - 2)
         left -= len(out[i]) + 2
     for i, e in enumerate(entries):
         if i not in out:
             if len(e) + 2 > left:
+                if left > len(e.split("\n", 1)[0]) + 150:         # room for its heading and a source
+                    out[i] = _entry_in(e, left - 2)
                 break
             out[i] = e.rstrip()
             left -= len(e) + 2
-    return "\n\n".join(out[i] for i in sorted(out))[:limit]
+    return "\n\n".join([_FINDINGS_WARNING] + [out[i] for i in sorted(out)])[:limit]
 
 
 def record_main_loop_findings(store, project_id: str, query: str, output: str,

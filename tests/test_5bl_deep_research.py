@@ -639,11 +639,12 @@ def test_no_fact_is_lost_or_moved_in_any_order_of_headings():
         assert pairs(S.tidy_extract(text)) == pairs(text), text
 
 
-def test_a_numbered_loop_of_one_sentence_is_kept_once():
-    """Fails where each number makes the same sentence a new fact."""
-    assert S.tidy_extract("\n".join(f"{i}. Kos has 2 ferries." for i in range(1, 40))) == "1. Kos has 2 ferries."
-    ranking = "1. Elena\n2. Kosmas\n3. Elena\n4. 5 euro\n5. 6 euro"
-    assert S.tidy_extract(ranking) == ranking
+def test_a_numbered_loop_of_one_sentence_stops_after_the_second():
+    """Fails where each number makes the same sentence a new fact, or a winner of two years running loses one."""
+    assert S.tidy_extract("\n".join(f"{i}. Kos has 2 ferries." for i in range(1, 40))) == (
+        "1. Kos has 2 ferries.\n2. Kos has 2 ferries.")
+    for ranking in ("1. Elena\n2. Elena\n3. Kosmas", "1. Elena\n2. Kosmas\n3. Elena\n4. 5 euro\n5. 6 euro"):
+        assert S.tidy_extract(ranking) == ranking
 
 
 def test_a_folded_onion_search_keeps_each_address():
@@ -702,6 +703,17 @@ def test_a_coding_leaf_sees_every_source_of_the_report(project):
             assert "https://f1.example.org/x" in got
         assert len(got) < 1_800 + 60 and "read the full file" in got
         _record(project, "Kos ferry times", _search_output("x"), False)
+
+
+def test_an_excerpt_warns_and_fills_its_room(project):
+    """Fails where a long file's excerpt drops the file's own warning, or stops at the first entry that does not
+    fit whole and leaves the rest of the room empty."""
+    _record(project, "Kos ferry old", _report(), True)
+    _record(project, "Kos ferry report", _report(1, 2), True)
+    _record(project, "Kos ferry times", _search_output("x", pages=0).split("\n\n### 2.")[0], False)
+    out = pr.findings_excerpt(_findings_text(project), 1_800)
+    assert out.startswith("_Not a brief: ") and "verify claims" in out.split("\n")[0]
+    assert "Kos ferry old\n" in out and "- line 7.0 costs" in out and 1_500 < len(out) <= 1_800
 
 
 def test_an_excerpt_never_cuts_an_address():
