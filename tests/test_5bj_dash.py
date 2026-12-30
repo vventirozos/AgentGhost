@@ -757,6 +757,8 @@ def test_text_never_goes_from_a_member_to_the_owner_or_back(web, opened, first, 
     pg.click("#slist .open:has-text('Only here')")              # the way back
     pg.wait_for_selector("#queue .q")
     assert pg.input_value("#who") == first and pg.inner_text("#queue b") == "Only here"
+    ready(pg)
+    assert pg.input_value("#ask") == "", "once, not in the box as well"
 
 
 def test_a_changed_edit_survives_a_reload(web, opened):
