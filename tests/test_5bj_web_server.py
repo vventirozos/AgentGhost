@@ -33,6 +33,12 @@ BAD_JWT = (403, '{"reason":"BadJwtToken"}')
 OTHER_KEY = (400, '{"reason":"VapidPkHashMismatch"}')
 
 
+@pytest.fixture(autouse=True)
+def _no_chats_left_behind():
+    yield
+    server.active_chat_tasks.clear()
+
+
 @pytest.fixture
 def service(tmp_path, monkeypatch):
     """The push services. `answers[address]` = (status, body) or an exception; `sent` = (address, claims, key).
@@ -66,8 +72,8 @@ def service(tmp_path, monkeypatch):
     keyfile()
     monkeypatch.setattr(W, "_VAPID_FILE", tmp_path / "vapid.json")
     monkeypatch.setattr(W, "_SUBS_FILE", tmp_path / "subs.json")
-    monkeypatch.setattr(W, "_delivery", "unknown")
-    monkeypatch.setattr(W, "_sub_warned", False)
+    monkeypatch.setattr(W, "_delivery", "unknown", raising=False)
+    monkeypatch.setattr(W, "_sub_warned", False, raising=False)
     return s
 
 
@@ -275,15 +281,19 @@ class _Agent:
 
 
 def _poll(monkeypatch, agent, cycles, each=None, send=None):
-    """`cycles` rounds of the real poller; `each(i)` before round i. Returns the payloads the devices got."""
+    """`cycles` rounds of the real poller; `each(i)` before round i; `send(text)` = the status a device's service
+    answers for that text. Returns the payloads the devices got."""
+    import pywebpush
     got, n = [], [0]
-    real_one = W._send_one
+    real = pywebpush.webpush
 
-    def one(signer, endpoint, sub, payload, timeout):
-        p = json.loads(payload)
-        out = send(p, endpoint) if send else real_one(signer, endpoint, sub, payload, timeout)
-        if out[0] == "sent":
-            got.append(p)
+    def one(**kw):
+        p = json.loads(kw["data"])
+        status = send(p["body"]) if send else None
+        if status and status > 202:
+            raise pywebpush.WebPushException("no", response=SimpleNamespace(status_code=status, text=""))
+        out = None if status else real(**kw)
+        got.append(p)
         return out
 
     async def nap(_):
@@ -292,7 +302,7 @@ def _poll(monkeypatch, agent, cycles, each=None, send=None):
             raise asyncio.CancelledError
         if each:
             each(n[0])
-    monkeypatch.setattr(W, "_send_one", one)
+    monkeypatch.setattr(pywebpush, "webpush", one)
     monkeypatch.setattr(server, "_get_http_client", lambda: agent)
     monkeypatch.setattr(server.asyncio, "sleep", nap)
     asyncio.run(server._notify_push_poller())
@@ -331,8 +341,16 @@ def test_one_notice_that_fails_holds_back_no_other_and_repeats_none(service, mon
     """Fails where the second of three failed: the first went out ten times more, the third never."""
     W.add_subscription(_real_sub(APPLE + "a"))
     agent = _Agent("one", "two", "three")
-    got = _poll(monkeypatch, agent, 12, send=lambda p, ep: ("failed", "") if p["body"] == "two" else ("sent", ""))
+    got = _poll(monkeypatch, agent, 12, send=lambda text: 503 if text == "two" else 201)
     assert [p["body"] for p in got] == ["one", "three"] and agent.acks[0] == 3
+
+
+def test_a_refusal_after_a_long_outage_throws_nothing_away(service, monkeypatch):
+    """Fails where the tenth try in a row was a refusal, and the notices that wait for a working send were given up."""
+    W.add_subscription(_real_sub(APPLE + "a"))
+    agent, tries = _Agent("one"), []
+    _poll(monkeypatch, agent, 12, send=lambda text: tries.append(1) or (503 if len(tries) < 10 else 403))
+    assert len(tries) == 10 and agent.acks == []
 
 
 def test_a_position_the_agent_could_not_save_repeats_no_alert(service, monkeypatch):
@@ -451,7 +469,12 @@ def test_an_agent_that_is_away_is_said_in_words(monkeypatch, exc, words):
 
 def test_an_error_the_agent_worded_reaches_the_chat_as_its_sentence(monkeypatch):
     """Fails where the chat showed `{"detail": ...}`, or a long error cut in the middle of its JSON."""
-    _agent_answers(monkeypatch, lambda req: httpx.Response(409, json={"detail": "A workspace is being loaded. " + "x" * 900}))
+    whole = json.dumps({"detail": "A workspace is being loaded. " + "x" * 900}).encode()
+
+    async def parts():
+        yield whole[:600]
+        yield whole[600:]
+    _agent_answers(monkeypatch, lambda req: httpx.Response(409, content=parts()))
     said = _chat()
     assert said.startswith("The agent answered with an error (HTTP 409): A workspace is being loaded. x") and "{" not in said
 

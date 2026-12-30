@@ -118,6 +118,13 @@
   </ul>
 
   <h2>Request timeouts</h2>
+  <p id="restart-5bj"><strong>Restart (§5BJ).</strong> On a stop signal uvicorn closes the port and waits for the running
+  replies to end, without a limit: a certificate renewal during a long reply left the page unreachable until the reply was
+  done. Start it with <code>--timeout-graceful-shutdown 10</code>. A reply cut that way has no end marker, so a page does
+  not take it for a whole one; the next server answers <code>exists: false</code> for its task, and the page reads the stored
+  conversation. An agent that is away is said in words ("The agent is unreachable; it may be restarting."), in the chat and
+  on every proxied route. The server's log (<code>ghost-client.err</code>, held open by launchd) no longer gets a line per
+  question to the agent: they were 96&nbsp;% of it.</p>
   <p>Chat proxying to the agent backend uses a split <code>httpx.Timeout</code> built by <code>_chat_timeout()</code>, applied to the shared pooled client, the streaming <code>client.stream()</code> call, and the non-streaming <code>client.post()</code> call.</p>
   <ul>
     <li><strong>Read / write / pool: <code>CHAT_TIMEOUT_S</code> (env <code>GHOST_CHAT_TIMEOUT</code>, default 1800s / 30 min; production 14400 s since §4RA, so a coding request's extensions are not cut by the interface).</strong> This is the ceiling that matters for long turns. httpx's read timeout is the <em>max gap between received bytes</em>, not total wall-clock — a long agent turn (deep browser automation, many sequential tool calls) can run for minutes without flushing any SSE bytes. The old flat <code>timeout=600.0</code> fired the read timeout at 600s, aborted the stream, and the UI rendered a bare <em>"No response"</em> because no assistant tokens had arrived yet. Raising this prevents that premature cut.</li>
@@ -303,7 +310,29 @@
     (404/410) are pruned on send. Hardening from the same-day review: pywebpush gets a
     <code>py_vapid.Vapid</code> INSTANCE built from the PEM (passing PEM text dies inside
     <code>Vapid.from_string</code> — push was silently dead until the real-crypto test
-    existed); a user-cancelled turn sets <code>cancelled</code> and never pushes; the
+    existed). <strong>§5BJ, does an alert get through?</strong>
+    <ul>
+      <li><strong>Contact.</strong> Every push names a contact (<code>sub</code>): <code>GHOST_VAPID_SUB</code>
+      (<code>mailto:name@host</code> or <code>https://host</code>), else the key file's <code>sub</code>, else
+      <code>mailto:push@example.com</code>, which names nobody. One on localhost or a private name is not used:
+      Apple answers it with 403 <code>BadJwtToken</code>, and it had refused every alert to an iPhone or a Mac.</li>
+      <li><strong>State.</strong> <code>GET /api/push/vapid</code> also gives <code>delivery</code>: <code>ok</code>
+      (the last send reached a device), <code>refused</code> (every device of the last send was refused) or
+      <code>unknown</code> (nothing sent since the start, or a new device came after a refusal). The public key it
+      gives is computed from the private key.</li>
+      <li><strong>Test.</strong> <code>POST /api/push/subscribe</code> with <code>"test": true</code> sends one alert
+      to that address only and answers <code>test: {"sent": true}</code> or <code>{"sent": false, "reason": …,
+      "stale": …}</code> within 10&nbsp;s. <code>stale</code> = this address is dead or belongs to another key; it is
+      removed here and the page subscribes again.</li>
+      <li><strong>Notices.</strong> While every send is refused the poller does not ask the agent, so the agent does
+      not name <code>web-push</code> as a client that will show a notice. It goes on by itself after a send that
+      worked or with a new device. A notice is sent once, under its own name (<code>key</code> in the payload, so
+      two of them stand side by side), and one that fails holds back no other. A notice older than 12 hours is not
+      pushed; it is in the bell.</li>
+      <li><strong>Pruning.</strong> 404 and 410 always. A refusal that names another key: when any device took ours.
+      Any other refusal: when a device of the same push service got through.</li>
+    </ul>
+    A user-cancelled turn sets <code>cancelled</code> and never pushes; the
     client compares its subscription's <code>applicationServerKey</code> against
     <code>/api/push/vapid</code> and re-binds on VAPID rotation; the notify poller keeps
     a last-acked watermark (no 30&nbsp;s <code>notify_consumers.json</code> mtime churn);
@@ -1200,13 +1229,13 @@
     <li><strong>Service worker, rewritten.</strong> <code>GET /sw.js</code> is rendered by
     <code>_render_sw()</code>: <code>_sw_precache_list()</code> collects "/", every <code>?v=</code> asset
     index.html / app.js / workspace.js reference, the two sanitizer vendors and the icons;
-    <code>_sw_build_stamp()</code> hashes that list plus each file's size+mtime, so an edit that forgot
-    its bump still retires the old cache (<code>ghost-shell-&lt;stamp&gt;</code>) on activate. Fetch:
-    "/" is network-first (a 200 is cached under the bare path; on failure the cached copy, then a small
-    offline page); <code>/static/*</code> is cache-first, filled on miss, except <code>/static/dash/</code>,
+    <code>_sw_build_stamp()</code> hashes that list plus the size+mtime of every file under
+    <code>/static</code> except <code>dash/</code> (§5BJ: files loaded without <code>?v=</code>, such as the vendored
+    three.js, count too), so an edit that forgot its bump still retires the old cache (<code>ghost-shell-&lt;stamp&gt;</code>) on activate. Fetch:
+    "/" and "/dash" come from the network only, with a small offline page when it fails (the document may hold the
+    key and is never stored); <code>/static/*</code> is cache-first, filled on miss, except <code>/static/dash/</code>,
     which the worker leaves to the server (§4XY); nothing else is intercepted.
-    The cached document carries the injected key, which the page cookie and the installed app's
-    start_url already persist on the device — no new audience. <em>Install no longer calls
+    <em>Install no longer calls
     skipWaiting()</em>: app.js watches <code>updatefound</code>, offers "A new version of the console is
     ready — Reload" as a system bubble, posts <code>SKIP_WAITING</code> on click and reloads on
     <code>controllerchange</code> (after the running turn, if any). The dashboard has no such line: at its
@@ -1231,9 +1260,9 @@
     <li><strong><code>/api/push/vapid</code> accepts the page cookie</strong>
     (<code>verify_interface_key_or_page_cookie</code>, that ONE read-only route — it returns the public
     VAPID key every subscription already carries). Every writing route keeps the header-only rule; pinned
-    by grepping the decorators. <code>webpush_notify.broadcast</code> now prunes 401/403 endpoints too,
-    but only when another endpoint in the same broadcast accepted our key — all-rejected means OUR VAPID
-    config is wrong and pruning would wipe the store.</li>
+    by grepping the decorators. <code>webpush_notify.broadcast</code> prunes refused endpoints too,
+    but only when another endpoint shows that our side is right (the rule: "Pruning" under Web push above) —
+    all-rejected means OUR VAPID config is wrong and pruning would wipe the store.</li>
     <li><strong>The face pauses while hidden.</strong> <code>matrix_graph.setAnimationPaused(paused)</code>
     cancels the frame / restarts the loop (only once <code>init()</code> built a renderer; idempotent
     while running); <code>animate()</code> guards itself; a <code>visibilitychange</code> listener drives
