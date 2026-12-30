@@ -35319,6 +35319,8 @@ class GhostAgent:
                         if _sow_sid and not requester_is_member() and not reply_is_public():   # §4XR
                             _ds_parts.append(("last_work", _step_memory.render_last_work(
                                 _step_memory.recall_last_work(_sow_sid))))
+                            _ds_parts.append(("last_lookup", _step_memory.render_lookup(          # §5BL
+                                _step_memory.recall_lookup(_sow_sid))))
                     except Exception:  # noqa: BLE001 — a state block never breaks a turn
                         pass
                     # §4MW: an operator probe's candidate rule under test (probes only)
