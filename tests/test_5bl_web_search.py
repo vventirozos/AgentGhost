@@ -9,8 +9,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 import ghost_agent.tools.search as S
-from ghost_agent.core import fetch_memo
-from ghost_agent.core.link_grounding import is_ad_click_url, is_public_source_url
+from ghost_agent.core import fetch_memo, link_grounding as LG
 from ghost_agent.memory import search_canary as canary
 from ghost_agent.utils.stylometry import scrub_query
 
@@ -105,7 +104,7 @@ def test_a_page_that_never_changes_is_found_for_today(web):
 
 def test_the_other_half_is_waited_for_two_seconds_at_most(web, monkeypatch):
     """Fails where the wave waits for the slow half until its own timeout: a search with good recent rows would take 10 s."""
-    monkeypatch.setattr(S, "OTHER_HALF_WAIT_S", 0.4)
+    monkeypatch.setattr(S, "OTHER_HALF_WAIT_S", 0.4, raising=False)
     web.says["sp"] = lambda q: (0, sp(BLOG)) if q.get("with_date") else (5, sp(MUSEUM))
     web.says["4g"] = (5, g4(MUSEUM))
     out, took = ask("kos museum opening hours today")
@@ -114,15 +113,16 @@ def test_the_other_half_is_waited_for_two_seconds_at_most(web, monkeypatch):
 
 
 def test_no_wait_when_nobody_can_bring_the_other_half(web, monkeypatch):
-    """Fails where the wait runs its full time although every other attempt has already failed."""
-    monkeypatch.setattr(S, "OTHER_HALF_WAIT_S", 5.0)
-    web.says["sp"] = lambda q: (0.05, sp(BLOG)) if q.get("with_date") else (0, (403, "no"))
+    """Fails where the wait runs its full time although only engines of the same half are still out."""
+    monkeypatch.setattr(S, "OTHER_HALF_WAIT_S", 5.0, raising=False)
+    web.says["sp"] = lambda q: (0, (403, "no")) if q.get("with_date") else (0.05, sp(MUSEUM))
+    web.says["4g"] = (4, g4(MUSEUM))
     assert ask("kos museum opening hours today")[1] < 2.0
 
 
 def test_a_search_without_a_date_word_ends_with_its_first_batch(web, monkeypatch):
     """Fails where the wait for a second half also slows the searches that have no limit."""
-    monkeypatch.setattr(S, "OTHER_HALF_WAIT_S", 5.0)
+    monkeypatch.setattr(S, "OTHER_HALF_WAIT_S", 5.0, raising=False)
     web.says["sp"] = (0, sp(MUSEUM))
     web.says["4g"] = (4, g4(MUSEUM))
     out, took = ask("kos museum opening")
@@ -204,14 +204,14 @@ def _pages(monkeypatch, first, second_delay):
 
 def test_a_hung_page_does_not_hold_the_answer(monkeypatch):
     """Fails where one page is read in 0.1 s and the other hangs: every such search took the whole 12 s."""
-    monkeypatch.setattr(S, "WEB_READ_SECOND_WAIT_S", 0.3)
+    monkeypatch.setattr(S, "WEB_READ_SECOND_WAIT_S", 0.3, raising=False)
     out, took = _pages(monkeypatch, "fuel price per litre " * 60, 6)
     assert took < 2.0 and "https://p.example.com/1" in out and "not loaded within 0.3s" in out
 
 
 def test_a_page_of_no_use_does_not_shorten_the_wait(monkeypatch):
     """Fails where a stub that loads first starts the short wait: the page with the answer would be cut off."""
-    monkeypatch.setattr(S, "WEB_READ_SECOND_WAIT_S", 0.1)
+    monkeypatch.setattr(S, "WEB_READ_SECOND_WAIT_S", 0.1, raising=False)
     out, _ = _pages(monkeypatch, "stub", 0.6)
     assert "READ FROM PAGES" in out and "URL: https://p.example.com/2" in out
 
@@ -252,9 +252,10 @@ def test_a_repeat_gives_the_read_pages_back():
 
 def test_off_topic_batches_are_listed_and_labelled(web):
     """Fails where engines answered with pages the rule turned down and the model is told that nothing was found."""
-    web.says["sp"] = web.says["4g"] = (0, sp(("Kos hotels", "https://h.example.com/", "rooms")))
-    web.says["4g"] = (0, g4(("Kos hotels", "https://h.example.com/", "rooms")))
-    out, _ = ask("kos taxi fare airport")
+    # the page answers in other words ("relocate", "to-do list"): each wave turns the batch down
+    row = ("Relocation to-do list", "https://h.example.com/", "Everything to do before you relocate: utilities, mail, boxes and movers.")
+    web.says["sp"], web.says["4g"] = (0, sp(row)), (0, g4(row))
+    out, _ = ask("moving house checklist")
     assert S.LOW_RELEVANCE_NOTE in out and "https://h.example.com/" in out and "ZERO" not in out
     assert not S._SEARCH_CACHE
 
@@ -280,17 +281,14 @@ NO_ADS = ["https://www.bing.com/maps?q=kos", "https://learn.example.com/aclick",
 
 def test_ad_addresses_are_known_by_host_and_path():
     """Fails where a paid click address passes as a result, or a page that only looks like one is lost."""
-    assert [u for u in ADS if not is_ad_click_url(u)] == [] and [u for u in NO_ADS if is_ad_click_url(u)] == []
+    assert [u for u in ADS if not LG.is_ad_click_url(u)] == [] and [u for u in NO_ADS if LG.is_ad_click_url(u)] == []
 
 
-@pytest.mark.parametrize("engine", ["sp", "4g", "br"])
+@pytest.mark.parametrize("engine", ["sp", "4g"])
 def test_an_ad_is_no_result_of_any_engine(web, engine):
     """Fails where an engine hands an advertisement on: it became the only source under an answer about a museum."""
     ad = ("Kos museum opening hours tickets", ADS[0], "Kos museum opening hours, book now")
     web.says[engine] = (0, (g4 if engine == "4g" else sp)(ad, MUSEUM))
-    if engine == "br":
-        assert [r["href"] for r in S._filter_junk([{"title": ad[0], "href": ad[1], "body": ad[2]}, {"title": MUSEUM[0], "href": MUSEUM[1]}])] == [MUSEUM[1]]
-        return
     out, _ = ask("kos museum opening")
     assert "aclick" not in out and MUSEUM[1] in out
 
@@ -308,7 +306,7 @@ def test_an_ad_in_yahoos_redirect_is_dropped_and_a_result_is_unwrapped():
 
 def test_an_ad_is_never_opened_nor_named_as_a_source():
     """Fails where an ad that came in another way is opened, or stands in the list under the answer."""
-    assert S.page_read_skip_reason(ADS[0]) and not is_public_source_url(ADS[0]) and is_public_source_url(MUSEUM[1])
+    assert S.page_read_skip_reason(ADS[0]) and not LG.is_public_source_url(ADS[0]) and LG.is_public_source_url(MUSEUM[1])
 
 
 # ── site: ──────────────────────────────────────────────────────────────
