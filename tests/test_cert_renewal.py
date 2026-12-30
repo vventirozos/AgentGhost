@@ -462,6 +462,11 @@ class TestARunningTurn:
         assert r.returncode == 0 and "OK: web client" in r.stdout and len(n) == 3, r.stdout + r.stderr
         assert r.stdout.count("waiting with the restart") == 1
 
+    def test_cannot_run_in_an_agent_that_is_not_there(self, busy):
+        """Fails where an agent that is switched off put the restart off day after day."""
+        r = busy([], GHOST_CERT_AGENT_URL=f"http://127.0.0.1:{_free_port()}")
+        assert r.returncode == 0 and "OK: web client" in r.stdout and "waiting" not in r.stdout, r.stdout + r.stderr
+
     def test_does_not_hold_back_a_restart_the_certificate_needs(self, busy):
         """Fails where an agent that is busy at every run let the certificate expire."""
         r = busy(A_TURN, GHOST_CERT_FORCE_DAYS="11")            # the served one has 10 days left
