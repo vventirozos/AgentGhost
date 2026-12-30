@@ -200,6 +200,14 @@ def transient_search_failure(key: Optional[Key], text: Any) -> bool:
     return any(m in t for m in _TRANSIENT_SEARCH_MARKERS)
 
 
+def _pages_read(text: str) -> str:
+    """§5BL: the pages a web_search opened itself, for a repeat of it: they stand at the END of its result, so the
+    head alone gave the snippets back and left the answer out. Lines as they were; "" when none was read."""
+    from ..tools.search import WEB_READ_HEAD, without_read_section
+    section = text[len(without_read_section(text)):].strip()
+    return f"\n[…]\n\n{section}" if section.startswith(WEB_READ_HEAD) else ""
+
+
 def remember(memo: Dict[Key, str], key: Optional[Key], text: Any) -> bool:
     """Memoise a SUCCESSFUL, UNTRUNCATED result. Returns True when stored."""
     if not key or memo is None:
@@ -209,7 +217,10 @@ def remember(memo: Dict[Key, str], key: Optional[Key], text: Any) -> bool:
     body = " ".join(str(text or "").split())
     if not body:
         return False
-    _put(memo, key, body[:MEMO_HEAD_CHARS])
+    kept = body[:MEMO_HEAD_CHARS]
+    if key[0] == "web_search":
+        kept += _pages_read(str(text or ""))
+    _put(memo, key, kept)
     memo.pop(failed_key(key), None)             # a later success clears an earlier failure
     memo.pop(retry_key(key), None)
     return True
@@ -344,4 +355,4 @@ def repeat_result(memo: Dict[Key, str], key: Optional[Key]) -> Optional[str]:
     return (f"ALREADY READ this request: this exact {what} ({key[1][:120]}){how} was fetched at "
             f"{memo[key].clock}, {int(time.monotonic() - memo[key].at)} s ago, and was NOT looked at again now: it may have "
             f"changed since. The same call runs again {_span(fresh_for(key))} after that time; to watch it for a "
-            f"change, wait first. The head of the earlier result:\n\n{memo[key]}")
+            f"change, wait first. From the earlier result:\n\n{memo[key]}")
