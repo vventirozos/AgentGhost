@@ -262,8 +262,8 @@ def test_a_site_host_is_listed_first_and_the_note_says_so(monkeypatch):
     out, calls = _drive(monkeypatch, lambda *a: rows, "site:docs.python.org asyncio gather")
     assert calls[0][0] == "asyncio gather"
     assert out.index("docs.python.org") < out.index("blog.example")
-    note = S.site_operator_note("site:docs.python.org asyncio gather")
-    assert "listed first" in note and "NOT limited to" in note and "plain keyword" in note
+    # §5BL: the first line says it; a note that the site was "removed" would not be true
+    assert S.site_operator_note("site:docs.python.org asyncio gather") == ""
     assert S.site_operator_hosts("-site:pinterest.com cats") == []
     assert [r["href"] for r in S.site_first(rows, ["python.org"])][0].startswith("https://docs.python.org")
 

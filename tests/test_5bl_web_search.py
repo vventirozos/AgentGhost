@@ -3,6 +3,7 @@ import asyncio
 import datetime
 import html
 import json
+import re
 import time
 from urllib.parse import parse_qs, urlparse
 
@@ -146,7 +147,11 @@ def test_rows_of_any_age_are_among_the_eight_shown():
     ("ferry kos rhodes 2026-12-31", []), ("ferry kos 31/12/2026", []), ("train 10:30 athens", []), ("bus 7 pm kos", []),
     ("5 best restaurants rhodes", []), ("top 10 beaches kos", []),
     ("python 3.14 march 2026", ["3.14"]), ("decathlon 10 kg weights", ["10"]), ("postgresql 19 release date", ["19"]),
-    ("iphone 18 price", ["18"]), ("mayor 12 votes", ["12"])])
+    ("iphone 18 price", ["18"]), ("mayor 12 votes", ["12"]),
+    ("mysql 8.0.45 release notes", ["8.0.45"]), ("mariadb 10.11.15 bug", ["10.11.15"]), ("linux kernel 6.12.63", ["6.12.63"]),
+    ("python 3.13.11 changelog", ["3.13.11"]), ("iphone 17 best price", ["17"]), ("windows 11 best antivirus", ["11"]),
+    ("postgresql 18 top features", ["18"]), ("macos 27 may update", ["27"]), ("apple macos 27 may update", ["27"]), ("iphone 17 june", ["17"]),
+    ("postgresql 19 december 2026", ["19"]), ("ferry kos 31.12.2026", []), ("ferry kos 5 may 2027", [])])
 def test_a_date_or_a_count_is_no_version(query, numbers):
     """Fails where a day of the month ranks pages: blogs with "10 tips" stood above the timetable."""
     assert S.query_numbers(query) == numbers
@@ -367,6 +372,7 @@ def test_a_phrase_that_finds_nothing_is_searched_without_quotes(web):
 
 @pytest.mark.parametrize("query,phrases", [
     ('"postgresql" vacuum', []), ('"hot standby" x', ["hot standby"]), ("“hot standby” x", ["hot standby"]),
+    ('("hot standby") x', ["hot standby"]), ('"hot standby","wal keep" x', ["hot standby", "wal keep"]),
     ('"hot site:x.org" y', []), ('27" monitor or 32" monitor', []), ("5'10\" and 6'2\" height", [])])
 def test_what_counts_as_a_phrase(query, phrases):
     """Fails where one ordinary quoted word starts an exact search that can only lose results."""
@@ -376,6 +382,7 @@ def test_what_counts_as_a_phrase(query, phrases):
 def test_the_scrub_leaves_an_exact_phrase_alone():
     """Fails where the polite words are taken out of an error message: the exact phrase then stands on no page."""
     assert '"connection lost, please try again"' in scrub_query('please "connection lost, please try again" fix')
+    assert "“connection lost, please try again”" in scrub_query("“connection lost, please try again” fix")
     assert "please" not in scrub_query("please fix kos wifi")
 
 
@@ -460,13 +467,14 @@ def test_a_page_of_the_wanted_site_is_never_off_topic(web):
 
 @pytest.mark.parametrize("words,row", [
     ("opening hours tickets", ("Welcome", "https://museum.example.org/", "Plan your visit")),
-    ("moving house checklist", ("Relocation to-do list", "https://museum.example.org/", "Plan your visit"))])
+    ("moving house checklist", ("Relocation to-do list", "https://museum.example.org/", "Everything to do before you relocate: "
+                                "utilities, mail, boxes and movers, week by week."))])
 def test_a_batch_of_the_wanted_site_wins_at_once(web, words, row):
     """Fails where the site's answer holds no word of the question: it was thrown away, or waited 3 s for a better one."""
     web.says["4g"] = (0, g4(row))
     web.says["br"] = (6, sp())
     out, took = ask(f"site:museum.example.org {words}")
-    assert "[Limited to museum.example.org.]" in out and "Plan your visit" in out and took < 2.0
+    assert "[Limited to museum.example.org.]" in out and row[2] in out and took < 2.0
 
 
 def test_the_sites_unmatched_pages_stand_last():
@@ -535,3 +543,106 @@ async def test_the_request_loop_gives_a_folded_report_back(loop, monkeypatch, fo
     assert research.call_count == 1
     before, mark, last = text_of(r.sent[-1]).rpartition("ALREADY READ")
     assert mark and ("fact 19 about" in last) is fold and ("fact 10 about" in before) is not fold
+
+
+# ── the second reader's points ─────────────────────────────────────────
+
+def test_the_page_of_the_asked_version_is_shown():
+    """Fails where "8.0.45" is read as a date: the page of that version stood ninth of nine, and eight are shown."""
+    rows = [{"title": f"MySQL 8.0.{n} release notes", "href": f"https://a.example.com/{n}", "body": ""} for n in (31, 28, 22, 45)]
+    assert S.rank_on_topic("mysql 8.0.45 release notes", rows)[0]["title"] == "MySQL 8.0.45 release notes"
+
+
+def test_a_subdomain_is_the_site_and_a_name_that_ends_alike_is_not(web):
+    """Fails where `site:python.org` drops docs.python.org, or takes notpython.org for it."""
+    web.says["4g"] = (0, g4(("Asyncio gather", "https://docs.python.org/3/a", "asyncio gather docs"),
+                            ("Asyncio gather", "https://notpython.org/a", "asyncio gather docs")))
+    out, _ = ask("site:python.org asyncio gather docs")
+    assert "https://docs.python.org/3/a" in out and "notpython.org" not in out
+
+
+def test_the_first_line_counts_the_rows_that_are_listed(web):
+    """Fails where "No result is from example.com itself" stands above rows of example.com."""
+    row = ("Relocation to-do list", "https://h.example.com/m", "Everything to do before you relocate: utilities, mail, boxes and movers.")
+    web.says["sp"] = (0, sp(row))
+    out, _ = ask("site:example.com moving house checklist")
+    assert row[1] in out and "No result is from" not in out and "The results from example.com are listed first." in out
+    news = ("Rich list billionaires 2026", "https://www.forbes.com/rich", "rich list billionaires ranking")
+    web.says["sp"] = (0, sp(news))
+    out, _ = ask("site:forbes.com rich list billionaires")
+    assert news[1] in out and "No result is from" not in out
+
+
+def test_a_strict_search_nobody_answers_is_given_up(web, monkeypatch):
+    """Fails where a hanging engine holds a `site:` search for its whole timeout, and once more for the phrase."""
+    monkeypatch.setattr(S, "STRICT_WAVE_S", 0.4, raising=False)
+    hang = lambda q: (20, g4()) if "site:" in str(q) or '"' in str(q.get("s")) else (0, g4(HSF_BLOG))
+    web.says["4g"], web.says["br"] = hang, (20, sp())
+    out, took = ask('site:postgresql.org "hot standby feedback" setting')
+    assert took < 2.5 and HSF_BLOG[1] in out and sum("site:" in w for w in web.words("4g")) == 2
+    assert "got no answer from the engines that can do it, so the quotes were dropped and all sites were searched." in out
+
+
+def test_after_an_empty_answer_the_others_get_a_short_time(web, monkeypatch):
+    """Fails where one engine said "nothing" at once and the slowest still holds the search for its whole time."""
+    monkeypatch.setattr(S, "LOW_RELEVANCE_GRACE_S", 0.3)
+    web.says["4g"], web.says["sp"], web.says["br"] = (0, g4()), (0, sp(HSF_BLOG)), (7, sp())
+    out, took = ask("site:postgresql.org hot standby feedback")
+    assert took < 2.5 and "found nothing usable, so all sites were searched." in out
+
+
+def test_a_cut_off_engine_is_not_booked_as_failed(web, monkeypatch, tmp_path):
+    """Fails where our own cap counts as a timeout of the engine: enough of them bench a healthy one."""
+    monkeypatch.setattr(S, "STRICT_WAVE_S", 0.2, raising=False)
+    web.says["4g"] = web.says["br"] = (5, g4(HSF))
+    st = {}
+    asyncio.run(S._race_search_wave("hot standby feedback", "socks5://127.0.0.1:9", 20, stats=st, strict=S.StrictAsk(("postgresql.org",))))
+    assert not st.get("engines") and "fourget" in st["unfinished"]
+
+
+@pytest.mark.parametrize("query,there,gone", [
+    ("site:postgresql.org OR site:example.com hot standby feedback", ["[Limited to postgresql.org or example.com.]"], ["OR/AND", "[Note:"]),
+    ("site:postgresql.org -site:blog.example.com hot standby feedback",
+     ["[Limited to postgresql.org.]", "`-site:blog.example.com` was removed before the search", "NOT filtered by it"], ["limited to (or", "listed first"]),
+    ("site:facebook.com OR site:postgresql.org hot standby feedback",
+     ["[Pages of facebook.com cannot be read over Tor and are left out. Limited to postgresql.org.]"], ["facebook.com or", "OR/AND"]),
+    ('site:postgresql.org "hot standby feedback"', ["[Limited to postgresql.org. Searched for the exact phrase"], ["listed first"])])
+def test_the_lines_about_operators_do_not_contradict_each_other(web, query, there, gone):
+    """Fails where one line says "limited to" and the next that the results are not, or names a site nobody was asked for."""
+    web.says["4g"] = (0, g4(HSF, HSF_BLOG))
+    out, _ = ask(query)
+    assert [t for t in there if t not in out] == [] and [g for g in gone if g in out] == []
+
+
+@pytest.mark.parametrize("anonymous", [False, True])
+def test_an_or_between_phrases_is_no_search_word(web, anonymous):
+    """Fails where the engines are asked for the word "or"."""
+    web.says["sp"] = (0, sp(HSF))
+    out, _ = ask('"hot standby" OR "standby feedback" setting', anonymous=anonymous)
+    assert set(web.words("sp")) == {'"hot standby" "standby feedback" setting'} and "OR/AND" in out
+
+
+def test_a_phrase_in_brackets_is_sent_whole(web):
+    """Fails where ("hot standby feedback") loses its quotes and nothing says so, or sends the brackets along."""
+    web.says["sp"] = (0, sp(HSF))
+    ask('("hot standby feedback") vacuum', anonymous=True)
+    assert set(web.words("sp")) == {'"hot standby feedback" vacuum'}
+
+
+def test_one_page_of_the_site_does_not_vouch_for_the_others(web):
+    """Fails where a single row of the wanted site takes the low-relevance label off the rows of other sites."""
+    junk = [("Garden slot machines", f"https://g{i}.example.com/", "casino and garden news of the week") for i in range(3)]
+    web.says["sp"] = (0, sp(*junk, ("Home", "https://www.wanted.example.org/", "welcome to our site")))
+    out, _ = ask("site:wanted.example.org replication slot wal retention limit")
+    assert out.index("wanted.example.org/]") < out.index(S.LOW_RELEVANCE_NOTE) < out.index("https://g0.example.com/")
+    assert out.count("### ") == len(set(re.findall(r"### (\d+)", out)))
+
+
+def test_poor_rows_beside_the_sites_page_are_still_called_poor():
+    """Fails where the site's one page makes the whole list count as a good one: it is kept, read and trusted."""
+    q = "replication slot wal retention limit"
+    rows = [{"title": "Garden slot machines", "href": f"https://g{i}.example.com/", "body": "casino and garden news"} for i in range(4)]
+    home = {"title": "Home", "href": "https://www.wanted.example.org/", "body": "welcome"}
+    kept, low, _ = S._prune_report(q, rows + [home], ["wanted.example.org"])
+    assert low and home in kept
+    assert S._prune_report(q, [home], ["wanted.example.org"])[1] is False
