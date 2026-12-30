@@ -6,8 +6,10 @@ a garbled DuckDuckGo onion and a retired v2 one. A link the user follows
 should lead where the answer says; an invented deep link leads to a 404 or
 to someone else's page, and a wrong onion can be a phishing clone.
 
-``ground_links`` runs at finalize on a turn that called a research tool, and
-(§5BL) on the tool-free turn right after one ("where did you get that?"). A
+``ground_links`` runs at finalize on a turn that called a research tool, never
+on another one: the code cannot tell an address the model knows by itself from
+an invented one (§5BL: tried on the question after a lookup, it cut
+postgresql.org and Wikipedia links; do not build it again). A
 reply written by the forced last call goes out word by word and is not
 checked. The in-loop judged text is not
 grounded, so a removal costs one recomputed verdict. A clearnet URL with a path, or a v3 onion
@@ -51,8 +53,7 @@ REMOVED_NOTE_PREFIX = "_Removed "
 #: quadratic on a reply of newlines — the §4FY lesson, repeated here once).
 #: A whole LINE, wherever it sits — a line appended after it (§4LH
 #: final review) hid it from a tail-anchored match.
-REMOVED_NOTE_RE = re.compile(r"(?m)^_Removed \d+ links? that appears? in "
-                             r"(?:no page or search result I read this turn|nothing I read or was given here)\._[ \t]*$\n?")
+REMOVED_NOTE_RE = re.compile(r"(?m)^_Removed \d+ links? that appears? in no page or search result I read this turn\._[ \t]*$\n?")
 
 
 def enabled() -> bool:
@@ -317,29 +318,38 @@ def is_public_source_url(url: str) -> bool:
         return "." in host
 
 
-def _is_data(text: str) -> bool:
-    """A reply the owner copies into a file, asked for with a format named: CSV, YAML or XML from its first line to its
-    last, or mostly one code block. In doubt it is data: a missing list costs less than links inside a file."""
-    fences = re.findall(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n(.*?)^[ \t]*\1[ \t]*$", text)
-    if len(fences) == 1 and 2 * len(fences[0][1]) >= len(text):
-        return True
-    if text.startswith("<") and text.endswith(">"):
-        return True
-    return _is_table(text) or _is_yaml(text)
+def _is_data(text: str, request: str) -> bool:
+    """A reply the owner copies into a file, in a format the request names: CSV, YAML or XML from its first line to its
+    last, or one block of data with at most a short line beside it. An answer ABOUT a format (an explanation with a
+    Python or SQL block, steps, a Markdown table) keeps its list."""
+    named = {m.group(0).lower() for m in _FORMAT_NAMED_RE.finditer(request)}
+    fences = list(re.finditer(r"(?ms)^[ \t]*(`{3,}|~{3,})[ \t]*([^\n]*)\n.*?^[ \t]*\1[ \t]*$", text))
+    if len(fences) == 1 and (not fences[0].group(2).strip() or _FORMAT_NAMED_RE.fullmatch(fences[0].group(2).strip())):
+        beside = [ln for ln in (text[:fences[0].start()] + "\n" + text[fences[0].end():]).splitlines() if ln.strip()]
+        if not beside or len(beside) == 1 and len(beside[0]) <= 100:
+            return True
+    if fences:
+        return False                                                   # an example inside an answer
+    return bool(named & {"xml"} and text.startswith("<") and text.endswith(">")
+                or named & {"csv", "tsv"} and _is_table(text) or named & {"yaml", "yml"} and _is_yaml(text))
 
 
 def _is_table(text: str) -> bool:
-    """CSV by the csv module: every row has as many fields as the first; one column when no line reads as prose."""
+    """CSV by the csv module: no blank line between the rows, and every row has as many fields as the first. Whether a
+    line ends with a full stop says nothing."""
     import csv
+    lines = text.splitlines()
+    listed = [bool(re.match(r"\s*(?:\||\d+[.)]\s|[-*#>]\s*)", ln)) for ln in lines]
+    if all(listed):
+        return False                                                   # a Markdown table, steps, bullets
     for sep in ",;\t":
         try:
-            rows = [r for r in csv.reader(text.splitlines(), delimiter=sep, strict=True) if r]
+            rows = list(csv.reader(lines, delimiter=sep, strict=True))
         except csv.Error:
             continue
-        if len(rows) > 1 and len(rows[0]) > 1 and len({len(r) for r in rows}) == 1:
+        if len(rows) > 1 and all(rows) and len({len(r) for r in rows}) == 1 and (len(rows[0]) > 1 or sep == "," and not any(listed)):
             return True
-    lines = text.splitlines()
-    return len(lines) > 1 and all(re.fullmatch(r"""[^\s#*>-].*[^\s.:!?;,]|[^\s#*>-]""", ln.rstrip()) for ln in lines)
+    return False
 
 
 def _is_yaml(text: str) -> bool:
@@ -364,7 +374,7 @@ def reply_takes_sources(reply: str, request: str = "") -> bool:
         return False                                                          # sources (12-10 news_headlines)
     if (text[0] in "{[" and text[-1] in "}]") or (text.startswith("```") and text.endswith("```")):
         return False
-    if _FORMAT_NAMED_RE.search(str(request or "")) and _is_data(text):
+    if _is_data(text, str(request or "")):
         return False
     return not OUTPUT_FORM_RE.search(str(request or ""))
 
@@ -522,10 +532,6 @@ def sources_for_reply(reply: str, tools_run, request: str = "", context=None, qu
         from .quote_bound import marker_quotes
         quotes = marker_quotes(str(reply or ""))
     return sources_note(reply, tools_run, request, quotes)
-
-
-def _site(url: str) -> str:
-    return _cite_norm(url).split("/")[0]
 
 
 def _cite_norm(url: str) -> str:
@@ -762,20 +768,14 @@ def _search_for_what_was_read(url: str, hay: str) -> bool:
 _AUTOLINK_RE = re.compile(r"<(https?://[^<>\s]+)>", re.I)
 
 
-def ground_links(reply: str, hay: str, follow_up: str = "") -> Tuple[str, List[str]]:
-    """Return ``(reply, removed)``. ``hay`` is ``haystack_from(...)``. ``follow_up`` (§5BL): the record of the lookup
-    just before, for a reply that ran no tool ("where did you get that?"): only an address on one of ITS sites is
-    checked (the model knows docs.python.org by itself), and a removed link leaves its site beside its words.
-    §5AV N-5: an address that is no public page (localhost, a tailnet or private host) is no source: it is a setting,
-    or the agent's own app — kept."""
+def ground_links(reply: str, hay: str) -> Tuple[str, List[str]]:
+    """Return ``(reply, removed)``. ``hay`` is ``haystack_from(...)``. §5AV N-5: an address that is no public page
+    (localhost, a tailnet or private host) is no source: it is a setting, or the agent's own app — kept."""
     if not reply:
         return reply, []
     removed: List[str] = []
-    sites = {_site(m.group(0)) for m in _URL_RE.finditer(follow_up or "")}
 
     def _url_ok(url: str) -> bool:
-        if follow_up and _site(url) not in sites:
-            return True
         m = _ONION_RE.search(url)
         if m:
             return _onion_ok(m.group(1), hay)
@@ -787,12 +787,12 @@ def ground_links(reply: str, hay: str, follow_up: str = "") -> Tuple[str, List[s
         if _url_ok(url):
             return m.group(0)
         removed.append(url)
-        if _ONION_RE.search(label) or _ONION_RE.search(url) and follow_up:
+        if _ONION_RE.search(label):
             return _ONION_MARK
         # a label that IS the url would be found again by the bare pass
         if _URL_RE.fullmatch(label.strip()) or not label.strip():
             return _domain(url)
-        return f"{label} ({_domain(url)})" if follow_up and _domain(url) not in label.lower() else label
+        return label
 
     def _bare(m):
         url = m.group(0)
@@ -809,7 +809,7 @@ def ground_links(reply: str, hay: str, follow_up: str = "") -> Tuple[str, List[s
 
     def _bare_onion(m):
         host = m.group(1)
-        if follow_up or _onion_ok(host, hay):
+        if _onion_ok(host, hay):
             return m.group(0)
         removed.append(host)
         return _ONION_MARK
@@ -836,7 +836,6 @@ def ground_links(reply: str, hay: str, follow_up: str = "") -> Tuple[str, List[s
         n = len(removed)
         text = (text.rstrip() + "\n\n" + REMOVED_NOTE_PREFIX
                 + (f"{n} link that appears" if n == 1 else f"{n} links that appear")
-                + (" in nothing I read or was given here._" if follow_up
-                   else " in no page or search result I read this turn._"))
+                + " in no page or search result I read this turn._")
     return text, removed
 

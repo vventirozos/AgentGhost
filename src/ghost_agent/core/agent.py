@@ -29916,23 +29916,17 @@ class GhostAgent:
             from . import link_grounding as _lg
             _lg_sid = str((body or {}).get("session_id") or "") if isinstance(body, dict) else ""
             _lg_before = _step_memory.recall_lookup(_lg_sid) if not requester_is_member() and not reply_is_public() else ""
-            # §5BL: "where did you get that?", right after a lookup and without a tool
-            _lg_follow = bool(not tools_run_this_turn and _lg_before
-                              and _step_memory.recall_lookup(_lg_sid, just_before=True))
             if (final_ai_content and _lg.enabled()
-                    and (_lg_follow or any(isinstance(t, dict) and t.get("name") in _lg.RESEARCH_TOOLS
-                                           for t in (tools_run_this_turn or [])))):
+                    and any(isinstance(t, dict) and t.get("name") in _lg.RESEARCH_TOOLS
+                            for t in (tools_run_this_turn or []))):
                 # §4OE-4 note: a URL shown in a SEARCH RESULT stays citable in the chat
                 # reply (§4LH design: the result proves the page exists); the strict
                 # "cite only what was fetched" list applies to a continued report file
                 _hay = _lg.haystack_from(messages, (
                     _lg.tool_row_text(t) for t in tools_run_this_turn if isinstance(t, dict)))
-                if _lg_before:              # shown to the model: an address of the lookup before may be named
+                if _lg_before:              # §5BL: shown to the model, so an address of the lookup before may be named
                     _hay += "\n" + _lg.haystack_from((), [_lg_before])
-                if _lg_follow:              # nothing the conversation or the prompt's state holds is taken away
-                    _hay += "".join("\n" + _lg.haystack_from((_src or {}).get("messages"))
-                                    for _src in (body, payload) if isinstance(_src, dict))
-                _grounded, _removed = _lg.ground_links(final_ai_content, _hay, follow_up=_lg_before if _lg_follow else "")
+                _grounded, _removed = _lg.ground_links(final_ai_content, _hay)
                 if _removed:
                     pretty_log("Link Grounding",
                                f"removed {len(_removed)} link(s) seen in no result: "

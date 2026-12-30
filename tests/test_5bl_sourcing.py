@@ -44,6 +44,9 @@ def test_a_removed_address_with_brackets_leaves_no_bracket():
     out, gone = LG.ground_links("See https://m.example.org/wiki/Kos_(island). It is long.", "")
     assert out.startswith("See m.example.org. It is long.") and gone == ["https://m.example.org/wiki/Kos_(island)"]
     assert LG.ground_links("(see https://m.example.org/kos)", "")[0].startswith("(see m.example.org)")
+    # nor a hole, nor "<...>", which a page hides as a tag
+    assert LG.ground_links("See [](https://m.example.org/kos), near", "")[0].startswith("See m.example.org, near")
+    assert LG.ground_links("See <https://m.example.org/kos>, near", "")[0].startswith("See m.example.org, near")
 
 
 @pytest.mark.parametrize("ask", ["How do I export Tallow data as CSV?", "Can Tallow read files in YAML?",
@@ -78,17 +81,40 @@ def test_a_reply_that_is_data_gets_no_list(ask, reply):
     assert LG.sources_note(reply, [ws()], ask) == ""
 
 
-@pytest.mark.parametrize("reply", [
-    "Two steps:\n- open the file\n- press export, then wait",
-    "Tallow reads YAML and also CSV since version 9.4.1 of the program.",
-    "Tallow can export CSV.\n\nIt cannot read it back.",
-    "Tallow can export CSV with one command. An example:\n```\ntallow export --csv\n```\nThe file lands in your home "
-    "folder, and an older one of the same name is replaced.",
-    "format: yaml\nand then start it again, the export is YAML from there on.",
-    "It can. Set this in the config:\nformat: yaml\nand start it again, then the export is YAML."])
-def test_prose_about_a_format_is_no_data(reply):
-    """Fails where an answer in sentences about CSV or YAML counts as a CSV or YAML file."""
-    assert LG.sources_note(reply, [ws()], "how do I export csv or yaml?")
+PY = ("Use the new `load_json` call, added in 9.4:\n\n```python\nimport tallow\n\nwith tallow.open('data.json') as f:\n"
+      "    for row in tallow.load_json(f, stream=True):\n        store(row['name'], row['version'], row['released'])\n```\n\n"
+      "On 9.3 and older, `stream` is ignored.")
+SQL = "Use `COPY`:\n```sql\nCOPY cars (name, price, note)\nFROM '/data/cars.csv'\nWITH (FORMAT csv, HEADER true, ON_ERROR ignore);\n```"
+ABOUT = [
+    ("How do I read JSON in Tallow?", PY),
+    ("How do I import a CSV into Tallow?", SQL),
+    ("How do I export it as CSV?", "It has a command for it:\n```\ntallow export --csv --to cars.csv\n```\nThe file lands in your folder."),
+    ("Does Tallow support JSON?", "Yes, since version 9.4 it has a native JSON type\n\nFor older versions there is an extension, which is slower"),
+    ("Does Tallow support CSV?", "Yes, since version 9.4 it reads and writes it\n\nFor older versions there is an extension, which is slower"),
+    ("Does Tallow support CSV?", "Tallow can export CSV since 9.4\n\nIt cannot read it back in"),
+    ("Compare CSV and YAML support", "| Format | Since |\n|---|---|\n| CSV | 9.4 |\n| YAML | 9.1 |"),
+    ("How do I export CSV?", "1. Open the File menu\n2. Choose Export\n3. Pick a folder and press Save"),
+    ("How do I export CSV?", "1. Open the File menu, first\n2. Choose Export, then CSV\n3. Pick a folder, then Save"),
+    ("What is new in JSON support?", "- Tallow 9.4 has a native JSON type\n- Indexes on JSON keys are faster"),
+    ("how do I export csv or yaml?", "Two steps:\n- open the file\n- press export, then wait"),
+    ("how do I export csv or yaml?", "Tallow reads YAML and also CSV since version 9.4.1 of the program"),
+    ("how do I export csv or yaml?", "format: yaml\nand then start it again, the export is YAML from there on"),
+    ("how do I export csv or yaml?", "It can. Set this in the config:\nformat: yaml\nand start it again, then the export is YAML"),
+]
+
+
+@pytest.mark.parametrize("end", ["", "."])
+@pytest.mark.parametrize("ask, reply", ABOUT)
+def test_an_answer_about_a_format_keeps_its_sources(ask, reply, end):
+    """Fails where an explanation, steps or a table about CSV, JSON or YAML counts as such a file, or a full stop at
+    the end decides it."""
+    assert LG.sources_note(reply if reply.endswith((".", "|", "```")) else reply + end, [ws()], ask)
+
+
+@pytest.mark.parametrize("ask, reply", [d for d in DATA if not d[1].endswith(("}", "```", ">"))])
+def test_a_full_stop_does_not_make_data_prose(ask, reply):
+    """Fails where the last cell of a CSV ends with a full stop and links are written below it."""
+    assert LG.sources_note(reply.rstrip(".") + ".", [ws()], ask) == ""
 
 
 def test_a_quoted_result_with_a_tag_is_the_source():
@@ -328,48 +354,13 @@ async def test_a_streamed_reply_names_the_page_it_quoted(talk):
         assert LG.SOURCES_HEAD in got and urls(got) == [NEWS]
 
 
-@pytest.mark.parametrize("said, left", [
-    ("From the notes: https://tallow.example.org/docs/notes-9.4.html", "From the notes: tallow.example.org"),
-    ("You can read it [here](https://tallow.example.org/docs/x).", "You can read it here (tallow.example.org)."),
-    ("It is on <https://tallow.example.org/docs/x>, near the top.", "It is on tallow.example.org, near the top."),
-    ("See [](https://tallow.example.org/docs/x).", "See tallow.example.org."),
-])
-async def test_an_invented_address_right_after_a_lookup_leaves_a_whole_sentence(talk, said, left):
-    """Fails where the made-up address reaches the owner, or a sentence with a hole does."""
+async def test_a_reply_without_a_lookup_keeps_every_address(talk):
+    """Fails where the question right after a lookup has its links checked: the code cannot tell an address the model
+    knows by itself from an invented one, also on a site of that lookup."""
     await talk.say("Latest version of Tallow?", LOOK, "It is 9.4.1.")
-    got = await talk.say("Where did you get that?", said)
-    assert got.split("\n\n")[0] == left
-    assert LG.REMOVED_NOTE_RE.search(got) and "this turn" not in got
-
-
-async def test_addresses_of_the_conversation_stay(talk):
-    """Fails where an address the owner wrote, an earlier answer gave or the prompt holds is taken away."""
-    mine, old = "https://elena.example.org/notes/kos", "https://markos.example.org/a/b"
-    talk.rows += [{"role": "user", "content": f"My page is {mine}"}, {"role": "assistant", "content": f"Noted; also {old}."}]
-    talk.ctx.scratchpad.list_all.return_value = "site: https://pad.example.org/x/y"
-    await talk.say("Latest version of Tallow?", LOOK, "It is 9.4.1.")
-    said = f"Your page {mine}, the other {old}, the pad https://pad.example.org/x/y and http://localhost:3000/a."
-    assert await talk.say("Which pages did we name?", said) == said
-
-
-async def test_only_the_question_right_after_a_lookup_is_checked(talk):
-    """Fails where one search makes the agent take away well-known links for the rest of the day."""
-    await talk.say("Latest version of Tallow?", LOOK, "It is 9.4.1.")
-    await talk.say("Thanks.", "You are welcome.")
-    said = "Start with https://docs.example.org/tutorial/first-steps and take your time."
-    assert await talk.say("How do I learn to code?", said) == said
-    assert await talk.say("And in another conversation?", said, sid="other") == said
-
-
-async def test_a_link_the_model_knows_by_itself_stays(talk):
-    """Fails where "Thanks. How do I learn it?" right after a lookup loses the address of the official tutorial: only
-    the sites of the lookup are checked."""
-    await talk.say("Latest version of Tallow?", LOOK, "It is 9.4.1.")
-    said = "Start with https://docs.example.org/tutorial/first-steps, or [the video](https://v.example.org/watch/1)."
+    said = ("Get it at https://tallow.example.org/download/current, read [the page](https://wiki.example.org/wiki/Kos) and "
+            "<https://docs.example.org/tutorial/first-steps>.")
     assert await talk.say("Thanks. How do I learn it?", said) == said
-    await talk.say("Latest version of Tallow?", LOOK, "It is 9.4.1.")
-    got = await talk.say("And the notes?", f"{said} The notes: https://www.tallow.example.org/docs/made-up.")
-    assert "/tutorial/first-steps" in got and "made-up" not in got
 
 
 async def test_a_second_search_may_name_the_page_of_the_first(talk):

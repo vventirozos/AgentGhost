@@ -112,8 +112,8 @@ LOOKUP_QUERY_CHARS = 120
 LOOKUP_ADDRESSES = 5
 LOOKUP_ADDRESS_CHARS = 300                 # a longer one is left out: a cut address is another address
 _LOOKUP_TOOLS = frozenset({"web_search", "deep_research", "fact_check", "darkweb_search", "darkweb_research"})
-#: session → [text, when, was it the request just before]
-_LAST_LOOKUP: "OrderedDict[str, list]" = OrderedDict()
+#: session → (text, when)
+_LAST_LOOKUP: "OrderedDict[str, tuple]" = OrderedDict()
 _QUOTES: "OrderedDict[str, list]" = OrderedDict()
 
 #: session → (text, when). In memory and bounded: the scratchpad's 50 slots belong to the agent's notes, and one
@@ -241,28 +241,23 @@ def take_quotes(session_id: Any) -> list:
 
 
 def note_lookup(session_id: Any, text: str) -> None:
-    """A request of this conversation is over. With ``text`` it looked something up; without, the lookup before it
-    stays known, but is no longer the request just before the next one."""
+    """A request looked something up. One that did not (empty ``text``) leaves the lookup before it in place."""
     sid = str(session_id or "").strip()
-    if not sid:
+    if not sid or not str(text or "").strip():
         return
-    if str(text or "").strip():
-        _LAST_LOOKUP[sid] = [str(text), time.time(), True]
-        _LAST_LOOKUP.move_to_end(sid)
-        while len(_LAST_LOOKUP) > LAST_WORK_SESSIONS:
-            _LAST_LOOKUP.popitem(last=False)
-    elif sid in _LAST_LOOKUP:
-        _LAST_LOOKUP[sid][2] = False
+    _LAST_LOOKUP[sid] = (str(text), time.time())
+    _LAST_LOOKUP.move_to_end(sid)
+    while len(_LAST_LOOKUP) > LAST_WORK_SESSIONS:
+        _LAST_LOOKUP.popitem(last=False)
 
 
-def recall_lookup(session_id: Any, just_before: bool = False) -> str:
-    """The last lookup of this conversation. ``just_before``: only when the request before this one made it."""
+def recall_lookup(session_id: Any) -> str:
     sid = str(session_id or "").strip()
-    text, at, fresh = _LAST_LOOKUP.get(sid) or ("", 0.0, False)
+    text, at = _LAST_LOOKUP.get(sid) or ("", 0.0)
     if text and time.time() - at > LOOKUP_TTL_S:
         _LAST_LOOKUP.pop(sid, None)
         return ""
-    return text if fresh or not just_before else ""
+    return text
 
 
 def forget_all_records() -> None:
