@@ -293,3 +293,14 @@ def test_typed_messages_go_where_the_button_says_and_nothing_is_listened_to_afte
 def test_typing_ends_the_time_to_answer_by_voice():
     out = run(WAKE + "await say('Hey Ghost, what is this?');" + ANSWERED + "log.push(V.state()); V.typed('Tell me more', false); log.push(V.state()); await say('Dinner is ready.');")
     assert out["log"] == ["send:What is this?", "chime up", "listening", "send:Tell me more", "waiting"], out["log"]
+
+
+def test_point_to_and_point_at_look_at_the_screen_too():
+    """Operator 12-30: "Point at error" went out as an ordinary request, and Ghost said it cannot see the screen."""
+    for t in ("Point at error.", "Point to the word error.", "Can you point to the Save button?", "Please, point at the last line.", "Point add error.", "And point to the word normal.", "Now look at my screen, what is it?"):
+        assert run(WAKE + "await say(%r);" % ("Hey Ghost, " + t))["log"] == ["eyes:" + t], t
+    for t in ("Point me to a good article about ferries.", "What is the point to all this?", "Point to point ferries, are there any?", "Point at which water boils?", "Pointing to the left is rude?", "Point two is wrong."):
+        assert run(WAKE + "await say(%r);" % ("Hey Ghost, " + t))["log"] == ["send:" + t], t
+    out = run(WAKE + "await say('Hey Ghost, point to.'); await say('The Save button.');")
+    assert out["log"][0] != "send:Point to." and out["log"][-1] == "eyes:The Save button.", out["log"]
+    assert run(WAKE + "V.typed('point to the word error', false);")["log"] == ["eyes:point to the word error"]

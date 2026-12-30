@@ -19,7 +19,7 @@ struct Exchange: Identifiable {
     var aloud = false                   // asked by voice: the answer is read to the owner
     static let short = "\n\n(I said this aloud and your answer is read to me: a few short sentences, no lists or tables.)"
 
-    var point: Point? { points ? Point.find(answer) : nil }
+    var point: Point? { points ? Point.find(answer).map { var p = $0; p.asked = Point.word(question); return p } : nil }
     /// The answer as the owner reads it.
     var shown: String {
         guard points else { return answer }

@@ -65548,3 +65548,12 @@ Open: formulas stay raw; the text after a landscape page starts a new page.
 
 - `VoiceBarView` (opened), `Voice.type`, `typed()` in `voice.js`, `BarPanel.sendEvent`. The eye says which of the two conversations it goes to: without it a typed "and below it?" would have been a guess between a private and a remembered one.
 - The self-test clicks in the field, types and presses Return in a real panel: the bar refuses the keyboard everywhere else.
+
+## §5BS — "Point to …" and "point at …" are openings too (operator 12-30: "yes to point to / point at")
+
+- `LOOK` in `voice.js`, spoken and typed. The operator had said "Point at error" without thinking of the longer opening. Accepted price: a request that begins so always takes a picture. Left out: "point me to …", "point to point", "point at which", "point to note".
+- **Asked aloud against the live services** it showed two faults: "Point at error" is written down as "Point add error" (went out as an ordinary request, 102 s of tools), so "point add" counts; and in a small picture the aim was some 190 pixels off the word. There the text now counts too, but only when it stands in the picture once and the aim is more than 60 points beside it (`Words.only`). The operator had also said "and point to …": "and" and "now" may come before. And "point to the word error" names the word itself: the Mac looks for that one (`Point.word`), because the model labelled it "word error" and aimed 50 pixels beside it. Buttons and the like in small windows, measured again: 26 of 30, 2 rings nobody asked for in 12, as before.
+
+## §5BT — A button for the reply window (operator 12-30: "in the main screen, we need a button to open the reply window, even if it's empty")
+
+- `Tile` "Reply window" in `PopoverView` → `Voice.show`, then the bar takes the keyboard. It does not close by itself while it has it.

@@ -6,6 +6,7 @@ import SwiftUI
 struct Point: Equatable {
     let x: Double, y: Double            // 0 to 1, from the top left of the picture
     let label: String
+    var asked = ""                      // the word the question itself names
     var row = ""                        // the line of text it stands in: tells one "error" in a log from another
 
     /// Asked with every question that has a picture (this wording was measured, with the pictures of §5BO and §5BQ: change it only with a new measurement).
@@ -18,6 +19,12 @@ struct Point: Equatable {
 
     private static let line = #/[ \t>*`]*\[point:(?<inside>[^\n]*)\][ \t.*`]*(?=\n|$)/#.ignoresCase()
 
+    /// "Point to the word error": which word, when the question says it itself.
+    static func word(_ question: String) -> String {
+        guard let m = question.firstMatch(of: #/\bpoint (?:to|at|add) (?:the |a )?word,? ["“”'‘’]*(?<w>[\p{L}\p{N}][\p{L}\p{N}._-]*)/#.ignoresCase()) else { return "" }
+        let w = m.w.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "._-"))
+        return ["in", "on", "at", "of", "for", "that", "which", "with", "under", "above", "below", "next", "before", "after", "where", "you", "i", "it", "to", "from"].contains(w) ? "" : w
+    }
     /// The last place named in a reply, if it is one.
     static func find(_ reply: String) -> Point? {
         guard let m = reply.matches(of: line).last else { return nil }
@@ -106,9 +113,18 @@ extension Shot {
 
 extension Shot {
     /// The place, on the text the model named. In a picture that was not made much smaller the model's own aim is good, and
-    /// better than the text beside a checkbox or a field. nil: it is a text that is not found, and then the guess is worth nothing.
+    /// better than the text beside a checkbox or a field: there the text counts only when it stands in the picture once and
+    /// the aim is well beside it. nil: it is a text that is not found, and then the guess is worth nothing.
     func exact(_ p: Point) async -> (Point, Words.Hit?)? {
-        guard shrunk else { return (p, nil) }
+        if !p.asked.isEmpty, let h = Words.find(p.asked, row: p.row, by: CGPoint(x: p.x, y: p.y), in: await lines?.value ?? []), h.want == Words.split(p.asked) {
+            return (Point(x: h.box.midX, y: h.box.midY, label: p.label, asked: p.asked, row: p.row), h)
+        }
+        guard shrunk else {
+            let all = await lines?.value ?? [], size = place?.frame.size ?? image?.size ?? .zero
+            guard let h = Words.only(p.label, in: all) else { return (p, nil) }
+            let dx = max(h.box.minX - p.x, 0, p.x - h.box.maxX) * size.width, dy = max(h.box.minY - p.y, 0, p.y - h.box.maxY) * size.height
+            return hypot(dx, dy) > 60 ? (Point(x: h.box.midX, y: h.box.midY, label: p.label, row: p.row), h) : (p, nil)
+        }
         guard let h = Words.find(p.label, row: p.row, by: CGPoint(x: p.x, y: p.y), in: await lines?.value ?? []) else { return p.row.isEmpty ? (p, nil) : nil }
         return (Point(x: h.box.midX, y: h.box.midY, label: p.label, row: p.row), h)
     }
@@ -138,7 +154,7 @@ extension Watcher {
         let was = CGRect(x: f.minX + hit.box.minX * f.width, y: f.minY + hit.box.minY * f.height, width: hit.box.width * f.width, height: hit.box.height * f.height)
         let strip = was.insetBy(dx: -300, dy: -14).intersection(f)
         var here = hit; here.box = CGRect(x: (was.minX - strip.minX) / strip.width, y: (was.minY - strip.minY) / strip.height, width: was.width / strip.width, height: was.height / strip.height)
-        if hit.known, let at = await look(strip, here, well: false), abs(at.y - was.midY) < 10, abs(at.x - was.midX) < 10 { return at }
+        if hit.known, let at = await look(strip, here, well: false), abs(at.y - was.midY) < 10, abs(at.x - was.midX) < 20 { return CGPoint(x: was.midX, y: at.y) }      // (in a narrow strip a word's place across is only a rough one)
         guard epoch == begun else { return nil }
         return await look(f, hit, well: true)
     }

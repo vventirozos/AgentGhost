@@ -146,6 +146,10 @@ final class App: NSObject, NSApplicationDelegate {
         host.sizingOptions = .preferredContentSize
         popover.contentViewController = host
         shell.ask = { [weak self] in self?.toggle() }
+        shell.reply = { [weak self] in
+            self?.voice.show()
+            DispatchQueue.main.async { if let b = self?.bar, b.isVisible { b.makeKey() } }      // (after the panel is gone: it had the keyboard)
+        }
         shell.files = { [weak self] in self?.showFiles() }
         shell.area = { [weak self] in self?.selectArea() }
         shell.dashboard = { [weak self] in self?.openDashboard() }
@@ -245,6 +249,7 @@ final class App: NSObject, NSApplicationDelegate {
     private func buildBar() {
         bar = BarPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
         bar.field = { [weak self] in self?.voice.fieldAt ?? .zero }
+        voice.typingNow = { [weak self] in self?.bar.isKeyWindow ?? false }
         bar.onEsc = { [weak self] in self?.voice.stopNow() }
         bar.becomesKeyOnlyIfNeeded = true                   // only to select text of the written reply
         bar.isOpaque = false; bar.backgroundColor = .clear; bar.hasShadow = true

@@ -14,9 +14,10 @@
 const NO_MORE = /^(?:(?:no|nah|oh|ah|ok|okay|well|actually|sorry) )*(?:(?:nothing|never ?mind|it s nothing|it is nothing|leave it|not now)(?: (?:it|that|then|now|really|thanks|thank you|sorry))*(?: |$))+$/;
 function wantsNothing(text) { return NO_MORE.test(words(text).join(' ').replace(/^ghost | ghost$/g, '')); }
 
-// "Look at my screen, ...": the one way a spoken question gets a picture of the screen. Only at the start, and only this
-// wording: every other one would be a guess, and a wrong guess takes a picture nobody asked for.
-const LOOK = /^\W*(?:(?:please|can you|could you)\W+)*look at (?:my|the|this) screen(?![\p{L}\p{N}])(?!\W+(?:time|saver|shots?|recordings?)(?![\p{L}\p{N}]))/iu;
+// "Look at my screen, ..." and "Point to ... / point at ...": the ways a spoken question gets a picture of the screen.
+// Only at the start, and only these wordings: every other one would be a guess, and a wrong guess takes a picture nobody
+// asked for. ("Point add error" is how "point at error" gets written down.) Not "point me to a good article", "point to point", "point at which water boils".
+const LOOK = /^\W*(?:(?:please|can you|could you|and|now)\W+)*(?:look at (?:my|the|this) screen(?![\p{L}\p{N}])(?!\W+(?:time|saver|shots?|recordings?)(?![\p{L}\p{N}]))|point (?:to|at|add)(?![\p{L}\p{N}])(?!\W+(?:point|which|note|remember|consider)(?![\p{L}\p{N}])))/iu;
 const looksAt = (t) => LOOK.test(t), onlyLooks = (t) => looksAt(t) && !words(t.replace(LOOK, '')).some((w) => w !== 'please' && w !== 'ghost');
 
 function createVoice(host) {

@@ -92,7 +92,7 @@ struct Wave: View {
 struct TileStyle: ButtonStyle {
     func makeBody(configuration c: Configuration) -> some View { c.label.opacity(c.isPressed ? 0.6 : 1).contentShape(RoundedRectangle(cornerRadius: 14)) }
 }
-/// One of the four large buttons of the menu-bar panel.
+/// One of the large buttons of the menu-bar panel.
 struct Tile: View {
     let icon: String, title: String, sub: String
     var on = false
@@ -148,7 +148,7 @@ final class Shell: ObservableObject {
     @Published var allowed = true
     @Published var link = ""                           // "Connected to your agent", or what is wrong
     @Published var linked = false
-    var ask: () -> Void = {}, files: () -> Void = {}, area: () -> Void = {}, dashboard: () -> Void = {}, settings: () -> Void = {}
+    var ask: () -> Void = {}, reply: () -> Void = {}, files: () -> Void = {}, area: () -> Void = {}, dashboard: () -> Void = {}, settings: () -> Void = {}
     var quit: () -> Void = {}, hide: (String, Bool) -> Void = { _, _ in }, screenshots: () -> Void = {}, permission: () -> Void = {}, close: () -> Void = {}
 
     func check() {
@@ -208,6 +208,7 @@ struct PopoverView: View {
                 Tile(icon: "doc.badge.plus", title: "Ask about a file", sub: "Or drop it on the ghost") { shell.close(); shell.files() }
                 Tile(icon: "square.grid.2x2", title: "Dashboard", sub: "Opens in its own window") { shell.close(); shell.dashboard() }
             }
+            Tile(icon: "text.bubble", title: "Reply window", sub: "Read the last reply, or type a message") { shell.close(); shell.reply() }
             VStack(spacing: 0) {
                 Line(icon: "waveform", title: "Listen for “Hey Ghost”") { Toggle("Listen for “Hey Ghost”", isOn: $voice.wake).labelsHidden().toggleStyle(.switch).controlSize(.small) }
                 Divider()
@@ -238,6 +239,7 @@ struct VoiceBarView: View {
         if voice.state == .hearing { return (voice.dictate != nil ? "Hearing your question" : "Hearing you", "…", .red) }
         if voice.speaking { return ("Ghost", voice.reply.isEmpty ? "…" : voice.reply, Look.accent) }
         if voice.working { return (voice.step.isEmpty ? "Working on it" : voice.step, voice.said, Look.accent) }
+        if voice.idle, voice.said.isEmpty, voice.answer.isEmpty { return ("Ghost", "What can I do for you?", Look.accent) }
         if voice.idle, !voice.aside { return ("Ghost", voice.answer.isEmpty ? voice.said : VoiceBarView.line(voice.answer), Look.accent) }
         return ("Listening", voice.dictate != nil ? "Say your question" : voice.left != nil ? "Waiting for you to speak" : "Say what you want", .red)
     }
@@ -324,6 +326,8 @@ struct VoiceBarView: View {
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { voice.fieldAt = $0 }
                 .onDisappear { voice.fieldAt = .zero }
                 .onChange(of: voice.askFocus) { typing = true }
+                .onAppear { if voice.wantsKeys { typing = true } }
+                .onChange(of: typing) { if typing { voice.wantsKeys = false } }
                 if !voice.answer.isEmpty {
                     Divider()
                     HStack { CopyButton(text: voice.answer, label: "Copy reply"); Spacer(); Text(voice.seeing ? "About your screen: not kept in the conversation" : "Kept in this conversation on the dashboard").font(.system(size: 10)).foregroundStyle(.secondary) }

@@ -98,6 +98,12 @@ enum Words {
         guard let line, most >= 3, most * 10 >= all.count * 6 else { return nil }
         return Hit(box: line.box, before: [], after: [], left: line.left, right: line.right, want: line.words.map(\.text))
     }
+    /// The place of a text that is there only once.
+    static func only(_ label: String, in lines: [Line]) -> Hit? {
+        let want = split(label), all = want.isEmpty ? [] : lines.flatMap { places(want, in: $0) }
+        guard let one = all.first, all.allSatisfy({ hypot($0.box.midX - one.box.midX, $0.box.midY - one.box.midY) < 0.005 }) else { return nil }
+        return one
+    }
     /// The same text in a newer picture, wherever it is by now, known by the words beside it. (Not by its whole line: that
     /// is cut in other places at every reading.)
     static func again(_ h: Hit, in lines: [Line]) -> CGRect? {

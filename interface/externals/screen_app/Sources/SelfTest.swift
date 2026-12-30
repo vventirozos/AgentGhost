@@ -347,6 +347,12 @@ enum SelfTest {
                     check("what is typed there is sent with Return", written == "hi" && gone == "hi" && v.draft.isEmpty)
                     tap("\u{1b}", 53); check("Esc in it is the bar's", escs == 1); kb.close()
                 }
+                // opened from the panel, with nothing in it
+                do {
+                    let e = Voice(); e.show()
+                    let empty = e.open && e.active && e.wantsKeys && e.answer.isEmpty; e.stopNow()
+                    check("the reply window opens empty from the panel, and closes", empty && !e.open && !e.active)
+                }
                 // typed under the reply
                 let w0 = taken, r0 = v.trace?.count ?? 0
                 v.open = true; v.withScreen = false; v.draft = " Look at my screen, where-now? "; v.type(); await rest()
@@ -591,6 +597,13 @@ enum SelfTest {
         var gone = shot(0, 1); gone.shrunk = true; gone.lines = Task { l0 }
         let lost = await gone.exact(Point(x: 0.3, y: 0.1, label: "certificate", row: "certificate has expired")) == nil, icon = await gone.exact(Point(x: 0.3, y: 0.1, label: "trash can"))?.0.x == 0.3
         check("a text that is not found gets no ring", lost && icon)
+        check("the word a question names", Point.word("Point to the word error.") == "error" && Point.word("Hey, and point add the word “Normal”, please") == "normal" && Point.word("point to the word in the title") == "" && Point.word("Point to the Save button") == "")
+        var said = shot(0, 1); said.lines = Task { [aline("ferry error at pier two", 0.3), aline("ferry ready at pier two", 0.5)] }
+        let named = await said.exact(Point(x: 0.12, y: 0.31, label: "word error", asked: "error"))
+        check("the word asked for gets the ring, whatever the model calls it", named?.1?.box.minY == 0.3 && abs((named?.0.x ?? 0) - 0.14) < 0.001)
+        var win = shot(0, 1); win.place = Place(frame: CGRect(x: 0, y: 0, width: 1000, height: 800)); win.lines = Task { [aline("Save", 0.8), aline("Close", 0.2), aline("Close", 0.6)] }
+        let far = await win.exact(Point(x: 0.2, y: 0.1, label: "Save"))?.1 != nil, two = await win.exact(Point(x: 0.2, y: 0.9, label: "Close"))?.1 == nil
+        check("in a small picture the text counts when it is there once and the aim is far off", far && two)
         let secret = "It is there.\n\n[point: 500, 300, error | 10:02:07 [ERROR] ferry [x] late]"
         check("the line stays hidden while it is written, with brackets in it too", (14...secret.count).allSatisfy { Point.without(String(secret.prefix($0))) == "It is there." || $0 < 15 && !Point.without(String(secret.prefix($0))).contains("[") })
         let cut = [aline("y error at pier six", 0.2), aline("y error at pier two", 0.4)]
@@ -626,8 +639,8 @@ enum SelfTest {
         let sight = Chat(watcher: Watcher())
         if let a = env["GHOST_AI_AGENT"], let f = env["GHOST_AI_PICTURE"], let d = try? Data(contentsOf: URL(fileURLWithPath: f)) {      // questions about the screen: this picture is the screen
             Settings.address = a; v.eyes = sight; v.sight = { "Looking at a picture" }
-            sight.picture = { _ in v.trace?.append("picture"); return Shot(at: Date(), app: "Harbour", title: "", jpeg: d) }
-            sight.pointAt = { e, _ in v.trace?.append("ring: \(e.point.map { "\(Int($0.x * 1000)), \(Int($0.y * 1000)), \($0.label)" } ?? "")") }
+            sight.picture = { _ in v.trace?.append("picture"); var s = Shot(at: Date(), app: "Harbour", title: "", jpeg: d); if let i = NSImage(data: d)?.cgImage(forProposedRect: nil, context: nil, hints: nil) { s.lines = Task { await Words.read(i) } }; return s }
+            sight.pointAt = { e, _ in Task { if let p = e.point, let q = await e.shots.first?.shot.exact(p)?.0 { v.trace?.append("ring: \(Int(q.x * 1000)), \(Int(q.y * 1000)), \(p.label) (aimed at \(Int(p.x * 1000)), \(Int(p.y * 1000)))") } } }
         }
         let began = Date(); var n = 0
         func frame(_ f: [Float]) async {

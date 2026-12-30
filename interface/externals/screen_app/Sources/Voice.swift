@@ -334,7 +334,7 @@ final class Voice: ObservableObject {
         // with nothing going on, the bar leaves by itself: soon when it is small, later when the reply is open in it
         if idle, open || recent {
             let now = Date()
-            if idleSince == nil || pointerOnBar() || open && !draft.isEmpty { idleSince = now }
+            if idleSince == nil || pointerOnBar() || open && (!draft.isEmpty || typingNow()) { idleSince = now }
             if let t = idleSince, now.timeIntervalSince(t) > (open ? Voice.staysOpen : Voice.stays) { idleSince = nil; recent = false; open = false }
         } else { idleSince = nil }
         let s = State(rawValue: rules?.call("state")?.toString() ?? "") ?? .off
@@ -428,6 +428,10 @@ final class Voice: ObservableObject {
     @Published var draft = ""                           // typed under the written reply
     @Published var withScreen = false                   // and it goes with a picture of the screen, the private way
     @Published private(set) var askFocus = 0            // the field is to be typed in
+    var wantsKeys = false                               // also when it only appears now
+    var typingNow: () -> Bool = { false }               // the bar has the keyboard
+    /// The panel's button: the written view, also with nothing in it yet, ready to be typed in.
+    func show() { note = ""; wantsKeys = true; open = true; askFocus += 1; refresh() }
     var fieldAt = CGRect.zero                           // where it is in the bar, from the top left
     private var typing = false
     func type() {

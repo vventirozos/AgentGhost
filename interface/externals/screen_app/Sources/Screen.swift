@@ -235,7 +235,7 @@ final class Watcher {
     func now(wholeScreen: Bool = Settings.wholeScreen, target: Target = .front, read: Bool = false) async throws -> Shot {
         func made(_ i: CGImage, _ s: (Data) -> Shot) throws -> Shot {
             guard let j = Pixels.jpeg(read ? Pixels.smaller(i) : i, quality: 0.8) else { throw ScreenError.nothing }
-            var x = s(j); if read, CGFloat(i.width * i.height) > Pixels.budget * 1.8 { x.shrunk = true; x.lines = Task { await Words.read(i, well: true) } }
+            var x = s(j); if read { let big = CGFloat(i.width * i.height) > Pixels.budget * 1.8; x.shrunk = big; x.lines = Task { await Words.read(i, well: big) } }
             return x
         }
         func fit(_ s: CGSize) -> CGSize { read ? s : Pixels.fit(s) }

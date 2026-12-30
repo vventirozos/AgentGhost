@@ -119,7 +119,9 @@ enum CaptureCheck {
                 func off(_ q: CGPoint?, _ up: CGFloat) -> Double { q.map { let r = LogView.place(9, up: up); return hypot($0.x - win.frame.minX - r.x, $0.y - (win.frame.maxY - r.y)) } ?? 9999 }
                 let n = await s.lines?.value.count ?? 0; s.shrunk = true
                 note("the text of the display is read", n > 5, String(format: "%d lines in %.1f s, prepared in %.1f s ", n, Date().timeIntervalSince(t), took) + Words.trouble)
-                let d = off(await w.find(word, in: s), 0); note("a word in small type is found on the screen", d < 5, String(format: "%.1f points off", d))
+                let at = await w.find(word, in: s), d = off(at, 0), r0 = LogView.place(9, up: 0)
+                note("a word in small type is found on the screen", d < 5, String(format: "%.1f points off", d) + (at.map { String(format: " (%.1f across, %.1f down)", $0.x - win.frame.minX - r0.x, $0.y - (win.frame.maxY - r0.y)) } ?? ""))
+                if let h = await s.exact(word)?.1 { lines.append("       first reading: \(h.box.minX * s.place!.frame.width - win.frame.minX) to \(h.box.maxX * s.place!.frame.width - win.frame.minX), \(h.before) \(h.want) \(h.after)") }
                 if d >= 5 {                                      // (only the made-up window's own lines are written down)
                     for l in await s.lines?.value ?? [] where win.frame.contains(CGPoint(x: s.place!.frame.minX + l.box.midX * s.place!.frame.width, y: s.place!.frame.minY + l.box.midY * s.place!.frame.height)) {
                         lines.append("       \(Int(l.box.midX * s.place!.frame.width - win.frame.minX)), \(Int(win.frame.maxY - l.box.midY * s.place!.frame.height)): " + l.words.map(\.text).joined(separator: " "))
