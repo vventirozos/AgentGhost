@@ -5142,7 +5142,7 @@ def extract_prompt(query: str, safe_text: str, question: str = "", about: str = 
     exact answer for "nothing relevant" (`NONE`) instead of a refusal sentence in the worker's own words.
     §5BL: ``about`` (`page_about`) stands before the source text — "It costs 89 euro" of a page titled
     "X200 review" is a fact about the X200, and "this year" on a page of 2019 is 2019. Its role tags are inert
-    already (`_fc_visible`, in `page_meta_line` and `page_line_title`)."""
+    already (`page_meta_line` writes "/" for "|")."""
     # §5BD M4: the page is text inside a user message here, so its role tags are made inert as in a tool result
     # (a plain-text file now keeps every "<…>" it holds)
     from ..utils.prompt_safety import defuse_text
