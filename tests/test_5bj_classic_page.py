@@ -482,10 +482,25 @@ def test_a_record_served_twice_is_listed_once(tab):
 
 
 def test_a_full_browser_storage_does_not_empty_the_bell(tab):
-    """Fails where a list the browser refuses to store hides the records that just arrived."""
-    _open(tab, _NOTE + "{ const set = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) {"
+    """Fails where a list the browser refuses to store hides the records that just arrived: behind an empty
+    list, or behind the older one that is stored."""
+    _open(tab, _NOTE + "localStorage.setItem('ghost_bell_notes', JSON.stringify({list: [{ts: 1, phase: 'x', summary: 'old', fresh: false}], known: ['1|old']}));"
+          "{ const set = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) {"
           " if (String(k) === 'ghost_bell_notes') throw new DOMException('full', 'QuotaExceededError'); return set.call(this, k, v); }; }")
-    tab.wait_for_function("window.__ghostWorkspace.notifications.count() === 1")
+    tab.wait_for_function("window.__ghostWorkspace.notifications.count() === 2", timeout=8000)
+
+
+def test_the_tabs_of_one_browser_show_one_list(tab):
+    """Fails where a tab learns of a record, or of a Clear, in another tab only after a reload."""
+    _open(tab)
+    other = tab.context.new_page()
+    other.add_init_script(_FETCH_DOUBLE)
+    other.add_init_script(_API)
+    _open(other, _NOTE)
+    other.wait_for_function("document.getElementById('notif-badge').textContent === '1'")
+    tab.wait_for_function("document.getElementById('notif-badge').textContent === '1'", timeout=8000)
+    other.evaluate("document.getElementById('notif-clear').click()")
+    tab.wait_for_function("document.getElementById('notif-badge').classList.contains('hidden')", timeout=8000)
 
 
 def test_two_browsers_read_for_themselves(tab, chromium):  # noqa: F811
@@ -572,7 +587,7 @@ def test_a_workspace_picked_while_a_request_started_is_not_loaded(tab):
     assert "/api/workspace/load" not in _paths(tab)
 
 
-@pytest.mark.parametrize("html", ["<style>body{display:none}</style>Text", "Text<svg><style>@import url(http://x.example.org/a.css);</style></svg>"])
+@pytest.mark.parametrize("html", ["Text<style>body{display:none}</style>", "Text<svg><style>@import url(http://x.example.org/a.css);</style></svg>"])
 def test_a_reply_cannot_restyle_the_page(tab, html):
     """Fails where a raw <style> in a reply reaches the document: it restyles everything and fetches its url()."""
     _open(tab)
