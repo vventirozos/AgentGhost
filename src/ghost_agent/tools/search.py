@@ -5141,12 +5141,12 @@ def extract_prompt(query: str, safe_text: str, question: str = "", about: str = 
     (numbers, names and dates copied exactly, nothing added), a fact's as-of date kept with it (M2), and ONE
     exact answer for "nothing relevant" (`NONE`) instead of a refusal sentence in the worker's own words.
     §5BL: ``about`` (`page_about`) stands before the source text — "It costs 89 euro" of a page titled
-    "X200 review" is a fact about the X200, and "this year" on a page of 2019 is 2019."""
+    "X200 review" is a fact about the X200, and "this year" on a page of 2019 is 2019. Its role tags are inert
+    already (`_fc_visible`, in `page_meta_line` and `page_line_title`)."""
     # §5BD M4: the page is text inside a user message here, so its role tags are made inert as in a tool result
     # (a plain-text file now keeps every "<…>" it holds)
     from ..utils.prompt_safety import defuse_text
     safe_text = defuse_text(str(safe_text or ""), tool="deep_research")
-    about = defuse_text(str(about or ""), tool="deep_research")
     named = ("The page's title and date stand before the text: use them only to say which thing or which year a "
              "fact is about. " if about else "")
     q = " ".join(str(query or "").split())

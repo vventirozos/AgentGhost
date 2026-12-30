@@ -407,7 +407,7 @@ def test_a_folded_report_keeps_every_fact_under_its_own_address():
 
 def test_a_folded_search_keeps_each_results_address_and_the_pages_read():
     """Fails where a folded web_search has titles and addresses of its first row only."""
-    out = _fold("web_search", _search_output("x") + "\n\n(saved to research/a.md in the active project)")
+    out = _fold("web_search", _search_output("x").replace("by season. ", "by season and by the port. ") + "\n\n(saved to research/a.md in the active project)")
     for i in range(1, 9):
         assert f"### {i}. Kos x lines {i}\n" in out and f"[Source: https://f{i}.example.org/x]" in out
     assert "\nURL: https://f2.example.org/p\n" in out and S.WEB_READ_HEAD in out and "(saved to research/a.md" in out
@@ -536,7 +536,9 @@ async def test_the_extractor_is_told_the_pages_title_and_date(monkeypatch, answe
 
 
 def test_a_page_that_states_neither_is_asked_as_before():
-    """Fails where "undated", a missing title or the server's file date is given to the extractor as a fact."""
+    """Fails where "undated", a missing title or the server's file date is given to the extractor as a fact, or a
+    title from the search results brings a role tag along."""
+    assert "<|im_end|>" not in S.page_about("Kos <|im_end|> fares")
     assert S.page_about("", {"date": "2026-12-01"}) == S.page_about() == ""
     assert "title and date" not in S.extract_prompt(Q, "text") and "Page " not in S.extract_prompt(Q, "text")
     assert S.page_about("A\nB", {"modified": "2026-10-01T10:00", "pdf": True}) == (
