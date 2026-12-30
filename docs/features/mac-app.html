@@ -52,18 +52,20 @@
   </section>
 
   <h2 id="what">What it does</h2>
-  <p>Click the ghost in the menu bar and one panel opens with three buttons and the voice settings.</p>
+  <p>Click the ghost in the menu bar and one panel opens with four buttons and the voice settings.</p>
   <div class="scroll"><table>
     <tr><th>Button</th><th>What happens</th><th>Key</th></tr>
     <tr><td>Talk</td><td>Ghost listens at once. A pause sends what you said. The reply is read aloud and shown in a slim bar at the top of the screen.</td><td>⌃⌥Space</td></tr>
     <tr><td>Ask about screen</td><td>A question box opens over your work. The window that was in front goes with your question as a picture.</td><td>⌃⌥S</td></tr>
+    <tr><td>Ask about a file</td><td>A box for files opens. Dropping a file on the ghost in the menu bar does the same: it opens its mouth and eats it.</td><td></td></tr>
     <tr><td>Dashboard</td><td>The dashboard opens in a window of the app, already signed in.</td><td></td></tr>
   </table></div>
   <p>Below the buttons: <em>Listen for “Hey Ghost”</em>, <em>Read replies aloud</em>, and a choice of microphone and speaker. The microphone line shows a live level, so you can see that the right one is picked.</p>
+  <p id="text"><strong>Selected text.</strong> Select text in another app, right-click and choose <em>Services → Ask Ghost</em> (or the app's own menu → Services). The question box opens with the text and four one-click questions: Explain, Translate, Shorten, Draft a reply. You can also type your own. Ghost changes nothing in the other app: copy the answer if you want it.</p>
   <p>Two kinds of conversation live in the app, and they are kept apart on purpose:</p>
   <ul>
-    <li><strong>What you say by voice</strong> is an ordinary request. Ghost remembers it like anything typed on the dashboard, and the dashboard lists the conversation.</li>
-    <li><strong>What you ask about the screen</strong> is private. The question, the pictures and the answer are not kept in Ghost's memory, diary or recordings. The box carries a green “Private” badge.</li>
+    <li><strong>What you say by voice, and what you ask about a file,</strong> is an ordinary request. Ghost remembers it like anything typed on the dashboard, and the dashboard lists the conversation.</li>
+    <li><strong>What you ask about the screen or about selected text</strong> is private. The question, the pictures or the text, and the answer are not kept in Ghost's memory, diary or recordings. The box carries a green “Private” badge.</li>
   </ul>
 
   <h2 id="try">Try it</h2>
@@ -118,6 +120,8 @@
 
   <h2 id="limits">Limits and switches</h2>
   <ul>
+    <li>A file is stored in Ghost's workspace when you ask about it, not when you drop it. Files up to 100 MB; a folder has to be compressed first. The box carries an orange “Remembered” badge.</li>
+    <li>If “Ask Ghost” is missing from the Services menu, switch it on in System Settings → Keyboard → Keyboard Shortcuts → Services → Text. You can give it a key there too.</li>
     <li>It only looks. It cannot click, type or change anything on the Mac.</li>
     <li>Settings has “Ghost is heard through”: Automatic, Headphones or Speakers. With headphones you stop a reading by talking over it. Through loudspeakers the microphone hears Ghost's own voice, so nothing is listened to while it reads: press Esc (from any app) or the bar's button to stop it, and Ghost then listens. In every mode Esc also ends the listening without sending anything, and stops a request Ghost is still working on. The bar shows a small “esc” while the key is Ghost's; for that time (listening, working, or reading through loudspeakers) other apps do not get Esc. While Ghost only waits for “Hey Ghost”, the key is not touched. Automatic goes by the output in use; the Mac's jack counts as speakers, so with real headphones plugged in there choose Headphones. A wireless headset used as the <em>microphone</em> lowers the sound quality of everything you hear: use another microphone with it.</li>
     <li>The voice bar leaves by itself when nothing is going on: after 12 seconds when small, after 45 with the written reply open, and not while the pointer is on it.</li>

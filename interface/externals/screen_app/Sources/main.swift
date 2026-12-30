@@ -30,7 +30,7 @@ final class AskPanel: NSPanel {
 
     private var fitting = false
     /// The view in the panel, new or made anew, with the top edge where it was and the whole box on the screen.
-    func show(_ view: PanelView) {
+    func show<V: View>(_ view: V) {
         let top = NSPoint(x: frame.minX, y: frame.maxY), had = contentViewController != nil
         let host = NSHostingController(rootView: view)
         host.sizingOptions = .preferredContentSize
@@ -63,6 +63,9 @@ final class App: NSObject, NSApplicationDelegate {
     private var talkKeyWorks = false
     private var panel: AskPanel!
     private var enlarged: AskPanel?
+    let files = FileChat()
+    private var filePanel: AskPanel!
+    private var mouth: CGFloat = 0, chewing: Timer?
     private var settings: NSWindow?
     private var hotkey: EventHotKeyRef?
     private var hotkeyWorks = false
@@ -74,7 +77,7 @@ final class App: NSObject, NSApplicationDelegate {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.target = self; item.button?.action = #selector(togglePopover)
         icon()
-        buildPopover(); buildBar()
+        buildPopover(); buildBar(); buildFiles()
         panel = AskPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
         panel.show(PanelView(chat: chat))
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
@@ -95,6 +98,7 @@ final class App: NSObject, NSApplicationDelegate {
         chat.forgotten = { [weak self] in DispatchQueue.main.async { self.map { $0.panel.show(PanelView(chat: $0.chat)); $0.chat.focusTick += 1 } } }
         chat.closeEnlarged = { [weak self] in self?.enlarged?.close() }
         NSApp.mainMenu = editMenu()
+        NSApp.servicesProvider = self; NSUpdateDynamicServices()
         registerHotkey()
         watcher.start()
         voice.onActive = { [weak self] in self?.showBar() }
@@ -120,6 +124,7 @@ final class App: NSObject, NSApplicationDelegate {
         host.sizingOptions = .preferredContentSize
         popover.contentViewController = host
         shell.ask = { [weak self] in self?.toggle() }
+        shell.files = { [weak self] in self?.showFiles() }
         shell.area = { [weak self] in self?.selectArea() }
         shell.dashboard = { [weak self] in self?.openDashboard() }
         shell.settings = { [weak self] in self?.openSettings() }
@@ -152,6 +157,65 @@ final class App: NSObject, NSApplicationDelegate {
             popover.setFrameTopLeftPoint(NSPoint(x: x, y: b.minY - 6))
         }
         popover.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: files
+
+    private func buildFiles() {
+        filePanel = AskPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        filePanel.isOpaque = false; filePanel.backgroundColor = .clear; filePanel.hasShadow = true
+        filePanel.level = .floating; filePanel.isMovableByWindowBackground = true; filePanel.hidesOnDeactivate = false
+        filePanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; filePanel.inScreenshots = false
+        filePanel.isReleasedWhenClosed = false; filePanel.title = "Ghost AI files"
+        filePanel.show(FilesView(chat: files))
+        files.voice = voice
+        files.close = { [weak self] in self?.filePanel.close() }
+        files.settings = { [weak self] in self?.openSettings() }
+        files.answered = { [weak self] in guard let self, !self.filePanel.isVisible else { return }; self.unread = true; self.icon() }
+        guard let b = item.button else { return }
+        let mouthful = DropView(frame: b.bounds)
+        mouthful.autoresizingMask = [.width, .height]
+        mouthful.over = { [weak self] on in guard let self, self.chewing == nil else { return }; self.mouth = on ? 1 : 0; self.icon() }
+        mouthful.fed = { [weak self] urls, temporary in self?.feed(urls, temporary: temporary) }
+        mouthful.refused = { [weak self] why in self?.files.notice = why; self?.showFiles() }
+        b.addSubview(mouthful)
+    }
+    /// The ghost eats: three bites, then the window with what it got.
+    private func feed(_ urls: [URL], temporary: Bool) {
+        files.add(urls, temporary: temporary)
+        chewing?.invalidate()
+        var bites: [CGFloat] = [0.15, 0.7, 0.15, 0.7, 0.15, 0.5, 0]
+        chewing = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] t in
+            MainActor.assumeIsolated {
+                guard let self else { t.invalidate(); return }
+                self.mouth = bites.removeFirst(); self.icon()
+                if bites.isEmpty { t.invalidate(); self.chewing = nil }
+            }
+        }
+        showFiles()
+    }
+    func showFiles() {
+        unread = false; icon()
+        if !filePanel.isVisible, let s = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
+            let f = s.visibleFrame
+            files.tallest = min(760, (f.height * 0.8).rounded())
+            filePanel.show(FilesView(chat: files))
+            filePanel.setFrameTopLeftPoint(NSPoint(x: f.midX - filePanel.frame.width / 2, y: f.maxY - f.height * 0.1))
+            filePanel.keepOnScreen()
+        }
+        filePanel.makeKeyAndOrderFront(nil)
+        files.focusTick += 1
+    }
+
+    // MARK: selected text
+
+    /// "Ask Ghost" in another app's Services menu (Info.plist names this function).
+    @objc func askGhost(_ board: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString>) {
+        guard let t = board.string(forType: .string), !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { error.pointee = "No text is selected."; return }
+        let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+        if picker.active { picker.finish(nil) }
+        chat.take(t, from: app)
+        if panel.isVisible { panel.makeKeyAndOrderFront(nil) } else { toggle() }
     }
 
     // MARK: the voice bar
@@ -220,7 +284,7 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func icon() {
         let live = voice.state == .listening || voice.state == .hearing
-        item.button?.image = Look.menuBar(dot: unread || live)
+        item.button?.image = Look.menuBar(dot: unread || live, mouth: mouth)
         item.button?.contentTintColor = live ? .systemRed : nil
     }
 
@@ -281,7 +345,7 @@ final class App: NSObject, NSApplicationDelegate {
         w.setFrameOrigin(NSPoint(x: v.midX - w.frame.width / 2, y: v.midY - w.frame.height / 2))
         w.makeKeyAndOrderFront(nil)
     }
-    @objc func screenshots() { panel.inScreenshots.toggle(); enlarged?.inScreenshots = panel.inScreenshots; fillShell() }
+    @objc func screenshots() { panel.inScreenshots.toggle(); enlarged?.inScreenshots = panel.inScreenshots; filePanel.inScreenshots = panel.inScreenshots; fillShell() }
     @objc func permission() {
         CGRequestScreenCaptureAccess()
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)

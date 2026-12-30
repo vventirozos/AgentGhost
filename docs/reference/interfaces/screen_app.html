@@ -56,7 +56,7 @@
 
   <h2 id="panel">The panel under the ghost</h2>
   <ul>
-    <li>A click on the ghost in the menu bar opens one panel: <strong>Talk</strong>, <strong>Ask about screen</strong> and <strong>Dashboard</strong>, then the two voice switches (<em>Listen for “Hey Ghost”</em>, <em>Read replies aloud</em>), the microphone with a live level and the speaker. The first line says what Ghost does now, the last whether the agent answers. A click anywhere else closes it.</li>
+    <li>A click on the ghost in the menu bar opens one panel: <strong>Talk</strong>, <strong>Ask about screen</strong>, <strong>Ask about a file</strong> and <strong>Dashboard</strong>, then the two voice switches (<em>Listen for “Hey Ghost”</em>, <em>Read replies aloud</em>), the microphone with a live level and the speaker. The first line says what Ghost does now, the last whether the agent answers. A click anywhere else closes it.</li>
     <li><strong>Microphone and speaker</strong> are chosen here, each from the Mac's devices or “What the Mac uses”. The choice is kept by the device's identity, so it survives replugging; a device that is gone falls back to the Mac's own.</li>
     <li>The <strong>…</strong> menu holds what the old menu had: Never Capture the app in front, Ask About an Area, Show the Question Box in Screenshots, New Voice Conversation, Settings, Quit.</li>
     <li>The ghost in the menu bar turns red with a dot while the microphone listens to you (not while it only waits for the phrase).</li>
@@ -94,6 +94,21 @@
     <li>The box is left out of screenshots, recordings and shared screens. "Show in Screenshots" in the menu lets it in until it is switched off or the app restarts; the settings window, which holds the key, stays out. The pictures sent to the agent never hold the app's own windows either way.</li>
     <li>With a question go the front window (or the whole screen) at up to 3.1 million pixels, what the model reads at most. The box shows exactly what was sent. A picture the agent already has is not sent twice.</li>
     <li>With the box closed the app takes no pictures at all. Until 2026-12-30 it kept pictures of the last 5 minutes in memory (“Last 5 minutes”, “Pause looking”); that was removed (§5BM). With the box open no new one is taken while nobody has used the Mac for a minute.</li>
+  </ul>
+
+  <h2 id="text">Selected text</h2>
+  <ul>
+    <li><em>Ask Ghost</em> in the Services menu of any app (<code>NSServices</code> in <code>Info.plist</code>, <code>askGhost</code> in <code>main.swift</code>) hands the selected text to the question box. It goes the way of a screen question, <code>X-Ghost-Screen: 1</code>, without a picture, and is kept nowhere.</li>
+    <li>The text goes between <code>&lt;selected_text&gt;</code> marks after the question, with a line that says it is a quotation and no request. The mark's name inside the text is changed, so the text can not end the quotation itself. At most 60,000 characters go; the box says so when it cut.</li>
+    <li>Follow-up questions go without a picture until the box closes; the eye button (⌘3) brings pictures back. <em>Translate</em> uses the first two languages of the Mac.</li>
+  </ul>
+
+  <h2 id="files">Files</h2>
+  <ul>
+    <li>Drop files on the ghost in the menu bar (<code>DropView</code>) or on the file box, or choose them there. Attachments dragged out of Mail are taken too: the copy made for them is deleted once it is sent.</li>
+    <li>Nothing is sent before a question. Then each file goes to <code>/api/upload?on_conflict=rename</code> of the web interface, and the question to <code>/api/chat</code> with the stored names, as on the dashboard. It is an ordinary conversation: remembered, and in the dashboard's Sessions.</li>
+    <li>When a file can not be stored nothing is asked, the file stays in the box and the agent's reason is shown. A file dropped while another goes up waits for the next question.</li>
+    <li><code>--self-test --file a.pdf "question"</code> tries it against a real interface (<code>GHOST_AI_DASH</code>, <code>GHOST_SCREEN_KEY</code>). It leaves the file in the workspace.</li>
   </ul>
 
   <h2>What is never sent or kept</h2>

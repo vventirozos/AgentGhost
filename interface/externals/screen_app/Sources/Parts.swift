@@ -148,7 +148,7 @@ final class Shell: ObservableObject {
     @Published var allowed = true
     @Published var link = ""                           // "Connected to your agent", or what is wrong
     @Published var linked = false
-    var ask: () -> Void = {}, area: () -> Void = {}, dashboard: () -> Void = {}, settings: () -> Void = {}
+    var ask: () -> Void = {}, files: () -> Void = {}, area: () -> Void = {}, dashboard: () -> Void = {}, settings: () -> Void = {}
     var quit: () -> Void = {}, hide: (String, Bool) -> Void = { _, _ in }, screenshots: () -> Void = {}, permission: () -> Void = {}, close: () -> Void = {}
 
     func check() {
@@ -204,7 +204,10 @@ struct PopoverView: View {
                 Tile(icon: talking ? "stop.fill" : "mic.fill", title: talking ? "Stop listening" : "Talk", sub: shell.talkKey.isEmpty ? "Say it out loud" : shell.talkKey, on: talking) { voice.talk() }
                 Tile(icon: "viewfinder", title: "Ask about screen", sub: shell.askKey.isEmpty ? "Opens the question box" : shell.askKey) { shell.close(); shell.ask() }
             }
-            Tile(icon: "square.grid.2x2", title: "Dashboard", sub: "Opens in its own window") { shell.close(); shell.dashboard() }
+            HStack(spacing: 8) {
+                Tile(icon: "doc.badge.plus", title: "Ask about a file", sub: "Or drop it on the ghost") { shell.close(); shell.files() }
+                Tile(icon: "square.grid.2x2", title: "Dashboard", sub: "Opens in its own window") { shell.close(); shell.dashboard() }
+            }
             VStack(spacing: 0) {
                 Line(icon: "waveform", title: "Listen for “Hey Ghost”") { Toggle("Listen for “Hey Ghost”", isOn: $voice.wake).labelsHidden().toggleStyle(.switch).controlSize(.small) }
                 Divider()

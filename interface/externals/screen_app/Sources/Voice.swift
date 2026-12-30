@@ -12,7 +12,7 @@ enum VoiceWire {
         if let json { r.httpMethod = "POST"; r.setValue("application/json", forHTTPHeaderField: "Content-Type"); r.httpBody = try? JSONSerialization.data(withJSONObject: json) }
         return r
     }
-    private static func checked(_ r: URLRequest) async throws -> Data {
+    static func checked(_ r: URLRequest) async throws -> Data {
         let (d, resp) = try await net.data(for: r)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else {
@@ -32,7 +32,8 @@ enum VoiceWire {
         b.append(Data("--\(mark)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n".utf8))
         b.append(wav); b.append(Data("\r\n--\(mark)--\r\n".utf8))
         r.httpBody = b
-        let o = (try? JSONSerialization.jsonObject(with: try await checked(r))) as? [String: Any]
+        let answer = try await checked(r)                    // (inside the `try?` below its error would be lost)
+        let o = (try? JSONSerialization.jsonObject(with: answer)) as? [String: Any]
         return (o?["text"] as? String ?? "", o?["ended"] as? Bool ?? false)
     }
     static func say(_ text: String, base: URL, key: String) async throws -> Data {

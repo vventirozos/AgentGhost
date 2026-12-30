@@ -8,6 +8,12 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-30 — Ghost AI: files and selected text
+
+- Drop a file on the ghost in the menu bar and it eats it. Then ask about it, or click Summarise, What needs my attention or Keep this. The file goes to Ghost's workspace when you ask, and the conversation is on the dashboard too.
+- Select text in another app and choose Services → Ask Ghost: Explain, Translate, Shorten, Draft a reply, or your own question. Private, like a question about the screen.
+- When the speech service is down, the app keeps your words and tries again, as it should. Before, it took the failure for silence. (§5BN)
+
 ## 2026-12-30 — Ghost AI looks at the screen only when you ask
 
 - The Mac app no longer keeps pictures of the last five minutes. It takes one when you ask about the screen, and shows a preview while the question box is open. With the box closed it takes none.

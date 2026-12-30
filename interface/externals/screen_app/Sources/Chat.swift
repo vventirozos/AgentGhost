@@ -19,6 +19,9 @@ final class Chat: ObservableObject {
     @Published var pinned: Shot?                    // an area the owner marked: it goes instead of a new picture
     @Published var queued: String?                  // asked while an answer was coming: asked next
     @Published var notice = ""                      // something the owner should know until the next step
+    @Published private(set) var quote: String?      // text selected in another app: the next question is about it
+    @Published private(set) var quoteFrom = ""
+    private var aboutText = false                   // the questions after it go without pictures too, until the box closes
     var voice: Voice?                               // for the question box's microphone and "Read aloud"
     var selectArea: () -> Void = {}
     var answered: () -> Void = {}
@@ -47,7 +50,7 @@ final class Chat: ObservableObject {
     private func dropPictures() {
         last = nil
         for i in exchanges.indices { exchanges[i].shots = [] }       // a question under way has its own copy in the request
-        preview = []; previewNote = ""; pinned = nil; unqueue()
+        preview = []; previewNote = ""; pinned = nil; unqueue(); dropQuote()
         closeEnlarged(); forgotten()
         if previewing != nil { opened() }
     }
@@ -64,7 +67,7 @@ final class Chat: ObservableObject {
     func closed() {
         previewing?.cancel(); previewing = nil
         preview = []; previewNote = ""; closeEnlarged()
-        target = .front; pinned = nil; unqueue(); notice = ""
+        target = .front; pinned = nil; unqueue(); dropQuote(); notice = ""
         forgotten()
     }
     /// The question that waited is not asked after all: it goes back to the field, behind what is typed there.
@@ -73,10 +76,39 @@ final class Chat: ObservableObject {
         queued = nil
         draft = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? q : draft + "\n" + q
     }
+    static let longestQuote = 60_000                // characters: about 15,000 tokens
+    /// Text selected in another app: the next question is about it, and no picture is taken.
+    func take(_ text: String, from app: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        quote = String(t.prefix(Chat.longestQuote)); quoteFrom = app
+        notice = t.count > Chat.longestQuote ? "The text is very long: only its first \(Chat.longestQuote.formatted()) characters go." : ""
+        unqueue()                                               // a question that waits was not about this text
+        aboutText = true; textOnly = true; pinned = nil; preview = []; previewNote = ""
+        focusTick += 1
+    }
+    /// Back to questions about the screen.
+    func dropQuote() {
+        if aboutText { textOnly = false }
+        quote = nil; quoteFrom = ""; aboutText = false
+    }
+    func togglePictures() { aboutText = false; textOnly.toggle(); if !textOnly { choiceChanged() } }
+    /// A one-click question about the selected text: `label` is what stands in the conversation.
+    func quick(_ label: String, _ instruction: String) { if !working, quote != nil { ask(label, instruction: instruction) } }
+    static func quicks(languages: [String] = Locale.preferredLanguages) -> [(String, String)] {
+        var names: [String] = []
+        for l in languages { if let c = Locale(identifier: l).language.languageCode?.identifier, let n = Locale(identifier: "en").localizedString(forLanguageCode: c), !names.contains(n) { names.append(n) } }
+        let to = names.first ?? "English"
+        let other = names.count > 1 ? "If it is in \(to) already, translate it into \(names[1])." : "If it is in \(to) already, say so and ask me which language I want."
+        return [("Explain", "Explain the selected text in plain words. Be short."),
+                ("Translate", "Translate the selected text into \(to). \(other) Give the translation alone."),
+                ("Shorten", "Make the selected text shorter and keep its meaning, its language and its tone. Give the new text alone."),
+                ("Draft a reply", "Write a reply to the selected text that I could send, in its language. Answer each thing it asks for. Where I have to decide or know something, do not decide for me: leave a gap in square brackets, like [yes / no]. Give the reply alone.")]
+    }
     /// An area just marked: it replaces every other choice.
-    func pin(_ s: Shot) { notice = ""; pinned = s; target = .front }
+    func pin(_ s: Shot) { dropQuote(); notice = ""; pinned = s; target = .front }
     private func look() async {
-        guard !working, !watcher.locked else { return }
+        guard !working, !watcher.locked, !aboutText else { return }
         if !preview.isEmpty, Watcher.nobodyThere { return }
         refreshTarget()
         if let p = pinned { show(p); return }
@@ -133,7 +165,8 @@ final class Chat: ObservableObject {
         guard ready else { settings(); return }                 // (the failed question stays where it is)
         exchanges.removeLast(); last = nil                      // the agent has no picture of a question that failed
         if !allowed { textOnly = true }                         // it was asked without pictures, and there can be none
-        ask(e.question)
+        if let t = e.quote { quote = t; aboutText = true; textOnly = true }
+        ask(e.question, instruction: e.instruction)
     }
     func copy(_ e: Exchange) {
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.answer, forType: .string)
@@ -162,7 +195,7 @@ final class Chat: ObservableObject {
     func named(_ exchange: UUID, _ name: String) { if turn?.exchange == exchange { turn = (exchange, name, true) } }
     func ended(_ exchange: UUID) { if turn?.exchange == exchange { turn = nil } }
 
-    func ask(_ text: String? = nil) {
+    func ask(_ text: String? = nil, instruction: String = "") {
         let q = (text ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         guard ready else { settings(); return }                 // the question stays where it was typed
@@ -173,11 +206,12 @@ final class Chat: ObservableObject {
         working = true
         following = true
         let words = textOnly, pin = pinned, aim = target
-        textOnly = false; pinned = nil
+        textOnly = aboutText; pinned = nil
         preview = []; previewNote = ""
         let sent = Wire.withPictures(exchanges)                 // pictures too old to be sent again are not kept
         for i in exchanges.indices where !sent.contains(exchanges[i].id) { exchanges[i].shots = [] }
-        let e = Exchange(question: q, shots: [], status: "Looking…")
+        let e = Exchange(question: q, shots: [], status: "Looking…", quote: quote, instruction: instruction)
+        quote = nil; quoteFrom = ""
         exchanges.append(e)
         job = Task {
             await run(e.id, words: words, pin: pin, target: aim, begun: begun); working = false; focusTick += 1
@@ -231,7 +265,7 @@ final class Chat: ObservableObject {
             last = nil
             return
         }
-        edit(id) { $0.status = "Reading the screen…" }
+        edit(id) { $0.status = words ? "Thinking…" : "Reading the screen…" }
         do {
             let rid = Wire.newID()
             let r = try Wire.request(url: url, key: Settings.key, session: session, chat: exchanges, id: rid)
@@ -429,8 +463,9 @@ struct Pictures: View {
 
 struct ExchangeView: View {
     let e: Exchange
-    let chat: Chat
-    let last: Bool
+    var enlarge: (Shot, String) -> Void = { _, _ in }
+    var voice: Voice?
+    var retry: (() -> Void)?            // only for the last one, when it failed
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(e.question).font(.system(size: 13)).foregroundStyle(.white).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
@@ -438,7 +473,12 @@ struct ExchangeView: View {
                 .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Look.accent))
                 .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 60)
                 .accessibilityLabel("You asked: " + e.question)
-            if !e.shots.isEmpty { Pictures(shots: e.shots, enlarge: chat.enlarge).frame(maxWidth: .infinity, alignment: .trailing) }
+            if let q = e.quote {
+                Text(q).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(3).multilineTextAlignment(.leading)
+                    .padding(.leading, 10).overlay(alignment: .leading) { Rectangle().fill(Look.accent).frame(width: 3) }
+                    .frame(maxWidth: 380, alignment: .leading).frame(maxWidth: .infinity, alignment: .trailing).accessibilityLabel("About the text: " + q.prefix(300))
+            }
+            if !e.shots.isEmpty { Pictures(shots: e.shots, enlarge: enlarge).frame(maxWidth: .infinity, alignment: .trailing) }
             if !e.error.isEmpty {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
@@ -452,13 +492,13 @@ struct ExchangeView: View {
             if e.done {
                 HStack(spacing: 14) {
                     if !e.answer.isEmpty { CopyButton(text: e.answer, label: "Copy answer") }
-                    if !e.answer.isEmpty, let v = chat.voice {
+                    if !e.answer.isEmpty, let v = voice {
                         Button { v.readAloud(e.answer) } label: { Label("Read aloud", systemImage: "speaker.wave.2").font(.system(size: 11)) }
                             .buttonStyle(.plain).foregroundStyle(.secondary).help("Read this answer aloud")
                     }
-                    if last && (e.answer.isEmpty || !e.error.isEmpty) && !chat.working {
-                        Button { chat.retry(e.id) } label: { Label("Try again", systemImage: "arrow.clockwise").font(.system(size: 11)) }
-                            .buttonStyle(.plain).foregroundStyle(Look.accent).help("Ask this again, with a new picture")
+                    if let retry, e.answer.isEmpty || !e.error.isEmpty {
+                        Button { retry() } label: { Label("Try again", systemImage: "arrow.clockwise").font(.system(size: 11)) }
+                            .buttonStyle(.plain).foregroundStyle(Look.accent).help("Ask this again")
                     }
                 }
             }
@@ -475,11 +515,13 @@ struct PanelView: View {
         VStack(spacing: 12) {
             header
             if !chat.exchanges.isEmpty { conversation }
-            preview
+            if let q = chat.quote { selected(q) } else { preview }
             question
             HStack(spacing: 8) {
-                Toggle("Whole screen", isOn: $chat.wholeScreen).toggleStyle(Chip(symbol: "display")).keyboardShortcut("1", modifiers: .command)
-                    .help("Send the whole screen instead of the window in front (⌘1)")
+                if chat.quote == nil {
+                    Toggle("Whole screen", isOn: $chat.wholeScreen).toggleStyle(Chip(symbol: "display")).keyboardShortcut("1", modifiers: .command)
+                        .help("Send the whole screen instead of the window in front (⌘1)")
+                }
                 Spacer()
                 Text("esc to close").font(.system(size: 11)).foregroundStyle(.secondary)
             }
@@ -497,7 +539,7 @@ struct PanelView: View {
         HStack(spacing: 10) {
             Orb(size: 30)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Ask about your screen").font(.system(size: 13, weight: .semibold))
+                Text(chat.quote != nil ? "Ask about the selected text" : "Ask about your screen").font(.system(size: 13, weight: .semibold))
                 Menu {
                     Button("The window in front") { chat.pinned = nil; chat.target = .front }
                     Section("Windows") {
@@ -511,9 +553,9 @@ struct PanelView: View {
                     Divider()
                     Button("Mark an Area…") { chat.selectArea() }
                 } label: {
-                    Text(chat.looking).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
+                    Text(chat.quote == nil ? chat.looking : chat.quoteFrom.isEmpty ? "No picture goes with it" : "From \(chat.quoteFrom). No picture goes with it.").font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
                 }
-                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.visible).foregroundStyle(.secondary)
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(chat.quote == nil ? .visible : .hidden).foregroundStyle(.secondary).disabled(chat.quote != nil)
                 .frame(maxWidth: 420, alignment: .leading)
                 .help("What the next question is about: click to choose another window, a display or an area")
             }
@@ -534,7 +576,7 @@ struct PanelView: View {
         ScrollViewReader { p in
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    ForEach(chat.exchanges) { ExchangeView(e: $0, chat: chat, last: $0.id == chat.exchanges.last?.id).id($0.id) }
+                    ForEach(chat.exchanges) { e in ExchangeView(e: e, enlarge: chat.enlarge, voice: chat.voice, retry: e.id == chat.exchanges.last?.id && !chat.working ? { chat.retry(e.id) } : nil).id(e.id) }
                 }
                 Color.clear.frame(height: 1).id("end")
             }
@@ -561,6 +603,23 @@ struct PanelView: View {
             : chat.exchanges.isEmpty ? "Goes with your question. Click to enlarge." : "Goes with your next question."
     }
 
+    /// The text the next question is about, with what is asked most in one click.
+    private func selected(_ q: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Rectangle().fill(Look.accent).frame(width: 3)
+                Text(q.prefix(1200)).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(chat.exchanges.isEmpty ? 5 : 2).frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel("Selected text: " + q.prefix(300))
+                Button { chat.dropQuote(); chat.choiceChanged() } label: { Image(systemName: "xmark") }.buttonStyle(RoundButton())
+                    .help("Forget the text: back to the screen").accessibilityLabel("Forget the text")
+            }.fixedSize(horizontal: false, vertical: true)
+            if !chat.notice.isEmpty { Text(chat.notice).font(.system(size: 11)).foregroundStyle(.secondary) }
+            HStack(spacing: 8) { ForEach(Chat.quicks(), id: \.0) { l, i in Button(l) { chat.quick(l, i) }.buttonStyle(QuickButton()) } }.disabled(chat.working)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.primary.opacity(0.05)))
+    }
+
     /// What a question would send: large before the first question, one row after it.
     private var preview: some View {
         let small = !chat.exchanges.isEmpty
@@ -570,7 +629,7 @@ struct PanelView: View {
             Spacer(minLength: 0)
             if !chat.allowed {
                 Button("Allow…") { chat.permission() }.controlSize(.small).help("Open System Settings → Screen & System Audio Recording")
-                Button { chat.textOnly.toggle() } label: { Image(systemName: chat.textOnly ? "photo" : "eye.slash") }
+                Button { chat.togglePictures() } label: { Image(systemName: chat.textOnly ? "photo" : "eye.slash") }
                     .buttonStyle(RoundButton(filled: chat.textOnly)).keyboardShortcut("3", modifiers: .command)
                     .help(chat.textOnly ? "Send pictures again (⌘3)" : "Ask the next question without pictures (⌘3)")
                     .accessibilityLabel(chat.textOnly ? "Send pictures" : "Without pictures")
@@ -582,7 +641,7 @@ struct PanelView: View {
                     Button { chat.selectArea() } label: { Image(systemName: "viewfinder") }.buttonStyle(RoundButton())
                         .keyboardShortcut("4", modifiers: .command).help("Mark an area of the screen and ask about it alone, sharp (⌘4)").accessibilityLabel("Mark an area")
                 }
-                Button { chat.textOnly.toggle() } label: { Image(systemName: chat.textOnly ? "photo" : "eye.slash") }
+                Button { chat.togglePictures() } label: { Image(systemName: chat.textOnly ? "photo" : "eye.slash") }
                     .buttonStyle(RoundButton()).keyboardShortcut("3", modifiers: .command)
                     .help(chat.textOnly ? "Send pictures again (⌘3)" : "Ask the next question without pictures (⌘3)")
                     .accessibilityLabel(chat.textOnly ? "Send pictures" : "Without pictures")
@@ -602,7 +661,7 @@ struct PanelView: View {
             }.font(.system(size: 11)).padding(.leading, 6)
         }
         HStack(alignment: .bottom, spacing: 8) {
-            TextField(chat.exchanges.isEmpty ? "Ask about your screen" : "Ask something else", text: $chat.draft, axis: .vertical)
+            TextField(chat.quote != nil ? "Ask about this text" : chat.exchanges.isEmpty ? "Ask about your screen" : "Ask something else", text: $chat.draft, axis: .vertical)
                 .textFieldStyle(.plain).font(.system(size: 15)).lineLimit(1...5).focused($typing).padding(.vertical, 5)
                 .accessibilityLabel("Question")
                 .onKeyPress(keys: [.return], phases: .down) { k in

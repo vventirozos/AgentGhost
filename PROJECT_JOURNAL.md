@@ -65510,3 +65510,11 @@ Open: formulas stay raw; the text after a landscape page starts a new page.
 - **Kept:** locking the Mac, hiding an app, saving the settings and New still drop the pictures of the conversation. A permission taken back is noticed while the box is open (the timer used to notice it).
 - `Watcher.display` is used by the whole-screen question and by `--check-capture` alike, at full size. The agent's side is unchanged.
 - **Do not build it again** without the operator.
+
+## §5BN — Ghost AI: files and selected text; the pointing test (operator 12-30: "build both and run the pointing test alongside")
+
+- **All on the Mac side**, the agent is unchanged. `Files.swift`: `FileChat` (upload + ordinary conversation through the web interface), `DropView` over the menu-bar button, `FilesView`. `Chat.take/quick/dropQuote`: selected text through the private screen path, without a picture. `Look.menuBar(mouth:)`: the ghost opens its mouth.
+- **Two paths on purpose:** text = private (`X-Ghost-Screen`), files = remembered (stored in the workspace). The badges say so.
+- **Found on the way:** `try? JSONSerialization…(try await checked(r))` swallows the network error too. In `VoiceWire.hear` a speech service that was down looked like silence, so the rule that keeps the words and tries again never ran.
+- "Draft a reply" first said "do not promise anything I have not said" and the model wrote one empty sentence; "leave a gap in square brackets where I decide" gave a usable reply.
+- **Pointing test** (not built): 30 invented screens with known positions plus 6 questions without a place, through the real screen path as a probe. The question ends with a request for one line `[point: x, y, label]`, 0 to 1000. 29 of 30 on the right thing (28 within 15 points of the element, one on the checkbox's label), one answer without the line, no point where none belonged; median 12 s. The line reaches the app unharmed. The screens were tidy: real, crowded ones are not measured.

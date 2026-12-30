@@ -47,13 +47,15 @@ struct Ghost: Shape {
 enum Look {
     static let accent = Color(red: 0.45, green: 0.35, blue: 0.80)          // the web page's violet, a little stronger
 
+    /// `mouth`: how far it is open, 0 to 1, while a file is held over it and while it eats.
     /// The menu bar's picture: black and clear only, the system colours it.
-    static func menuBar(dot: Bool = false) -> NSImage {
+    static func menuBar(dot: Bool = false, mouth: CGFloat = 0) -> NSImage {
         let i = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { r in
             guard let c = NSGraphicsContext.current?.cgContext else { return false }
             c.addPath(Ghost(small: true).path(in: r).cgPath); c.fillPath()
             c.setBlendMode(.clear)
             c.addPath(Ghost.face(r, small: true).cgPath); c.fillPath()
+            if mouth > 0 { let w = 5 + 1.5 * mouth, h = 1 + 5.5 * mouth; c.fillEllipse(in: CGRect(x: 9 - w / 2, y: 9.8, width: w, height: h)) }
             if dot {                                         // an answer waits: a dot, cut out of the ghost
                 c.setBlendMode(.clear); c.fillEllipse(in: CGRect(x: 10.5, y: -0.5, width: 8, height: 8))
                 c.setBlendMode(.normal); c.fillEllipse(in: CGRect(x: 12, y: 1, width: 5, height: 5))
@@ -135,6 +137,16 @@ struct RoundButton: ButtonStyle {
             .foregroundStyle(filled ? Color.white : Color.secondary)
             .background(Circle().fill(filled ? AnyShapeStyle(Look.accent.gradient) : AnyShapeStyle(Color.primary.opacity(0.08))))
             .contentShape(Circle()).opacity(c.isPressed ? 0.6 : 1)
+    }
+}
+
+/// A question asked with one click.
+struct QuickButton: ButtonStyle {
+    @Environment(\.isEnabled) private var on
+    func makeBody(configuration c: Configuration) -> some View {
+        c.label.font(.system(size: 11, weight: .medium)).foregroundStyle(.primary).padding(.horizontal, 11).frame(height: 26)
+            .background(Capsule().fill(Look.accent.opacity(0.3))).overlay(Capsule().strokeBorder(Look.accent.opacity(0.7)))
+            .contentShape(Capsule()).opacity(!on ? 0.4 : c.isPressed ? 0.6 : 1)
     }
 }
 
