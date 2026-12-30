@@ -29,6 +29,7 @@ class FakeContainer:
         self.removed = False
         self.removed_with_volumes = None
         self.exec_log = []
+        self.fs = {}                    # path -> "d" | "f" | "x" (nothing there when absent), or ("link", target)
         self.anon_volumes = []          # names of the anonymous volumes Docker made for it (image VOLUME lines)
         self.mem_usage = 0              # bytes, what stats() reports (cgroup usage)
         self.mem_inactive_file = 0      # bytes of reclaimable page cache inside it
@@ -64,7 +65,25 @@ class FakeContainer:
     def unpause(self):
         self.status = "running"
 
+    def _resolve(self, path, depth=0):
+        """readlink -m over ``fs``: (kind, real path), every link on the way followed."""
+        import posixpath
+        done = "/"
+        for i, part in enumerate(p := [x for x in path.split("/") if x]):
+            here = posixpath.normpath(posixpath.join(done, part))
+            v = self.fs.get(here)
+            if isinstance(v, tuple):
+                assert depth < 20, "a circle"
+                return self._resolve(posixpath.join(done, v[1], *p[i + 1:]), depth + 1)
+            done = here
+        return self.fs.get(done, "n"), done
+
     def exec_run(self, cmd, environment=None, **kw):
+        from ghost_labs.labs import KIND_SH
+        if list(cmd[:2]) == ["readlink", "-mz"]:            # the service asks what stands at these paths
+            return SimpleNamespace(exit_code=0, output="".join(self._resolve(x)[1] + "\0" for x in cmd[3:]).encode())
+        if list(cmd[:3]) == ["sh", "-c", KIND_SH]:
+            return SimpleNamespace(exit_code=0, output="".join(self._resolve(x)[0] for x in cmd[4:]).encode())
         self.exec_log.append(cmd)
         return SimpleNamespace(exit_code=0, output=b"")
 

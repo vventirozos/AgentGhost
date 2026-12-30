@@ -237,7 +237,7 @@ def test_no_eviction_when_only_owner_used_labs_could_make_room(env):  # noqa: F8
 
 def test_autopilot_never_destroys_a_lab_the_owner_used_however_long_ago(env):  # noqa: F811
     m = env
-    add_lab(m, "lab_used", origin="autopilot", owner_use=time.time() - 10 * m.cfg.owner_grace_s)
+    add_lab(m, "lab_used", origin="autopilot", owner_use=time.time() - 18000)
     add_lab(m, "lab_auto", origin="autopilot", owner_use=0)
     with pytest.raises(LabError) as e:
         m.destroy("lab_used", origin="autopilot", by="autopilot")

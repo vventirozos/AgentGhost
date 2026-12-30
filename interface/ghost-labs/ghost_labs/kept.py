@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import config as C
 from . import net
 from .errors import LabError
+from .labs import is_not_found
 from .store import dumps, loads
 
 log = logging.getLogger("ghost_labs")
@@ -41,6 +42,7 @@ SIDECAR_PORT = 8000
 RUN = "/run/ghost"
 ARCHIVE_MEMBER_MAX = 200 * 1024 * 1024
 BACKUP_RETRY_S = 3600
+PART = ".part"            # the end of the name of a file still being written
 #: §4XM-d: no DAILY backup this soon after a start that a CALLER was answered about (`answered_at`: keep, deploy,
 #: `app start`). A backup stops the app for the copy; a new kept app has never been backed up, so its first daily
 #: one fired at the first tick after its first start — the app the owner had just been told was up refused
@@ -49,6 +51,11 @@ BACKUP_RETRY_S = 3600
 #: often than this would never be backed up (review). The restore point the early daily backup used to give a
 #: second deploy is now taken BY that deploy (`deployed_at`, see deploy).
 BACKUP_SETTLE_S = 600
+#: room a daily backup leaves on the labs host's disk beside the copy itself (the service's own records are written there)
+BACKUP_MARGIN_MB = 512
+NO_ROOM = "no room on the labs host's disk"
+#: last_error of a keep that stopped halfway (app["keep_left"]: the members it has not built yet)
+KEEP_UNFINISHED = "the keep did not finish"
 MEMBER_DOWN = "the app member's container is not running"
 WORKDIR_RE = re.compile(r"^(/[A-Za-z0-9_.-]+)+$")
 # workdir is rm -rf'd and replaced on every deploy: never a system tree, /data, or an ancestor of manager paths
@@ -327,6 +334,8 @@ class Kept:
 
     def _keep(self, lab_id: str, body: Dict[str, Any], origin: str = "owner") -> Dict[str, Any]:
         row = self.mgr.get(lab_id)
+        if row["lifetime"] == "kept" and "keep_left" in (loads(row["app_json"], {}) or {}):
+            return self._resume_keep(lab_id)
         if row["lifetime"] == "kept":
             raise LabError("already_kept", f"lab {lab_id} is already kept", hint="deploy updates its code; a keep with a changed cmd/health/port/workdir/build updates its config (PUT /app/config)")
         if not row["owner"].startswith("project:"):
@@ -429,7 +438,10 @@ class Kept:
                    "mounted": True, "restarts": 0, "fails": 0, "crash_times": [], "last_probe_at": None,
                    "last_error": None, "started_at": None, "next_restart_at": None, "data_seed": [],
                    "lease_key": f"{lineage}/{name}", "last_backup_at": 0,
-                   "last_backup_attempt_at": 0}
+                   "last_backup_attempt_at": 0,
+                   # what is still to do, written down with the flip to kept: a Docker error (or the end of this
+                   # process) in between left a kept lab without containers that nothing could repair or delete
+                   "keep_left": sorted(members)}
             # the kept-pool check and the flip to kept under ONE create lock (review 11-05 #6: parallel keeps of
             # different labs each passed the check before either counted, and overfilled the pool)
             # lab lock held, create_lock waited for: allowed by the lock order in Manager.__init__ — a create_lock
@@ -437,7 +449,7 @@ class Kept:
             if not self.mgr.create_lock.acquire(timeout=60):
                 raise LabError("busy", "a create or keep holds the budget lock", hint="retry shortly", retry_after_s=10)
             try:
-                self.mgr.check_kept_capacity(need, new_containers=False)
+                self.mgr.check_kept_capacity(need)
                 self.store.update_lab(lab_id, lifetime="kept", lineage=lineage, ttl_idle_s=0, ttl_max_s=0, lan=int(lan),
                                       agent_api_url=agent_api_url or None, app_json=dumps(app),
                                       # a probe's kept lab is a test fixture: the reaper retires it (§4SX D3 r1 H2)
@@ -457,21 +469,102 @@ class Kept:
                     values[n] = base64.b64encode(_secrets.token_bytes(32)).decode()
             for n, v in values.items():
                 self.store.set_secret(lineage, name, n, v)
-            if agent_api_url:
-                self._ensure_sidecar(lab_id)
-            for m in members:
-                self._recreate(lab_id, m, mount=True)
-            self._lease(lab_id, app, move=True)
-            self._install_cron(lab_id, app)
+            self._finish_keep(lab_id, app)
             if app["cmd"] and self._has_code(lab_id, app):
                 self._start_app(lab_id, app, count=False)
                 app["answered_at"] = time.time()          # §4XM-d: a service app (pg-single) is never deployed
             self._save(lab_id, app)
             note = self._isolated_note(lab_id, app) if app["cmd"] else None
+            if app.get("lease_pending"):
+                note = "; ".join(x for x in (app["last_error"], note) if x)
         out = self.mgr.detail(lab_id)
         if note:
             out["note"] = note
         return out
+
+    def _finish_keep(self, lab_id: str, app: Dict[str, Any]) -> None:
+        """Everything a keep does to Docker, from ``app["keep_left"]`` on: each member built is written down, so a
+        keep that stopped (error, restart of the service) goes on where it was (_ensure_members)."""
+        try:
+            if self.store.lab(lab_id)["agent_api_url"]:
+                self._ensure_sidecar(lab_id)
+            for m in list(app["keep_left"]):
+                self._recreate(lab_id, m, mount=True)
+                app["keep_left"].remove(m)
+                self._save(lab_id, app)
+            self._install_cron(lab_id, app)
+        except Exception as e:  # noqa: BLE001
+            app.update(state="stopped", last_error=f"{KEEP_UNFINISHED}: {self._log_text(_msg(e), 300)}")
+            self._save(lab_id, app)
+            raise LabError("internal", f"lab {lab_id} is kept, but {KEEP_UNFINISHED}: {_msg(e)[:300]}",
+                           hint="run the same keep again (or start the app): it goes on where it stopped") from e
+        app.pop("keep_left")
+        if str(app.get("last_error") or "").startswith(KEEP_UNFINISHED):
+            app["last_error"] = None
+        try:
+            self._lease(lab_id, app, move=True)
+        except Exception as e:  # noqa: BLE001 — the app is kept and runs; its address comes when tailscale answers
+            self._lease_later(app, e)
+            log.warning("lease for %s not made yet: %s", lab_id, _msg(e))
+        self._save(lab_id, app)
+
+    def _resume_keep(self, lab_id: str) -> Dict[str, Any]:
+        with self.mgr.locked(lab_id, timeout=60):
+            app = self._app(lab_id)
+            self._ensure_members(lab_id, app)
+            if app["cmd"] and app.get("state") == "stopped" and self._has_code(lab_id, app):
+                self._start_app(lab_id, app, count=False)
+                app["answered_at"] = time.time()
+            self._save(lab_id, app)
+        return {**self.mgr.detail(lab_id), "note": "the earlier keep of this lab had stopped halfway; it is finished "
+                "now, with the settings of that keep (keep again to change cmd, health, port, workdir, build, subdir)"}
+
+    def _missing_members(self, lab_id: str) -> List[str]:
+        """The members Docker says have no container. A Docker that fails raises: that is not "missing"."""
+        gone = []
+        for m in self.store.members(lab_id):
+            try:
+                self.mgr.container(lab_id, m["name"])
+            except LabError:
+                gone.append(m["name"])
+        return gone
+
+    def _ensure_members(self, lab_id: str, app: Dict[str, Any]) -> bool:
+        """Before an action that needs the kept lab whole (start, deploy, config, restore, a repeated keep): finish a
+        keep that stopped halfway, and build a member whose container is gone again, on its own /data; the app's code
+        comes back from its last deploy. A member that has a container is never touched. True: something was built."""
+        if "keep_left" in app:
+            self._finish_keep(lab_id, app)
+            return True
+        gone = self._missing_members(lab_id)
+        if not gone or not (loads(self.store.lab(lab_id)["spec_json"], {}) or {}).get("members"):
+            return False
+        row = self.store.lab(lab_id)
+        try:
+            self.docker.networks.get(net.lab_network_name(lab_id))
+        except Exception as e:  # noqa: BLE001
+            if not is_not_found(e):
+                raise
+            self.mgr.make_network(lab_id, row["owner"], row["origin"])
+        if row["agent_api_url"]:
+            self._ensure_sidecar(lab_id)
+        for m in gone:
+            self._recreate(lab_id, m, mount=bool(app.get("mounted")))
+        for m in self._pg_members(lab_id, gone):
+            # its entrypoint starts postgres: what follows (a copy, the app) must not meet it half-started
+            self._sh(lab_id, m, "for i in $(seq 1 90); do pg_isready -q -h localhost && exit 0; sleep 1; done; exit 1", 100)
+        self.mgr.actions.write(lab_id, "members_rebuilt", ", ".join(gone))
+        if app.get("last_error") in ("containers_missing", MEMBER_DOWN):
+            app["last_error"] = None
+        if app.get("port") and not app.get("host_port"):
+            app.update(lease_pending=True, lease_retry_at=0)     # a keep that stopped here before: ensure_leases does it
+        if app["member"] in gone:
+            self._install_cron(lab_id, app)
+            prev = self._archive_for(lab_id)
+            if prev:
+                self._deploy_into(lab_id, app, prev[0], prev[1], [], start=False, built=_built_of(prev))
+        self._save(lab_id, app)
+        return True
 
     def _refuse_unkeepable(self, lab_id: str, members: Dict[str, Any]) -> None:
         """§4XL K3: a lab with a MySQL or Patroni member is never kept. The backup of a member is a file copy and a
@@ -600,9 +693,10 @@ class Kept:
         try:
             # with its anonymous volumes (review 11-05 #3: mysql:8's VOLUME leaked one per recreate); kept data
             # is on the named /data volume (PGDATA=/data/pg, datadir=/data/mysql), which this never removes
-            self.mgr.remove_container(self.mgr.container(lab_id, member))
-        except Exception:  # noqa: BLE001
-            pass
+            self.mgr.remove_container(self.docker.containers.get(self.mgr.container_name(lab_id, member)))
+        except Exception as e:  # noqa: BLE001
+            if not is_not_found(e):
+                raise                 # still there: a new one of its name cannot be made (it hid why, then failed)
         gw = net.gateway_ip(row["subnet"]) if row["egress"] == "tor" else None
         vols = self._volumes_for(lab_id, member, app) if mount else None
         extra = {**(self._data_env(sm["image"]) if mount else {}),
@@ -957,6 +1051,11 @@ class Kept:
                 st = app.get("state")
                 running = self._member_running(lab_id, app) if app.get("mounted") and st not in ("staged", "crashloop") else True
                 if running is None:
+                    if st in ("up", "starting", "restarting") and app["member"] in self._missing_members(lab_id):
+                        # it was shown as up, for good, with no container behind it
+                        app.update(state="stopped", last_error="containers_missing")
+                        self._save(lab_id, app)
+                        self.mgr.actions.write(lab_id, "app_member_down", "containers_missing")
                     continue
                 if not running:
                     # docker errors on every exec otherwise; the start event (or the branch below) brings it back.
@@ -1005,7 +1104,7 @@ class Kept:
                             self._stop_proc(lab_id, app)
                             self._record_crash(lab_id, app, res.get("why") or res.get("error") or f"health probe failed {FAILS_TO_RESTART}×")
                 # round-4 M3: no daily backup of a held app — its rotation would push the good copies out
-                if app.get("mounted") and not app.get("held") and not app.get("watch_held") \
+                if app.get("mounted") and not app.get("held") and not app.get("watch_held") and "keep_left" not in app \
                         and now - float(app.get("last_backup_at") or 0) > 86400 \
                         and now - float(app.get("last_backup_attempt_at") or 0) > BACKUP_RETRY_S \
                         and not self._settling(app, now):
@@ -1086,7 +1185,7 @@ class Kept:
             self._record_crash(lab_id, app, why)
 
     def _member_running(self, lab_id: str, app: Dict[str, Any]) -> Optional[bool]:
-        """None: the container doesn't exist (reconcile flags that as containers_missing)."""
+        """None: the container doesn't exist, or Docker did not say."""
         try:
             return self.mgr.container(lab_id, app["member"]).status == "running"
         except Exception:  # noqa: BLE001
@@ -1122,7 +1221,7 @@ class Kept:
     def _startable(app: Dict[str, Any], member: str) -> bool:
         return app.get("member") == member and bool(app.get("mounted")) \
             and app.get("state") not in ("staged", "crashloop") and not app.get("stopped_by_owner") \
-            and app.get("last_error") != "secrets_lost"
+            and app.get("last_error") != "secrets_lost" and "keep_left" not in app
 
     def on_member_start(self, lab_id: str, member: str) -> None:
         """A kept member started (reboot, Docker restart): start its app without counting a crash. A member the app
@@ -1159,7 +1258,7 @@ class Kept:
         out = []
         for row in self.store.labs():
             if row["lifetime"] == "kept" and row["app_json"]:
-                a = loads(row["app_json"])
+                a = self.mgr.ports.with_addresses(loads(row["app_json"]))
                 out.append({"lab_id": row["lab_id"], "app": a.get("name"), "state": a.get("state"),
                             "url": a.get("url"), "address": a.get("address"), "name_url": a.get("name_url"),
                             "lan_url": a.get("lan_url"),
@@ -1171,6 +1270,8 @@ class Kept:
             raise LabError("bad_request", "action must be start|stop|restart", field="action")
         with self.mgr.locked(lab_id, timeout=60):
             app = self._app(lab_id)
+            if action != "stop":
+                self._ensure_members(lab_id, app)
             if action != "stop" and app.get("restore_incomplete"):
                 if not reinit:
                     raise LabError("not_ready", f"a restore into {', '.join(app['restore_incomplete'])} did not "
@@ -1218,6 +1319,7 @@ class Kept:
         name = self._app(lab_id)["name"]
         with self._app_locked(name), self.mgr.locked(lab_id, timeout=60):
             app = self._app(lab_id)
+            self._ensure_members(lab_id, app)
             new: Dict[str, Any] = {}
             if "cmd" in body:
                 cmd = str(body["cmd"] or "")
@@ -1302,6 +1404,7 @@ class Kept:
         return out
 
     def _view(self, app: Dict[str, Any]) -> Dict[str, Any]:
+        app = self.mgr.ports.with_addresses(app)
         v = {k: app.get(k) for k in ("name", "member", "state", "port", "host_port", "url", "address", "name_url",
                                      "name_state",
                                      "name_hint", "lan_url",
@@ -1323,11 +1426,18 @@ class Kept:
                     raise LabError("bad_request", f"bad secret name {k!r}", field="secret_values")
                 self.store.set_secret(row["lineage"], app["name"], str(k), str(v))
             app["secrets"] = sorted(set(app.get("secrets") or []) | {str(k) for k in values})
-            if app.get("state") in ("up", "starting", "restarting"):
+            out: Dict[str, Any] = {}
+            # a crash loop too: the missing or wrong value is what it often died of
+            if app.get("state") in ("up", "starting", "restarting") or (
+                    app.get("state") == "crashloop" and not app.get("held") and not app.get("stopped_by_owner")):
+                if app["state"] == "crashloop":
+                    app["crash_times"] = []
                 self._start_app(lab_id, app, count=False)
                 self.wait_up(lab_id, app, 60)
+            else:
+                out["note"] = f"saved; the app is {app.get('state')} and was not started — it gets the values at its next start"
             self._save(lab_id, app)
-        return {"lab_id": lab_id, "secrets": app["secrets"], "app": self._view(app)}
+        return {"lab_id": lab_id, "secrets": app["secrets"], "app": self._view(app), **out}
 
     def _install_cron(self, lab_id: str, app: Dict[str, Any]) -> None:
         if not app.get("cron"):
@@ -1342,6 +1452,8 @@ class Kept:
         with self.mgr.locked(lab_id, timeout=60):
             app = self._app(lab_id)
             row = self.store.lab(lab_id)
+            if self._ensure_members(lab_id, app):
+                app = self._app(lab_id)
             if body.get("archive_b64"):
                 try:
                     data = base64.b64decode(str(body["archive_b64"]), validate=True)
@@ -1646,7 +1758,7 @@ class Kept:
         """The deployed folder AS BUILT (with .deps / node_modules / the build output), saved next to its archive:
         what the revert of a failed deploy unpacks instead of building again. Best effort:
         a folder over BUILT_MAX or a docker error saves nothing (that version is then built again there)."""
-        tmp = dst.with_name(dst.name + ".part")
+        tmp = dst.with_name(dst.name + PART)
         try:
             stream, _ = self.mgr.container(lab_id, app["member"]).get_archive(app["workdir"])
             n = 0
@@ -1671,13 +1783,15 @@ class Kept:
         d.mkdir(parents=True, exist_ok=True)
         ts = time.time()
         p = d / f"{int(ts * 1000)}-{uuid.uuid4().hex[:8]}.tgz"     # unique: pruning one never hits another
-        fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        part = Path(str(p) + PART)        # its own name only when it is whole (see remove_unfinished_files)
+        fd = os.open(str(part), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as f:
             f.write(data)
         if built_from:
             ok = self._save_built(built_from[0], built_from[1], Path(str(p) + ".built.tar"))
             if saved is not None:
                 saved.append(ok)
+        os.replace(part, p)
         self.store.x("INSERT INTO archives VALUES (?,?,?,?,?,?)", (lineage, app, ts, str(p), dumps(req), dumps(seed)))
         rows = self.store.q("SELECT ts, path FROM archives WHERE lineage=? AND app=? ORDER BY ts DESC", (lineage, app))
         pinned = {ts}
@@ -1695,6 +1809,48 @@ class Kept:
         return ts
 
     # ------------------------------------------------------------ backups
+    def remove_unfinished_files(self) -> int:
+        """At the start of the service: the files a copy was writing when the last process ended (``*.part``). A
+        whole file that no record names is left alone — after a lost database that is every backup there is."""
+        n = 0
+        for root in (self.backup_root, self.archive_root):
+            for f in root.glob(f"*/*/*{PART}"):
+                try:
+                    f.unlink()
+                    n += 1
+                except OSError as e:
+                    log.warning("unfinished file %s not removed: %s", f, e)
+        if n:
+            log.info("%d unfinished backup/archive file(s) of the last run removed", n)
+        return n
+
+    def _data_mb(self, lab_id: str, member: str) -> Optional[int]:
+        """What a copy of the member's /data takes on the host's disk, in MB (rounded up); None when it cannot be
+        told (the member does not run)."""
+        try:
+            r = self._sh(lab_id, member, "du -sb /data | cut -f1; find /data | wc -l", 120)
+            size, files = (int(x) for x in str(r["stdout"]).split())
+        except Exception:  # noqa: BLE001
+            return None
+        return (size + 1536 * files) // (1024 * 1024) + 1         # a tar's header and padding per file
+
+    def _check_backup_room(self, lab_id: str, app: Dict[str, Any], members: List[str], kind: str) -> None:
+        """Before anything stops: refuse a copy the disk cannot hold. It used to stop the app, fill the disk, fail,
+        start the app again — every hour."""
+        known = [x for x in (self._data_mb(lab_id, m) for m in members) if x is not None]
+        need, free = sum(known), self.mgr.disk_free_mb()
+        # only the daily one leaves room for others: a deploy, a restore and above all a delete need theirs now
+        spare = BACKUP_MARGIN_MB if kind == "daily" else 0
+        if free >= need + spare:
+            return
+        e = LabError("disk_low", f"{NO_ROOM}: the {kind} backup of {app['name']} needs about {need} MB (and "
+                                 f"{spare} MB to spare), {free} MB are free. No backup was started; the app "
+                                 "was not stopped", hint="free space on the labs host, then try again",
+                     needed_mb=need, free_mb=free)
+        self._note(app, e.message)
+        self._save(lab_id, app)
+        raise e
+
     def _backup_dir(self, lineage: str, app: str) -> Path:
         d = self.backup_root / lineage / app
         d.mkdir(parents=True, exist_ok=True)
@@ -1729,6 +1885,14 @@ class Kept:
         # §4UL: postgres stopped for the copy (a tar of a running cluster is not a backup). Re-review MAJOR 2: with a
         # hook too — the hook (a dump, say) still runs first, but the files copied after it were a live cluster
         pg = self._pg_members(lab_id, members)
+        gone = [x for x in self._missing_members(lab_id) if x in members]
+        if gone:
+            self._note(app, f"no {kind} backup: member(s) {', '.join(gone)} have no container")
+            self._save(lab_id, app)
+            raise LabError("not_ready", f"no {kind} backup was started: member(s) {', '.join(gone)} have no container "
+                           "on the labs host", hint="start the app (or restart it): that builds them again on their /data",
+                           state="missing", members=gone)
+        self._check_backup_room(lab_id, app, members, kind)
         stopped_app = False
         hook_error = None
         if hook and only_member and only_member != m:
@@ -1799,6 +1963,8 @@ class Kept:
                 Path(r["path"]).unlink(missing_ok=True)
                 self.store.x("DELETE FROM backups WHERE backup_id=?", (r["backup_id"],))
         app["last_backup_at"] = ts
+        if str(app.get("last_error") or "").startswith(NO_ROOM):
+            app["last_error"] = None
         if (kind == "daily" and not held_now and app.get("protected_until")
                 and float(app["protected_until"]) <= ts):
             # round 6: a reinit's protection ends at the first good daily backup after its 7 days
@@ -1825,14 +1991,16 @@ class Kept:
     def _copy_data(self, lab_id: str, lineage: str, app_name: str, member: str, kind: str) -> Dict[str, Any]:
         bid = "bk_" + uuid.uuid4().hex[:10]
         path = self._backup_dir(lineage, app_name) / f"{bid}.tar"
+        part = Path(str(path) + PART)
         try:
             stream, _ = self.mgr.container(lab_id, member).get_archive("/data")
-            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(str(part), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as f:
                 for chunk in stream:
                     f.write(chunk)
+            os.replace(part, path)                    # its own name only when it is whole
         except Exception:
-            path.unlink(missing_ok=True)
+            part.unlink(missing_ok=True)
             raise
         return {"backup_id": bid, "member": member, "path": str(path), "bytes": path.stat().st_size}
 
@@ -1850,6 +2018,7 @@ class Kept:
         other members first (held), the app member last (it starts the app), so the app never runs on a database
         from another moment."""
         with self.mgr.locked(lab_id, timeout=60):
+            self._ensure_members(lab_id, self._app(lab_id))
             ids = self._backup_set(lab_id, backup_id)
             if len(ids) == 1:
                 return self._restore_locked(lab_id, backup_id)
@@ -1858,6 +2027,11 @@ class Kept:
             try:
                 for sid in ids:
                     files[sid] = self._open_backup(sid, self._backup_path(sid) or "")
+                app = self._app(lab_id)
+                if not app.get("held"):
+                    # room for EVERY member's own snapshot, before the first member is replaced
+                    self._check_backup_room(lab_id, app, [self.store.q(
+                        "SELECT member FROM backups WHERE backup_id=?", (sid,))[0]["member"] for sid in ids], "pre_restore")
                 return self._restore_set(lab_id, backup_id, ids, files)
             finally:
                 for f in files.values():
@@ -2239,8 +2413,7 @@ class Kept:
                         self._lease(lab_id, a, move=True)
                     except Exception as e:  # noqa: BLE001
                         # once a minute, not every tick; the reason is on the app (r6 #4)
-                        a.update(lease_pending=True, lease_retry_at=time.time() + 60,
-                                 last_error=f"the port/name did not move yet: {_msg(e)[:300]}; retried every minute")
+                        self._lease_later(a, e)
                         self._save(lab_id, a)
                         log.warning("lease for %s not moved yet: %s", lab_id, _msg(e))
                         continue
@@ -2256,6 +2429,11 @@ class Kept:
             finally:
                 lk.release()
         return out
+
+    @staticmethod
+    def _lease_later(app: Dict[str, Any], e: BaseException) -> None:
+        app.update(lease_pending=True, lease_retry_at=time.time() + 60,
+                   last_error=f"the port/name did not move yet: {_msg(e)[:300]}; retried every minute")
 
     def _retry_unserve(self, lab_id: str) -> None:
         """Round-4 M5: retry ONLY the unserve of a name left behind by an HTTP → TCP change — never the lease
@@ -2420,6 +2598,11 @@ class Kept:
                 note = (f"data volumes kept: {', '.join(sharing)} of the same app share(s) them — the data goes "
                         "only with the app's last version")
                 shared_with = sharing
+            elif app.get("mounted") and not self._copyable(lab_id, app):
+                # no final backup is possible: the lab goes, the data stays (it answered "nothing was deleted" for
+                # ever, and this lab could be neither used nor deleted)
+                note = ("data volumes kept: no final backup could be taken (the lab's containers are missing); a new "
+                        "keep of this app starts on that data")
             elif app.get("mounted"):
                 # the app stays stopped after this backup and the lab goes in the same lock: nothing writes after it
                 try:
@@ -2467,6 +2650,18 @@ class Kept:
             out["data_shared_with"] = shared_with
         return out
 
+    def _copyable(self, lab_id: str, app: Dict[str, Any]) -> bool:
+        """Whether a delete can take its final backup: every member has a container, or could be given one again."""
+        if "keep_left" in app:
+            return False                                   # the keep never finished: nothing of this lab ran on /data
+        if not self._missing_members(lab_id):
+            return True
+        try:
+            self._ensure_members(lab_id, app)
+        except Exception as e:  # noqa: BLE001
+            log.warning("delete of %s: its missing members were not built again: %s", lab_id, _msg(e))
+        return not self._missing_members(lab_id)
+
     def _other_versions(self, lab_id: str, lineage: str, app_name: str) -> List[str]:
         """The OTHER kept labs that hold a version of this (lineage, app) — read under the app lock."""
         return [l["lab_id"] for l in self.store.labs() if l["lab_id"] != lab_id and l["lifetime"] == "kept"
@@ -2480,8 +2675,8 @@ class Kept:
         m = re.match(r"^http://([\d.]+):(\d+)$", url)
         ip, port = m.group(1), m.group(2)
         rule = ["-i", net.API_BRIDGE, "-d", ip, "-p", "tcp", "--dport", port, "-j", "ACCEPT"]
-        if self.mgr.run(["iptables", "-t", "raw", "-C", "PREROUTING", *rule], capture_output=True, text=True).returncode != 0:
-            self.mgr.run(["iptables", "-t", "raw", "-I", "PREROUTING", "1", *rule], capture_output=True, text=True)
+        if self.mgr.run([*net.IPTABLES, "-t", "raw", "-C", "PREROUTING", *rule], capture_output=True, text=True).returncode != 0:
+            self.mgr.run([*net.IPTABLES, "-t", "raw", "-I", "PREROUTING", "1", *rule], capture_output=True, text=True)
         try:
             c = self.docker.containers.get(name)
             if c.status != "running":
@@ -2502,13 +2697,6 @@ class Kept:
         self.docker.networks.get(net.lab_network_name(lab_id)).connect(cid, ipv4_address=sip, aliases=["agent-api"])
         api.start(cid)
 
-    def remove_sidecar(self, lab_id: str) -> None:
-        try:
-            self.mgr.remove_container(self.docker.containers.get(f"ghost-labs-agentapi-{lab_id}"))
-        except Exception:  # noqa: BLE001
-            pass
-        self.drop_sidecar_rule(lab_id)
-
     def drop_sidecar_rule(self, lab_id: str) -> None:
         """Remove the raw ACCEPT toward the agent API unless another lab still uses that upstream."""
         row = self.store.lab(lab_id)
@@ -2520,6 +2708,6 @@ class Kept:
             return
         rule = ["-i", net.API_BRIDGE, "-d", m.group(1), "-p", "tcp", "--dport", m.group(2), "-j", "ACCEPT"]
         for _ in range(10):
-            if self.mgr.run(["iptables", "-t", "raw", "-C", "PREROUTING", *rule], capture_output=True, text=True).returncode != 0:
+            if self.mgr.run([*net.IPTABLES, "-t", "raw", "-C", "PREROUTING", *rule], capture_output=True, text=True).returncode != 0:
                 break
-            self.mgr.run(["iptables", "-t", "raw", "-D", "PREROUTING", *rule], capture_output=True, text=True)
+            self.mgr.run([*net.IPTABLES, "-t", "raw", "-D", "PREROUTING", *rule], capture_output=True, text=True)

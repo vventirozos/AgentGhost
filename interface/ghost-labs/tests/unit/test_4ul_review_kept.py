@@ -155,6 +155,7 @@ def _pg_lab(env, **extra):  # noqa: F811
     env.store.x("UPDATE members SET name='app' WHERE lab_id='lab_a'")
     env.store.put_member({"lab_id": "lab_a", "name": "db", "ip": "10.89.9.11", "image": "ghost-lab/pg:19",
                           "mem_mb": 512, "cpus": 1.0, "cap_add": "[]", "ports_json": "[]", "isolated": 0})
+    env.docker.containers.run("img", name=env.container_name("lab_a", "db"))
 
 
 def test_backup_stops_postgres_for_the_copy_and_starts_it_after(kept, env, monkeypatch, tmp_path):  # noqa: F811
@@ -171,6 +172,7 @@ def test_backup_stops_postgres_for_the_copy_and_starts_it_after(kept, env, monke
         "backup_id": f"bk_{mem}", "member": mem, "path": str(tmp_path / "b.tar"), "bytes": 1})
     out = kept._backup_locked("lab_a", "daily")
     assert [m["member"] for m in out["members"]] == ["app", "db"]
+    assert order.pop(0).startswith("app: du ") and order.pop(0).startswith("db: du ")     # the room it needs, first
     assert order == ["stop app", "stop watch ['db']", "db: pg stop", "copy app", "copy db", "db: pg start",
                      "start watch ['db']", "start app"]
 
@@ -198,6 +200,7 @@ def test_backup_hook_runs_and_postgres_still_stops_for_the_copy(kept, env, monke
     monkeypatch.setattr(kept, "_copy_data", lambda lab, lin, app, mem, kind: sh.append(f"copy {mem}") or {
         "backup_id": f"bk_{mem}", "member": mem, "path": str(tmp_path / "b.tar"), "bytes": 1})
     kept._backup_locked("lab_a", "manual")
+    sh = [c for c in sh if not c.startswith("du ")]          # how big /data is: asked before anything
     stop = [i for i, c in enumerate(sh) if "pg_ctl" in c]
     assert sh[0].startswith("hook pg_dumpall") and stop and stop[0] < sh.index("copy db")
     assert sh.index("stop app") < stop[0] and sh[-1] == "start app"

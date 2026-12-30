@@ -1267,8 +1267,10 @@ def test_fc_a_folder_put_is_rebuilt_from_checked_entries(env):  # noqa: F811
     c.put_archive = lambda path, data: got.update(path=path, data=data) or True
     out = _put(m, [("./a.txt", b"A"), ("sub", None), ("sub/b.bin", b"BB"), ("sub/./c", b"")])
     assert out == {"lab_id": "lab_t", "member": "m1", "path": "/srv/app", "entries": 4, "bytes": 3}
-    assert got["path"] == "/srv/app" and ["mkdir", "-p", "/srv/app"] in c.exec_log
-    names = _names(got["data"])
+    # the archive holds the real paths (links of the member followed), so it is unpacked at the root
+    assert got["path"] == "/" and ["mkdir", "-p", "--", "/srv/app"] in c.exec_log
+    names = {n[len("srv/app/"):]: v for n, v in _names(got["data"]).items() if n.startswith("srv/app/")}
+    assert len(names) == len(_names(got["data"]))
     assert set(names) == {"a.txt", "sub", "sub/b.bin", "sub/c"}
     assert names["a.txt"][1] == 0o755 and names["a.txt"][2] == 0 and names["a.txt"][3] == b"A"      # no setuid bit, root
     assert names["sub"][0] == _tarfile.DIRTYPE and names["sub/b.bin"][3] == b"BB"
@@ -1381,7 +1383,7 @@ def test_fc_a_kept_lab_s_folders_are_the_owner_s_through_the_app(kept, env, orig
     cl = _api(env)
     r = cl.put("/v1/labs/lab_k/tree", json={"member": "m1", "path": "/srv/x",
                                             "archive_b64": _b64.b64encode(_tar([("a", b"x")])).decode()}, headers=_h(origin))
-    assert r.status_code == put_status and (puts == ["/srv/x"]) is (put_status == 200)
+    assert r.status_code == put_status and (puts == ["/"]) is (put_status == 200)
     g = cl.get("/v1/labs/lab_k/tree", params={"member": "m1", "path": "/root/out"}, headers=_h(origin))
     assert g.status_code == get_status
     if get_status == 200:
