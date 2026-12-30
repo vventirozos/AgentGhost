@@ -22,6 +22,12 @@ DONE = "data: [DONE]\n\n"
 KINDS = {".js": "text/javascript", ".html": "text/html", ".css": "text/css", ".png": "image/png"}
 
 
+def _page_file(path) -> bytes:
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+
 def text(t):
     return "data: " + json.dumps({"id": "chatcmpl-r1", "choices": [{"delta": {"content": t}}]}) + "\n\n"
 
@@ -137,7 +143,9 @@ class Web:
             return h.raw(STAGE.encode(), "text/javascript")
         if path.startswith("/static/"):
             f = STATIC / path[8:]
-            return h.raw(f.read_bytes(), KINDS.get(f.suffix, "application/octet-stream")) if f.is_file() else h.js({}, 404)
+            if not f.is_file():
+                return h.js({}, 404)
+            return h.raw(_page_file(f), KINDS.get(f.suffix, "application/octet-stream"))
         if path == "/api/sessions":
             limit = int((re.search(r"limit=(\d+)", h.path) or [0, 50])[1])          # as the agent: 50 unless told, 200 at most
             rows = [{"id": k, "title": str(v[0]["content"])[:60], "updated_at": 1e9 - i, "message_count": len(v)} for i, (k, v) in enumerate(self.sessions.items())]

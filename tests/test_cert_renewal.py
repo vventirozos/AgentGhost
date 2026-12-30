@@ -402,9 +402,6 @@ class _FakeAgent:
 @pytest.fixture
 def busy(env, tmp_path):
     """A web client, an agent, and the script told where both are: ``busy(turns, **env)`` runs it."""
-    with open(RENEWER, encoding="utf-8") as f:
-        if "GHOST_CERT_AGENT_URL" not in f.read():
-            pytest.skip("the deployed script does not wait for a turn yet (§5BJ)")
     cert_dir, e = env
     port = _free_port()
     agent = _FakeAgent([])
