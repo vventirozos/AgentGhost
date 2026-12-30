@@ -608,12 +608,12 @@ def test_a_reply_that_cannot_be_changed_is_drawn_whole(web, opened):
 
 def test_one_bad_frame_is_not_the_last_one(web, opened):
     """Fails where an error of any kind in a frame of the page means that no other frame follows."""
-    web.chat = lambda body: (x for x in [.3, text("All is well."), DONE])
+    web.chat = lambda body: (x for x in [.3, text("All is well."), 2.5, DONE])
     pg = opened()
     pg.evaluate("(() => { const p = CSSStyleDeclaration.prototype, f = p.setProperty; p.setProperty = function () { p.setProperty = f; throw new Error('made up'); }; })()")
     pg.wait_for_timeout(200)
     ask(pg)
-    pg.wait_for_function("document.querySelector('.say').textContent.includes('All is well.')", timeout=3000)
+    pg.wait_for_function("document.querySelector('.say').textContent.includes('All is well.')", timeout=1800)                 # before its end, which draws it in any case
     idle(pg)
     assert len(pg.bad) == 1 and "made up" in pg.bad[0]
     pg.bad.clear()
