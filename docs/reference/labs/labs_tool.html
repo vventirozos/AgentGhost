@@ -334,7 +334,8 @@ PostgreSQL 19.0 …</pre>
       <tr><td>symlink, hardlink, device, pipe</td><td>in the archive: refused whole. In the workspace: skipped by the walk and named</td><td>on the member: left out by the host and named. In the archive: refused whole</td></tr>
       <tr><td>over 2000 entries (files and folders, counted the same on both sides), over 20 MB packed (host: 4&times; that unpacked); a gzip cut short or holding a second stream</td><td>refused</td><td>refused</td></tr>
       <tr><td>a small archive that unpacks huge</td><td>refused by the bytes produced: the host decompresses under a byte bound before <code>tarfile</code> reads</td><td>the same on the agent (<code>tar_bytes_bounded</code>): never more than the bound plus one byte is produced</td></tr>
-      <tr><td>destination is an existing file</td><td>&ndash;</td><td>refused before the folder is fetched</td></tr>
+      <tr><td>a file where the member has a folder, or a folder where it has a file; the destination itself is a file</td><td>the whole put is refused, nothing written; a link of the member on the way is followed and stays</td><td>&ndash;</td></tr>
+      <tr><td>destination is an existing file</td><td>refused</td><td>refused before the folder is fetched</td></tr>
       <tr><td>a write fails part-way</td><td>&ndash;</td><td>FAILED <code>lab_write_failed</code>: how many were written, which one failed</td></tr>
       <tr><td>kept lab</td><td>owner only (the put rule)</td><td>owner only (the kept-read rule); file contents pass the secret redactor</td></tr>
       <tr><td>a labs host from before this</td><td>REJECTED <code>lab_not_supported</code>, with the one-archive way to do it</td><td>the file route's own "not a regular file"</td></tr>

@@ -2358,7 +2358,11 @@ class Manager:
                 self._adopt_members(lid)
             else:
                 log.append(f"destroy orphan {lid} (no metadata)")
-                self._teardown(lid)
+                try:
+                    self._teardown(lid)
+                except Exception as e:  # noqa: BLE001 — one stubborn container never keeps the service from starting
+                    log[-1] += f": failed, tried again at the next start: {type(e).__name__}: {e}"[:200]
+                    continue
                 self.store.remember_destroyed(lid, "reconcile", "system", lb.get("ghost.lab.owner", ""))
         for lab in self.store.labs():
             lid = lab["lab_id"]
@@ -2407,8 +2411,11 @@ class Manager:
             lb = v.attrs.get("Labels") or {}
             lid = lb.get("ghost.lab.id")
             if lid and lid not in live:   # data volumes have no ghost.lab.id and are never touched
-                v.remove(force=True)
-                log.append(f"remove orphan volume {v.name}")
+                try:
+                    v.remove(force=True)
+                    log.append(f"remove orphan volume {v.name}")
+                except Exception as e:  # noqa: BLE001
+                    log.append(f"orphan volume {v.name} not removed: {type(e).__name__}: {e}"[:200])
         for lab in self.store.labs():
             for p in self.ports.leases(lab["lab_id"]):
                 self._publish_lease(lab, p)

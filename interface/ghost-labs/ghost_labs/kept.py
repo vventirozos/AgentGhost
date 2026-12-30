@@ -499,7 +499,7 @@ class Kept:
             raise LabError("internal", f"lab {lab_id} is kept, but {KEEP_UNFINISHED}: {_msg(e)[:300]}",
                            hint="run the same keep again (or start the app): it goes on where it stopped") from e
         app.pop("keep_left")
-        if str(app.get("last_error") or "").startswith(KEEP_UNFINISHED):
+        if str(app.get("last_error") or "").startswith((KEEP_UNFINISHED, "containers_missing")):
             app["last_error"] = None
         try:
             self._lease(lab_id, app, move=True)
