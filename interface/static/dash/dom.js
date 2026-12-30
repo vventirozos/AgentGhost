@@ -7,3 +7,20 @@ export const I={ plus:'M12 5v14M5 12h14', copy:'M20 9h-9a2 2 0 0 0-2 2v9a2 2 0 0
 // crypto.randomUUID exists only on https and localhost; the page must also start on a plain http address
 export const uuid=()=>{ try{ if(typeof crypto.randomUUID==='function') return crypto.randomUUID(); }catch{} const b=crypto.getRandomValues(new Uint8Array(16)); b[6]=b[6]&15|64; b[8]=b[8]&63|128; const x=[...b].map(v=>v.toString(16).padStart(2,'0')).join(''); return `${x.slice(0,8)}-${x.slice(8,12)}-${x.slice(12,16)}-${x.slice(16,20)}-${x.slice(20)}`; };
 export const store={ get:k=>{ try{ return localStorage.getItem(k); }catch{ return null; } }, set:(k,v)=>{ try{ v==null?localStorage.removeItem(k):localStorage.setItem(k,v); }catch{} } };
+
+// ----- a reply that grows: `patch(to, from)` changes `to` only where `from` differs. What already stands keeps its elements, and with them a selection,
+// a click under way, a code block scrolled sideways, a screen reader's place. An element of ours (a picture, a chart) is never made again: `stands(el)` holds its place in `from` -----
+const held=new WeakMap(), ours=new WeakSet();
+export const stands=el=>{ const s=h('i'); held.set(s,el); ours.add(el); return s; };
+/** Puts our elements where they stand in `root`; `before` is told of each one first, because it may leave a place that is in use. */
+export const settle=(root,before)=>{ for(const x of root.querySelectorAll?.('i')||[]) if(held.has(x)){ const o=held.get(x); before?.(o); x.replaceWith(o); } return root; };
+export function patch(to,from){ let a=to.firstChild;
+  for(const n of [...from.childNodes]){ const b=held.get(n)||n;
+    if(a===b){ a=a.nextSibling; continue; }
+    if(b===n&&a&&a.nodeName===b.nodeName&&!ours.has(a)){
+      if(a.nodeType===3){ if(a.data!==b.data){ let i=0; while(i<a.length&&a.data[i]===b.data[i]) i++; a.replaceData(i,a.length-i,b.data.slice(i)); } }
+      else if(a.nodeType===1){ for(const x of b.attributes) if(a.getAttribute(x.name)!==x.value) a.setAttribute(x.name,x.value); for(const x of [...a.attributes]) if(x.name!=='open'&&!b.hasAttribute(x.name)) a.removeAttribute(x.name); patch(a,b); }      // open: a <details> the reader opened
+      a=a.nextSibling; continue; }
+    settle(b,o=>{ if(o===a) a=a.nextSibling; });      // a picture that stood here moves into `b` (a list that got paragraphs): the place is the next one
+    to.insertBefore(b,a); if(b===n&&a&&!ours.has(a)){ const old=a; a=a.nextSibling; old.remove(); } }
+  while(a){ const old=a; a=a.nextSibling; old.remove(); } }

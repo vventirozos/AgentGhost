@@ -1,7 +1,7 @@
 // The dashboard beside the conversation: files, the buttons of a message, notifications, reasoning effort.
 import { api } from './live.js?v=23';
 import { uploadNameFor, _b64urlToUint8 } from './shared.js?v=5';
-import { $, h, icon, I, store, uuid } from './dom.js?v=2';
+import { $, h, icon, I, store, uuid } from './dom.js?v=3';
 import { keyNeededText, showKeyNeeded } from '../key.js?v=1.0';
 import { applyEffortSelector, effortForPayload, pickEffort, effortBars } from '../effort.js?v=1.5';
 
@@ -156,9 +156,9 @@ export function initExtras(c) {
     const reg = await navigator.serviceWorker.register('/sw.js') && await navigator.serviceWorker.ready, { enabled, key, delivery } = await api.pushKey(); if (!enabled || !key) throw new Error('The server has no key for them.');
     const want = _b64urlToUint8(key); let s = await reg.pushManager.getSubscription(); const cur = s?.options?.applicationServerKey && new Uint8Array(s.options.applicationServerKey);
     if (cur && !(cur.length === want.length && cur.every((v, i) => v === want[i]))) { await s.unsubscribe().catch(() => {}); s = null; }      // made for an older server key: it would never deliver
-    s ||= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: want }); const { test } = await api.subscribe(s.toJSON(), asked);
+    s ||= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: want }); const { test, last } = await api.subscribe(s.toJSON(), asked);
     if (test?.sent === false) { if (test.stale && !again) { await s.unsubscribe().catch(() => {}); return push(true, true); } throw new Error(test.reason || 'the test alert was refused'); }
-    if (!test && delivery === 'refused') throw new Error('the last one was refused');      // a server that does not say (an older one) is not doubted
+    if (!test && (last === 'refused' || last !== 'ok' && delivery === 'refused')) throw new Error('the last one was refused');      // `last` is about this browser, `delivery` about all devices; a server that says neither (an older one) is not doubted
   }
   const granted = () => typeof Notification !== 'undefined' && Notification.permission === 'granted' && 'serviceWorker' in navigator && 'PushManager' in window;
   if (granted()) turnOn();

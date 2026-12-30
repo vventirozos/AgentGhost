@@ -9,12 +9,12 @@ if (keyMissing()) {
   showKeyNeeded(); window.__ready = true;      // the page is as far as it goes: not the "did not start" note
 } else try {
   ensureManifest();
-  await import('./stage.js?v=57');
+  await import('./stage.js?v=60');
 } catch (e) {
   console.error(e);
   if (window.__dashUI) note('The 3D scene stopped: ' + (e?.message || e) + '.');      // the chat had started already
   else try {
-    const { initUI } = await import('./ui.js?v=49');
+    const { initUI } = await import('./ui.js?v=52');
     const TOOLS = ['Web Search', 'Browser', 'Dark Web', 'Knowledge Base', 'Memory', 'Vision', 'Image Generation', 'Files', 'Projects', 'Tasks', 'System', 'Code Sandbox'];
     const COLOR = ['#3d9bff', '#5b6cff', '#9a5cff', '#d64dff', '#ff4fd2', '#ff4f93', '#ff4a36', '#ff9430', '#ffd52e', '#a6f03a', '#3cea74', '#2cebe8'];
     let reading = false;
