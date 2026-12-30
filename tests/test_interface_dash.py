@@ -101,7 +101,7 @@ def test_every_script_the_page_loads_is_served():
 
 def _js(body):
     src = (DASH / "live.js").read_text().replace(
-        "import { _httpError } from './shared.js?v=4';", "const _httpError = async (r) => new Error('HTTP ' + r.status);")
+        "import { _httpError } from './shared.js?v=5';", "const _httpError = async (r) => new Error('HTTP ' + r.status);")
     assert "import {" not in src
     r = subprocess.run([_node, "--input-type=module", "-e", src + "\n" + body], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr[:2000]
@@ -122,12 +122,12 @@ def test_every_tool_of_the_agent_has_a_cube_that_exists():
 def test_steps_merge_replay_and_go():
     out = _js("""
 const s=[]; mergeStep(s,{seq:1,text:'too early'}); const none=s.length;
-mergeStep(s,{seq:1,tools:{recall:1},label:'Running recall…',running:true}); const l1=stepLine(s[0]);
-mergeStep(s,{seq:1,detail:'inner'}); const l2=stepLine(s[0]);
-mergeStep(s,{seq:1,tools:{recall:1},summary:'Searched its memory',failed:1}); const l3=stepLine(s[0]);
+mergeStep(s,{seq:1,tools:{recall:1},label:'Running recall…',running:true}); const l1=stepHead(s[0]);
+mergeStep(s,{seq:1,detail:'inner'}); const l2=stepHead(s[0]);
+mergeStep(s,{seq:1,tools:{recall:1},summary:'Searched its memory',failed:1}); const l3=stepHead(s[0]);
 mergeStep(s,{seq:1,text:'I looked.'});
 mergeStep(s,{seq:1,tools:{recall:1},label:'Running recall…',running:true});   // a replay from the start
-const replay=[s.length,s[0].done,s[0].failed,stepLine(s[0])];
+const replay=[s.length,s[0].done,s[0].failed,s[0].text];
 mergeStep(s,{seq:2,tools:{x:1},label:'Running x…',running:true}); const g=mergeStep(s,{seq:2,gone:true});
 console.log(JSON.stringify({none,l1,l2,l3,replay,gone:g.gone,left:s.length,
  cubes:[cubesOf({'file_system.edit':1,web_search:2,'file_system.read':1}),cubesOf({'knowledge_base.insert_fact':1}),cubesOf({my_skill:1}),cubesOf(null)]}));""")

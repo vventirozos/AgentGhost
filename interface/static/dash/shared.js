@@ -13,7 +13,8 @@ const _PURIFY_CONFIG = {
     FORBID_TAGS: ['form', 'button', 'select', 'textarea', 'option',
                   'picture', 'source', 'video', 'audio', 'track',
                   'image', 'use', 'feimage', 'object', 'embed', 'iframe',
-                  'link', 'meta', 'base'],
+                  'link', 'meta', 'base',
+                  'style'],          // it restyles the whole page, and its url() is fetched
     FORBID_ATTR: ['action', 'formaction', 'srcset', 'poster', 'background',
                   'style', 'ping', 'xlink:href'],
 };
