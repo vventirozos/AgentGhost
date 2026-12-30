@@ -394,6 +394,10 @@ _FIT_TABLES = """([tall, wide]) => {
       first.unshift(p);
     }
     while (first.length && !/^H[1-6]$/.test(first[0].tagName) && !/:\\s*$/.test(first[0].textContent)) first.shift();
+    const lead = [];                                   // nothing but the title before it: no page for the title alone
+    let p = (first[0] || t).previousElementSibling;
+    for (; p && p.matches('.head, .summary'); p = p.previousElementSibling) lead.unshift(p);
+    if (!p) first.unshift(...lead);
     t.before(box); box.append(...first, t); box.className = 'wide';
     body.style.width = wide + 'px';
     if (over(t, room(t, wide))) t.classList.add('small');

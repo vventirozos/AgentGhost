@@ -173,7 +173,7 @@ MUT = [
     ("P12 facts of absent charts", RP, '        report.facts = [f for f in report.facts if " chart, " not in f.split("\\n")[0]]\n', ""),
     ("P13 no second try", RP, "    if _lost and _basic:", "    if False:"),
     ("P1 facts not told", RP, "    if report.facts:", "    if False:"),
-    ("P2 lost figures a success", RP, "    if file_missing or _pdf_truncated or _gone:", "    if file_missing or _pdf_truncated:"),
+    ("P2 lost figures a success", RP, "    if file_missing or _pdf_truncated or _gone or report.cut:", "    if file_missing or _pdf_truncated:"),
     ("P3 runner failures dropped", RP, "for f in _failed]", "for f in []]"),
     ("P4 fallback unsaid", RP, "    if _basic and sandbox_manager is not None:", "    if False:"),
     ("P5 side charts lost", RP, "    if _extra: ", "    if False: "),
