@@ -179,7 +179,7 @@ def _with_put_notes(det: Optional[Dict[str, Any]], path: Any, out, body: Any = N
         return out
     note = _not_served_note(det or {}, path)
     if isinstance(body, dict) and body.get("published") is False:
-        note += ("\nNOT PUBLISHED: this is the code of a kept app — the running app does not use the file, and the next "
+        note += ("\nNOT PUBLISHED: this is the code of a kept app — the running app may still use the old file, and the next "
                  "deploy removes it. `lab deploy` (params.folder) with the change in the folder publishes it.")
     if not note:
         return out
@@ -2321,9 +2321,9 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                 return ToolOutcome(f"LAB ERROR (no_answer): the labs host did not say how {lab_id} is kept ({e}) — "
                                    "nothing was sent; try again shortly.", status=OutcomeStatus.UNRESOLVED,
                                    reason_code="lab_no_answer", world_changed=False)
-            if _st != 200 or not isinstance(_det, dict):
-                return _service_reply(_st, _det, context, lab_id)
-            if isinstance(_det.get("app"), dict):
+            if _st >= 500 or _st == 200 and not isinstance(_det, dict):
+                return _service_reply(_st, _det, context, lab_id)     # (a 404 / 403: the deploy below gets it too)
+            if _st == 200 and isinstance(_det.get("app"), dict):
                 subdir = _det["app"].get("subdir")
         subdir = str(subdir or "").strip().strip("/")
         if subdir in (".", "./"):
@@ -2707,9 +2707,11 @@ async def _publish_put(context, origin: str, owner: str, lab_id: str, a: Dict[st
     if target != src and target.is_symlink():
         return refuse(f"{shown_path(context, target)} is a link", f"Make it a real file; then {call} publishes it.")
     if rel and _deploy_leaves_out(root, rel, bool(_truthy(params.get("dotfiles")))):
-        return refuse(f"a deploy never ships {rel}", "A file the app reads and that is not code goes under /data (`lab put "
-                      f"path=/data/{src.name}`; it survives every deploy). A dotfile the site needs: a line `!{src.name}` in "
-                      ".deployignore, then `lab deploy`.")
+        secret = any(_secret_path("/".join(rel.split("/")[:i + 1]), x) for i, x in enumerate(rel.split("/")))
+        return refuse(f"a deploy never ships {rel}" if secret else f"a deploy of this folder leaves {rel} out",
+                      f"A file the app only reads goes under /data (`lab put path=/data/{src.name}`; it survives every "
+                      "deploy)" + ("; a secret can also be named in params.secrets of the first keep." if secret else
+                                   f". If the app needs it in its code: a line `!{rel}` in .deployignore, then {call}."))
     copied = ""
     if src.is_dir():
         if src != target:
@@ -3093,6 +3095,19 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
         if err:
             return ToolOutcome(f"LAB ERROR (bad_request): {err}", status=OutcomeStatus.REJECTED,
                                reason_code="lab_bad_request", world_changed=False)
+        if not src.is_dir():
+            try:
+                # read through dir fds with O_NOFOLLOW (review 11-05 CRIT: a link swapped in after the path check made
+                # `put` send a host file — e.g. the labs key — to a lab, where `lab exec cat` showed it)
+                data = _read_inside(context, src, PUT_MAX_BYTES + 1)
+            except (OSError, ValueError):
+                return ToolOutcome(f"LAB ERROR (bad_request): no file {shown_path(context, src)} in the workspace "
+                                   "(or it is a link — `put` sends regular files only)",
+                                   status=OutcomeStatus.REJECTED, reason_code="lab_bad_request", world_changed=False)
+            if len(data) > PUT_MAX_BYTES:
+                return ToolOutcome(f"LAB ERROR (bad_request): {shown_path(context, src)} is {len(data)} bytes "
+                                   f"(max {PUT_MAX_BYTES})", status=OutcomeStatus.REJECTED,
+                                   reason_code="lab_bad_request", world_changed=False)
         det = None
         try:
             _pst, _pdet = await _call(context, "GET", f"/v1/labs/{lab_id}", origin=origin, timeout=15)
@@ -3101,6 +3116,8 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
             return ToolOutcome(f"LAB ERROR (no_answer): the labs host did not say what {lab_id} is ({e}) — nothing was "
                                "sent; try again shortly.", status=OutcomeStatus.UNRESOLVED,
                                reason_code="lab_no_answer", world_changed=False)
+        if _pst >= 500:
+            return _service_reply(_pst, _pdet, context, lab_id)
         if _pst == 200 and isinstance(_pdet, dict):
             det = _pdet
         if _is_app_code(det, a["member"], a["path"]):
@@ -3111,18 +3128,6 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
             # an older labs host DELETES the folder and leaves a file in its place
             return ToolOutcome(f"LAB ERROR (bad_request): name the file on the member: path={a['path']}{src.name} — "
                                "nothing was sent.", status=OutcomeStatus.REJECTED,
-                               reason_code="lab_bad_request", world_changed=False)
-        try:
-            # read through dir fds with O_NOFOLLOW (review 11-05 CRIT: a link swapped in after the path check made
-            # `put` send a host file — e.g. the labs key — to a lab, where `lab exec cat` showed it)
-            data = _read_inside(context, src, PUT_MAX_BYTES + 1)
-        except (OSError, ValueError):
-            return ToolOutcome(f"LAB ERROR (bad_request): no file {shown_path(context, src)} in the workspace "
-                               "(or it is a link — `put` sends regular files only)",
-                               status=OutcomeStatus.REJECTED, reason_code="lab_bad_request", world_changed=False)
-        if len(data) > PUT_MAX_BYTES:
-            return ToolOutcome(f"LAB ERROR (bad_request): {shown_path(context, src)} is {len(data)} bytes "
-                               f"(max {PUT_MAX_BYTES})", status=OutcomeStatus.REJECTED,
                                reason_code="lab_bad_request", world_changed=False)
         st, body = await _call(context, "PUT", f"/v1/labs/{lab_id}/files", origin=origin, timeout=120,
                                json_body={"member": a["member"], "path": a["path"], "name": src.name,
@@ -4253,26 +4258,24 @@ LAB_TOOL_DEFINITION = {
             "Disposable MACHINES on the labs host for the system under test: databases, clusters, servers, root, "
             "ports, network faults. Build in the workspace, RUN here; labs expire: save recipes and results "
             "(`spec`, `get`). The workspace and the browser cannot reach a lab: use exec/http. `templates` "
-            "→ `create` → exec (lab_id + member; `cancel` stops one) → `destroy`. exec is for commands that END; a "
-            "server or a job over 15 min: the `run` tool, where=<lab_id>/<member>. The OWNER may compose: "
+            "→ `create` (python-pg = app + postgres) → `exec` (`cancel` stops one) → `destroy`. exec is for commands that END; a server, or "
+            "a job over 15 min: the `run` tool, where=<lab_id>/<member>. The OWNER may compose: "
             "params mem_mb / ports / cap_add / cpus / egress (a value, or {member: value}), or params.members "
             "[{name, image, mem_mb, ports}] with no template. A PROJECT's lab can be KEPT as production (owner "
-            "only): `keep` params {app: {name, member, port, cmd, health {http: path|null, tcp}, workdir, build, "
-            "subdir}, secrets: [\"API_KEY\"] (names; the owner sets the values), lan: true (also on the home network), "
-            "cron, backup}; templates fill what they know; static-site: {name} only → `deploy` params {folder: "
-            "\"site\", subdir: \"dist\"} (default the project's folder) → a stable tailnet URL (TCP apps: "
-            "host:port). A kept app's code changes ONLY by deploy (a `put` into it runs one). "
-            "The app gets $PORT and DATA_DIR=/data: ONLY /data survives a deploy and is backed up (postgres "
-            "stops for the copy); "
-            "params.data_seed moves listed paths there on the first deploy. Deploy leaves out "
-            "dotfiles, credentials, agent files and what .deployignore lists (params.dotfiles: true ships dotfiles), "
-            "then builds in the new folder: requirements.txt → pip into .deps (run plain python3: "
-            "-I/-E ignore it), "
-            "package.json → npm ci + npm run build (params.build: a command, or \"none\"). A version that does "
-            "not come up is rolled back. params.requirements {pip, apt} install into the machine. A repeated keep "
-            "changes app fields. Also `backup`/`backups`/`restore` "
-            "(params.backup_id) and `app` op=start|stop|restart (params.reinit: true after a failed restore = use "
-            "/data as it is). One kept lab per app; of databases only pg-single."),
+            "origin only): `keep` params {app: {name, member, port, cmd, health {http: path|null, tcp}, workdir, "
+            "build, subdir}, secrets: [NAMES] (the owner sets the values), lan: true (home network too), cron, backup}; "
+            "templates fill what they know; static-site, node-app, pg-single: {name} only. Then `deploy` params "
+            "{\"folder\": \"site\", \"subdir\": \"dist\"} (default the project's folder) → a stable tailnet URL "
+            "(TCP apps: host:port). Update a kept app ONLY by `deploy` to its lab (a `put` into its code runs one); one "
+            "kept lab per app; of databases only pg-single. The app gets $PORT and DATA_DIR=/data: ONLY /data survives "
+            "a deploy and is backed up (postgres is stopped for the copy; with postgres a hook's restore_cmd never "
+            "runs); params.data_seed moves listed paths there on the first deploy. Deploy ships the folder minus "
+            "dotfiles, credentials, agent files and .deployignore's (params.dotfiles: true ships dotfiles), then "
+            "builds: requirements.txt → pip into .deps (python3 -I/-E ignore it), package.json → npm ci + npm run build "
+            "(params.build: a command, or \"none\"); params.requirements {pip, apt} for the machine. A version that "
+            "does not come up is rolled back automatically. A repeated keep changes app fields. "
+            "`backup`/`backups`/`restore` (params.backup_id); `app` op=start|stop|restart (after a failed restore: "
+            "restore a good backup, or params.reinit: true = use /data as it is)."),
         "parameters": {
             "type": "object",
             "properties": {

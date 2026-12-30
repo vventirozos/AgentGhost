@@ -72,7 +72,7 @@ async def test_1_a_temporary_static_site_deploy_puts_the_folder_into_app(tmp_pat
     assert len(put) == 1 and put[0].path.endswith("/tree")
     assert put[0].json["member"] == "site" and put[0].json["path"] == "/app"
     assert "DEPLOYED to temporary lab" in r and "https://labs.example:20003/" in r and "`lab http`" in r
-    assert not [x for x in fake.calls if x.method == "POST"]          # no kept-app deploy was asked for
+    assert not [x for x in fake.calls if x.path.endswith("/deploy")]          # no kept-app deploy was asked for
 
 
 async def test_1_a_temporary_lab_of_another_template_is_refused_with_the_road_it_has(tmp_path, fake, scope):
@@ -157,7 +157,7 @@ async def test_1_a_failed_put_gets_no_note(tmp_path, fake, scope):
     (_site(), "`lab deploy` (params.folder) copies a folder into /app", "`lab keep`"),
     (_site(owner="project:p1"), "`lab keep` (params.app {name}) first makes it a permanent app", None),
     (_detail(), "takes no deploy and cannot be kept", "`lab keep`"),
-    (_detail(owner="project:p1"), "`lab keep` (params.app {name}) makes it permanent, then `lab deploy`", None),
+    (_detail(owner="project:p1"), "`lab keep` (params.app {name}) BEFORE loading data; it needs no deploy", None),
 ])
 async def test_1_create_says_what_this_lab_can_do(tmp_path, fake, scope, monkeypatch, det, want, never):
     async def _no_sleep(*_a, **_k):

@@ -304,7 +304,9 @@ def test_a_legacy_project_s_next_change_is_logged(ctx, store):
     assert [e["added"] for e in store.list_changes(pid)] == [["t.js"]]
 
 
-async def test_a_put_outside_the_app_workdir_or_member_is_not_live(ctx, store, monkeypatch):
+async def test_a_deploy_from_outside_the_project_marks_no_change(ctx, store, monkeypatch, tmp_path):
+    """§5BK: replaces the pin on which `lab put` counted as live (none does now). Fails where a deploy of a folder that
+    is not the project's marks the project's changes as live."""
     pid, ws = _built(store)
 
     async def fake_call(context, method, path, **kw):
@@ -314,12 +316,9 @@ async def test_a_put_outside_the_app_workdir_or_member_is_not_live(ctx, store, m
     with _Owner(ctx, "req-pt-1", "edit index"):
         (ws / "index.html").write_text("new")
         TP.note_project_write(ctx, ws / "index.html")
-        await LB._note_project_push(ctx, "owner", "lab_00000011", ws / "index.html", how="put",
-                                    member="web", path="/tmp/index.html")
-        await LB._note_project_push(ctx, "owner", "lab_00000011", ws / "index.html", how="put",
-                                    member="db", path="/app/index.html")
+        await LB._note_project_push(ctx, "owner", "lab_00000011", tmp_path)
     MP.flush_change_log("req-pt-1", reply="ok")
-    assert not store.list_changes(pid, kind="change")[0]["deployed"] and store.live_info(pid) is None
+    assert not store.list_changes(pid, kind="change")[0]["deployed"]
 
 
 def test_a_subfolder_deploy_marks_every_change_and_a_removal_only_change(ctx, store):

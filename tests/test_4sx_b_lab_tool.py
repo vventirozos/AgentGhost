@@ -464,7 +464,7 @@ async def test_put_reads_from_the_project_workspace(tmp_path, fake, scope):
     fake.on("PUT", f"/v1/labs/{LAB}/files", (200, {"bytes": 9}))
     r = await L.tool_lab(c, action="put", lab_id=LAB, member="db", sandbox_path="init.sql", path="/root/init.sql")
     assert r.status is OutcomeStatus.OK
-    assert base64.b64decode(fake.calls[0].json["content_b64"]) == b"select 1;"
+    assert base64.b64decode([x for x in fake.calls if x.method == "PUT"][0].json["content_b64"]) == b"select 1;"   # §5BK: a GET first
 
 
 async def test_put_and_get_stay_inside_the_workspace(tmp_path, fake, scope):
