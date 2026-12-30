@@ -65338,3 +65338,167 @@ Each of the five parts was "not ready" at its first reading; all were ready at t
 Open after the second reading: on the page at `/`, a conversation left in the second after a cut and opened again while its request still runs shows neither the question nor any sign of work until the request ends (ask `/api/turns` when a conversation is opened). On /dash the row "There is no answer to this" stays until the conversation is read again.
 
 Deployed 12-30: labs host first (backup `/opt/ghost-labs-backups/pre-5bj.tgz`, images `static` and `web` rebuilt, the first `-prev` images ever made there; integration tests 40 of 40 on the machine), then the agent, the page and the Slack bot.
+
+## §5BL — Search, deep research, sources and reports, reviewed (operator 12-30: "proceed with search and deep research", then "fix them all, usual verification protocol - push and deploy when ready")
+
+Four readers at once (web search, deep research, sourcing of answers, PDF reports and charts), the same four then fixed on their own branches, a fresh reader for each, second readings by that reader. Beside them a trial with twelve real questions on a throwaway agent (`real_model_tasks/rs.py`), the model and Tor real, no owner data. Reading pages was left out (§5BD, the day before).
+
+What the trial showed on the old version: every answer that could be checked against facts looked up separately was right, ten of ten bug numbers in the backup comparison exist on GitHub; the weak spot was the list of sources (an ad as the only source; two unused pages while the Reuters links stood in the text).
+
+**All four parts were "not ready" at the first reading, five MAJOR faults, every one brought in by the fix itself**: versions read as dates (search AND charts), a thin research that lost its warning, correct links cut from the message after a search, a source list inside CSV and YAML.
+
+Measured by the main session with real engines and models:
+- `site:` 4get 60/60, Brave onion 48/48 rows from the site (7/60 and 5/48 without), Startpage 0 of 6 questions answered. Exact phrases: Startpage 39/40 rows with the words (20/40), 4get 17/17 (23/39), Brave no gain.
+- Extractor with the page's title and date: Muse 27 to 34 of 36, Qwen4 30 to 36 of 36.
+- Behaviour, twelve short conversations, old against new, both models (6 on Qwen4): no worse anywhere. "Where did you get that?": Qwen4 wrongly took back its own answer before, names the right page now. Pause line, three days, "How much is the Pi 5 again?": Qwen4 looked again in 3 of 3 runs, 0 of 3 without; Muse looks again either way. Two of my own test faults on the way: a question that could mean the launch price, and a clock set back for the messages but not for the lookup record.
+- Strict `site:` wave: with a 3 s countdown after an "empty" and an 8 s cap (my numbers) 15 of 24 live searches stayed inside the site, without them 24 of 24, and 16 of 16 on the final commit.
+
+### (a) Web search
+
+**What was wrong → what is so now** (`tools/search.py` up to `tool_search`, `core/fetch_memo.py`, `memory/search_canary.py`, `core/link_grounding.py`, `utils/stylometry.py`)
+1. Off-topic rule hid "Key ECB interest rates" (asked: "rate"). A short word is also found in its plural; the note on hidden rows gives each address.
+2. "opening hours … today": every circuit asked with the week limit, one blog post won, the museum's page was missing. Startpage's last circuit asks without it; the first half waits 2.0 s at most for the other; 5 recent rows, then any age; a note says which are which.
+3. Dates, times and counts ("10 january", "top 10") no longer rank pages as version numbers.
+4. Opening hours, weather, phone number, how tall/high/far open the page.
+5. 4get's `date` (unix seconds, or null) is shown: "Dated 2026-11-19."
+6. One hung page took the whole 12 s; now 3 s after the first usable page.
+7. Engine check: under 10 finished tries is no verdict; low-relevance and off-topic count as answers.
+8. A repeated search gives back the pages that were read (6,519 → 6,298 characters, before 2,276 without the answer).
+9. "yesterday", "last night" limit to the week.
+10. Only off-topic batches: the best five under the low-relevance note, not "ZERO results".
+11. OR/AND is an operator only in capitals, read before the scrub lowers them.
+12. An ad (`bing.com/aclick`) was the only source under an answer. Cause: ddgs' Yahoo engine checks for ads BEFORE it unwraps Yahoo's redirect. Dropped by host and path in `_filter_junk` (every engine), never opened, never listed as a source.
+13. `site:` is searched: 4get, Brave's onion, ddgs engines that send the query unchanged; not Startpage. Measured by the main session: 60/60 and 48/48 rows from the site, 7/60 and 5/48 without. Other hosts' rows do not count; else all sites, and it is said.
+14. Exact phrases of 2+ words go in quotes to Startpage (39/40 rows with the words, 20/40 without) and 4get (17/17, 23/39); else without, and it is said.
+15. A repeated `deep_research` after folding got 2,000 characters of a report no longer in the context. `forget_folded` compares the report with the conversation (only when that call is repeated: 60 ms over 200 results of 88 KB); if it is not whole there, the memo gives it back whole. No second research.
+16. Pages of the site in `site:` are never hidden as off-topic; the ones that match no word stand last (live: a museum's own Greek home page).
+17. "node.js" was the ordinary word "node" ("js" is too short), one word in four, so "Releases · nodejs/node" was hidden. A name with a dot also counts joined.
+18. Second reader (8 points), all fixed: versions ("8.0.45", "iphone 17 best price") were read as dates or counts and lost their page; the first line counted the wrong rows; a strict wave ends with a good batch, when all circuits have ended, or after 12 s, and after one nobody answered only engines without a turn are asked for the site; notes on `site:`, `-site:` and unreadable sites no longer contradict each other; "or" between phrases is not sent; phrases in brackets count; one page of the wanted site no longer takes the low-relevance label off the others.
+
+**Checks.** `tests/test_5bl_web_search.py`: 72 tests at first, 62 fail on the old code (the other 10 guard against going too far). 36 hand-made wrong versions: 34 caught, 2 equal to the right code; unchanged control passes. For 15 to 18: 49 more tests, 37 more wrong versions, 36 caught, 1 equal.
+
+**Lessons**
+- "empty" from one engine is no sign for the others: a 3 s countdown after it lost 9 of 24 live `site:` searches (0 of 24 before it); 4get's other circuit answers at 2.6 to 5.3 s.
+- Test a library's own filter with the wrapped form of what it filters: its check ran before its unwrapping.
+- The first version read `27" monitor 32"` as a phrase; the inch marks came from the test's odd cases, not from the design.
+- A rule that takes numbers AWAY needs the opposite list in its test: numbers that must stay. Mine had dates only.
+- Editing a file while a suite runs makes `inspect.getsource` tests fail by line shift.
+
+**Not done, on purpose**
+- First three rows exempt from the off-topic rule: measured, 0 of 81 hidden.
+- "empty" is not an answer for the engine check: an engine whose page changed answers empty every time.
+
+**Open**
+- `deep_research` and `fact_check` still remove `site:` and quotes, and their OR/AND note reads the scrubbed query (sb, sc).
+- A `site:` or phrase search nobody answers costs a whole wave (12 s) before the plain search.
+
+### (b) Deep research
+
+**Was wrong → is so now**
+1. The repeat check stripped leading digits: "2021: Elena won / 2022: Elena won" became one fact (years, prices, times, list items). Only a line equal but for bullet, case and spacing is dropped; the same words under another heading count as another fact. Same path: darkweb_research, fact_check. Same mistake in `_clean_topic_lines` ("2026 ferry prices" lost its year), fixed.
+2. A failed or off-topic search in a project was summarised, saved and listed as "Findings saved". Now: no file, the reason is returned, failed topics are named beside the good ones.
+3. The project summariser read the first 6,000 characters (never a page of the second query). Now up to 30,000, split evenly between queries, opened pages before snippets, sized to `max_context`.
+4. Facts from a ninth of a 180,000-character page carried no word about it. `[PAGE]` says "(the extractor read 20,000 of 180,000 characters)"; "(read in part)" on the nothing-relevant line.
+5. Pages named without a query were read for "relevant to this query: ''". The question, or "the main facts and news this page reports", stands there (own commit).
+6. The extractor never saw the page's title or date. Both stand before the source text (own commit); the server's file date does not.
+7. Reserves were used only for pages that failed to load. Pages that held nothing are followed by the next results, only in time the phase has left for a full fetch and extract. deep_research and fact_check only.
+8. A folded report put the last source's fact under the first source's address (first 3 + last 3 lines). Research and search results now fold source by source.
+9. Pages the owner named waited for the search (up to four waves of 20 s). They load beside the first wave, and no rewording runs when pages were named.
+10. "200" from "two hundred" was tagged [not in page text]. English round numbers in words count.
+- After the fresh reader (1 MAJOR, 7 MINOR, then 3 MINOR): an extra page left as raw text hid the NO RELEVANT FACTS note and switched off the recheck, so it is left out; repeated sub-headings keep their facts and place; a numbered loop stops after the second repeat; folded onion rows keep their address; reports have their own quota (3) in the findings file and a coding leaf's excerpt covers every source, with the file's warning; titles are made inert again.
+- New: deep_research inside a project is kept in `research/main-loop-findings.md` (1,200 characters a source), same relevance rule and exclusions as web_search. Outside a project: no file.
+- Removed: `fanout` (nobody read it). `GHOST_PER_URL_S`: the documentation says it covers the fetch only (2 tries of 22 s).
+**Numbers**
+- First round: 36 mutants on copies, control passes, one survivor. That one was read as "redundant line" and was wrong (see lessons). Second round: 23 mutants, 21 killed, the 2 survivors led to simpler code.
+- 412 test files naming the changed modules: 19,962 passed, 14 skipped; lint gate 33 passed; home paths clean; new cases also pass on Python 3.10. No live model or site was used.
+- 46 of 58 new cases fail on the old code; the other 12 hold the limits of the fixes.
+- Extractor prompts replayed by the coordinator: Muse 27 to 34 of 36, Qwen4 30 to 36 of 36.
+**Lessons**
+- A normaliser for "the same line" must not remove anything that carries meaning: digits first of all.
+- "This line is redundant" needs a check with more than one input: the title's `defuse_text` was removed on one tag and let `</tool_response>` through.
+- A mutant run whose control fails says "all killed" too: read the control's line first.
+- A page's turn holds the fetch semaphore, so fetches started early need their own, or eight named pages block each other.
+**Open**
+- `core/fetch_memo.py` (sa): a repeat of deep_research after a fold still returns the 2,000-character head.
+- The findings file, for web_search as for deep_research, is not marked as outside text when a later request reads it.
+- darkweb_research does not read on after pages that held nothing.
+
+### (c) Where an answer's facts come from
+
+What was wrong → what is so now
+- Streamed replies (the page, the CLI) never handed their matched quotes to the source list (`check_reply_append` had no
+  `found_quotes`): every opened page was listed. Now the quoted pages are listed for them too.
+- Live case "three technology news": three Reuters links in the answer, two other opened pages under "Sources:". Only
+  OPENED pages counted as "the reply links its source"; Reuters was only listed. Without a matching quote, any address of
+  this research in the reply now means: no list. The run kept no tool results, so which of the two gaps fired is not proven.
+- An opened and a merely listed source were never both named; now two heads, five links in all.
+- "Pages read:" for pages web_search opened by itself when no quote stands in them ("I found nothing" had a "source").
+- `…/Tallow_(database)` lost its bracket; a tag behind `[Source: …]` hid the result; "how do I export CSV?" lost its list
+  (now: the format is named AND the reply has its shape); a partial fact_check named no page.
+- "Where did you get that?" after a short answer: the prompt had only `web_search() → 548 characters`. Now queries and at
+  most 5 addresses, no page text, for 48 h (six hours is too short: also asked the next day; addresses do not age).
+  In memory, owner only, gone with clear, delete, forget and a restart.
+- DECISION, do not build again: no link check on a reply that did no research, also not right after a lookup. Tried twice
+  here (all sites; then only the lookup's sites): it cut correct postgresql.org, GitHub and Wikipedia addresses. The code
+  cannot tell a known address from an invented one; the record in the state note gives the model the real ones.
+- Stored messages have a time (file only). Recall dates a line by it. One line in the prompt after a pause of 6 h or more.
+- `deep_think` removed from the call parser (in no registry). `news_headlines` STAYS: it is an installed skill of the
+  owner; my finding that it is dead was wrong.
+
+Prompt text to measure, each its own commit: lookup note, pause line, system_utility, rule 4, web_search's last sentence.
+
+Lessons
+- A stat used by a later step must exist on BOTH paths, streamed and not. The §4YI fix worked only where nobody reads.
+- A proof on old code is empty when the fixture fails there: placeholders first, then each test fails for its own reason.
+
+Reader rounds 2 and 3 (4 MAJOR, 5 MINOR, all fixed)
+- Links were written under CSV with quoted commas, YAML with comments, fenced JSON, "nothing else". The first fix then
+  took the list from ordinary answers about a format (Python block, table, steps): fixed in round 3, each format judged
+  only when the request names it, a full stop decides nothing.
+- Forgetting also drops WORK ALREADY DONE, from the tool, a profile value and the page's "Forget it".
+- A client's `at` gave a 500 or steered the pause line; a repeated question hid the pause.
+- Lesson: a guard widened to a new place needs its "leaves alone" test with things the model knows by itself.
+Mutants: 65 in three rounds; every survivor got a test, or was a condition without effect (removed). New tests: 117.
+
+Open
+- The streamed forced final (budget used up) has no link check, and its quotes do not reach the record of the lookup.
+- A question sent again keeps its old stored time; the pause before it is not named to the question after it.
+
+### (d) Reports and charts
+
+Found by printing about 25 real PDFs in a throwaway container of the sandbox image and LOOKING at the pages.
+Wrong before → now:
+- A table wider than A4 was cut at the right edge under SUCCESS, and Chromium printed the WHOLE report smaller for it.
+  Now `report_runner._FIT_TABLES` measures each table before printing: smaller letters, then a landscape page with its
+  heading (wide tables in a row share it; the title comes along when nothing else stands before), smaller again, else
+  named under NOT IN THE PDF (PARTIAL, "23 of its 46 columns are whole"). `page.evaluate` works with the page's scripts off.
+- "Certificate / s": `overflow-wrap: anywhere` on td removed; only runs of 25+ signs get `<wbr>` (`_breakable`).
+- 28/03/2026, 3/28/2026, 2026/03/28, 2025-01, Jan 2025, 28-Mar-2026 were labels in file order: a bank export newest first
+  ran backwards. Now times (`_dates_in`, `_iso`), also in marks and x_range; all days ≤ 12 or both orders = refused, asks
+  for 2026-03-28 (with dots the day is first). Quarters and weeks oldest first. 2009-10, 2010-11 (seasons) stay names; a pie's labels too.
+- NOTE to the model: bars with nothing between two dates or years (weekends not counted); a series ≤ 1/100 of another.
+- Year (or day) that the bars' names leave out stands under the axis.
+- Labels that touch are turned (measured, not counted in letters); emoji leave chart labels, twins get the emoji's name;
+  FreeSans/FreeSerif added (Hindi, Thai).
+- Bare addresses are links; `- [ ]`/`- [x]` boxes; `> [!NOTE]` = bold word; first section = report title not repeated.
+- body/summary given as a list joined; a body of data refused. A missing data file: the answer lists those that are there.
+- Basic engine: tables made smaller, code lines broken at 82 letters, a cut table named.
+- report_pdf added to the two lists of tools that change the workspace (`is_sandbox_mutation`, `call_may_change_workspace`).
+- Description of `body`: formulas are not drawn (own commit, wording to be measured).
+Second reader (one MAJOR, eight MINOR), all fixed:
+- The first version was too greedy: version 2024.1.4 became "04 Jan", part 1001-02 "Feb 1001", 14 weeks and scores (3/2/20)
+  were refused. Now IN DOUBT A LABEL STAYS A LABEL: years 1900-2099; 2024.1.4 never; a two-digit year only in a column named
+  like a date or beside a clock time; 2025-07 not in a column of weeks, versions, numbers, nor when one cell is no month.
+- A month or a year at the end of x_range is shown whole. Title said by heading AND text printed once. `1. [ ]` keeps its
+  number. A body given line by line keeps its code block. Basic engine measures a table with its picture.
+- A wide table in the summary left page 1 as an empty blue box (seen on the page): the whole summary now goes landscape;
+  the count of whole columns takes off the box's padding.
+- `is_sandbox_mutation` has a test that runs two turns and counts the listings.
+Third reading, four small ones: `issued`, `released`, `model year` are dates, not numbers of something; Posted/Booked/When take
+28/03/26; a long summary starts under the title and its contents have page numbers; a note given line by line is one quote.
+Numbers: 93 tests (first round: 33 of 34 failed on the old code; second round: 27 of 42 failed on the first version, the rest
+guard what already held). 70 mutants, all killed (4 survived in the first round, tests tightened). 3,195 tests of the touched
+areas + lint pass. A normal two-page report printed the same picture, byte for byte (checked in the first round).
+Lessons: the pages have to be looked at (every table fault said SUCCESS); a measured size beats a count of letters;
+a recogniser is tested first with what must NOT be recognised.
+Open: formulas stay raw; the text after a landscape page starts a new page.

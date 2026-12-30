@@ -3,7 +3,7 @@ import importlib.util
 import json
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import copy
 import re
@@ -14,6 +14,7 @@ from ..utils.logging import Icons, pretty_log
 from ..utils.content_check import flat_text
 from ..utils.helpers import helper_fetch_url_content
 from ..utils.aio import wait_for as _cancel_safe_wait_for
+from ..core.link_grounding import is_ad_click_url
 
 logger = logging.getLogger("GhostAgent")
 from ..core.node_throughput import (
@@ -367,13 +368,98 @@ _OTHER_OPERATOR_RE = re.compile(r'(?<!\w)-?(?:inurl|intitle|filetype|ext)\s*:\s*
 _QUOTED_PHRASE_RE = re.compile(r'"[^"]{2,}"|“[^”]{2,}”')
 
 
+#: no mark of a phrase touches a word from outside: 27" monitor 32" holds none, ("a b") does
+_EXACT_PHRASE_RE = re.compile(r'(?<!\w)["“][^"“”]{1,300}["”](?!\w)')
+
+
+def exact_phrases(query: str) -> List[str]:
+    """§5BL: the quoted phrases of a query that are searched as exact phrases: two words or more. The quotes of a
+    single word are only dropped (the engines look for the word anyway, and models quote ordinary ones); a phrase
+    holding an operator ("hot standby site:x.org") is none."""
+    out: List[str] = []
+    for m in _EXACT_PHRASE_RE.finditer(str(query or "")):
+        p = " ".join(m.group(0)[1:-1].split())
+        if len(re.findall(r"\w+", p)) > 1 and " " in p and p not in out \
+                and not re.search(r"(?<!\w)(?:site|inurl|intitle|filetype|ext)\s*:", p, re.I):
+            out.append(p)
+    return out
+
+
+def _with_quotes(query: str) -> str:
+    """The query as `_sanitize_query` cleans it, its exact phrases still in quotes and untouched inside."""
+    phrases = exact_phrases(query)
+    q = str(query or "")
+    for i, p in enumerate(phrases):
+        mark = r'["“]\s*' + r"\s+".join(re.escape(w) for w in p.split()) + r'\s*["”]'
+        q = re.sub(rf"\(\s*{mark}\s*\)|\[\s*{mark}\s*\]|{mark}", f" \x01{i}\x01 ", q)
+    q = _sanitize_query(" ".join(q.split()))              # single spaces: the OR between two phrases is seen, and goes
+    return re.sub(r"\x01(\d+)\x01", lambda m: f'"{phrases[int(m.group(1))]}"', q)
+
+
+@dataclass(frozen=True)
+class StrictAsk:
+    """§5BL: a wave that keeps an operator: only the engines that act on it are asked (`strict_engines`)."""
+    sites: Tuple[str, ...] = ()              # hosts of `site:`; a row from another host is no result of the wave
+    quoted: str = ""                         # the query with its exact phrases in quotes, "" when none is asked for
+    leave_out: Tuple[str, ...] = ()          # engines an earlier strict wave asked in vain
+    seconds: Optional[float] = None          # the wave's time, `STRICT_WAVE_S` when not given
+
+    def text(self, plain: str) -> str:
+        """What the engines are asked, for the query ``plain`` (cleaned, without operators)."""
+        q = self.quoted or plain
+        return f"{q} " + " OR ".join(f"site:{h}" for h in self.sites) if self.sites else q
+
+
+#: Measured 12-30 over Tor: rows from the wanted site with `site:` 60 of 60 (4get) and 48 of 48 (Brave's onion),
+#: 7 of 60 and 5 of 48 without; Startpage answered none of 6 such questions. Rows holding the exact words with
+#: quotes: Startpage 39 of 40 (20 of 40 without), 4get 17 of 17 (23 of 39); Brave's onion no clear gain.
+#: a strict wave ends with its first good batch, when every circuit has ended, or after this long. "empty" from one
+#: engine starts no countdown: live, one circuit said so after 1 to 2 s and 4get on the other brought 10 rows at 2.6
+#: to 5.3 s. An engine cut off here is "unfinished", not a timeout
+STRICT_WAVE_S = 12.0
+#: …and the least an engine gets that had no turn in a first strict wave nobody answered
+STRICT_TURN_S = 6.0
+_SITE_ENGINES = frozenset({"fourget", "brave_onion"})
+_QUOTE_ENGINES = frozenset({"startpage", "fourget"})
+_DDGS_VERBATIM: Dict[str, bool] = {}
+
+
+def ddgs_sends_query_as_written(engine: str) -> bool:
+    """Does this ddgs engine put the query into its request unchanged, a `site:` included? Read offline from its own
+    request builder. (Whether the engine then acts on it is checked row by row in the wave.)"""
+    if engine not in _DDGS_VERBATIM:
+        probe = "ghost probe site:example.org"
+        try:
+            payload = _ddgs_request_builder(engine)(query=probe, region="us-en", safesearch="moderate", timelimit=None, page=1)
+            _DDGS_VERBATIM[engine] = probe in dict(payload).values()
+        except Exception:  # noqa: BLE001 — an engine that cannot be read is not asked
+            return False
+    return _DDGS_VERBATIM[engine]
+
+
+def strict_engines(ask: StrictAsk, engines) -> Tuple[str, ...]:
+    """Those of ``engines`` that act on everything ``ask`` keeps."""
+    def _able(e: str) -> bool:
+        if e in ask.leave_out:
+            return False
+        if ask.quoted and e not in _QUOTE_ENGINES:
+            return False
+        return not ask.sites or e in _SITE_ENGINES or (_engine_spec(e).kind == "ddgs" and ddgs_sends_query_as_written(e))
+    return tuple(e for e in engines if _able(e))
+
+
+def _on_site(url: str, hosts) -> bool:
+    h = _result_host({"href": url})
+    return any(h == x or h.endswith("." + x) for x in hosts)
+
+
 def removed_operator_note(query: str) -> str:
     """§4PD: the sanitiser's OTHER removals, named like `site:` is — quoted
     phrases, `filetype:`/`intitle:`/`inurl:`, a boolean OR/AND. "" when
     nothing but `site:` (which has its own note) was removed."""
     q = str(query or "")
     found: List[str] = [m.group(0).strip() for m in _OTHER_OPERATOR_RE.finditer(q)]
-    if _BOOLEAN_OPERATOR_RE.search(q):
+    if re.search(r"(?<=\S\s)(?:OR|AND)(?=\s+[^\s-])", q):     # §5BL: capitals only, "bed and breakfast" is no operator
         found.append("OR/AND")
     if _QUOTED_PHRASE_RE.search(q):
         found.append("quoted phrase")
@@ -381,8 +467,7 @@ def removed_operator_note(query: str) -> str:
         return ""
     return ("[Note: these search engines do not support search operators — "
             + ", ".join(f"`{f}`" if f not in ("OR/AND", "quoted phrase") else f for f in found[:4])
-            + " removed; the words were kept as plain keywords, so phrases are not exact "
-            "and file-type/title limits did not apply.]")
+            + " removed.]")
 
 
 def _sanitize_query(query: str) -> str:
@@ -573,7 +658,8 @@ def removed_site_operators(query: str) -> List[str]:
 
 
 def site_operator_note(query: str) -> str:
-    """One line telling the model its site restriction was not applied.
+    """One line on the exclusions (`-site:`) that were removed. §5BL: `site:` itself is searched, and the result's
+    first line says how that went; `inurl:` is named by `removed_operator_note`.
 
     §4KS (slack-8f0ef540): `site:blogs.lupyd.com postgres with quic` ran as
     `postgres with quic`, the results were about quic-go, and nothing said
@@ -585,7 +671,7 @@ def site_operator_note(query: str) -> str:
     keyword instead; measured on real queries it added noise words, leaked
     IP octets and excluded sites, and made every page on that domain count
     as on-topic — R1 review. Removed.)"""
-    ops = removed_site_operators(query)
+    ops = [o for o in removed_site_operators(query) if o.lower().startswith("-site:")]
     if not ops:
         return ""
     shown = ", ".join(f"`{o}`" for o in ops[:3])
@@ -593,11 +679,8 @@ def site_operator_note(query: str) -> str:
     # restrict was an ERROR line to the evidence digest on the first live
     # turn, 2026-09-30 — §4KT then stopped scanning search results for
     # words at all; the plain wording is kept.)
-    return (f"[Note: these search engines do not support site restrictions — "
-            f"{shown} {'were' if len(ops) > 1 else 'was'} removed, so these "
-            f"results are NOT limited to (or cleared of) that site; any results "
-            f"from a `site:` host are listed first. To aim at a site, add its "
-            f"name as a plain keyword.]")
+    return (f"[Note: {shown} {'were' if len(ops) > 1 else 'was'} removed before the search: these engines do not "
+            f"support it, so the results are NOT filtered by it.]")
 
 
 _OPERAND_STOPWORDS = frozenset({
@@ -925,9 +1008,29 @@ _QUERY_NUMBER_RE = re.compile(r"(?<![\w.])(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)*)(?
 _NUMBER_VS_RE = re.compile(r"(?<![\w.])(\d[\d,.]*)\s*(?:vs\.?|versus)\s*(\d[\d,.]*)(?![\w])", re.I)
 
 
+_MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|"
+          r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?")
+#: §5BL: numbers that say WHEN (a date, a time of day) or how many are wanted ("5 best", "top 10") name no
+#: version: "train athens thessaloniki 10 january" put every page with a "10" above the timetable
+_WHEN_OR_COUNT_RE = re.compile(
+    # "8.0.45" and "10.11.15" are versions: a date with dots or dashes has a four-digit year
+    r"(?<![\w.])(?:20\d\d-\d{1,2}-\d{1,2}|\d{1,2}([.-])\d{1,2}\1(?:19|20)\d\d|\d{1,2}/\d{1,2}/(?:20)?\d\d|"
+    r"\d{1,2}:\d\d(?::\d\d)?(?:\s*[ap]m)?|\d{1,2}\s*[ap]m|"
+    # "macos 27 may update": "may" is a month here only with a year
+    r"(?P<day>\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:(?!may\b)" + _MONTH + r"|may(?=\s+20\d\d)))|" + _MONTH
+    + r"\s+\d{1,2}(?:st|nd|rd|th)?|top\s+\d+)(?![\w.]*\w)", re.I)
+_COUNT_FIRST_RE = re.compile(r"^\s*(?:the\s+)?\d+\s+(?:best|top)\b", re.I)      # "windows 11 best antivirus" names a version
+
+
+def _when_not_version(m) -> str:
+    """A number right after the query's first word may be its version ("iphone 17 june"): in doubt it stays."""
+    return m.group(0) if m.group("day") and len(m.string[:m.start()].split()) == 1 else " "
+
+
 def query_numbers(query: str) -> List[str]:
-    """The numbers a query names (years excluded): "postgresql 19 release date" → ["19"]."""
-    q = str(query or "")
+    """The numbers a query names (years, dates, times and counts excluded): "postgresql 19 release date" →
+    ["19"], "kos weather 31 december" → []."""
+    q = _WHEN_OR_COUNT_RE.sub(_when_not_version, _COUNT_FIRST_RE.sub(" ", str(query or "")))
     compared = {x.replace(",", "") for m in _NUMBER_VS_RE.finditer(q) for x in m.groups()}
     nums = [n.replace(",", "") for n in _QUERY_NUMBER_RE.findall(q)]     # r1: "1,000" is 1000
     return [n for n in dict.fromkeys(nums) if n in compared or not _YEAR_RE.fullmatch(n)]
@@ -1017,6 +1120,10 @@ def result_coverage(result: Dict, tokens: List[str]) -> float:
     def _found(t: str) -> bool:
         if t in words or (len(t) >= 5 and t in flat):
             return True
+        # §5BL: a short word also stands in its own plural ("rate" in "Key ECB interest rates"); a word of
+        # 5+ letters is found inside it above
+        if t + "s" in words or t + "es" in words:
+            return True
         # a short uncommon token glued into a name: "llm" in "LLM4Decompile"
         if len(t) >= 3 and not _in_dictionary(t) and t in flat:
             return True
@@ -1055,12 +1162,31 @@ def _carries_subject(result: Dict, tokens: List[str]) -> bool:
     return not parts.isdisjoint(words)
 
 
+#: §5BL: a name with a dot inside ("node.js", "asp.net", "example.org"); no number, no abbreviation of single letters
+_DOTTED_NAME_RE = re.compile(r"(?<![\w.])[^\W\d_]{2,}(?:\.[^\W_]{2,})+(?!\w)", re.UNICODE)
+
+
+def _dotted_names(query: str) -> List[str]:
+    """The query's names with a dot, folded. As words "node.js" was only "node", an ordinary word: the project's
+    own releases page, "Releases · nodejs/node", held one word in four of "latest stable node.js version"."""
+    return [n for n in dict.fromkeys(_DOTTED_NAME_RE.findall(_rel_fold(query))) if len(n.replace(".", "")) >= 5]
+
+
+def _names_written_joined(row: Dict, names: List[str]) -> List[str]:
+    """Those of ``names`` the row carries with or without the dot ("Node.js", "nodejs")."""
+    if not names:
+        return []
+    text = _rel_fold(f"{row.get('title') or ''} {row.get('body') or ''} {row.get('href') or row.get('url') or ''}")
+    return [n for n in names if re.search(r"(?<![^\W_])" + r"\.?".join(map(re.escape, n.split("."))) + r"(?![^\W_])", text)]
+
+
 def _score_rows(query: str, rows: List[Dict]) -> Optional[List[Tuple[int, Dict, bool, float]]]:
     """(index, row, passes, coverage) per row — the per-row relevance rule of `prune_off_topic`.
     None when the query is not judged (fewer than 2 content words)."""
     tokens = [t for t in _rel_tokens(query) if not _YEAR_RE.fullmatch(t)]
     if len(tokens) < 2:
         return None
+    names = _dotted_names(query)
     latin_query = _nonlatin_share(query) <= 0.3
     scored = []
     for i, r in enumerate(rows):
@@ -1070,6 +1196,11 @@ def _score_rows(query: str, rows: List[Dict]) -> Optional[List[Tuple[int, Dict, 
             continue
         cov = result_coverage(r, tokens)
         subject = _carries_subject(r, tokens)
+        named = _names_written_joined(r, names)
+        if named:                              # §5BL: judged as if the row spelled the name as the query does
+            r2 = {**r, "body": f"{r.get('body') or ''} {' '.join(named)}"}
+            cov = max(cov, result_coverage(r2, tokens + [n.replace(".", "") for n in named]))
+            subject = subject or _carries_subject(r2, tokens)
         # another script is dropped only when it does not name the subject:
         # a Greek page about the Latin-named thing is still the page
         ok = (cov >= _MIN_RESULT_COVERAGE or subject) and not (
@@ -1186,6 +1317,8 @@ def _filter_junk(raw_results, omitted: Optional[List[str]] = None,
         # that wave, not just the one bad row.
         url = (r.get('href') or r.get('url') or '').lower()
         if not url or url.startswith("/"):
+            continue
+        if is_ad_click_url(url):                           # §5BL: every engine's rows pass here
             continue
         j = _junk_host(url)
         if j:
@@ -2366,6 +2499,27 @@ def fourget_refusal_kind(status: Any) -> str:
     return "other refusal"
 
 
+def _result_date(value: Any, now: Optional[float] = None) -> str:
+    """§5BL: a result's date as ``YYYY-MM-DD``, or "" for anything that is not clearly one. 4get describes
+    ``date`` as unix seconds or null; a number in text and a written ISO date are read too. Nothing before 1995 or
+    more than a day ahead is taken: no date is better than a wrong one."""
+    import datetime as _dt
+    now = time.time() if now is None else float(now)
+    try:
+        if isinstance(value, str):
+            v = value.strip()
+            m = re.match(r"(\d{4})-(\d\d)-(\d\d)(?!\d)", v)
+            value = (_dt.datetime(int(m[1]), int(m[2]), int(m[3]), tzinfo=_dt.timezone.utc).timestamp() if m
+                     else float(v) if re.fullmatch(r"\d{9,10}(?:\.\d+)?", v) else None)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return ""
+        if not 788_918_400 <= value <= now + 86400.0:
+            return ""
+        return _dt.datetime.fromtimestamp(value, _dt.timezone.utc).strftime("%Y-%m-%d")
+    except (ValueError, OverflowError, OSError):
+        return ""
+
+
 def parse_fourget(body: str) -> Tuple[str, List[Dict]]:
     """("rows", rows) / ("empty", []) / ("refused", [note]) for a 4get API answer. The API says ``ok``
     in ``status`` when the scraper behind it answered; anything else is the instance refusing (a pass
@@ -2393,6 +2547,9 @@ def parse_fourget(body: str) -> Tuple[str, List[Dict]]:
                "body": " ".join(str(item.get("description") or "")[:_DIRECT_BODY_MAX * 4].split())[:_DIRECT_BODY_MAX]}
         if not row["title"] or _row_key(row) in seen:
             continue
+        dated = _result_date(item.get("date"))
+        if dated:
+            row["date"] = dated
         seen.add(_row_key(row))
         rows.append(row)
     return ("rows", rows) if rows else ("empty", [])
@@ -2726,7 +2883,8 @@ def _best_attempt(msgs: List[str]) -> str:
 
 async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
                             max_results: int = 20, stats: Optional[Dict] = None,
-                            timelimit: Optional[str] = None, soft_low: bool = True) -> List[Dict]:
+                            timelimit: Optional[str] = None, soft_low: bool = True,
+                            strict: Optional[StrictAsk] = None) -> List[Dict]:
     """Race the table's engines in parallel, every attempt on its OWN Tor circuit; the first attempt
     to return non-empty (junk-filtered), on-topic results wins the wave.
 
@@ -2736,7 +2894,11 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
     outcome for the wave. Losers are cancelled as soon as a winner lands; a wave nobody wins costs at
     most the slowest engine's timeout + grace. Wikipedia runs beside the race and never wins it.
     Returns a `WaveBatch`.
+
+    ``strict`` (§5BL): only the engines that act on its operators are asked, with them in the query; with
+    ``sites`` a row from another host does not count, and Wikipedia is not asked.
     """
+    asked = strict.text(query) if strict else query        # relevance is always judged by ``query``
     from ddgs import DDGS
     if stats is not None:
         stats["low_unheard"] = False                      # §4UY N3: set per wave (see `low_batch_unheard`)
@@ -2749,7 +2911,7 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
     _snippets_by_engine: Dict[str, List[Dict]] = {}   # §4UN-web: snippet-only rows each engine's batch lost
 
     def _run_engine(engine: str, proxy: Optional[str],
-                    timeout: Optional[float] = None) -> List[Dict]:
+                    timeout: Optional[float] = None, limit: Optional[str] = None) -> List[Dict]:
         _eng_timeout = timeout or _engine_timeout(engine)
         kwargs: Dict[str, Any] = {"timeout": _eng_timeout}
         if proxy:
@@ -2760,9 +2922,9 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
             # results under this engine's name. Never ask.
             raise RuntimeError(f"engine {engine} is not in the installed ddgs (switched off or removed there)")
         try:
-            _text_kw: Dict[str, Any] = {"timelimit": timelimit} if timelimit else {}   # §4UN-web freshness
+            _text_kw: Dict[str, Any] = {"timelimit": limit} if limit else {}   # §4UN-web freshness
             with DDGS(**kwargs) as ddgs:
-                return list(ddgs.text(query, max_results=max_results, region=region,
+                return list(ddgs.text(asked, max_results=max_results, region=region,
                                       safesearch="moderate", backend=engine, **_text_kw))
         except StopIteration as e:
             # StopIteration cannot legally cross an asyncio Future boundary
@@ -2786,30 +2948,35 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
     loop = asyncio.get_running_loop()
     tasks: Dict[Any, str] = {}                 # attempt → its engine (launch order)
     circuit_of: Dict[Any, int] = {}
+    limited_of: Dict[Any, bool] = {}           # §5BL: attempt → asked with the recency limit, by an engine that reads it
     attempts_out: Dict[str, int] = {}          # engine → attempts still running
     attempt_fail: Dict[str, List[str]] = {}    # engine → what its finished attempts said
 
     def _launch(engine: str, circuit: int):
         spec = _engine_spec(engine)
         proxy = _proxy_for_attempt(tor_proxy, query, wave, salt=_circuit_salt(engine, circuit))
+        limit = _attempt_timelimit(engine, circuit, timelimit)
         if spec.kind == "direct":
-            _dkw: Dict[str, Any] = {"timelimit": timelimit} if timelimit and engine in _DIRECT_TIMELIMIT else {}
+            _dkw: Dict[str, Any] = {"timelimit": limit} if limit and engine in _DIRECT_TIMELIMIT else {}
             if engine in _DIRECT_CIRCUIT:
                 _dkw["circuit"] = circuit
-            task = asyncio.ensure_future(_direct_search(engine)(query, proxy, spec.timeout, max_results, **_dkw))
+            task = asyncio.ensure_future(_direct_search(engine)(asked, proxy, spec.timeout, max_results, **_dkw))
         else:
             # Dedicated _RACE_POOL, NOT to_thread: uncancellable loser threads
             # must queue against other WAVES, not against the process-wide
             # default executor every other to_thread caller shares.
             task = asyncio.ensure_future(
-                loop.run_in_executor(_RACE_POOL, _run_engine, engine, proxy, None))
+                loop.run_in_executor(_RACE_POOL, _run_engine, engine, proxy, None, limit))
         tasks[task] = engine
         circuit_of[task] = circuit
+        limited_of[task] = bool(limit) and engine_honours_timelimit(engine)
         attempts_out[engine] = attempts_out.get(engine, 0) + 1
         return task
 
     _engines = raced_engines(tor_proxy)
-    _probed = probed_engines()                            # r1: benched engines this wave races as a probe
+    if strict:
+        _engines = strict_engines(strict, _engines)
+    _probed = probed_engines() & frozenset(_engines)     # r1: benched engines this wave races as a probe
     for engine in _engines:
         for _c in range(max(1, int(_engine_spec(engine).circuits))):
             _launch(engine, _c)
@@ -2818,7 +2985,7 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
     _wiki_task = None
     _wiki_out: Dict[str, str] = {}
     _wspec = ENGINE_TABLE.get(WIKIPEDIA_ENGINE)
-    if _wspec is not None and WIKIPEDIA_ENGINE not in engines_switched_off():
+    if not strict and _wspec is not None and WIKIPEDIA_ENGINE not in engines_switched_off():
         _wiki_task = asyncio.ensure_future(_direct_search(WIKIPEDIA_ENGINE)(
             query, _proxy_for_attempt(tor_proxy, query, wave, salt=_wspec.salt), _wspec.timeout))
         _wiki_out[WIKIPEDIA_ENGINE] = "unfinished"
@@ -2847,12 +3014,12 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
         _wiki_out[WIKIPEDIA_ENGINE] = "added" if rows else ("off-topic" if hits else "empty")
         return rows
 
-    def _engine_failures(exclude: Optional[str] = None) -> List[Tuple[str, str]]:
+    def _engine_failures(exclude=()) -> List[Tuple[str, str]]:
         """One (engine, message) per engine that lost — its best attempt's. An engine with a circuit
         still out is not refused yet (it stays "unfinished") unless an attempt ANSWERED."""
         out: List[Tuple[str, str]] = []
         for engine, msgs in attempt_fail.items():
-            if engine == exclude or not msgs:
+            if engine in exclude or not msgs:
                 continue
             best = _best_attempt(msgs)
             if attempts_out.get(engine, 0) > 0 and _failure_category(best) not in _ANSWERED_KINDS:
@@ -2888,26 +3055,66 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
     # better (r1: racing on to the deadline took a low-relevance query from ~2 s to ~30 s).
     fallback: Optional[Tuple[str, List[Dict]]] = None
     _fallback_score = -1.0
-    _grace_end: Optional[float] = None
+    _grace_end: Optional[float] = (STRICT_WAVE_S if strict.seconds is None else strict.seconds) if strict else None
+    _fallback_limited = False
+    # §5BL: a time-limited wave has two halves, recent rows and rows of any age. The first good batch waits
+    # OTHER_HALF_WAIT_S at most for the other half; every other wave ends with its first good batch.
+    halves: Dict[bool, Tuple[str, List[Dict], Any]] = {}
+    _half_end = 0.0
+    _t_first = 0.0
+
+    def _half_missing(pending_now) -> bool:
+        """An attempt that could still bring the missing half is running (a probe is not waited for)."""
+        return any(limited_of[t] not in halves and tasks[t] not in _probed for t in pending_now)
+
+    async def _win() -> WaveBatch:
+        nonlocal _kept
+        engine, valid, task = next(iter(halves.values()))                  # the first to answer
+        won = tuple(dict.fromkeys(e for e, _r, _t in halves.values()))
+        if timelimit:
+            valid = join_periods(*((halves[k][1] if k in halves else []) for k in (True, False)))
+        if stats is not None:
+            stats["omitted_hosts"] = list(dict.fromkeys(h for e in won for h in _omitted_by_engine.get(e, [])))
+            stats["snippet_rows"] = [r for e in won for r in _snippets_by_engine.get(e, [])]
+            stats["timelimit_ignored_by"] = engine if timelimit and True not in halves else None       # §4UY N12
+            for e in won:
+                _engine_tally(stats, e, "win")
+        _n_circ = max(1, int(_engine_spec(engine).circuits))
+        pretty_log("Web Search",
+                   f"{engine} won wave {wave} in {_t_first:.1f}s "
+                   f"({len(valid)} results) ‹{qtag}›"
+                   + (f" [circuit {circuit_of[task] + 1}/{_n_circ}]" if _n_circ > 1 else "")
+                   + (f" — recent and of any age joined after {time.monotonic() - t0:.1f}s" if len(halves) > 1 else ""),
+                   icon=Icons.TOOL_SEARCH)
+        _lost = _engine_failures(exclude=won)
+        _kept = _finish_probes(tasks, attempt_fail, _probed - set(won), query)
+        _stop_attempts(_kept)                  # the losers go now, before the supplement's short wait
+        _wiki = await _wiki_rows(valid)
+        _log_wave_engines(wave, _engines_token(tasks, _lost, winner=won, supplement=_wiki_out, probed=_probed))
+        return WaveBatch(order_with_wikipedia(query, valid, _wiki), _wiki)
+
     _kept: Any = ()                            # attempts of probed engines left running past the wave
     try:
         while pending:
+            if halves and not _half_missing(pending):
+                break                                      # §5BL: nobody is left who could bring the other half
             if _probed and not any(tasks[t] not in _probed for t in pending):
                 break                                      # r2: only probes are still out — they go on in the background
             elapsed = time.monotonic() - t0
             remaining = deadline - elapsed
-            if _grace_end is not None:
-                if elapsed >= _grace_end:
+            _soft_end = _half_end if halves else _grace_end
+            if _soft_end is not None:
+                if elapsed >= _soft_end:
                     break
-                remaining = min(remaining, _grace_end - elapsed)
+                remaining = min(remaining, _soft_end - elapsed)
             if remaining <= 0:
                 timed_out = True
                 break
             done, pending = await asyncio.wait(
                 pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
             if not done:
-                if _grace_end is not None:
-                    break                                  # the grace ran out: the low batch stands
+                if _soft_end is not None:
+                    break                                  # the wait ran out: what there is stands
                 timed_out = True
                 break
             for task in done:
@@ -2928,6 +3135,13 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
                 except Exception as e:  # noqa: BLE001 — a losing attempt must never sink the wave
                     attempt_fail.setdefault(engine, []).append(_brief_engine_error(e))
                     continue
+                if strict and strict.sites:                # §5BL: what the engine sent from elsewhere is no result here
+                    _elsewhere = bool(valid)
+                    valid = [r for r in valid if _on_site(r.get("href") or r.get("url") or "", strict.sites)]
+                    _sn = [r for r in _sn if _on_site(r.get("href") or r.get("url") or "", strict.sites)]
+                    if _elsewhere and not valid:
+                        attempt_fail.setdefault(engine, []).append("off-topic")
+                        continue
                 _eng_om = _omitted_by_engine.setdefault(engine, [])
                 _eng_om.extend(h for h in _om if h not in _eng_om)
                 _snippets_by_engine.setdefault(engine, []).extend(_sn)
@@ -2939,7 +3153,8 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
                     # the wave outright (measured 6.8% of all searches).
                     # Treat it as a LOSS so the remaining engines — and
                     # then the reformulation wave — still get their turn.
-                    if _results_are_off_topic(query, valid):
+                    _asked_site = bool(strict and strict.sites)  # §5BL: the owner named the site; its pages are not judged
+                    if not _asked_site and _results_are_off_topic(query, valid):
                         pretty_log(
                             "Search Off-Topic",
                             f"{engine} returned {len(valid)} result(s) with no "
@@ -2947,10 +3162,12 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
                             f"win; racing on",
                             level="INFO", icon=Icons.SKIP)
                         attempt_fail.setdefault(engine, []).append("off-topic")
+                        if stats is not None:              # §5BL: shown, labelled, if the whole search finds nothing else
+                            stats.setdefault("off_topic_pool", []).extend(valid)
                         continue
                     valid = rank_on_topic(query, valid)          # §4IL: on-topic first
                     _soft = False
-                    if soft_low:
+                    if soft_low and not _asked_site:
                         try:
                             _soft = prune_off_topic(query, valid)[1]
                         except Exception:  # noqa: BLE001 — a relevance bug never sinks a wave
@@ -2960,6 +3177,7 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
                         _score = _batch_coverage(query, valid)
                         if _score > _fallback_score:              # r1: the best low batch, not the first
                             fallback, _fallback_score = (engine, valid), _score
+                            _fallback_limited = limited_of[task]
                         if _grace_end is None:
                             _grace_end = (time.monotonic() - t0) + LOW_RELEVANCE_GRACE_S
                             pretty_log("Search Low Relevance",
@@ -2967,26 +3185,18 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
                                        f"‹{qtag}› — kept; the engines in flight get {LOW_RELEVANCE_GRACE_S:.0f}s "
                                        f"to do better", level="INFO", icon=Icons.SKIP)
                         continue
-                    if stats is not None:
-                        stats["omitted_hosts"] = list(_omitted_by_engine.get(engine, []))
-                        stats["snippet_rows"] = list(_snippets_by_engine.get(engine, []))
-                        stats["timelimit_ignored_by"] = (engine if timelimit and not engine_honours_timelimit(engine)
-                                                         else None)         # §4UY N12
-                        _engine_tally(stats, engine, "win")
-                    _n_circ = max(1, int(_engine_spec(engine).circuits))
-                    pretty_log("Web Search",
-                               f"{engine} won wave {wave} in {time.monotonic() - t0:.1f}s "
-                               f"({len(valid)} results) ‹{qtag}›"
-                               + (f" [circuit {circuit_of[task] + 1}/{_n_circ}]" if _n_circ > 1 else ""),
-                               icon=Icons.TOOL_SEARCH)
-                    _lost = _engine_failures(exclude=engine)
-                    _kept = _finish_probes(tasks, attempt_fail, _probed - {engine}, query)
-                    _stop_attempts(_kept)                  # the losers go now, before the supplement's short wait
-                    _wiki = await _wiki_rows(valid)
-                    _log_wave_engines(wave, _engines_token(tasks, _lost, winner=engine, supplement=_wiki_out,
-                                                           probed=_probed))
-                    return WaveBatch(order_with_wikipedia(query, valid, _wiki), _wiki)
+                    if limited_of[task] in halves:
+                        continue                           # §5BL: that half is there; the wave waits for the other
+                    if not halves:
+                        _t_first = time.monotonic() - t0
+                        _half_end = _t_first + OTHER_HALF_WAIT_S
+                    halves[limited_of[task]] = (engine, valid, task)
+                    if timelimit and len(halves) < 2:
+                        continue
+                    return await _win()
                 attempt_fail.setdefault(engine, []).append("empty")
+        if halves:
+            return await _win()
         _all_failures = _engine_failures()
         # r1: the wave is judged as if a probed (benched) engine had sat out — unless its low batch is
         # the one being returned
@@ -3054,11 +3264,13 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
     if fallback is not None:
         if stats is not None:
             stats["low_unheard"] = low_batch_unheard(fallback[0], failures)
-            stats["timelimit_ignored_by"] = (fallback[0] if timelimit and not engine_honours_timelimit(fallback[0])
-                                             else None)                     # §4UY N12
+            stats["timelimit_ignored_by"] = fallback[0] if timelimit and not _fallback_limited else None   # §4UY N12
             stats["omitted_hosts"] = list(_omitted_by_engine.get(fallback[0], []))
             stats["snippet_rows"] = list(_snippets_by_engine.get(fallback[0], []))
-        return WaveBatch(fallback[1], _wiki)
+        _low = fallback[1]
+        if timelimit:
+            _low = join_periods(_low, []) if _fallback_limited else join_periods([], _low)
+        return WaveBatch(_low, _wiki)
     return WaveBatch([], _wiki)
 
 
@@ -3374,13 +3586,20 @@ def _clean_for_cpp(text: str) -> str:
         pass
     return text.replace("{", "[").replace("}", "]").replace("<", "(").replace(">", ")")
 
-def _prune_and_log(query: str, results: List[Dict]) -> Tuple[List[Dict], bool]:
+def _prune_and_log(query: str, results: List[Dict], sites=()) -> Tuple[List[Dict], bool]:
     """§4MX: apply `prune_off_topic` to everything the engine returned (a
     dropped row in the top 8 is backfilled from below), and say what was
     dropped. Never raises — a pruning bug must not sink a search."""
     try:
         top = list(results or [])
         kept, low = prune_off_topic(query, top)
+        # §5BL: a page of the site the query asked for (`site:`) is never hidden as off-topic, only listed after the
+        # matching ones: "<museum> | official site" holds no word of "opening hours"
+        _own = [r for r in top if sites and _on_site(r.get("href") or r.get("url") or "", sites)]
+        if _own:
+            _have = {id(r) for r in kept}
+            kept += [r for r in _own if id(r) not in _have]
+            low = low and len(_own) < len(top)            # rows of other sites keep their label (`_render`)
     except Exception:  # noqa: BLE001
         logger.debug("search prune skipped", exc_info=True)
         return list(results or []), False
@@ -3396,18 +3615,28 @@ def _prune_and_log(query: str, results: List[Dict]) -> Tuple[List[Dict], bool]:
     return kept, low
 
 
-def _prune_report(query: str, results: List[Dict]) -> Tuple[List[Dict], bool, str]:
+def _title_and_address(r: Dict) -> str:
+    """A hidden row in one line: its title (60 characters) and its whole address."""
+    title = " ".join(str(r.get("title") or "").split())[:60]
+    link = str(r.get("href") or r.get("url") or "").strip()
+    if not link or len(link) > 300 or re.search(r"\s", link):       # a cut address opens nothing
+        return title or "(no title)"
+    return f"{title} <{link}>" if title else link
+
+
+def _prune_report(query: str, results: List[Dict], sites=()) -> Tuple[List[Dict], bool, str]:
     """§4PD: `_prune_and_log` plus the line the MODEL gets — the operator's
     log said "dropped 7 of 12" while the model saw five results and no sign
     that anything was hidden; it could neither override the drop nor stop
     re-searching for what it had already been given."""
     top = list(results or [])
-    kept, low = _prune_and_log(query, top)
+    kept, low = _prune_and_log(query, top, sites)
     n = len(top) - len(kept)
     if n <= 0 or low:
         return kept, low, ""
     _kept_ids = {id(r) for r in kept}
-    titles = [str(r.get("title") or r.get("href") or "")[:60] for r in top if id(r) not in _kept_ids]
+    # §5BL: with the address, so that a page hidden by mistake can still be opened
+    titles = [_title_and_address(r) for r in top if id(r) not in _kept_ids]
     return kept, low, (f"[Note: {n} of {len(top)} results were omitted as off-topic (fewer than "
                        f"{int(_MIN_RESULT_COVERAGE * 100)} % of the query's words matched): "
                        + "; ".join(titles[:3]) + ("; …" if len(titles) > 3 else "") + "]")
@@ -3424,6 +3653,16 @@ def _with_batch_notes(text: str, prune_note: str, stats: Optional[Dict]) -> str:
 _TIMELIMIT_HONOURED: Dict[str, bool] = {}
 
 
+def _ddgs_request_builder(engine: str) -> Callable[..., Any]:
+    """The installed ddgs engine's own ``build_payload``, on an instance that cannot reach the network."""
+    from types import SimpleNamespace
+    from ddgs.engines import ENGINES
+    cls = ENGINES["text"][engine]
+    inst = cls.__new__(cls)
+    inst.http_client = SimpleNamespace(client=SimpleNamespace(set_cookies=lambda *a, **k: None))
+    return inst.build_payload
+
+
 def engine_honours_timelimit(engine: str) -> bool:
     """§4UY N12: does this ddgs engine put a recency limit into its request? Read from the engine's OWN
     request builder, offline: its payload with ``timelimit="w"`` against two without (keys that differ
@@ -3438,16 +3677,13 @@ def engine_honours_timelimit(engine: str) -> bool:
         return _TIMELIMIT_HONOURED[base]
     ok = False
     try:
-        from types import SimpleNamespace
         from ddgs.engines import ENGINES
-        cls = ENGINES["text"][base]
-        if not isinstance(cls, type):
+        if not isinstance(ENGINES["text"][base], type):
             return False                                  # not the library's engine class: never cached
-        inst = cls.__new__(cls)
-        inst.http_client = SimpleNamespace(client=SimpleNamespace(set_cookies=lambda *a, **k: None))
+        build = _ddgs_request_builder(base)
         kw = dict(query="ghost probe", region="us-en", safesearch="moderate", page=1)
-        plain1, plain2 = dict(inst.build_payload(timelimit=None, **kw)), dict(inst.build_payload(timelimit=None, **kw))
-        limited = dict(inst.build_payload(timelimit="w", **kw))
+        plain1, plain2 = dict(build(timelimit=None, **kw)), dict(build(timelimit=None, **kw))
+        limited = dict(build(timelimit="w", **kw))
         noise = {k for k in set(plain1) | set(plain2) if plain1.get(k) != plain2.get(k)}
         ok = any(limited.get(k) != plain1.get(k) for k in (set(limited) | set(plain1)) - noise)
     except Exception:  # noqa: BLE001
@@ -3456,19 +3692,83 @@ def engine_honours_timelimit(engine: str) -> bool:
     return ok
 
 
+#: §5BL: how long a time-limited wave with one good half waits for the other (limited / of any age)
+OTHER_HALF_WAIT_S = 2.0
+#: …and how many recent rows lead a joined batch before the rows of any age (8 are shown)
+FRESH_LEAD = 5
+_PERIOD = "_period"
+_PERIOD_NAME = {"d": "day", "w": "week", "m": "month", "y": "year"}
+
+
+def _attempt_timelimit(engine: str, circuit: int, timelimit: Optional[str]) -> Optional[str]:
+    """§5BL: the recency limit ONE attempt asks with. An engine that reads the limit and rides several circuits
+    asks its last one without it: "museum opening hours today" limited to the last week finds a blog post of
+    today and never the museum's own page, which has not changed for a year."""
+    n = max(1, int(_engine_spec(engine).circuits))
+    if timelimit and n > 1 and circuit == n - 1 and engine_honours_timelimit(engine):
+        return None
+    return timelimit
+
+
+def join_periods(limited: List[Dict], any_age: List[Dict]) -> List[Dict]:
+    """The two halves of a time-limited wave as one batch, each row marked with its half: FRESH_LEAD recent rows,
+    the rows of any age that are not among the recent ones, the remaining recent rows."""
+    fresh = [{**r, _PERIOD: "limited"} for r in limited]
+    have = {_row_key(r) for r in fresh}
+    rest = [{**r, _PERIOD: "any"} for r in any_age if _row_key(r) not in have]
+    return fresh[:FRESH_LEAD] + rest + fresh[FRESH_LEAD:]
+
+
+def _number_ranges(nums: List[int]) -> str:
+    out: List[List[int]] = []
+    for n in nums:
+        if out and n == out[-1][1] + 1:
+            out[-1][1] = n
+        else:
+            out.append([n, n])
+    return ", ".join(f"{a}-{b}" if b > a else f"{a}" for a, b in out)
+
+
+def period_note(shown: List[Dict], timelimit: Optional[str]) -> str:
+    """§5BL: which of the listed results come from the time-limited search, for a query that asks about now."""
+    span = _PERIOD_NAME.get(str(timelimit or ""))
+    recent = [i for i, r in enumerate(shown, 1) if r.get(_PERIOD) == "limited"]
+    other = [i for i, r in enumerate(shown, 1) if r.get(_PERIOD) == "any"]
+    if not span:
+        return ""
+    if not recent:                             # a wave asked without the limit (a later try, a search inside one site)
+        return ("NOTE: these results come from a search without a date limit; they can be of any age. Check a page's date "
+                "before calling anything current.")
+    if not other:
+        return (f"NOTE: these results come from a search limited to the last {span}. An older page that is still "
+                "valid (an official page that rarely changes) may be missing.")
+    return (f"NOTE: result(s) {_number_ranges(recent)}: from a search limited to the last {span}. Result(s) "
+            f"{_number_ranges(other)}: from the same search without that limit; they can be of any age (an "
+            "official page that rarely changes, or old news): check the date.")
+
+
+def page_read_order(rows: List[Dict]) -> List[Dict]:
+    """§5BL: the first recent result and the first of any age lead the pages to open; any other batch as it is."""
+    first = {p: next((r for r in rows if r.get(_PERIOD) == p), None) for p in ("limited", "any")}
+    if None in first.values():
+        return list(rows)
+    lead = [first["limited"], first["any"]]
+    return lead + [r for r in rows if not any(r is x for x in lead)]
+
+
 def timelimit_ignored_note(engine: Optional[str]) -> str:
     """§4UY N12: said when a time-limited ("latest", "today") wave was answered by an engine that ignores
     the limit — live, yandex won 83 of 129 such waves and the result read as recent."""
     if not engine:
         return ""
-    return (f"NOTE: the recency limit was NOT applied — the engine that answered ({engine}) ignores it, so "
+    return (f"NOTE: the recency limit was NOT applied — the engine that answered ({engine}) searched without it, so "
             "these results may be old. Check each page's date before calling anything current.")
 
 
 #: §4UN-web freshness: words that ask about NOW → the engines that read a time
 #: limit (duckduckgo df, yahoo btf, brave tf; yandex ignores it) get one, on the
 #: FIRST wave only — the later waves stay unrestricted
-_FRESH_WEEK_RE = re.compile(r"\b(?:today|tonight|right\s+now|as\s+of\s+now|this\s+week|σήμερα|σημερα|"
+_FRESH_WEEK_RE = re.compile(r"\b(?:today|tonight|yesterday|last\s+night|right\s+now|as\s+of\s+now|this\s+week|σήμερα|σημερα|"
                             r"τώρα|τωρα|απόψε|αποψε|αυτή\s+την\s+εβδομάδα)\b", re.I | re.UNICODE)
 #: r1: "now" alone is a brand or a filler ("now tv", "how to know now what") —
 #: it asks about the present only as the query's LAST word ("is the bridge open now?")
@@ -3577,7 +3877,7 @@ def _engine_tally(stats: Dict, engine: str, outcome: str) -> None:
     e[outcome] = e.get(outcome, 0) + 1
 
 
-def _engines_token(tasks: Dict, failures: List[Tuple[str, str]], winner: Optional[str] = None,
+def _engines_token(tasks: Dict, failures: List[Tuple[str, str]], winner=None,
                    supplement: Optional[Dict[str, str]] = None, probed=()) -> str:
     """Every raced engine's outcome on the wave line, one stable, greppable token each —
     `` | engines: yandex=win yahoo=empty brave_onion=unfinished wikipedia=added`` (launch order; ONE
@@ -3591,8 +3891,8 @@ def _engines_token(tasks: Dict, failures: List[Tuple[str, str]], winner: Optiona
     for engine, msg in failures:
         # r1: a benched engine raced as a probe — its outcome is the bench's, not the wave's
         out[engine] = (PROBE_PREFIX if engine in probed else "") + _failure_category(msg)
-    if winner:
-        out[winner] = "win"
+    for engine in ((winner,) if isinstance(winner, str) else tuple(winner or ())):
+        out[engine] = "win"
     for name, outcome in (supplement or {}).items():
         out[name] = outcome
     return " | engines: " + " ".join(f"{e}={o}" for e, o in out.items())
@@ -3693,6 +3993,21 @@ def engines_not_heard(stats: Optional[Dict]) -> List[str]:
     return sorted((set(seen) | set((stats or {}).get("unfinished") or ())) - answered - {"wikipedia"})
 
 
+OFF_TOPIC_SHOWN = 5
+SNIPPETS_ONLY_NOTE = ("NOTE: the engines found this only on sites this agent cannot read over Tor — the search SNIPPETS "
+                      "below are all there is (not the pages); say so to the user.")
+
+
+def _best_off_topic(query: str, rows: List[Dict], sites=()) -> List[Dict]:
+    """§5BL: at most OFF_TOPIC_SHOWN rows of the batches every wave turned down, the best matching first, each
+    page once; a page in another script than a Latin query is not one."""
+    tokens = [t for t in _rel_tokens(query) if not _YEAR_RE.fullmatch(t)]
+    latin = _nonlatin_share(query) <= 0.3
+    once = {_row_key(r): r for r in reversed(rows)
+            if not (latin and _nonlatin_share(f"{r.get('title') or ''} {r.get('body') or ''}") > 0.3)}
+    return site_first(sorted(reversed(list(once.values())), key=lambda r: -result_coverage(r, tokens)), sites)[:OFF_TOPIC_SHOWN]
+
+
 async def tool_search_ddgs(query: str, tor_proxy: str):
     """web_search's engine side (see `_tool_search_ddgs`)."""
     return await _tool_search_ddgs(query, tor_proxy)
@@ -3714,6 +4029,7 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
     # (site:/quotes/boolean OR) BEFORE we spend a Tor round trip on a
     # query that would return nothing. This is the in-code backstop for
     # the LLM occasionally ignoring the "plain keywords only" guidance.
+    _quoted = _with_quotes(query) if exact_phrases(query) else ""      # §5BL
     query = _sanitize_query(query)
     if _typed:
         # the waves below ask `_typed_original` with the SANITISED query (tool_search resets the variable)
@@ -3726,6 +4042,8 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
     _cache_key = _norm_cache_key(query)
     if _site_hosts:                                       # r1: the host-first order is a different answer
         _cache_key = f"{_cache_key}|site:{','.join(sorted(_site_hosts))}"
+    if _quoted:
+        _cache_key = f"{_cache_key}|quoted:{_norm_cache_key(_quoted)}"
     _cached = _cache_get(_cache_key)
     if _cached is not None:
         # §4PD: say it is a repeat — the hit used to be byte-identical to a
@@ -3746,6 +4064,8 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
             _q = quote_read_grammar if _page_reads_on() else str
             title = _q(_clean_for_cpp(res.get('title') or 'No Title'))
             body = _q(_clean_for_cpp(res.get('body') or res.get('content') or 'No content'))
+            if res.get("date"):                              # §5BL: the engine's own date for the page (4get)
+                body = f"Dated {res['date']}. {body}"
             link = res.get('href') or res.get('url') or '#'
             formatted.append(f"### {i}. {title}\n{body}\n[Source: {link}" + (f" — {tag}" if tag else "") + "]")
         return "\n\n".join(formatted)
@@ -3768,6 +4088,14 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
         return rows
 
     _shown_rows: List[Dict] = []                         # §4UN-read: the batch as listed, for the page reads
+    _shown_snips: List[Dict] = []                        # §5BL: the snippet-only rows listed after it
+
+    def _low_listing(rows: List[Dict]) -> str:
+        """Rows that match poorly: those of the wanted site first (they were asked for), the others under the label."""
+        rows = site_first(rows, _site_hosts)
+        n = sum(1 for r in rows if _on_site(r.get("href") or r.get("url") or "", _site_hosts))
+        return "\n\n".join(([format_search_results(rows[:n])] if n else [])
+                           + ([LOW_RELEVANCE_NOTE, format_search_results(rows[n:], start=n + 1)] if rows[n:] else []))
 
     def _render(rows: List[Dict]) -> Tuple[str, bool]:
         """The batch as the model gets it, judged against the ORIGINAL query
@@ -3775,13 +4103,13 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
         results first, then (§4VA) the batch's Wikipedia rows — after the web
         rows, never instead of one — and the snippet-only rows last. (text, low)."""
         _wiki_in = [r for r in rows if is_wikipedia_row(r)] + wave_wikipedia(rows)
-        rows, low, pnote = _prune_report(query, [r for r in rows if not is_wikipedia_row(r)])
+        rows, low, pnote = _prune_report(query, [r for r in rows if not is_wikipedia_row(r)], _site_hosts)
         web = site_first(rows, _site_hosts)[:8]
         wiki = wikipedia_rows(query, _wiki_in, web, _typed)  # on topic for the ORIGINAL query; no page twice
         if low:
             # the note speaks of the web rows: it stays on top of them, the encyclopedia rows after
             shown = web + wiki
-            out = LOW_RELEVANCE_NOTE + "\n\n" + format_search_results(web)
+            out = _low_listing(web)
             if wiki:
                 out += "\n\n" + format_search_results(wiki, start=len(web) + 1, tag=WIKIPEDIA_LOW_TAG)
         else:
@@ -3790,16 +4118,32 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
                               for i, r in enumerate(shown, 1))
         _shown_rows[:] = shown
         snip = snippet_only_rows(query, _stats.get("snippet_rows") or [], shown)
+        _shown_snips[:] = snip
         if snip:
             out += "\n\n" + format_search_results(snip, start=len(shown) + 1, tag=SNIPPET_ONLY_TAG)
         _shown_hosts = {_junk_host(str(r.get("href") or r.get("url") or "")) for r in snip}
         _st = dict(_stats, omitted_hosts=[h for h in (_stats.get("omitted_hosts") or []) if h not in _shown_hosts])
-        return _with_batch_notes(out, pnote, _st), low
+        _period = "" if _stats.get("timelimit_ignored_by") else period_note(shown, _fresh)
+        return _with_batch_notes(out + ("\n\n" + _period if _period else ""), pnote, _st), low
+
+    _said: List[str] = []                                 # §5BL: what became of `site:` and quotes, above the results
+    _unheard_strict = False
+
+    def _head(text: str, listed: List[Dict]) -> str:
+        """The result under the line(s) on its operators. ``listed``: the rows in ``text``."""
+        if _sites and not _limited:
+            def _n_own(rows) -> int:
+                return sum(1 for r in rows if _on_site(r.get("href") or r.get("url") or "", _sites))
+            where = (f"The results from {_names} are listed first." if _n_own(listed) else
+                     f"From {_names} itself there are only the search snippets at the end." if _n_own(_shown_snips) else f"No result is from {_names} itself: "
+                     "these are from other sites.")
+            return f"[{' '.join(_said)} {where}]\n\n{text}"
+        return f"[{' '.join(_said)}]\n\n{text}" if _said else text
 
     async def _answer(rows: List[Dict]) -> str:
         out, low = _render(rows)
-        out += await _read_section(low)
-        if not low:                                       # §4PD: a low-relevance batch is not an answer to repeat for 5 min
+        out = _head(out, _shown_rows) + await _read_section(low)
+        if not low and not _unheard_strict:                                       # §4PD: a low-relevance batch is not an answer to repeat for 5 min
             _cache_put(_cache_key, out)                   # §4UN-read: with its page reads, for the same 5 min
         return out
 
@@ -3807,7 +4151,7 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
         """§4UN-read: the READ FROM PAGES section for a specific-fact query ("" otherwise)."""
         if low or not _page_reads_on() or not wants_page_read(query):
             return ""
-        sec = await read_top_pages(query, list(_shown_rows), tor_proxy)
+        sec = await read_top_pages(query, page_read_order(_shown_rows) if not _site_hosts else list(_shown_rows), tor_proxy)
         return ("\n\n" + sec) if sec else ""
 
     _fresh = freshness_timelimit(query)
@@ -3815,6 +4159,54 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
         pretty_log("Web Search", f"asks about now — first wave limited to the last "
                    f"{ {'w': 'week', 'm': 'month', 'y': 'year'}[_fresh] } where the engine reads it ‹{truncate_query(query)}›",
                    icon=Icons.TOOL_SEARCH)
+    # §5BL: `site:` and exact phrases first, on the engines that act on them. A wave that brings nothing falls back to
+    # the next weaker form and in the end to the plain search below, and the result says so.
+    _phrase = ", ".join(f'"{p}"' for p in exact_phrases(_quoted))
+    _hidden_site = [h for h in _site_hosts if _junk_host(f"https://{h}/") and _junk_host(f"https://{h}/") not in SNIPPET_ONLY_DOMAINS]
+    _sites = tuple(h for h in _site_hosts if h not in _hidden_site)
+    _names = " or ".join(_sites)                          # only the sites that are asked
+    _limited = False
+    _tries = [StrictAsk(_sites, _quoted)] if _quoted else []
+    if _sites:
+        _tries.append(StrictAsk(_sites))
+    if _hidden_site:
+        _said.append(f"Pages of {' or '.join(_hidden_site)} cannot be read over Tor and are left out.")
+    _t_strict = time.monotonic()
+    for _n, _ask in enumerate(_tries):
+        _st: Dict = {}
+        if _n and not _heard:
+            # nobody answered the phrase inside the site: the site alone is asked of the engines that had no turn yet
+            # (Brave's onion reads `site:`, not phrases), in what is left of one strict wave
+            _ask = replace(_ask, leave_out=strict_engines(_tries[0], raced_engines(tor_proxy)),
+                           seconds=max(STRICT_TURN_S, STRICT_WAVE_S - (time.monotonic() - _t_strict)))
+        _rows = await _race_search_wave(query, tor_proxy, 20 + _n, stats=_st, strict=_ask,
+                                        **({"timelimit": _fresh} if _fresh and not _ask.sites else {}))
+        _what = " and ".join(([f"inside {_names}"] if _ask.sites else [])
+                             + ([f"for the exact phrase {_phrase}"] if _ask.quoted else []))
+        # a phrase whose rows do not match the question has failed; rows from the wanted site are what was asked for
+        if _rows and not (_ask.quoted and prune_off_topic(query, _rows)[1]):
+            _stats.update(_st)
+            if _ask.sites:
+                _limited = True
+                _said.append(f"Limited to {_names}.")
+            if _ask.quoted:
+                _said.append(f"Searched for the exact phrase {_phrase}.")
+            return await _answer(_rows)
+        _snip = snippet_only_rows(query, _st.get("snippet_pool") or [], []) if _ask.sites else []
+        if _snip:
+            _limited = True
+            _said.append(f"Limited to {_names}.")
+            return _head(SNIPPETS_ONLY_NOTE + "\n\n" + format_search_results(_snip, tag=SNIPPET_ONLY_TAG), _snip)
+        _heard = any(k in _ANSWERED_KINDS for o in (_st.get("engines") or {}).values() for k in o)
+        _unheard_strict = _unheard_strict or not _heard
+        _more = _heard or (_n + 1 < len(_tries) and len(strict_engines(_tries[-1], raced_engines(tor_proxy)))
+                           > len(strict_engines(_ask, raced_engines(tor_proxy))))
+        _said.append(f"The search {_what} " + ("found nothing usable" if _heard else "got no answer from the engines that can do it")
+                     + (", so the quotes were dropped" if _ask.quoted else ", so")
+                     + ("." if _ask.quoted and (_more or not _ask.sites) else
+                        " and all sites were searched." if _ask.quoted else " all sites were searched."))
+        if not _more:
+            break                                          # nobody answered and nobody is left to ask: the plain search
     _limited_low: Optional[Tuple[List[Dict], Dict]] = None
     for wave in range(2):
         # (r1: a low-relevance batch is the wave's answer after the short in-wave grace — no
@@ -3859,8 +4251,8 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
             if valid_results:
                 clean_output, _low = _render(valid_results)
                 clean_output += await _read_section(_low)
-                result = f"[Reformulated query: '{reformulated}']\n\n{clean_output}"
-                if not _low:
+                result = _head(f"[Reformulated query: '{reformulated}']\n\n{clean_output}", _shown_rows)
+                if not _low and not _unheard_strict:
                     _cache_put(_cache_key, result)
                 return result
 
@@ -3871,7 +4263,7 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
     if _wiki_only:
         pretty_log("Wiki Supplement", f"no general engine answered — Wikipedia alone: {str(_wiki_only[0].get('title') or '')[:60]} "
                    f"‹{truncate_query(query)}›", icon=Icons.TOOL_SEARCH)
-        return WIKIPEDIA_ONLY_NOTE + "\n\n" + format_search_results(_wiki_only, tag=WIKIPEDIA_TAG)
+        return _head(WIKIPEDIA_ONLY_NOTE, _wiki_only) + "\n\n" + format_search_results(_wiki_only, tag=WIKIPEDIA_TAG)
 
     # §4UN-web: the engines found the query only on sites this agent cannot read — their snippets are
     # the answer there is (a price, a headline), said so, never cached
@@ -3879,9 +4271,16 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
     if _snip:
         pretty_log("Web Search", f"only snippet-only sites answered ({', '.join(sorted({_junk_host(str(r.get('href') or '')) or '?' for r in _snip}))}) "
                    f"‹{truncate_query(query)}›", icon=Icons.TOOL_SEARCH)
-        return ("NOTE: the engines found this only on sites this agent cannot read over Tor — the "
-                "search SNIPPETS below are all there is (not the pages); say so to the user.\n\n"
-                + format_search_results(_snip, tag=SNIPPET_ONLY_TAG))
+        return _head(SNIPPETS_ONLY_NOTE + "\n\n"
+                     + format_search_results(_snip, tag=SNIPPET_ONLY_TAG), _snip)
+
+    # §5BL: engines DID answer, with pages that share no telling word with the query. "Nothing was found" would be
+    # untrue; the best of them are listed under the low-relevance label, never cached
+    _off = _best_off_topic(query, _stats.get("off_topic_pool") or [], _site_hosts)
+    if _off:
+        pretty_log("Web Search", f"only off-topic results — the best {len(_off)} are listed, labelled ‹{truncate_query(query)}›",
+                   icon=Icons.TOOL_SEARCH)
+        return _head(_low_listing(_off), _off)
 
     if not await asyncio.to_thread(_proxy_reachable, tor_proxy):
         # every engine failed because the PROXY is down, not because of the
@@ -3998,6 +4397,8 @@ WEB_READ_MAX_PAGES = 2
 WEB_READ_SCAN = 3
 WEB_READ_PAGE_CHARS = 2500
 _WEB_READ_BUDGET_S = env_float("GHOST_SEARCH_READ_S", 12.0)
+#: §5BL: once one page can be used, how long the other may still take
+WEB_READ_SECOND_WAIT_S = 3.0
 _PAGE_READ_COUNTS: Dict[str, int] = {}
 
 #: words that ask for ONE specific fact — folded like `_rel_fold` (case, accents; final ς → σ)
@@ -4031,6 +4432,8 @@ _READ_FACT_PHRASES_RE = re.compile(
     r"τι ωρα|top (?:scorers?|speed|seed)|how fast|net worth|"
     # last round: the salary nouns only — "μίσθωση" (a lease), "μισθωτήριο" are not a salary
     r"μισθ(?:οσ|ου|ο|οι|ων|ουσ|ολογιο\w*)|"
+    # §5BL: everyday facts whose snippet stops before the answer
+    r"opening (?:hours|times?)|weather|phone numbers?|how (?:tall|high|far)|"
     # last round: no "event" ("next event loop iteration") and never the framework ("next js update")
     r"next (?!js\b)(?:\w+ )?(?:meetings?|match|matches|game|games|elections?|release|update|launch|race|"
     r"holidays?|eclipse|concert|season|episode|flight|train|ferry|bus|strike|draw|fixture|meet))\b")
@@ -4080,7 +4483,7 @@ def wants_page_read(query: str) -> bool:
     if _READ_BROAD_HARD_RE.search(folded):
         return False
     return (any(t in _READ_FACT_WORDS or t.startswith(_READ_FACT_PREFIXES) for t in toks)
-            or any(not (m.group(0).startswith("next ") and _READ_PROG_CONTEXT_RE.search(folded))
+            or any(not (m.group(0).startswith(("next ", "weather")) and _READ_PROG_CONTEXT_RE.search(folded))
                    for m in _READ_FACT_PHRASES_RE.finditer(folded))
             or "πότε" in raw_toks
             or ("when" in toks and not _WHEN_ADVICE_RE.search(folded))
@@ -4107,6 +4510,8 @@ def page_read_skip_reason(url: str) -> Optional[str]:
         return "not a web address"
     if host.endswith(".onion"):
         return "onion"
+    if is_ad_click_url(u):
+        return "an advertisement"
     if _junk_host(u):
         return "not readable over Tor"
     if is_video_page_url(u):
@@ -4341,36 +4746,60 @@ async def read_top_pages(query: str, rows: List[Dict], tor_proxy: Optional[str],
 
         t_start = time.monotonic()
         tasks = {asyncio.ensure_future(_one(str(r.get("href") or r.get("url")))): r for r in picks}
+
+        def _refused_as(res) -> str:
+            """Why a loaded result is no page to read from ("" when it is one)."""
+            if not isinstance(res, str) or isinstance(res, _FetchError):
+                return "failed"
+            text = str(res)
+            if len(flat_text(text)) < RESEARCH_THIN_PAGE_CHARS or is_bot_check_page(text):
+                return "thin"
+            flat = _rel_fold(text)
+            # r1: a page in another script than the query (a Latin page for a Greek question) cannot be
+            # judged by shared words — it is kept (it is one of the top-ranked results)
+            if words and _greek_text(text) == q_greek and not any(_page_has_word(flat, w) for w in words):
+                return "off-topic"
+            return ""
+
+        verdicts: Dict[Any, str] = {}
+        end = t_start + budget
+        done: set = set()
+        pending: set = set(tasks)
         try:
-            done, pending = await asyncio.wait(tasks, timeout=budget)
+            while pending and time.monotonic() < end:
+                new, pending = await asyncio.wait(pending, timeout=end - time.monotonic(),
+                                                  return_when=asyncio.FIRST_COMPLETED)
+                done |= new
+                for t in new:
+                    verdicts[t] = _refused_as(t.result()[1])
+                if any(verdicts[t] == "" for t in new):    # §5BL: one hung page no longer costs the whole budget
+                    end = min(end, time.monotonic() + WEB_READ_SECOND_WAIT_S)
         finally:
             for t in tasks:
                 if not t.done():
                     t.cancel()
+        waited = time.monotonic() - t_start
         _not_read: List[Tuple[str, str]] = []           # §4UY N11: told, not only logged
         for t in pending:
             r = tasks[t]
             url = str(r.get("href") or r.get("url"))
-            _not_read.append((url, f"not loaded within {budget:g}s"))
+            _not_read.append((url, f"not loaded within {waited:.1f}s"))
             _bump_read("timeout")
             pretty_log("Search Page Read", f"timeout {_result_host(r) or url[:60]} — not read within "
-                       f"{budget:g}s", level="INFO", icon=Icons.TOOL_PAGE_READ)
-        got: Dict[str, Tuple[Any, float]] = {}
+                       f"{waited:.1f}s", level="INFO", icon=Icons.TOOL_PAGE_READ)
+        got: Dict[str, Tuple[Any, float, str]] = {}
         for t in done:
-            try:
-                url, res, took = t.result()
-            except Exception:  # noqa: BLE001
-                continue
-            got[url] = (res, took)
+            url, res, took = t.result()
+            got[url] = (res, took, verdicts[t])
         blocks: List[str] = []
         for r in picks:                                      # rank order, whatever finished first
             url = str(r.get("href") or r.get("url"))
             if url not in got:
                 continue
-            res, took = got[url]
+            res, took, refused = got[url]
             host = _result_host(r)
             ms = int(took * 1000)
-            if not isinstance(res, str) or isinstance(res, _FetchError):
+            if refused == "failed":
                 _why = str(getattr(res, "reason", "") or "")          # §5BD m8: which failure it was
                 _not_read.append((url, "the fetch failed" + (f": {_why}" if _why else "")))
                 _bump_read("failed")
@@ -4383,16 +4812,13 @@ async def read_top_pages(query: str, rows: List[Dict], tor_proxy: Optional[str],
                 note_reach(url, True)
             except Exception:  # noqa: BLE001
                 pass
-            if len(flat_text(text)) < RESEARCH_THIN_PAGE_CHARS or is_bot_check_page(text):
+            if refused == "thin":
                 _not_read.append((url, "a stub, consent or bot-check page, not the document"))
                 _bump_read("thin")
                 pretty_log("Search Page Read", f"thin {host} in {ms} ms — {len(text.strip())} chars "
                            f"(a stub, consent or bot-check page)", level="INFO", icon=Icons.TOOL_PAGE_READ)
                 continue
-            flat = _rel_fold(text)
-            # r1: a page in another script than the query (a Latin page for a Greek question) cannot be
-            # judged by shared words — it is kept (it is one of the top-ranked results)
-            if words and _greek_text(text) == q_greek and not any(_page_has_word(flat, w) for w in words):
+            if refused == "off-topic":
                 _not_read.append((url, "none of the query's words on the page"))
                 _bump_read("off-topic")
                 pretty_log("Search Page Read", f"off-topic {host} in {ms} ms — none of the query's words "
@@ -4457,11 +4883,16 @@ async def tool_search(query: Optional[str] = None, anonymous: bool = False, tor_
     if _stale and isinstance(out, str):
         from .outcome import append_note
         out = append_note(out, "\n\n" + stale_year_note(_stale))
-    _site_note = site_operator_note(query)
+    # §5BL: `site:` and exact phrases are dealt with (and spoken of) in the result; what is left here is an exclusion
+    _site_note = site_operator_note(query) if isinstance(query, str) else ""
     if _site_note and isinstance(out, str):
         from .outcome import append_note
         out = append_note(out, "\n\n" + _site_note)
-    _op_note = removed_operator_note(query)                 # §4PD: quotes, filetype:, OR/AND named too
+    # §4PD: quotes, filetype:, OR/AND named too. §5BL: read from the query as typed, the scrub lower-cases an OR
+    # An OR beside a `site:` belongs to it ("site:a.org OR site:b.org" asks both).
+    _op_note = removed_operator_note(re.sub(
+        r"(?:(?<!\S)(?:OR|AND)\s+)?(?<![\w-])site\s*:\s*\S+(?:\s+(?:OR|AND)(?=\s))?", " ",
+        " ".join(re.sub(r'["“”]', " ", str(_as_typed or query)).split())))
     if _op_note and isinstance(out, str) and not out.lstrip().startswith(("ERROR", "CRITICAL")):
         from .outcome import append_note
         out = append_note(out, "\n\n" + _op_note)

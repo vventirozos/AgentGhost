@@ -16,7 +16,8 @@ unknown index is a trust decision for the operator.
 
 **Clearnet engines (passive).** They race (the first answer wins, the rest are cancelled), so a canary query
 cannot judge them all; real traffic already logs every engine's outcome per wave (``| engines: …``). The canary
-reads the last ``CLEAR_WINDOW_DAYS`` of the durable log: an engine with attempts and no win is ``failing``.
+reads the last ``CLEAR_WINDOW_DAYS`` of the durable log: an engine with ``CLEAR_MIN_TRIED`` finished tries and no
+results is ``failing``.
 ``EXPECTED_BLOCKED`` engines (refused at Tor exits for months) are reported only when they WIN again.
 
 **Announcing.** One ``notify`` activity per transition (→ Slack DM): an adoption at once; ``failing`` only when
@@ -45,6 +46,9 @@ PHASE = "search_canary"
 QUERY = "bitcoin"                          # every onion index has results for it
 CLEAR_WINDOW_DAYS = 3
 EXPECTED_BLOCKED = frozenset({"duckduckgo", "brave"})
+#: §5BL: fewer finished tries than this say nothing about an engine. A slow, healthy one is cut off by a faster
+#: winner nearly every time; one connection error in three days was announced as "failing"
+CLEAR_MIN_TRIED = 10
 IGNORED_CLEAR = frozenset({"wikipedia"})   # a supplement that never wins a wave by design
 _V3_ONION_RE = re.compile(r"^[a-z2-7]{56}\.onion$")
 
@@ -238,9 +242,12 @@ def clearnet_verdicts(tally: Dict[str, Dict[str, int]]) -> Dict[str, Dict]:
         tried = sum(n for k, n in d.items() if k not in ("unfinished", "abandoned", "late"))
         if name in EXPECTED_BLOCKED and not wins:
             continue
-        if tried == 0 and not wins:
-            continue                        # only ever cancelled by a faster winner: no evidence
-        v[name] = {"results": wins, "tried": tried}
+        # a page of results that did not fit the question was still read: the engine works. "empty" is not
+        # such a sign: an engine that changed its page answers empty every time
+        works = wins + d.get("low-relevance", 0) + d.get("off-topic", 0)
+        if tried < CLEAR_MIN_TRIED and not works:
+            continue                        # (nearly) always cancelled by a faster winner: no evidence
+        v[name] = {"results": works, "tried": tried}
     return v
 
 
@@ -287,7 +294,7 @@ def apply_run(st: Dict, dark: Dict[str, Dict], clear: Dict[str, Dict], *, now: f
                 e["state"], e["since"] = "failing", now
             if e["state"] == "failing" and e["announced"] != "failing":
                 detail = (f"no results on {e['fails']} daily checks in a row" if kind == "dark-web"
-                          else f"no win in {r.get('tried', 0)} tries over {CLEAR_WINDOW_DAYS} days")
+                          else f"no results in {r.get('tried', 0)} tries over {CLEAR_WINDOW_DAYS} days")
                 if _say(f"Search canary: {kind} engine {name} is failing — {detail}. It was not changed.",
                         {"engine": name, "state": "failing"}):
                     e["announced"] = "failing"

@@ -8,6 +8,19 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-30 — Search, research and reports, reviewed
+
+- **Official pages are found.** The filter no longer hides a page because it says "rates" and you asked for "rate". A question with "today" also finds pages that rarely change, such as a museum's own opening hours.
+- **Searching inside one site** ("on postgresql.org") and for **exact words in quotes** really works now. When it finds nothing, Ghost searches everywhere and says so.
+- **No advertisements** as results or sources.
+- **Deep research keeps every fact.** Lines that differ only in a year, a price or a time were taken for repeats and dropped. Figures are now tied to the right product and year, because the page's title and date are read too.
+- **An incomplete research says so:** when a long page was read only in part, and when a search failed. In a project, a failed search is no longer saved as a finished note, and the results of a deep research are kept in the project.
+- **"Where did you get that?"** is answered from a record of the last search, with the real address.
+- **After a pause of six hours or more** Ghost is told how old the conversation is, so that it checks prices and news again.
+- **The list of sources** names the pages the answer rests on, and stays out of files such as CSV that you want to copy.
+- **Reports:** wide tables get smaller letters or a page on its side; a column that still does not fit is named. Words in tables stay whole, addresses can be clicked, checkboxes and note boxes are drawn.
+- **Charts** understand the usual ways to write a date and draw time in the right order. When a date can be read two ways, Ghost asks for a clear form. (§5BL)
+
 ## 2026-12-30 — The dashboard and the labs, reviewed
 
 - **Alerts on the iPhone.** Apple refused every one of them, because Ghost named no valid sender. That is corrected. When you turn alerts on, one test alert comes at once, and the page says so when alerts do not get through. Several alerts no longer replace each other, and one that fails is tried again for up to 12 hours.

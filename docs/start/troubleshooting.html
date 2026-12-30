@@ -149,7 +149,7 @@ docker info --format '{{.ServerVersion}}'</pre>
   <!-- /4KS:loopback -->
 
   <h3>Web search returns nothing, repeatedly</h3>
-  <p>Often search operators. The scraper backends Ghost reaches over Tor don't support <code>site:</code>, quoted phrases, or <code>AND</code>/<code>OR</code>, so Ghost removes them before searching and keeps the words. When a <code>site:</code> filter is dropped this way the agent is told so in the search result, along with the query that actually ran — a <code>site:</code> search is not a restriction to that site. To aim at a site, name it as an ordinary keyword. Plain keywords work best.</p>
+  <p>Often search operators. <code>AND</code>/<code>OR</code>, <code>filetype:</code> and the like are removed before searching; the words stay. <code>site:</code> and a quoted phrase of two or more words are searched as written on the engines that act on them; when those find nothing or do not answer, Ghost searches without them and the result says so. Plain keywords work best.</p>
   <p>For dark-web search specifically, zero results is normal. Onion search engines are unreliable and reachability varies by exit node; an empty result is not a reason to retry the same query.</p>
 
   <h3>It won't do something, and explains why instead</h3>

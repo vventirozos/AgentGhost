@@ -148,7 +148,7 @@ def test_the_blocked_rerun_can_win(monkeypatch):
 def test_a_real_empty_is_reworded_once_and_judged_against_the_original(monkeypatch):
     judged = []
     real = S._prune_report
-    monkeypatch.setattr(S, "_prune_report", lambda q, rows: (judged.append(q), real(q, rows))[1])
+    monkeypatch.setattr(S, "_prune_report", lambda q, rows, *_sites: (judged.append(q), real(q, rows))[1])
     hit = [{"title": "Canberra is the capital of Australia", "body": "capital australia canberra",
             "href": "https://atlas.example/au"}]
     def script(q, wave, stats, kw):
@@ -262,8 +262,8 @@ def test_a_site_host_is_listed_first_and_the_note_says_so(monkeypatch):
     out, calls = _drive(monkeypatch, lambda *a: rows, "site:docs.python.org asyncio gather")
     assert calls[0][0] == "asyncio gather"
     assert out.index("docs.python.org") < out.index("blog.example")
-    note = S.site_operator_note("site:docs.python.org asyncio gather")
-    assert "listed first" in note and "NOT limited to" in note and "plain keyword" in note
+    # §5BL: the first line says it; a note that the site was "removed" would not be true
+    assert S.site_operator_note("site:docs.python.org asyncio gather") == ""
     assert S.site_operator_hosts("-site:pinterest.com cats") == []
     assert [r["href"] for r in S.site_first(rows, ["python.org"])][0].startswith("https://docs.python.org")
 
@@ -271,7 +271,7 @@ def test_a_site_host_is_listed_first_and_the_note_says_so(monkeypatch):
 def test_the_advice_agrees_with_the_behaviour():
     from ghost_agent.tools.registry import TOOL_DEFINITIONS
     desc = next(t["function"]["description"] for t in TOOL_DEFINITIONS if t["function"]["name"] == "web_search")
-    assert "returns ZERO results" not in desc and "listed first" in desc
+    assert "returns ZERO results" not in desc and "searches inside that site" in desc          # §5BL
 
 
 # ── 9. snippet-only rows ─────────────────────────────────────────────────────

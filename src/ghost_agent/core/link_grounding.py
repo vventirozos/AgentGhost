@@ -301,9 +301,34 @@ _YAML_LINE_RE = re.compile(r"\s*(?:- +)*" + _YAML_KEY + r"\s*:(?:\s.*)?|\s*-(?: 
 _PRIVATE_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home.arpa", ".ts.net", ".onion")
 
 
+def is_ad_click_url(url: str) -> bool:
+    """§5BL: the click counter of a search company's ADVERTISEMENT, by host and path. Such an address is an ad, not a
+    result: one was the only source under an answer about a museum (Yahoo hands Bing's ads on inside its own
+    redirect). Dropped, never unwrapped."""
+    try:
+        from urllib.parse import urlsplit
+        parts = urlsplit(str(url or "").strip())
+        host = (parts.hostname or "").lower().rstrip(".")
+        first = (parts.path or "").lower().lstrip("/").split("/", 1)[0]
+    except Exception:  # noqa: BLE001
+        return False
+
+    def _on(*domains: str) -> bool:
+        return any(host == d or host.endswith("." + d) for d in domains)
+    if _on("googleadservices.com", "doubleclick.net", "googlesyndication.com"):
+        return True
+    return ((_on("bing.com") and first in ("aclick", "aclk"))
+            or (_on("duckduckgo.com") and first == "y.js")
+            or (_on("yahoo.com") and first == "cbclk")
+            or (re.fullmatch(r"(?:www\.)?google\.(?:[a-z]{2,3}|com?\.[a-z]{2})", host) is not None and first == "aclk"))
+
+
 def is_public_source_url(url: str) -> bool:
     """§4UY N7 r2: a URL a reader could open on the internet — never loopback, a private or tailnet address, a
-    name with no dot, an onion, or a local name (the agent's own app in the browser is not a source)."""
+    name with no dot, an onion, or a local name (the agent's own app in the browser is not a source), nor an
+    advertisement's click address (`is_ad_click_url`)."""
+    if is_ad_click_url(url):
+        return False
     try:
         import ipaddress
         from urllib.parse import urlsplit

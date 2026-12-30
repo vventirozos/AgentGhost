@@ -99,8 +99,10 @@ def scrub_query(text: Optional[str]) -> str:
     # Drop trailing sentence punctuation runs (keep interior c#, c++, .net).
     s = re.sub(r"[?!.…]+\s*$", "", s).strip()
     # Remove standalone politeness tokens (strip surrounding light punct).
-    toks = [t for t in s.split() if t.strip(",.;:!?") not in _POLITE_TOKENS]
-    s = re.sub(r"\s+", " ", " ".join(toks)).strip()
+    # §5BL: never inside quotes, an exact phrase is searched as it is ("connection lost, please try again").
+    parts = re.split(r'((?<!\w)["“][^"“”]*["”](?!\w))', s)
+    parts[::2] = [" ".join(t for t in part.split() if t.strip(",.;:!?") not in _POLITE_TOKENS) for part in parts[::2]]
+    s = re.sub(r"\s+", " ", " ".join(parts)).strip()
     # Trailing gratitude is politeness; leading/interior gratitude is
     # content ("thank you card template") and must survive.
     s = _TRAILING_GRATITUDE_RE.sub("", s).strip()

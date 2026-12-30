@@ -250,7 +250,9 @@ async def test_operators_stripped_before_ddgs(mock_find_spec, mock_ddgs):
     # sanitized keyword form and a backend drawn from the race set.
     assert inst.text.call_count >= 1
     for call in inst.text.call_args_list:
-        assert call.args[0] == "foo bar"
+        # §5BL: `site:` is asked of the engines that act on it first; its rows (ok.com) are not from there, so the
+        # search runs again without it. The quotes of a single word and the lower-case "or" never go out.
+        assert call.args[0] in ("foo bar site:x.com OR site:y.com", "foo bar")
         assert call.kwargs["max_results"] == 20
         assert call.kwargs["region"] == "wt-wt"
         assert call.kwargs["safesearch"] == "moderate"

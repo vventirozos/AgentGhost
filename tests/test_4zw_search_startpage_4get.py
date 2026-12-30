@@ -631,7 +631,7 @@ def _wave_with_recorders(monkeypatch, timelimit):
 
 def test_the_wave_gives_startpage_the_recency_limit_and_4get_its_circuit_number(monkeypatch):
     seen, stats = _wave_with_recorders(monkeypatch, "w")
-    assert [kw for _p, kw in seen["startpage"]] == [{"timelimit": "w"}] * S.ENGINE_TABLE[S.STARTPAGE_ENGINE].circuits
+    assert [kw for _p, kw in seen["startpage"]] == [{"timelimit": "w"}, {}]        # §5BL: the last circuit asks without the limit
     assert sorted(kw["circuit"] for _p, kw in seen["fourget"]) == list(range(S.ENGINE_TABLE[S.FOURGET_ENGINE].circuits))
     assert all("timelimit" not in kw for _p, kw in seen["fourget"])
     assert [kw for _p, kw in seen["brave_onion"]] == [{}]
