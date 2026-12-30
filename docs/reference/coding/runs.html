@@ -414,6 +414,9 @@
   </ul>
   <p>Tests: <code>tests/test_4xd_runs_x1.py</code>, <code>tests/test_4xd_runs_x1_r1.py</code>, <code>tests/test_4xd_runs_x1_r2.py</code>, <code>tests/test_4xd_runs_x1_r3.py</code>, <code>tests/test_4xd_runs_x1_r5.py</code>.</p>
 
+  <h2 id="5bk">The owner's apps from any conversation <span class="tag">2026-12-30 &sect;5BK</span></h2>
+  <p>In a new conversation "is my app up?" got "No runs here" while the shop was up. <code>run status</code> without a name now ends with one line on the owner's kept apps in other projects (at most three, asked of the labs host now, 8 seconds in all), and <code>run status</code> / <code>run url</code> with <code>name=&lt;app&gt;</code> answer for such an app when exactly one has that name (<code>_apps_elsewhere</code>, <code>_app_elsewhere</code>). It is for the owner's own turn and his unattended work (which gets no command and no run id); never for a member, a probe or an autopilot build. Stopping and restarting still need the app's project. A job on a paused lab machine is "unknown, NOT lost". See <a href="../labs/labs_tool.html#5bk">labs_tool</a>.</p>
+
   <h2 id="tests">Tests</h2>
   <p><code>tests/test_4sx_d5_review.py</code> (D5 review r1) drives each review finding through the real supervisors.</p>
   <p><code>tests/test_4sx_d5_switch.py</code> (D5): schema and dispatch, every name set, batch order, the aliases, promotion and the banner, the briefing, the leaf's runs, and the kept-app refusal.</p>

@@ -229,6 +229,19 @@ async def test_a_failed_deploy_of_a_put_says_the_change_is_not_live(ctx, host):
     assert out.status is S.OK and host.live["/app/app.py"] == b"broken"
 
 
+async def test_after_a_deploy_with_no_answer_nothing_counts_as_live(ctx, host):
+    """Fails where a deploy whose end is unknown leaves the older one on record: with the folder put back, a put then
+    answers "already live" while another version may serve."""
+    await _deployed(ctx, host)
+    (ctx.site / "part.py").write_text("p2")
+    host.override[("POST", f"{URL}/deploy")] = L.LabsNoAnswer("timeout")
+    assert (await _put(ctx, "site/part.py", "/app/part.py")).status is not S.OK
+    host.override.clear()
+    (ctx.site / "part.py").write_text("p1")
+    out = await _put(ctx, "site/app.py", "/app/app.py")
+    assert "ALREADY LIVE" not in out and out.status is S.OK
+
+
 async def test_a_file_the_build_writes_again_is_not_called_live(ctx, host):
     """Fails where the build replaced the sent file and the answer is OK."""
     await _deployed(ctx, host)
@@ -599,6 +612,8 @@ async def test_unattended_work_reads_the_state_of_an_app_and_changes_nothing(ctx
     assert one.status is S.OK and "running" in one and "run_" not in one and "python3" not in one
     assert "shop (project 'Shop'): running" in await R.tool_run(c, action="status")
     host.calls.clear()
+    host.override[("GET", f"{URL}/logs")] = (200, {"member": "app", "logs": "a line", "log": "a line"})
+    host.override[("POST", f"{URL}/http")] = (200, {"status": 200, "body_head": "x"})
     for kw in (dict(action="logs", member="app"), dict(action="http", member="app"), dict(action="exec", member="app", cmd="ls"),
                dict(action="app", op="restart"), dict(action="destroy"), dict(action="deploy", params={"folder": "."})):
         assert (await L.tool_lab(c, lab_id=LAB, **kw)).status is S.REJECTED, kw

@@ -2393,6 +2393,7 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
             body.setdefault("requirements", {})["build"] = "none" if p["build"] in (None, False, "") else str(p["build"])
         if isinstance(p.get("data_seed"), list):
             body["data_seed"] = [str(x) for x in p["data_seed"]]
+        _SHIPPED.pop(lab_id, None)            # until this one is known to be up, no version is on record as live
         try:
             st, out = await _long_call(context, "POST", f"/v1/labs/{lab_id}/deploy", origin, body)
         except LabsNoAnswer as e:
@@ -2417,7 +2418,6 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                 + (f". WARNING: {str(out['hook_error'])[:300]}" if out.get("hook_error") else "")
                 + (f". Note: {str(out['pre_deploy_note'])[:200]}" if out.get("pre_deploy_note") else "")
                 + ". Only /data survives a deploy and is backed up — the app folder is replaced each time")
-        _SHIPPED.pop(lab_id, None)
         if out.get("rolled_back"):
             back = isinstance(probe, dict) and probe.get("ok") is True
             return ToolOutcome(f"LAB ERROR (rolled_back): {lab_id}: the new version of {shipped} did not come up — "
