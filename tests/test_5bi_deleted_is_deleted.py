@@ -561,6 +561,90 @@ def test_a_correction_replaces_and_without_the_flag_both_are_said(w, bus):
         time.sleep(0.02)
 
 
+HOBBIES = ("interests", "hobbies")
+
+
+def _hobbies(w, items):
+    for n, x in enumerate(items):
+        request(w, f"h{n}", f"I like {x}.", (HOBBIES, x))
+        turn_rows(w, f"h{n}", f"I like {x}.", f"Nice, {x}.", "c")
+
+
+def _held(w):
+    got = w.pm.load().get("interests", {}).get("hobbies", [])
+    return got if isinstance(got, list) else [got]
+
+
+@pytest.mark.parametrize("items, given, goes", [
+    (["sailing", "chess"], "chess", "chess"), (["sailing", "chess"], "Chess ", "chess"), (["sailing", "Chess"], "chess", "Chess"),
+    (["chess", "speed chess", "sailing"], "chess", "chess"), (["speed chess", "chess", "sailing"], "SPEED CHESS", "speed chess"),
+    (["C", "C++", "C#"], "C", "C"), (["sailing", "chess", "cooking", "jazz", "speed chess"], "chess", "chess"), (["chess"], "chess", "chess")])
+def test_forget_one_of_several_values(w, items, given, goes):
+    """Fails where ``hobbies="chess", forget=true`` erased sailing and kept chess, or where "chess" takes "speed chess"."""
+    _hobbies(w, items)
+    left = [x for x in items if x != goes]
+    out = request(w, "d", "Forget that one.", (HOBBIES, given, True))
+    assert _held(w) == left and "Nothing was erased" not in out, out
+    got = stores(w)
+    for x in left:
+        assert f"I like {x}." in got["talks"] and f"Nice, {x}." in got["talks"], x
+        assert [t for t in got["episodes"] if f"I like {x}." in t] and [t for t in got["diary"] if f"I like {x}." in t], x
+        assert [t for t in got["history"] if t.startswith(f"hobbies {x} ")] and x in out, x
+    assert f"I like {goes}." not in " ".join(got["talks"] + got["episodes"] + got["diary"])
+    assert not [t for t in got["history"] if t.startswith(f"hobbies {goes} ")]
+    assert len(got["graph"]) == len(left)
+
+
+@pytest.mark.parametrize("n", [2, 3, 5])
+def test_a_value_that_is_not_stored_erases_nothing(w, n):
+    """Fails where ``hobbies="tennis", forget=true`` emptied the list: which of them was meant is not known."""
+    items = ["sailing", "chess", "cooking", "jazz", "speed chess"][:n]
+    _hobbies(w, items)
+    before = stores(w)
+    out = request(w, "d", "Forget the old one, I play tennis now.", (HOBBIES, "tennis", True))
+    assert _held(w) == [*items, "tennis"] and stores(w)["talks"] == before["talks"] and O.deletions(w.pm) == []
+    assert "Nothing was erased" in out and all(x in out for x in items) and "forget=true" in out, out
+    assert _held(w) and request(w, "e", "Forget my hobbies.", (HOBBIES, "", True)) and _held(w) == []
+    assert _with(w, *items, "tennis") == {}
+
+
+def test_two_values_in_one_message_that_contain_each_other(w):
+    """Fails where forgetting "chess" cut "I also like speed chess" out of the message that said both."""
+    said = "I like chess. I also like speed chess."
+    request(w, "a", said, (HOBBIES, "chess"), (HOBBIES, "speed chess"))
+    turn_rows(w, "a", said, "Chess it is. Speed chess too.", "c")
+    w.vm.add("The user likes speed chess.", {"type": "auto", "timestamp": "2026-12-01T10:00:00Z", "req_id": "a"})
+    w.journal.append("smart_memory", {"text": f"USER: {said}", "user": said, "model": "m", "req_id": "a"})
+    ask = "Forget chess. Keep speed chess."
+    request(w, "d", ask, (HOBBIES, "chess", True))
+    turn_rows(w, "d", ask, "Done.", "c2")
+    got = stores(w)
+    assert {"I also like speed chess.", "Speed chess too."} < set(got["talks"]) and "Chess it is." not in " ".join(got["talks"]) and "The user likes speed chess." in got["notes"]
+    assert "I also like speed chess." in got["episodes"][0] and json.loads(got["queue"][0])["user"] == "I also like speed chess."
+    assert O.without_deleted(w.pm, "d", ask) == "Keep speed chess."
+
+
+def test_both_flags_on_a_list_erase_nothing(w):
+    """Fails where "only chess from now on" (replace and forget) erased the chess."""
+    _hobbies(w, ["sailing", "chess"])
+    out = request(w, "d", "Only chess from now on.", (HOBBIES, "chess", True, True))
+    assert _held(w) == ["chess"] and "was: 'sailing'" in out and "sailing" in " ".join(stores(w)["history"]), out
+
+
+def test_a_bare_number_counts_only_beside_another_part(w):
+    """Fails where the part "41" of "41, Vesper" took "Bus 41 is late" along."""
+    boat = ("assets", "boat")
+    said = "My boat Vesper lies there. Bus 41 is late. The Vesper has number 41."
+    request(w, "a", said, (boat, "41, Vesper"))
+    turn_rows(w, "a", said, "Bus 41 noted. Vesper noted.", "c")
+    turn_rows(w, "o", "Bus 41 stops at the museum.", "Yes.", "c2")
+    out = request(w, "d", "Forget the boat.", (boat, "", True))
+    assert set(stores(w)["talks"]) == {"Bus 41 is late.", "Bus 41 noted.", "Bus 41 stops at the museum.", "Yes."} and "museum" not in out, out
+    v = O.value_parts("41, Vesper")
+    assert O.holds("The Vesper is 41 feet.", v[1:2]) and not O.holds("The Vesper sails. Bus 41 is late.", v[1:2])
+    assert O.holds("Berth 41 is free.", O.value_parts("Vesper, berth 41")) and O.holds("Bus 41.", O.value_parts("41"))
+
+
 def test_replace_takes_the_place_of_a_whole_list(w):
     """Fails where the new value replaced one item and left the other old one standing."""
     for v in ("Dr. Kosmas", "Dr. Rose"):
@@ -912,6 +996,64 @@ def test_the_past_request_of_the_deletion_itself(w):
                                                 req_id="req-3"))
     got = stores(w)["episodes"]
     assert got and "It is noon." in got[-1] and "Vesper" not in got[-1], got
+
+
+def _in_talk(w, rid, message, reply, session):
+    """A turn after the deletion, stored the way the agent stores it."""
+    from ghost_agent.utils.logging import active_session_context
+    tok = active_session_context.set(session)
+    try:
+        asyncio.run(_reader(w)._record_episode_safe(message, [{"name": "system_utility", "content": "ok"}], reply, req_id=rid))
+        shown = O.without_deleted(w.pm, rid, reply, session)
+    finally:
+        active_session_context.reset(tok)
+    old = w.ss.get(session)
+    w.ss._write(Session(id=session, title="t", messages=(old.messages if old else []) + [
+        {"role": "user", "content": message}, {"role": "assistant", "content": reply}]))
+    return shown, w.ep.every_row()[-1]["outcome"] if hasattr(w.ep, "every_row") else stores(w)["episodes"][-1]
+
+
+def test_the_reply_that_repeats_what_was_forgotten_in_its_conversation(w):
+    """Fails where "my past search matched nothing for “sister boat Vesper berth 41”", said after the deletion, was stored as a
+    past request and read out in a new conversation."""
+    boat = ("relationships", "sister_boat")
+    request(w, "a", "My sister's boat is Vesper, berth 41.", (boat, "Vesper, berth 41"))
+    from ghost_agent.utils.logging import active_session_context
+    tok = active_session_context.set("c1")
+    try:
+        request(w, "d", "Forget the boat.", (boat, "", True))
+        _in_talk(w, "d", "Forget the boat.", "Forgotten: Vesper, berth 41. Anything else?", "c1")
+    finally:
+        active_session_context.reset(tok)
+    said = "Nothing is left. My past search matched nothing for “sister boat Vesper berth 41”."
+    for rid, reply, left in (("e", said, "Nothing is left."), ("f", "Forgotten: Vesper, berth 41.", ""),
+                             ("g", "Bus 41 is late. The film Vesper is long.", "Bus 41 is late. The film Vesper is long.")):
+        shown, row = _in_talk(w, rid, "Is it gone? Vesper, berth 41.", reply, "c1")
+        assert shown == left and "berth 41" not in row, (rid, shown, row)
+    got = stores(w)["talks"]
+    assert "Anything else?" in got and "Nothing is left." in got and "Bus 41 is late. The film Vesper is long." in got
+    assert got.count("Is it gone? Vesper, berth 41.") == 3 and not [t for t in got if "orgotten:" in t or "matched" in t], got
+    assert "matched" not in str(_in("x", lambda: M.tool_expand_evidence("session:c1", w.ep, w.ss, w.pm)))
+    # another conversation is not bound, and telling it again ends it here
+    assert _in_talk(w, "h", "Which boat?", "It is Vesper, berth 41.", "c2")[0] == "It is Vesper, berth 41."
+    again = "I want it back: Vesper, berth 41."
+    request(w, "i", again, (boat, "Vesper, berth 41"))
+    assert _in_talk(w, "i", again, "Saved: Vesper, berth 41.", "c1")[0] == "Saved: Vesper, berth 41."
+    got = stores(w)["talks"]
+    assert "Saved: Vesper, berth 41." in got and not [t for t in got if "matched" in t], got
+
+
+def test_a_forgotten_number_or_a_longer_value_does_not_empty_the_replies(w):
+    """Fails where the berth "41" took "Bus 41 is late" out of every later reply, or "chess" took "speed chess"."""
+    from ghost_agent.utils.logging import active_session_context
+    request(w, "a", "Berth 41. I like chess and speed chess.", (BERTH, "41"), (HOBBIES, "chess"), (HOBBIES, "speed chess"))
+    tok = active_session_context.set("c1")
+    try:
+        request(w, "d", "Forget the berth and chess.", (BERTH, "", True), (HOBBIES, "chess", True))
+    finally:
+        active_session_context.reset(tok)
+    for reply, left in (("Bus 41 is late.", "Bus 41 is late."), ("Speed chess stays.", "Speed chess stays."), ("Chess is gone. Done.", "Done.")):
+        assert O.without_deleted(w.pm, "e", reply, "c1") == left
 
 
 def test_the_tool_the_model_is_given_reaches_every_store(w):

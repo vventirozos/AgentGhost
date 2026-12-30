@@ -66,7 +66,7 @@ class _Trace:
                   if (r["category"], r["key"]) not in self.entries and O.value_fp(r["value"])[0] in live.get((r["category"], r["key"]), ())}
 
         def backs_another(m) -> bool:        # the same sentence is still what another entry was made from
-            fps = {m["value"], *(fp for fp, _n in d["parts"])}
+            fps = {m["value"], *(p[0] for p in d["parts"])}
             return bool(m.get("old") and {(m["rid"], fp) for fp in fps} & backed) or any(
                 (e["category"], e["key"]) not in self.entries and fp in live.get((e["category"], e["key"]), ())
                 and set(e["sents"]) & set(m["sents"]) for fp in fps for e in O.entries_from(profile_memory, m["rid"], fp))
@@ -95,7 +95,7 @@ class _Trace:
         rid = str(row.get("req_id") or "")
         if rid not in self.sents:
             return row
-        new = {**row, "trigger": O.without_sentences(row["trigger"], self.sents[rid]),
+        new = {**row, "trigger": O.without_sentences(row["trigger"], self.sents[rid], self.vals),
                **{f: O.without_values(row[f], self.vals) if row[f] else row[f] for f in ("context", "outcome", "lesson", "topic")},
                "actions": [{**a, "tool_args": "", "result": ""} if a["tool_name"] in ("update_profile", "knowledge_base")
                            and O.holds(f"{a['tool_args']} {a['result']}".replace("\\", " "), self.vals) else a for a in row["actions"]]}
@@ -105,10 +105,10 @@ class _Trace:
         flat = self.heads.get(O.text_fp(row.get("user_first_words")))
         if flat is None or row.get("outcome") == "boot" or not row.get("user_first_words"):
             return row
-        return _cut_diary(row, lambda t: O.without_numbers(t, flat), self.vals)
+        return _cut_diary(row, lambda t: O.without_numbers(t, flat, self.vals), self.vals)
 
     def said(self, text: str) -> str:
-        return O.without_sentences(text, self.by_msg.get(O.message_fp(text), ()))
+        return O.without_sentences(text, self.by_msg.get(O.message_fp(text), ()), self.vals)
 
 
 def _cut_diary(row: dict, cut, vals) -> dict:
@@ -203,7 +203,8 @@ async def _remove(d: dict, stores: dict, said: dict) -> list:
             for msg in getattr(talks.get(meta["id"]), "messages", None) or ():
                 fp = O.message_fp(msg.get("content")) if msg.get("role") == "user" and isinstance(msg.get("content"), str) else ""
                 if fp in origin:
-                    O.leave_out(pm, meta["id"], fp, origin[fp], t.vals)
+                    O.leave_out(pm, meta["id"], fp, [O.text_fp(s) for s, _gap in O._parts(msg["content"])
+                                                     if O.text_fp(s) in origin[fp] and not O.spared(s, t.vals)], t.vals)
                     n += 1
         return n, "left out of recall, in past conversations"
 
@@ -544,9 +545,9 @@ def _begin(entry, values, whole: bool, rid: str, stores: dict, said: dict) -> Op
                    also=also, found=found)
 
 
-async def after_delete(msg, entry, values, held: bool, private: bool, prof, memory_system, graph_memory, bus, kw) -> str:
+async def after_delete(msg, entry, values, held: bool, private: bool, prof, memory_system, graph_memory, bus, kw, whole: bool = True) -> str:
     """`update_profile` was called with an empty value for ``entry``: the result, and the rest of the deletion with
-    ``forget=true``. Otherwise the fact only changed, and the old value stays known as a past one."""
+    ``forget=true`` (``whole=False``: one of several values went). Otherwise the fact only changed, and the old value stays known as a past one."""
     from .memory import _confirm_allowed, _current_rid
     rid = _current_rid()
     if not (held or values) or _confirm_allowed({"rid": rid}):
@@ -560,14 +561,15 @@ async def after_delete(msg, entry, values, held: bool, private: bool, prof, memo
     stores, said = stores_of(ctx) if ctx is not None else ({}, {})
     stores = {**stores, "profile_memory": prof, "memory_system": memory_system if memory_system is not None else getattr(bus, "vector", None),
               "graph_memory": graph_memory if graph_memory is not None else getattr(bus, "graph", None)}
-    return f"{msg}\n" + await entry_deleted(getattr(ctx, "agent", None), entry, values, stores, said, rid, private)
+    return f"{msg}\n" + await entry_deleted(getattr(ctx, "agent", None), entry, values, stores, said, rid, private, whole)
 
 
-async def entry_deleted(agent, entry, values, stores: dict, said: dict, rid: str, private: bool = False) -> str:
+async def entry_deleted(agent, entry, values, stores: dict, said: dict, rid: str, private: bool = False,
+                        whole: bool = True) -> str:
     """`update_profile` emptied ``entry`` because the owner asked to forget it. The words for the result."""
     from ..utils.logging import spawn_bg
     try:
-        d = await asyncio.to_thread(_begin, entry, values, True, rid, stores, said)
+        d = await asyncio.to_thread(_begin, entry, values, whole, rid, stores, said)
     except Exception as exc:  # noqa: BLE001
         logger.warning("forget: %s not noted (%s: %s)", ".".join(entry), type(exc).__name__, exc)
         d = None

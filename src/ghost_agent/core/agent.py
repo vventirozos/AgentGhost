@@ -45,6 +45,7 @@ from .triggers import (
     looks_mutating_command,
 )
 from ..utils.logging import prompt_arm_context, prompt_arm as _prompt_arm_now   # §4MV
+from ..utils.logging import active_session_context
 from ..tools.memory import note_request_start as _note_request_start, note_request_end as _note_request_end   # §4RZ
 from .queued_messages import (added_line as _queued_added_line, current_ask as _queued_current_ask,
                               constraints_note as _queued_constraints_note,  # §4RZ step 2
@@ -37386,6 +37387,7 @@ class GhostAgent:
         _stream_role = str(requester_role or "")
         _stream_member = str(requester_member_context.get() or "")   # §4QG
         _stream_arm = str(prompt_arm_context.get() or "")    # §4MV
+        _stream_session = str(active_session_context.get() or "")   # §5BI
         from .request_scope import current_scope as _cur_scope
         _stream_scope = _cur_scope()                         # §4SX B0: the drain runs after the finally
         from .queued_messages import delivered as _qd, set_delivered as _q_set
@@ -39148,7 +39150,8 @@ class GhostAgent:
                 _sp_toks = (request_id_context.set(_stream_req_id),
                             requester_role_context.set(_stream_role),
                             requester_member_context.set(_stream_member),
-                            prompt_arm_context.set(_stream_arm))
+                            prompt_arm_context.set(_stream_arm),
+                            active_session_context.set(_stream_session))
                 _sp_text = str((_drain_flags.get("partial") or (lambda: ""))() or "")
                 if getattr(_active_turn, "kept_answer", "") not in _sp_text:       # §5AV E-2: gone while it was rewritten
                     _sp_text = _active_turn.kept_answer
@@ -39187,7 +39190,7 @@ class GhostAgent:
             finally:
                 if _sp_toks:
                     for _sp_var, _sp_tok in zip((request_id_context, requester_role_context,
-                                                 requester_member_context, prompt_arm_context),
+                                                 requester_member_context, prompt_arm_context, active_session_context),
                                                 _sp_toks):
                         try:
                             _sp_var.reset(_sp_tok)
@@ -39286,6 +39289,7 @@ class GhostAgent:
             _role_tok = requester_role_context.set(_stream_role)
             _member_tok = requester_member_context.set(_stream_member)   # §4QG
             _arm_tok = prompt_arm_context.set(_stream_arm)          # §4MV
+            _ses_tok = active_session_context.set(_stream_session)
             _q_tok = _q_set(_stream_delivered)
             from .request_scope import install as _sc_inst, reset as _sc_reset
             _sc_tok = _sc_inst(_stream_scope) if _stream_scope is not None else None
@@ -39297,6 +39301,7 @@ class GhostAgent:
                 if _sc_tok is not None:
                     _sc_reset(_sc_tok)
                 try:
+                    active_session_context.reset(_ses_tok)
                     prompt_arm_context.reset(_arm_tok)
                     requester_member_context.reset(_member_tok)
                     requester_role_context.reset(_role_tok)
@@ -39683,7 +39688,7 @@ class GhostAgent:
 
             from ..memory.origins import without_deleted as _wd          # §5BI
             _pm_d = getattr(self.context, "profile_memory", None)
-            user_text, ai_text = _wd(_pm_d, req_id, user_text), _wd(_pm_d, req_id, ai_text)
+            user_text, ai_text = _wd(_pm_d, req_id, user_text), _wd(_pm_d, req_id, ai_text, active_session_context.get())
             await asyncio.to_thread(
                 em.record_episode,
                 # r4: the store masks the owner's hidden values and THEN cuts to
@@ -40858,7 +40863,7 @@ class GhostAgent:
                     user_request=_wd(_pm_d, _rid_d, traj.user_request),
                     tool_names=[tc.name for tc in traj.tool_calls],
                     outcome=traj.outcome,
-                    final_response=_wd(_pm_d, _rid_d, traj.final_response),
+                    final_response=_wd(_pm_d, _rid_d, traj.final_response, active_session_context.get()),
                     failure_reason=traj.failure_reason,
                     cluster=traj.cluster,
                     user_handle=user_handle,
