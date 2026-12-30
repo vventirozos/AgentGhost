@@ -227,8 +227,9 @@ async def test_both_tools_send_the_one_extractor_prompt(monkeypatch):
     await _deep(monkeypatch, c1, n=1, page="ZFS page text. " * 40)
     c2 = _Client()
     await _research(monkeypatch, [_row("http://s0.onion/thread/0")], lambda u: PAGE, c2)
-    assert c1.sent[0].startswith(S.extract_prompt("openzfs vs btrfs reliability", "")[:-1].split("Source text:")[0])
-    assert c2.sent[0].startswith(S.extract_prompt("mh370 theories", "").split("Source text:")[0])
+    assert c1.sent[0].startswith(S.extract_prompt("openzfs vs btrfs reliability", "")[:-1].split(" One fact per line.")[0])
+    assert c2.sent[0].startswith(S.extract_prompt("mh370 theories", "").split(" One fact per line.")[0])
+    # §5BL: after that sentence the page's own title and date may be named, so the two are compared up to it
     assert c1.sent[0].split("Source text:")[0] != c2.sent[0].split("Source text:")[0]   # the query is in it
 
 
@@ -304,7 +305,7 @@ async def test_a_none_recheck_never_replaces_a_block():
     texts = {u: (u + " x" * i, 200, 1.0) for i, u in enumerate(urls)}
     seq = iter(["- fact", "", "No relevant information found."])
     r = await S.recheck_all_none(blocks, urls, texts, "q", _Scripted(lambda t: next(seq)), "m",
-                                 deadline=time.monotonic() + 35, slot_wait=1.0, fanout=1)
+                                 deadline=time.monotonic() + 35, slot_wait=1.0)
     assert r.fixed == 1 and r.unchecked == 0
     assert sum("No relevant information found." in b for b in r.contents) == 2
 

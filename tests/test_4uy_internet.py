@@ -645,7 +645,7 @@ async def test_the_recheck_extract_is_tidied_too():
     page = "### SOURCE: https://k.example/\n[EDGE EXTRACTED FACTS]:\nNONE\n"
     rc = await S.recheck_all_none([page], ["https://k.example/"], {"https://k.example/": ("Kosmas text " * 20, 300)},
                                   "kosmas", _C(), "m", deadline=time.monotonic() + 30, slot_wait=1.0,
-                                  per_call_s=10.0, fanout=1)
+                                  per_call_s=10.0)
     assert rc.contents[0].count("Kosmas fact.") == 1 and "NONE" not in rc.contents[0]
 
 

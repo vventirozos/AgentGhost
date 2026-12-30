@@ -2593,7 +2593,7 @@ async def _darkweb_research_core(
     query = _sanitize_query(query) if query else ""
     # what the extractor is asked about when the caller gave pages but no query
     question = " ".join(str(question or "").split())[:2000]
-    _topic = query or question or "the main facts and news this page reports"
+    _topic = query or question or _search.NO_QUERY_TOPIC
     _focus = _search.focus_terms(query, question)       # §5BD m6: what picks the parts of a long page
     tor_proxy = _normalize_tor_proxy(tor_proxy)
     pretty_log("Darkweb Research", (query + (f" + {len(_given)} given page(s)" if _given else ""))
@@ -2938,7 +2938,8 @@ async def _darkweb_research_core(
         _page_texts[url] = (safe_text, _tokens, getattr(plan, "predicted_s", 0.0))   # §4NK recheck
         payload = {
             "model": model_name,
-            "messages": [{"role": "user", "content": _search.extract_prompt(_topic, safe_text, question)}],
+            "messages": [{"role": "user", "content": _search.extract_prompt(
+                _topic, safe_text, question, about=_search.page_about("", _page_meta.get(url)))}],
             "temperature": 0.0,
             "max_tokens": _tokens,
         }
@@ -2994,6 +2995,10 @@ async def _darkweb_research_core(
             # which every later link guard then accepted as "seen"
             preview = "[EDGE EXTRACTED FACTS]:\n" + _neutralise(keep_page_onions(
                 (summary_data["choices"][0]["message"].get("content") or "").strip(), f"{text} {url}"))
+            # §5BL: as deep_research, the block says when only a part of a long page was read
+            _part = _search.read_part_note(len(safe_text), len(text) if len(text) > _chars else 0)
+            if _part:
+                _page_meta[url] = {**(_page_meta.get(url) or {}), "read_part": _part}
         except Exception as _sum_exc:
             # ⚠ SAY SO. This was a bare `except Exception:` with no
             # log at all, so every degradation here was invisible:
@@ -3123,7 +3128,8 @@ async def _darkweb_research_core(
             page_contents, urls, _page_texts, _topic, llm_client, model_name,
             deadline=_phase_deadline, slot_wait=_QUEUE_ALLOWANCE_S,
             per_call_s=_WEB_SUMMARY_TIMEOUT_S, label="onion summary recheck",
-            prompt_fn=lambda q, t: _search.extract_prompt(q, t, question))
+            prompt_fn=lambda q, t, u: _search.extract_prompt(
+                q, t, question, about=_search.page_about("", _page_meta.get(u))))
         page_contents = _recheck.contents
         # §4UN-dark: the recheck's summaries pass the same verbatim-address filter as the first ones
         page_contents = [_filter_block_onions(c, u, _page_texts) for c, u in zip(page_contents, urls)] + \

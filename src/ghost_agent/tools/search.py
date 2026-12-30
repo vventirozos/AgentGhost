@@ -2,6 +2,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import math
 from dataclasses import dataclass
 import os
 import copy
@@ -3955,7 +3956,7 @@ def _proxy_reachable(proxy_url, timeout: float = 3.0) -> bool:
         return True
 
 
-def _record_project_findings(context, query: str, output: str) -> Optional[str]:
+def _record_project_findings(context, query: str, output: str, deep: bool = False) -> Optional[str]:
     """Main-loop research write-back (2026-09-03, §4EK): a live conversation
     searching about its active project leaves the results in the project's
     research/ dir, where coding leaves read them. Autonomous leaves (pinned
@@ -3972,9 +3973,9 @@ def _record_project_findings(context, query: str, output: str) -> Optional[str]:
         if not pid or store is None:
             return None
         from ..core.project_research import record_main_loop_findings
-        rel = record_main_loop_findings(store, pid, query, output)
+        rel = record_main_loop_findings(store, pid, query, output, **({"deep": True} if deep else {}))
         if rel:
-            logger.info("web_search: results written back to project %s (%s)", pid, rel)
+            logger.info("research: results written back to project %s (%s)", pid, rel)
         return rel
     except Exception:  # noqa: BLE001 — never let a record fail a search
         logger.debug("web_search: project findings write-back skipped", exc_info=True)
@@ -4490,6 +4491,8 @@ RESEARCH_MAX_SOURCES = 8
 #: Measured: 29% of 408 sources failed at fetch and the slot was simply lost.
 RESEARCH_MAX_RESERVES = 7
 RESEARCH_BACKFILL_PER_SLOT = 2
+#: pages one research call fetches at once
+_FETCH_WIDTH = 3
 #: §4UN-deep m8: a page with less text than this is not the document (a script-only shell, a consent wall,
 #: a stub) — a failed fetch, so its slot is backfilled
 RESEARCH_THIN_PAGE_CHARS = 200
@@ -4869,7 +4872,26 @@ def page_meta_line(title: str = "", meta: Optional[dict] = None) -> str:
         kind += f" ({m['cut']})"
     if m.get("served_from"):
         kind += f" (redirected: this is the text of {m['served_from']})"
+    if m.get("read_part"):
+        kind += f" ({m['read_part']})"
     return f'{PAGE_META_MARK} Date: {date}{kind} | Title: ' + (f'"{t}"' if t else "(none)")
+
+
+#: §5BL: how `[PAGE]` says that the extractor saw only some of a long page
+_READ_PART_HEAD = "the extractor read"
+
+
+def read_part_note(read: int, total: int) -> str:
+    """§5BL: "the extractor read 20,000 of 180,000 characters" — "" when it read the whole page. Facts from a
+    ninth of a report read like the report's, and its "nothing relevant" like a search of all of it."""
+    return f"{_READ_PART_HEAD} {min(read, total):,} of {total:,} characters" if 0 < read < total else ""
+
+
+def block_read_in_part(block: str) -> bool:
+    """Does the block's `[PAGE]` line say so? Read before the title, which is the page's own text."""
+    lines = str(block or "").split("\n", 2)
+    return (len(lines) > 1 and lines[1].startswith(PAGE_META_MARK)
+            and f"({_READ_PART_HEAD} " in lines[1].split("| Title:", 1)[0])
 
 
 _PAGE_TITLE_RE = re.compile(r'\| Title: "([^"\n]*)"[ \t]*$')
@@ -4914,7 +4936,8 @@ def distilled_block_has_facts(block: str) -> bool:
 
 async def run_research_slots(urls, reserves, bounded, *, phase_deadline: float,
                              min_budget_s: float, per_slot: Optional[int] = None,
-                             tag: str = "Research Backfill", stats: Optional[dict] = None) -> list:
+                             tag: str = "Research Backfill", stats: Optional[dict] = None,
+                             refill: Optional[Callable[[list, float], int]] = None) -> list:
     """§4NJ: read each url in its own SLOT; a source that fails to FETCH hands
     its slot to the next reserve (at most ``per_slot`` times, default
     RESEARCH_BACKFILL_PER_SLOT, only while the phase deadline leaves
@@ -4923,7 +4946,11 @@ async def run_research_slots(urls, reserves, bounded, *, phase_deadline: float,
     (failed ones included), or the exception the slot raised. Shared by
     deep_research and darkweb_research (§4NK). ``stats["deadline_cut"]``
     counts reserves the deadline stopped (a cacher must treat the run as
-    truncated — §4NK r1)."""
+    truncated — §4NK r1).
+
+    §5BL: a slot whose page loaded and held NOTHING for the query gets one of the reserves left over, once
+    every slot is done (so a failed fetch comes first, and no page still waiting loses time).
+    ``refill(slots, seconds left)`` says how many such pages still fit; without it there are none."""
     queue = list(reserves or [])
     cap = RESEARCH_BACKFILL_PER_SLOT if per_slot is None else int(per_slot)
 
@@ -4948,38 +4975,132 @@ async def run_research_slots(urls, reserves, bounded, *, phase_deadline: float,
             attempts.append((nxt, block))
         return attempts
 
-    return await asyncio.gather(*[_slot(u) for u in urls], return_exceptions=True)
+    slots = await asyncio.gather(*[_slot(u) for u in urls], return_exceptions=True)
+    empty = [s for s in slots if isinstance(s, list) and slot_is_empty(s)]
+    if refill is None or not queue or not empty:
+        return slots
+    more = min(len(empty), len(queue), refill(slots, phase_deadline - time.monotonic()))
+    if more < 1:
+        return slots
+    pretty_log(tag, f"{len(empty)} page(s) held nothing for the query — reading {more} more", icon=Icons.TOOL_DEEP)
+
+    async def _again(slot, url):
+        # an extra page counts when it was extracted or failed to load. As raw text it would hide that no page
+        # held anything: the banner, its reason code and the recheck all look for "every page said nothing"
+        block = await bounded(url)
+        if _NOT_ATTEMPTED_MARK not in block_body(block)[:80] and (
+                source_block_failed(block) or _EXTRACT_HEAD in block):
+            slot.append((url, block))
+    await asyncio.gather(*[_again(s, u) for s, u in zip(empty, queue[:more])], return_exceptions=True)
+    return slots
+
+
+def slot_is_empty(slot: list) -> bool:
+    """A slot whose page loaded and held nothing for the query (raw page text counts as content)."""
+    last = slot[-1][1] if slot else None
+    return isinstance(last, str) and not source_block_failed(last) and not distilled_block_has_facts(last)
+
+
+def refill_count(slots, left_s: float, fetch_s: float, distill_s: float, width: int, recheck_s: float) -> int:
+    """§5BL: how many more pages can still be fetched (``width`` at a time, each allowed its whole ``fetch_s``)
+    AND distilled (one after the other) in ``left_s`` — the phase never gets longer for them. When no page held
+    anything the recheck of the extractor (`recheck_all_none`) keeps its time."""
+    if all(slot_is_empty(s) or source_block_failed(str(s[-1][1])) for s in slots if isinstance(s, list) and s):
+        left_s -= recheck_s
+    n = 0
+    while fetch_s * math.ceil((n + 1) / width) + distill_s * (n + 1) <= left_s and n < RESEARCH_MAX_RESERVES:
+        n += 1
+    return n
 
 
 _SENTINEL_LINE_RE = re.compile(r"^[\s\-*•]*NONE[\s.]*$")
 _EXTRACT_HEAD = "[EDGE EXTRACTED FACTS]:"
 
 
+#: a line's bullet: its mark, or its number in a list ("2. "), with the space after it
+_BULLET_RE = re.compile(r"^\s*(?:(?:[-*•]|\d{1,3}[.)])\s+)*")
+_BULLET_MARK_RE = re.compile(r"^\s*(?:[-*•]\s+)*")
+
+
 def _fact_key(line: str) -> str:
-    """A fact line as compared for repeats: no bullet, no case, single spaces, no closing full stop."""
-    t = re.sub(r"^[\s\-*•\d.)]*", "", str(line or ""))
-    return " ".join(t.casefold().split()).rstrip(".")
+    """A fact line as compared for repeats: no bullet mark, no case, single spaces, no closing full stop.
+    Digits stay, a list number too (§5BL: "2021: Elena won" and "2022: Elena won" were one fact, and so were
+    "10:00 ferry" and "12:00 ferry")."""
+    return " ".join(_BULLET_MARK_RE.sub("", str(line or "")).casefold().split()).rstrip(".")
+
+
+def _names_a_list(line: str) -> bool:
+    """Is ``line`` a heading by its own look: a closing colon, or a markdown heading?"""
+    bare = line.strip().rstrip("*_ ")
+    return bare.endswith(":") or bare.startswith("#")
+
+
+def _opens_a_list(line: str, following: str) -> bool:
+    """Is ``line`` the heading of the lines after it? It looks like one (`_names_a_list`), stands above a deeper
+    line, or is a plain line above a bulleted one or above a heading."""
+    if _names_a_list(line):
+        return True
+    if not following:
+        return False
+    if len(following) - len(following.lstrip()) > len(line) - len(line.lstrip()):
+        return True
+    return not _BULLET_RE.match(line).group(0).strip() and (
+        bool(_BULLET_RE.match(following).group(0).strip()) or _names_a_list(following))
+
+
+def _numbered_again(line: str, before: List[str]) -> bool:
+    """Does ``line`` repeat both of the two lines directly ``before`` it, their list numbers aside? (An extractor
+    in a loop wrote one sentence 39 times, numbered.) Twice is kept: the same name can win two years running."""
+    return len(before) == 2 and len({_fact_key(_BULLET_RE.sub("", ln)) for ln in (line, *before)}) == 1
 
 
 def tidy_extract(text: str) -> str:
     """§4UY N15: an extractor's answer as it goes into a report — the "nothing relevant" sentinel (`NONE`)
     removed from an answer that ALSO holds facts (live: facts, then a literal "NONE" line, read as a
     source that both had and did not have facts), and a fact repeated word for word kept once. An answer
-    that is only the sentinel stays exactly "NONE"."""
+    that is only the sentinel stays exactly "NONE".
+
+    §5BL: the same words under another heading are another fact. A heading is told apart by its words AND the
+    headings since it last appeared: "Battery:" after "Model B:" is not the one after "Model A:", whatever the
+    indentation (unsure means kept: a loop of several headings may stay twice, never a fact be lost). A heading
+    that comes back is written again once a kept line follows it, so no fact moves under another one."""
     lines = str(text or "").split("\n")
     content = [ln for ln in lines if ln.strip() and not _SENTINEL_LINE_RE.match(ln)]
     if not content:
         return "NONE" if any(_SENTINEL_LINE_RE.match(ln) for ln in lines if ln.strip()) else str(text or "")
     out: List[str] = []
     seen = set()
+    heading: tuple = ("", frozenset())
+    since: Dict[str, set] = {}                 # heading → the headings after its last appearance
+    held: Dict[str, str] = {}                  # headings that came back, not written yet
+    stands, nth = "", -1                       # the heading the last written line stands under
     for ln in lines:
-        if ln.strip() and _SENTINEL_LINE_RE.match(ln):
+        if not ln.strip():
+            out.append(ln)
             continue
+        if _SENTINEL_LINE_RE.match(ln):
+            continue
+        nth += 1
         k = _fact_key(ln)
-        if k and k in seen:
-            continue
-        if k:
-            seen.add(k)
+        if k and _opens_a_list(ln, content[nth + 1] if nth + 1 < len(content) else ""):
+            heading = (k, frozenset(since.get(k, ())))
+            for others in since.values():
+                others.add(k)
+            since[k] = set()
+            if heading in seen:
+                held.pop(k, None)
+                held[k] = ln
+                continue
+            seen.add(heading)
+        elif k:
+            if (heading, k) in seen or _numbered_again(ln, content[max(0, nth - 2):nth]):
+                continue
+            seen.add((heading, k))
+        if next(iter(held), None) == stands:
+            held.pop(stands, None)             # it is still the heading the last written line stands under
+        out.extend(held.values())
+        held.clear()
+        stands = heading[0]
         out.append(ln)
     return "\n".join(out).strip("\n")
 
@@ -5003,17 +5124,18 @@ def tidy_extract_block(block):
 def slot_coverage(slots) -> tuple:
     """(attempted urls, their blocks, lost slots, slots, failed slots,
     replaced slots) — a slot that raised is LOST (its url padded as None); a
-    slot FAILED when its last attempt failed (a replaced source is not a
-    coverage loss); REPLACED when a later attempt loaded after a failure."""
+    slot FAILED when none of its attempts loaded (a replaced source is not a
+    coverage loss); REPLACED when a later attempt loaded after a failure (a page
+    read because the one before it held nothing replaces no failure)."""
+    def _loaded(attempt) -> bool:
+        return isinstance(attempt[1], str) and not source_block_failed(attempt[1])
     attempted = [pair for s in slots if isinstance(s, list) for pair in s]
     lost = sum(1 for s in slots if not isinstance(s, list))
     urls = [u for u, _ in attempted] + [None] * lost
     blocks = [tidy_extract_block(c) for _, c in attempted]              # §4UY N15: both research tools
     n_slots = sum(1 for s in slots if isinstance(s, list)) + lost
-    failed_slots = sum(1 for s in slots if isinstance(s, list) and s
-                       and isinstance(s[-1][1], str) and source_block_failed(s[-1][1]))
-    replaced = sum(1 for s in slots if isinstance(s, list) and len(s) > 1
-                   and isinstance(s[-1][1], str) and not source_block_failed(s[-1][1]))
+    failed_slots = sum(1 for s in slots if isinstance(s, list) and s and not any(_loaded(a) for a in s))
+    replaced = sum(1 for s in slots if isinstance(s, list) and s and not _loaded(s[0]) and any(_loaded(a) for a in s))
     return urls, blocks, lost, n_slots, failed_slots, replaced
 
 
@@ -5029,26 +5151,48 @@ def research_no_facts(has_llm: bool, loaded, degraded, failed_slots: int, lost: 
 NO_FACTS_BANNER_HEAD = "[⚠ NO RELEVANT FACTS:"
 
 
-def extract_prompt(query: str, safe_text: str, question: str = "") -> str:
+#: what a page is read for when neither a query nor a question came with it (both research tools)
+NO_QUERY_TOPIC = "the main facts and news this page reports"
+
+
+def page_about(title: str = "", meta: Optional[dict] = None) -> str:
+    """§5BL: a page's title and the dates it states, as two lines for the extractor: "Page title: …" and
+    "Page date: published …". "" when it states neither. The server's own date is not one: it says when the
+    file was last touched."""
+    line = page_meta_line(title, {k: v for k, v in (meta if isinstance(meta, dict) else {}).items()
+                                  if k in ("title", "published", "modified")})
+    t = page_line_title("\n" + line)
+    date = line.split("Date: ", 1)[1].split(" | Title:", 1)[0]
+    return (f"Page title: {t}\n" if t else "") + (f"Page date: {date}\n" if date != "undated" else "")
+
+
+def extract_prompt(query: str, safe_text: str, question: str = "", about: str = "") -> str:
     """The extractor's prompt — one text for deep_research and darkweb_research (§4NK). It stays strict
     ("ONLY the hard facts explicitly relevant": §4NK measured two looser variants on 72 judged pages, both
     pulled 15–24× more "facts" from off-topic pages for no clear gain on relevant ones). §4UN-deep M3 added:
     the question behind the search words when the caller gave one (M6), the source text as the only source
     (numbers, names and dates copied exactly, nothing added), a fact's as-of date kept with it (M2), and ONE
-    exact answer for "nothing relevant" (`NONE`) instead of a refusal sentence in the worker's own words."""
+    exact answer for "nothing relevant" (`NONE`) instead of a refusal sentence in the worker's own words.
+    §5BL: ``about`` (`page_about`) stands before the source text — "It costs 89 euro" of a page titled
+    "X200 review" is a fact about the X200, and "this year" on a page of 2019 is 2019."""
     # §5BD M4: the page is text inside a user message here, so its role tags are made inert as in a tool result
     # (a plain-text file now keeps every "<…>" it holds)
     from ..utils.prompt_safety import defuse_text
     safe_text = defuse_text(str(safe_text or ""), tool="deep_research")
+    about = defuse_text(str(about or ""), tool="deep_research")
+    named = ("The page's title and date stand before the text: use them only to say which thing or which year a "
+             "fact is about. " if about else "")
     q = " ".join(str(query or "").split())
     ask = " ".join(str(question or "").split())
-    behind = f" (the question behind it: '{ask[:600]}')" if ask and ask != q else ""
+    # §5BL: pages named without a query were read for "relevant to this query: ''", and the answer was NONE
+    q = q or ask[:600] or NO_QUERY_TOPIC
+    behind = f" (the question behind it: '{ask[:600]}')" if ask and ask[:600] != q else ""
     return (f"Extract ONLY the hard facts explicitly relevant to this query: '{q}'{behind}. "
             f"Use only the source text below: copy numbers, names and dates exactly as written there, and "
             f"add nothing that is not in it. When the text says when a fact was true (an 'as of' date, a year, "
-            f"a version), keep that with the fact. One fact per line. Ignore all other boilerplate. "
+            f"a version), keep that with the fact. One fact per line. {named}Ignore all other boilerplate. "
             f"If the text has nothing relevant, answer with exactly: NONE\n\n"
-            f"Source text:\n{safe_text}")
+            + (f"{about}\n" if about else "") + f"Source text:\n{safe_text}")
 
 
 #: §4UN-deep M1: the window a long page is cut into before the windows that carry the query are chosen
@@ -5212,6 +5356,32 @@ def _digits_forms(num: str) -> List[str]:
     return [x for x in out if x]
 
 
+_NUMBER_WORDS = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+    "seventeen eighteen nineteen".split())}
+_NUMBER_WORDS.update({w: 10 * i for i, w in enumerate(
+    "twenty thirty forty fifty sixty seventy eighty ninety".split(), 2)}, a=1, an=1)
+_SCALE_WORDS = {"hundred": 100, "thousand": 1_000, "million": 1_000_000, "billion": 1_000_000_000}
+_WORDED_NUMBER_RE = re.compile(
+    r"(?<![\w.,])(\d{1,4}(?:[.,]\d{1,3})?|" + "|".join(_NUMBER_WORDS) + r")[\s-]+((?:"
+    + "|".join(_SCALE_WORDS) + r")(?:[\s-]+(?:" + "|".join(_SCALE_WORDS) + r"))*)\b", re.I)
+
+
+def _worded_numbers(page: str) -> frozenset:
+    """§5BL: the round numbers a page writes with a word: "two hundred" 200, "1.5 million" 1500000. The extractor
+    writes them as digits, and the fact was tagged as not on the page."""
+    from decimal import Decimal
+    out = set()
+    for m in _WORDED_NUMBER_RE.finditer(page):
+        w = m.group(1).lower()
+        n = Decimal(_NUMBER_WORDS[w]) if w in _NUMBER_WORDS else Decimal(w.replace(",", "."))
+        for scale in re.split(r"[\s-]+", m.group(2).lower()):
+            n *= _SCALE_WORDS[scale]
+        if n == int(n):
+            out.add(str(int(n)))
+    return frozenset(out)
+
+
 #: r2: a number of fewer digits is never tagged ("25" for "twenty-five", "12" for "δώδεκα")
 NOT_IN_PAGE_MIN_DIGITS = 3
 
@@ -5227,11 +5397,13 @@ def mark_unsupported_numbers(facts: str, page_text: str, context: str = "") -> s
     and a date or a time — of those only the year is checked.
 
     r2: only a number of NOT_IN_PAGE_MIN_DIGITS (3) or more digits is ever tagged — a page writes small
-    numbers in words, in any language — and never one that ``context`` (the query, the question, the claim
+    numbers in words, in any language (§5BL: nor a round one the page writes with "hundred", "thousand",
+    "million" or "billion") — and never one that ``context`` (the query, the question, the claim
     being checked) holds: the extractor repeats those to say the page disagrees."""
     page = str(page_text or "")
     page_digits = re.sub(r"\D", "", page)
     context_digits = re.sub(r"\D", "", str(context or ""))
+    worded = _worded_numbers(page)
 
     def _on_page(num: str) -> bool:
         d = re.sub(r"\D", "", num)
@@ -5239,7 +5411,7 @@ def mark_unsupported_numbers(facts: str, page_text: str, context: str = "") -> s
             return True
         if d in context_digits:
             return True
-        return any(f in page for f in _digits_forms(num))
+        return any(f in page or f in worded for f in _digits_forms(num))
     out = []
     for line in str(facts or "").split("\n"):
         nums: List[str] = []
@@ -5271,9 +5443,9 @@ class RecheckResult:
 
 async def recheck_all_none(page_contents: list, urls: list, texts: dict, query: str,
                            llm_client, model_name: str, *, deadline: float, slot_wait: float,
-                           per_call_s: float = 65.0, fanout: int = 3,
+                           per_call_s: float = 65.0,
                            label: str = "web summary recheck",
-                           prompt_fn: Optional[Callable[[str, str], str]] = None,
+                           prompt_fn: Optional[Callable[[str, str, str], str]] = None,
                            finish_fn: Optional[Callable[[str, str], str]] = None) -> "RecheckResult":
     """§4NK: when EVERY loaded source's extraction said "nothing relevant",
     re-extract the largest page once with the identical request. Facts on the
@@ -5282,16 +5454,16 @@ async def recheck_all_none(page_contents: list, urls: list, texts: dict, query: 
     judged extractor "misses" came from that window, and re-running the same
     prompt on the same text gave facts on 9 of 10). The other sources are
     then re-extracted through the worker's distill queue (§4UZ: `distill_queue`,
-    one at a time by default — ``fanout`` is no longer read), each call capped at
+    one at a time by default), each call capped at
     ``per_call_s`` and started only while its plan fits before ``deadline``;
     a source is replaced only by an answer with facts. ``unchecked`` counts
     the sources left with a possibly-faulty "nothing relevant" (r1 MAJOR: the
     caller must say so, and must not cache the report).
 
-    §4UN-deep: ``prompt_fn(query, text)`` is the caller's extractor prompt
+    §4UN-deep: ``prompt_fn(query, text, url)`` is the caller's extractor prompt
     (default `extract_prompt`), ``finish_fn(content, url)`` its post-processing
     of an answer; a rebuilt block keeps the original block's `[PAGE]` line."""
-    _prompt = prompt_fn or extract_prompt
+    _prompt = prompt_fn or (lambda q, t, _url: extract_prompt(q, t))
     seen, idx = set(), []
     for i, c in enumerate(page_contents):
         if (isinstance(c, str) and not source_block_failed(c) and "[EDGE EXTRACTED FACTS]" in c
@@ -5316,7 +5488,7 @@ async def recheck_all_none(page_contents: list, urls: list, texts: dict, query: 
         budget = max(1.0, min(float(per_call_s), deadline - time.monotonic() - 2.0))
         # r3: a hard bound — `total_budget` alone has overshot before (R5)
         r = await _wait_for(llm_client.chat_completion(
-            {"model": model_name, "messages": [{"role": "user", "content": _prompt(query, safe_text)}],
+            {"model": model_name, "messages": [{"role": "user", "content": _prompt(query, safe_text, urls[i])}],
              "temperature": 0.0, "max_tokens": tokens},
             use_worker=True, off_main_only=True, timeout=budget, slot_wait=slot_wait,
             total_budget=budget, task_label=label), budget + 2.0)
@@ -5438,8 +5610,8 @@ RESEARCH_REPORT_TRAILER = (
 def research_report_body(blocks, has_llm: bool) -> str:
     """§4UN-deep M4: the report's source section — every block that failed or holds facts (or raw page
     text) as it is, and the sources that LOADED but held nothing relevant on ONE line above them
-    (`Loaded, nothing relevant (N): <url> <url> …`), which `link_grounding` still counts as pages read."""
-    shown, empty = [], []
+    (`Loaded, nothing relevant (N): <url> <url> (read in part) …`), which `link_grounding` still counts as pages read."""
+    shown, empty, partly = [], [], set()
     for c in blocks:
         if (has_llm and not source_block_failed(c) and "[EDGE EXTRACTED FACTS]" in c
                 and not distilled_block_has_facts(c)):
@@ -5447,9 +5619,11 @@ def research_report_body(blocks, has_llm: bool) -> str:
             if m:
                 if m.group(1) not in empty:
                     empty.append(m.group(1))
+                    if block_read_in_part(c):
+                        partly.add(m.group(1))
                 continue
         shown.append(c)
-    head = (f"{NOTHING_RELEVANT_HEAD} ({len(empty)}): {' '.join(empty)}\n\n" if empty else "")
+    head = (f"{NOTHING_RELEVANT_HEAD} ({len(empty)}): {' '.join(u + (' (read in part)' if u in partly else '') for u in empty)}\n\n" if empty else "")
     return head + "\n\n".join(shown)
 
 
@@ -5506,19 +5680,32 @@ def research_fallback_queries(query: str, limit: int = 2) -> List[str]:
     return out[:max(1, int(limit))]
 
 
-async def tool_deep_research(query: Optional[str] = None, *args, **kwargs):
+async def tool_deep_research(query: Optional[str] = None, *args, context=None, **kwargs):
     """deep_research, with a past year the model added to a question about
-    now dropped first (§4PU; `fact_check` reaches it through here)."""
+    now dropped first (§4PU; `fact_check` reaches it through here). ``context`` (the tool's own calls, never
+    fact_check's): while a project is active the facts are kept in its research folder, as web_search's
+    results are (§5BL)."""
     _stale = []
+    _asked = str(query or kwargs.get("question") or "")
     if query:
         # r3: the number check reads the query AS ASKED — a claim's year the stale rule drops here is the
         # extractor's to repeat, never "not in page text"
         kwargs.setdefault("number_context", str(query))
         query, _stale = _drop_stale_year_logged(query, "deep_research")
-    out = await _deep_research_core(query, *args, **kwargs)
+    started: list = []
+    try:
+        out = await _deep_research_core(query, *args, _tasks=started, **kwargs)
+    finally:
+        for t in started:                 # §5BL: a stop during the search ends the named pages' fetches too
+            t.cancel()
     if _stale and isinstance(out, str):
         from .outcome import append_note
         out = append_note(out, "\n\n" + stale_year_note(_stale))
+    if context is not None and isinstance(out, str):
+        from .outcome import append_note
+        rel = _record_project_findings(context, _asked, out, deep=True)
+        if rel:
+            out = append_note(out, f"\n\n(saved to {rel} in the active project — coding leaves read it)")
     return out
 
 
@@ -5571,14 +5758,15 @@ def research_given_urls(urls) -> Tuple[List[str], List[str]]:
     return read, skipped
 
 
-async def _deep_research_core(query: Optional[str] = None, anonymous: bool = False, tor_proxy: str = None, llm_client=None, model_name="default", max_context: int = 8192, workspace_model=None, source_titles: Optional[dict] = None, question: Optional[str] = None, deadline_s: Optional[float] = None, number_context: Optional[str] = None, urls=None, **kwargs):
+async def _deep_research_core(query: Optional[str] = None, anonymous: bool = False, tor_proxy: str = None, llm_client=None, model_name="default", max_context: int = 8192, workspace_model=None, source_titles: Optional[dict] = None, question: Optional[str] = None, deadline_s: Optional[float] = None, number_context: Optional[str] = None, urls=None, _tasks: Optional[list] = None, **kwargs):
     """§4UN-deep: ``question`` — the question behind the search words (fact_check's claim, or the model's
     own wording). It never reaches a search engine: it picks the parts of each page the extractor reads
     and tells the extractor what is asked. ``deadline_s`` — the whole call's own bound in seconds: the
     sources still running then are reported as not reached, and the report keeps every finished one
     (fact_check used to cut the research from outside and lose all of them). §4UY N10: ``urls`` — pages
     to read FIRST (`research_given_urls`); the query's results fill the remaining slots, and without a
-    query only those pages are read."""
+    query only those pages are read. ``_tasks``: where the fetches started beside the search are listed, for the
+    caller to end when this call ends early."""
     _given, _given_skipped = research_given_urls(urls) if urls else ([], [])
     if not query and not _given:
         if _given_skipped:
@@ -5628,6 +5816,97 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
     if not importlib.util.find_spec("ddgs"):
         return "CRITICAL ERROR: 'ddgs' library is missing. Search is impossible."
 
+    _page_meta: dict = {}      # url -> what the page says about itself (§4UN-deep M2)
+    _fetch_kw = _fetch_extra_kwargs(helper_fetch_url_content)
+
+    async def _fetch_with_timeout(url):
+        # Resilient per-URL fetch: each URL rides its OWN Tor circuit, and a
+        # circuit-retryable failure (timeout / 503 / connection error) is
+        # retried on a FRESH exit — the same exit-node-dependence that made
+        # search unreliable applies to fetches, and the same fix (a distinct
+        # circuit per attempt, no global NEWNYM) recovers the lost sources.
+        # Definitive errors (binary, 401/403, SSRF, 4xx) are NOT retried.
+        last = f"Error: Fetch of {url} failed"
+        # Fold the incoming per-QUERY identity (the SOCKS username the
+        # anonymous path tagged onto tor_proxy) into the salt, so the final
+        # circuit is scoped per-(query, url, attempt): distinct URLs and
+        # retries get distinct exits (reliability), and the same URL across
+        # different research sessions still can't be linked to one exit
+        # (anonymity — the property the old verbatim-forward provided).
+        try:
+            from urllib.parse import urlparse as _urlparse
+            _qid = (_urlparse(tor_proxy).username or "") if tor_proxy else ""
+        except Exception:
+            _qid = ""
+        _fetch_salt = ("f" + _qid)[:16] if _qid else "fetch"
+        for attempt in range(_FETCH_ATTEMPTS):
+            proxy = _proxy_for_attempt(tor_proxy, url, attempt, salt=_fetch_salt)
+            try:
+                res = await _cancel_safe_wait_for(      # §4TB: was asyncio.wait_for (drops a cancel on 3.10)
+                    helper_fetch_url_content(url, proxy_override=proxy,
+                                             renew_identity=False, **_fetch_kw),
+                    # Outer budget ABOVE the client's own 20s timeout so the
+                    # client returns its (cleaner) error first — previously
+                    # 15s < 20s guillotined slow-but-live Tor fetches.
+                    timeout=_FETCH_ATTEMPT_TIMEOUT,
+                )
+                if isinstance(res, str) and is_bot_check_page(res):
+                    # §4NJ: the WAF's "please wait, verifying" page is not the
+                    # document — a failed fetch (retried on the next circuit)
+                    last = f"Error: bot-check page from {url} (the site asked to verify a browser)"
+                    if attempt + 1 < _FETCH_ATTEMPTS:
+                        await asyncio.sleep(0.5)
+                    continue
+                # §4PD: a failure is the fetcher's TYPE (`FetchError`), never the
+                # page's first word — "Error handling in Python" is a page
+                if isinstance(res, str) and not isinstance(res, _FetchError):
+                    _thin = len(flat_text(res))
+                    if _thin < RESEARCH_THIN_PAGE_CHARS:
+                        # §4UN-deep m8: a script-only shell, a consent wall or a
+                        # stub is not the document — a failed fetch, so the slot
+                        # is backfilled (it was distilled to "nothing relevant").
+                        # r1: one fresh circuit first (consent walls vary by exit)
+                        last = (f"Error: page too thin to be the document ({_thin} chars of text — a "
+                                f"script-only, consent or stub page) at {url}")
+                        if attempt + 1 < _FETCH_ATTEMPTS:
+                            await asyncio.sleep(0.5)
+                        continue
+                    _m = getattr(res, "meta", None)
+                    if isinstance(_m, dict):
+                        _page_meta[url] = _m
+                    return str(res)
+                last = res if isinstance(res, str) else str(res)
+                if not _fetch_error_is_retryable(last):
+                    break
+            except asyncio.TimeoutError:
+                last = f"Error: Fetch of {url} timed out after {_FETCH_ATTEMPT_TIMEOUT:.0f}s"
+            except Exception as e:
+                last = f"Error: {e}"
+            if attempt + 1 < _FETCH_ATTEMPTS:
+                await asyncio.sleep(0.5)
+        # §4NJ r1: the helper also says "Error reading …" / "Error fetching …"
+        # (no colon) — `process_url` only knew "Error:", so those reached the
+        # distiller as page text and their slot was never backfilled
+        if isinstance(last, str) and last.lstrip().startswith("Error") \
+                and not last.lstrip().startswith("Error:"):
+            last = "Error: " + last.lstrip()
+        return _FetchError(last)                           # §4PD: a failure is a TYPE downstream
+
+    # §5BL: the pages the caller NAMED load while the search runs. They waited for it: with no engine
+    # answering, up to four waves of 20 s passed before the owner's own page was opened.
+    # Their own semaphore: a page's turn (`_fetch_bounded`) holds `sem` while it waits for its early fetch.
+    _early: Dict[str, asyncio.Task] = {}
+    _early_sem = asyncio.Semaphore(_FETCH_WIDTH)
+
+    async def _named_page(url):
+        async with _early_sem:
+            return await _fetch_with_timeout(url)
+    if query:
+        for _u in _given:
+            _early[_u] = asyncio.create_task(_named_page(_u))
+            if _tasks is not None:
+                _tasks.append(_early[_u])
+
     # NEWNYM thrash removed; the engine race gives every engine in a wave
     # its own Tor circuit and rotates all of them between waves (see
     # _race_search_wave / _RACE_ENGINES for the measured why).
@@ -5676,7 +5955,8 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
         # them to fact_check as evidence. A dropped year is kept as a form
         # (a name + year query is the usual no-hit, and the stale-year rule
         # owns years).
-        _refs = research_fallback_queries(query) if query else []
+        # §5BL: with pages named, a query no engine answers is not reworded — the pages are the research
+        _refs = research_fallback_queries(query) if query and not _given else []
         valid_results = []; _used_query = ""
         for _ri, _rq in enumerate(_refs):
             if not research_wave_fits(deadline_s, _call_t0):              # §4UY N2 r2: the caller's bound
@@ -5782,7 +6062,7 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
     # §4UZ: this semaphore now holds a page only while it is FETCHED. The
     # distill is taken afterwards through the worker's one queue (`_wave`),
     # one at a time by default — see `distill_width` in node_throughput.py.
-    sem = asyncio.Semaphore(3)
+    sem = asyncio.Semaphore(_FETCH_WIDTH)
     # Read from the module global at CALL time, so the operator (and the
     # budget tests) can move it without editing this function.
     PER_URL_TIMEOUT = _PER_URL_TIMEOUT_S
@@ -5801,85 +6081,13 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
                         max_chars=_report_share_chars, label="deep research")
 
     _page_texts: dict = {}     # url -> (text sent to the extractor, max_tokens) — §4NK recheck
-    _page_meta: dict = {}      # url -> what the page says about itself (§4UN-deep M2)
     _full_texts: dict = {}     # url -> the whole page text, for the number check (§4UN-deep M3)
-    _fetch_kw = _fetch_extra_kwargs(helper_fetch_url_content)
 
-    async def _fetch_with_timeout(url):
-        # Resilient per-URL fetch: each URL rides its OWN Tor circuit, and a
-        # circuit-retryable failure (timeout / 503 / connection error) is
-        # retried on a FRESH exit — the same exit-node-dependence that made
-        # search unreliable applies to fetches, and the same fix (a distinct
-        # circuit per attempt, no global NEWNYM) recovers the lost sources.
-        # Definitive errors (binary, 401/403, SSRF, 4xx) are NOT retried.
-        last = f"Error: Fetch of {url} failed"
-        # Fold the incoming per-QUERY identity (the SOCKS username the
-        # anonymous path tagged onto tor_proxy) into the salt, so the final
-        # circuit is scoped per-(query, url, attempt): distinct URLs and
-        # retries get distinct exits (reliability), and the same URL across
-        # different research sessions still can't be linked to one exit
-        # (anonymity — the property the old verbatim-forward provided).
-        try:
-            from urllib.parse import urlparse as _urlparse
-            _qid = (_urlparse(tor_proxy).username or "") if tor_proxy else ""
-        except Exception:
-            _qid = ""
-        _fetch_salt = ("f" + _qid)[:16] if _qid else "fetch"
-        for attempt in range(_FETCH_ATTEMPTS):
-            proxy = _proxy_for_attempt(tor_proxy, url, attempt, salt=_fetch_salt)
-            try:
-                res = await _cancel_safe_wait_for(      # §4TB: was asyncio.wait_for (drops a cancel on 3.10)
-                    helper_fetch_url_content(url, proxy_override=proxy,
-                                             renew_identity=False, **_fetch_kw),
-                    # Outer budget ABOVE the client's own 20s timeout so the
-                    # client returns its (cleaner) error first — previously
-                    # 15s < 20s guillotined slow-but-live Tor fetches.
-                    timeout=_FETCH_ATTEMPT_TIMEOUT,
-                )
-                if isinstance(res, str) and is_bot_check_page(res):
-                    # §4NJ: the WAF's "please wait, verifying" page is not the
-                    # document — a failed fetch (retried on the next circuit)
-                    last = f"Error: bot-check page from {url} (the site asked to verify a browser)"
-                    if attempt + 1 < _FETCH_ATTEMPTS:
-                        await asyncio.sleep(0.5)
-                    continue
-                # §4PD: a failure is the fetcher's TYPE (`FetchError`), never the
-                # page's first word — "Error handling in Python" is a page
-                if isinstance(res, str) and not isinstance(res, _FetchError):
-                    _thin = len(flat_text(res))
-                    if _thin < RESEARCH_THIN_PAGE_CHARS:
-                        # §4UN-deep m8: a script-only shell, a consent wall or a
-                        # stub is not the document — a failed fetch, so the slot
-                        # is backfilled (it was distilled to "nothing relevant").
-                        # r1: one fresh circuit first (consent walls vary by exit)
-                        last = (f"Error: page too thin to be the document ({_thin} chars of text — a "
-                                f"script-only, consent or stub page) at {url}")
-                        if attempt + 1 < _FETCH_ATTEMPTS:
-                            await asyncio.sleep(0.5)
-                        continue
-                    _m = getattr(res, "meta", None)
-                    if isinstance(_m, dict):
-                        _page_meta[url] = _m
-                    return str(res)
-                last = res if isinstance(res, str) else str(res)
-                if not _fetch_error_is_retryable(last):
-                    break
-            except asyncio.TimeoutError:
-                last = f"Error: Fetch of {url} timed out after {_FETCH_ATTEMPT_TIMEOUT:.0f}s"
-            except Exception as e:
-                last = f"Error: {e}"
-            if attempt + 1 < _FETCH_ATTEMPTS:
-                await asyncio.sleep(0.5)
-        # §4NJ r1: the helper also says "Error reading …" / "Error fetching …"
-        # (no colon) — `process_url` only knew "Error:", so those reached the
-        # distiller as page text and their slot was never backfilled
-        if isinstance(last, str) and last.lstrip().startswith("Error") \
-                and not last.lstrip().startswith("Error:"):
-            last = "Error: " + last.lstrip()
-        return _FetchError(last)                           # §4PD: a failure is a TYPE downstream
+    def _about(url):
+        return page_about(_result_titles.get(url, ""), _page_meta.get(url))
 
-    def _extract_prompt(q, safe_text):
-        return extract_prompt(q, safe_text, question or "")
+    def _extract_prompt(q, safe_text, url):
+        return extract_prompt(q, safe_text, question or "", about=_about(url))
 
     def _finish_extract(content, url):
         """§4UN-deep: an onion address the page does not hold is dropped (the
@@ -5891,7 +6099,7 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
         except Exception:  # noqa: BLE001
             pass
         try:
-            content = mark_unsupported_numbers(content, _full_texts.get(url, ""), context=_number_context)
+            content = mark_unsupported_numbers(content, _full_texts.get(url, ""), context=f"{_number_context} {_about(url)}")
         except Exception:  # noqa: BLE001
             pass
         return content
@@ -5920,7 +6128,8 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
         url = str(url)
         short_url = (url[:35] + "..") if len(url) > 35 else url
         pretty_log("Parsing Data", url, icon=Icons.TOOL_FILE_R)
-        text = await _fetch_with_timeout(url)
+        _started = _early.pop(url, None)
+        text = await (_started if _started is not None else _fetch_with_timeout(url))
 
         # ⚠ A FAILED FETCH MUST NOT REACH THE DISTILLER. `text` is the
         # error STRING on failure ("Error: Fetch of <url> timed out
@@ -6054,7 +6263,7 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
         _page_texts[url] = (safe_text, _tokens, getattr(plan, "predicted_s", 0.0))   # §4NK recheck
         payload = {
             "model": model_name,
-            "messages": [{"role": "user", "content": _extract_prompt(query, safe_text)}],
+            "messages": [{"role": "user", "content": _extract_prompt(query, safe_text, url)}],
             "temperature": 0.0,
             "max_tokens": _tokens
         }
@@ -6124,6 +6333,10 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
                 # §4UN-deep m11: the worker hit its output limit mid-answer
                 preview += ("\n[extract cut: the extractor reached its output limit — later facts on "
                             "this page may be missing]")
+            _part = read_part_note(len(safe_text), len(text) if len(text) > _chars else 0)
+            if _part:
+                _head = (f"### SOURCE: {url}\n" + page_meta_line(
+                    _result_titles.get(url, ""), {**(_page_meta.get(url) or {}), "read_part": _part}) + "\n")
         except Exception as _sum_exc:
             # ⚠ SAY SO. This was a bare `except Exception:` with no
             # log at all, so every degradation here was invisible:
@@ -6242,7 +6455,12 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
                         f"({type(_url_exc).__name__})\n")
 
     _slots = await run_research_slots(urls, _reserve_urls, _bounded,
-                                      phase_deadline=_phase_deadline, min_budget_s=_MIN_URL_BUDGET_S)
+                                      phase_deadline=_phase_deadline, min_budget_s=_MIN_URL_BUDGET_S,
+                                      refill=lambda slots, left: refill_count(
+                                          slots, left - RESEARCH_ASSEMBLY_S,
+                                          fetch_s=_FETCH_ATTEMPTS * _FETCH_ATTEMPT_TIMEOUT + 0.5,
+                                          distill_s=RECHECK_MIN_BUDGET_S, width=_FETCH_WIDTH,
+                                          recheck_s=RECHECK_MIN_BUDGET_S + _QUEUE_ALLOWANCE_S))
     urls, page_contents, _lost, _n_slots, _failed_slots, _replaced = slot_coverage(_slots)
     _recheck_line = ""
     _pre_loaded = [c for c in page_contents if isinstance(c, str) and not source_block_failed(c)]
@@ -6293,12 +6511,15 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
     # r1: only a judgement on the COVERAGE that exists — with sources lost,
     # two empty pages are not "no relevant facts" (the coverage banner says so)
     _no_facts = research_no_facts(bool(llm_client), _loaded, _degraded, _failed_slots, _lost)
+    _in_part = sum(1 for c in _loaded if block_read_in_part(c))
     if _no_facts:
         # §4NJ: every source that loaded said "nothing relevant" — the report
         # read as a success and the model answered from snippets and memory
         _banner += (
             f"{NO_FACTS_BANNER_HEAD} none of the {len(_loaded)} sources that loaded had facts "
-            f"relevant to the query. Do not present an answer as researched: try a narrower or "
+            f"relevant to the query"
+            + (f" ({_in_part} of them a long page read only in part)" if _in_part else "") +
+            f". Do not present an answer as researched: try a narrower or "
             f"differently worded query, open a specific page, or say what could not be found.]\n\n")
     full_report = _banner + _recheck_line + research_report_body(valid_contents, bool(llm_client))
     # Workspace research dedup: record every URL we pulled so a later
