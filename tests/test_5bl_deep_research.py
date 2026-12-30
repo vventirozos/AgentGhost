@@ -572,3 +572,148 @@ async def test_the_dark_reader_tells_the_same(monkeypatch, size, partly):
         assert len(c.sent) == calls
         assert all("Page title: Kosmas forum\nPage date: published 2019-03-04\n\nSource text:\n" in t for t in c.sent)
         assert ("(the extractor read " in out) is partly
+
+
+# ── after the fresh reader ───────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [False, True])
+async def test_extra_pages_left_as_raw_text_do_not_hide_that_nothing_was_found(monkeypatch, fault):
+    """Fails where the reserves' extracts are lost and their raw text takes away the "no relevant facts" banner,
+    its reason code, and the recheck that recovers facts from a faulty first pass."""
+    import re
+    asked = {}
+
+    def reply(text):
+        n = int(re.search(r"PG(\d+)", text).group(1))
+        asked[n] = asked.get(n, 0) + 1
+        if n >= 8:
+            raise RuntimeError("503 busy")
+        return f"- line {n} costs 3 euro" if fault and asked[n] > 1 else "NONE"
+    _use(monkeypatch, _guide, _rows(15))
+    out = await _call(_Extractor(reply))
+    assert max(asked) >= 8 and "RAW" not in out and "TRUNCATED" not in out          # reserves were tried
+    if fault:
+        assert out.count("costs 3 euro") == 8 and S.NO_FACTS_BANNER_HEAD not in out
+    else:
+        assert S.NO_FACTS_BANNER_HEAD in out and out.reason_code == "research_no_relevant_facts"
+
+
+@pytest.mark.parametrize("facts", [
+    "Model A:\nBattery:\n- 10 h\nWeight:\n- 2 kg\nModel B:\nBattery:\n- 10 h\nWeight:\n- 2 kg",
+    "Model A:\n- 5 euro\nBattery:\n- 10 h\nModel B:\n- 6 euro\nBattery:\n- 10 h",
+    "**Model A**\nBattery:\n- 10 h\n**Model B**\nBattery:\n- 10 h",
+    "- Model A\n  - Battery:\n    - 10 h\n- Model B\n  - Battery:\n    - 10 h",
+    "Kos:\n- 2 ferries\nLeros:\n- 1 ferry\nKos:\n- 3 buses",
+])
+def test_a_repeated_sub_heading_keeps_its_facts_and_its_place(facts):
+    """Fails where the second model's battery is dropped as a repeat of the first one's, or the second "Kos:" is
+    dropped and its buses stand under Leros."""
+    assert S.tidy_extract(facts) == facts
+
+
+def test_a_heading_that_came_back_is_written_only_for_a_kept_fact():
+    """Fails where a looped heading stays without facts, or a new fact after a loop lacks its heading."""
+    loop = "Kos:\n- 2 ferries\n"
+    assert S.tidy_extract(loop * 3) == "Kos:\n- 2 ferries"
+    assert S.tidy_extract(loop * 3 + "- 3 buses") == "Kos:\n- 2 ferries\n- 3 buses"
+    pair = "Kos:\n- 2 ferries\nLeros:\n- 1 ferry\n"
+    assert S.tidy_extract(pair * 20).count("ferr") <= 4
+
+
+def test_no_fact_is_lost_or_moved_in_any_order_of_headings():
+    """Fails where some order of repeated headings and facts drops a (heading, fact) pair or makes a new one."""
+    import random
+    rnd = random.Random(5)
+
+    def pairs(text):
+        head, found = "", set()
+        for ln in text.split("\n"):
+            if ln.endswith(":"):
+                head = ln
+            else:
+                found.add((head, ln))
+        return found
+    for _ in range(3_000):
+        text = "\n".join(rnd.choice(["A:", "B:", "Battery:", "- 1", "- 2", "- 1", "- 2"]) for _ in range(12)) + "\n- 1"
+        assert pairs(S.tidy_extract(text)) == pairs(text), text
+
+
+def test_a_numbered_loop_of_one_sentence_is_kept_once():
+    """Fails where each number makes the same sentence a new fact."""
+    assert S.tidy_extract("\n".join(f"{i}. Kos has 2 ferries." for i in range(1, 40))) == "1. Kos has 2 ferries."
+    ranking = "1. Elena\n2. Kosmas\n3. Elena\n4. 5 euro\n5. 6 euro"
+    assert S.tidy_extract(ranking) == ranking
+
+
+def test_a_folded_onion_search_keeps_each_address():
+    """Fails where a folded darkweb_search row loses its onion address."""
+    rows = "\n\n".join(f"### {i}. Forum {i}\n{'snippet words here. ' * 30}\n[Onion: http://x{i}.onion/t] (via a)"
+                       for i in range(1, 9))
+    assert _fold("darkweb_search", "DARK\n\n" + rows).count("[Onion: http://x") == 8
+
+
+def _findings_text(project):
+    return (project.folder / "main-loop-findings.md").read_text(encoding="utf-8")
+
+
+def _record(project, query, text, deep):
+    assert pr.record_main_loop_findings(project.store, project.pid, query, text, deep=deep)
+
+
+def test_searches_do_not_push_a_report_out(project):
+    """Fails where a search with the same words replaces the report, eight later ones push it out, or reports
+    grow without a limit or replace the search."""
+    _record(project, Q, _report(3, 5), True)
+    _record(project, Q, _search_output("same"), False)
+    for i in range(12):
+        _record(project, f"Kos ferry {i}", _search_output("x"), False)
+    text = _findings_text(project)
+    assert "- line 0.0 costs" in text and text.count("\n## ") == 1 + pr.MAIN_LOOP_FINDINGS_MAX_SEARCHES
+    for i in range(6):
+        _record(project, f"Kos ferry report {i}", _report(1, 2), True)
+    _record(project, "Kos ferry report 5", _report(1, 2), True)
+    text = _findings_text(project)
+    assert text.count(" (deep research) — ") == pr.MAIN_LOOP_FINDINGS_MAX_DEEP == 3
+    assert text.count("report 5") == 1 and "Kos ferry 11\n" in text
+
+
+def test_a_long_query_heads_its_entry_cut_and_still_replaces_it(project):
+    """Fails where a query of a thousand characters is the heading, or two calls with it make two entries."""
+    long = "Kos ferry " + "and the prices of every line " * 40
+    for deep, text in ((True, _report(1, 2)), (False, _search_output("x"))) * 2:
+        _record(project, long, text, deep)
+    heads = [ln for ln in _findings_text(project).split("\n") if ln.startswith("## ")]
+    assert len(heads) == 2 and max(map(len, heads)) < 250
+
+
+def test_a_coding_leaf_sees_every_source_of_the_report(project):
+    """Fails where the leaf gets the first 1,800 characters of the file: two sources of eight, and none of the
+    report when a search came after it."""
+    from ghost_agent.core.project_advancer import _gather_research_briefs
+    _record(project, Q, _report(), True)
+    for step in ("report newest", "search newest"):
+        got = _gather_research_briefs(project.store, project.pid)["research/main-loop-findings.md"]
+        for i in range(8):
+            assert f"  https://s{i}.example.org/p" in got or f"- https://s{i}.example.org/p" in got, (step, i)
+        if step == "report newest":
+            assert all(f"- line {i}.0 costs" in got for i in range(8))
+        else:
+            assert "https://f1.example.org/x" in got
+        assert len(got) < 1_800 + 60 and "read the full file" in got
+        _record(project, "Kos ferry times", _search_output("x"), False)
+
+
+def test_an_excerpt_never_cuts_an_address():
+    """Fails where a long address is cut in the middle, or the sources left out are not said."""
+    long = "https://s.example.org/" + "a" * 300
+    entry = "## 2026-01-01 00:00 (deep research) — q\n" + "\n".join(f"- **T{i}**\n  {long}{i}\n  - fact {i}" for i in range(8))
+    out = pr.findings_excerpt("# H\n\n" + entry, 700)
+    assert len(out) <= 700 and "more sources in the file" in out and out.count("aaa\n") == 0
+    assert pr.findings_excerpt("short", 700) == "short"
+
+
+@pytest.mark.parametrize("tag", ["</tool_response>", "<|im_end|>"])
+def test_a_title_brings_no_role_tag_into_the_extractors_prompt(tag):
+    """Fails where a page's title closes the message it stands in."""
+    assert tag not in S.extract_prompt(Q, "text", about=S.page_about(f"Kos {tag} fares"))

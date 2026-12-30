@@ -479,6 +479,12 @@ MAIN_LOOP_FINDINGS_SLUG = "main-loop-findings"
 MAIN_LOOP_FINDINGS_TOPIC = "Main-loop search findings (auto)"
 MAIN_LOOP_FINDINGS_MAX_SEARCHES = 8
 MAIN_LOOP_FINDINGS_MAX_RESULTS = 5
+#: §5BL: deep_research entries kept beside the searches, on their own count
+MAIN_LOOP_FINDINGS_MAX_DEEP = 3
+#: the longest query an entry is headed and compared by
+MAIN_LOOP_FINDINGS_QUERY_CHARS = 200
+#: stands before the " — " of a deep entry's heading, where no query can write it
+_DEEP_ENTRY_MARK = " (deep research)"
 MAIN_LOOP_FINDINGS_SNIPPET_CHARS = 200
 _FINDINGS_HEADER = (
     "# Main-loop search findings (auto)\n\n"
@@ -655,7 +661,7 @@ def parse_deep_report(output: str) -> List[Dict[str, Any]]:
 def _render_deep_finding(query: str, sources: List[Dict[str, Any]], ts: float) -> str:
     """One deep_research call as an entry of the findings file. Every fact is indented, so a page's own "## …"
     line never opens an entry."""
-    lines = [f"## {datetime.datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M')} — {query.strip()}"]
+    lines = [f"## {datetime.datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M')}{_DEEP_ENTRY_MARK} — {query.strip()}"]
     for r in sources:
         lines.append(f"- **{r['title']}**" + (f" — {r['date']}" if r["date"] else "") + f"\n  {r['url']}")
         used = 0
@@ -692,11 +698,68 @@ def _entry_query(entry: str) -> str:
     return first.split(" — ", 1)[1].strip().lower() if " — " in first else first.lower()
 
 
+def _entry_is_deep(entry: str) -> bool:
+    return entry.split("\n", 1)[0].split(" — ", 1)[0].endswith(_DEEP_ENTRY_MARK)
+
+
+def _entry_in(entry: str, room: int) -> str:
+    """An entry of the findings file in at most ``room`` characters, the room split evenly over its sources: each
+    keeps its address whole and as much of its title and facts as its share holds."""
+    if len(entry) <= room:
+        return entry.rstrip()
+    head, *sources = re.split(r"\n(?=- \*\*)", entry.rstrip())
+    out, left = [head], room - len(head)
+    for i, src in enumerate(sources):
+        share = left // (len(sources) - i) - 1
+        lines = src.split("\n")
+        url = next((ln for ln in lines if ln.startswith("  http")), "")
+        facts = [ln for ln in lines[1:] if ln is not url]
+        m = re.match(r"- \*\*(.*)\*\*(.*)", lines[0])
+        title, tail = (m.group(1)[:40], m.group(2)) if m else ("", lines[0])
+        block = f"- **{title}**" + (tail[:27] if facts else tail[:max(0, share - len(title) - len(url) - 8)]) + "\n" + url
+        if len(block) > share:
+            block = f"-{url[1:]}"
+        for fact in facts:
+            free = share - len(block) - 1
+            if free < 20:
+                break
+            block += "\n" + (fact if len(fact) <= free else fact[:free - 1] + "…")
+        if len(block) > share:                     # not even the address fits: said, never cut
+            out.append(f"(+{len(sources) - i} more sources in the file)")
+            break
+        out.append(block)
+        left -= len(block) + 1
+    return "\n".join(out)
+
+
+def findings_excerpt(text: str, limit: int) -> str:
+    """§5BL: the head of the findings file as a coding leaf reads it. The newest entry and the newest
+    deep_research entry share the room, each spread over its sources (a plain cut showed two sources of eight);
+    what they leave goes to the next entries that fit whole."""
+    entries = _split_findings(text)
+    if len(text) <= limit or not entries:
+        return text[:limit].rstrip()
+    first = [0] + [i for i, e in enumerate(entries) if _entry_is_deep(e)][:1]
+    first = sorted(set(first))
+    left, out = limit, {}
+    for n, i in enumerate(sorted(first, key=lambda i: len(entries[i]))):
+        out[i] = _entry_in(entries[i], left // (len(first) - n) - 2)
+        left -= len(out[i]) + 2
+    for i, e in enumerate(entries):
+        if i not in out:
+            if len(e) + 2 > left:
+                break
+            out[i] = e.rstrip()
+            left -= len(e) + 2
+    return "\n\n".join(out[i] for i in sorted(out))[:limit]
+
+
 def record_main_loop_findings(store, project_id: str, query: str, output: str,
                               *, ts: Optional[float] = None, deep: bool = False) -> Optional[str]:
     """``deep``: ``output`` is a deep_research report (§5BL). Append a relevant main-loop search to the project's
     ``research/main-loop-findings.md`` (newest first; a repeated query
-    replaces its own entry; the newest ``MAIN_LOOP_FINDINGS_MAX_SEARCHES``
+    replaces its own entry, never one of the other kind; the newest ``MAIN_LOOP_FINDINGS_MAX_SEARCHES``
+    searches and ``MAIN_LOOP_FINDINGS_MAX_DEEP`` reports
     survive) and keep the research index in step. Returns the project-
     relative path when written, else None. Never raises."""
     try:
@@ -721,10 +784,17 @@ def record_main_loop_findings(store, project_id: str, query: str, output: str,
                         .decode("utf-8", "replace") if path.exists() else "")
         except ValueError:             # a symlink planted at the findings file
             return None
-        entries = [e for e in _split_findings(existing)
-                   if _entry_query(e) != query.lower()]
+        query = query[:MAIN_LOOP_FINDINGS_QUERY_CHARS].rstrip()
+        entries = [e for e in _split_findings(existing) if _entry_is_deep(e) != deep
+                   or _entry_query(e)[:MAIN_LOOP_FINDINGS_QUERY_CHARS].rstrip() != query.lower()]
         entries.insert(0, (_render_deep_finding if deep else _render_finding)(query, results, ts))
-        entries = entries[:MAIN_LOOP_FINDINGS_MAX_SEARCHES]
+        room = {True: MAIN_LOOP_FINDINGS_MAX_DEEP, False: MAIN_LOOP_FINDINGS_MAX_SEARCHES}
+        kept = []
+        for e in entries:                  # newest first, each kind on its own count
+            room[_entry_is_deep(e)] -= 1
+            if room[_entry_is_deep(e)] >= 0:
+                kept.append(e)
+        entries = kept
         text = _FINDINGS_HEADER + "\n" + "\n".join(entries)
         # atomic, and still never through a link: the temp file is written
         # nofollow, and rename REPLACES a link at the name, never its target

@@ -4985,8 +4985,11 @@ async def run_research_slots(urls, reserves, bounded, *, phase_deadline: float,
     pretty_log(tag, f"{len(empty)} page(s) held nothing for the query — reading {more} more", icon=Icons.TOOL_DEEP)
 
     async def _again(slot, url):
+        # an extra page counts when it was extracted or failed to load. As raw text it would hide that no page
+        # held anything: the banner, its reason code and the recheck all look for "every page said nothing"
         block = await bounded(url)
-        if _NOT_ATTEMPTED_MARK not in block_body(block)[:80]:
+        if _NOT_ATTEMPTED_MARK not in block_body(block)[:80] and (
+                source_block_failed(block) or _EXTRACT_HEAD in block):
             slot.append((url, block))
     await asyncio.gather(*[_again(s, u) for s, u in zip(empty, queue[:more])], return_exceptions=True)
     return slots
@@ -5026,32 +5029,54 @@ def _fact_key(line: str) -> str:
     return " ".join(_BULLET_MARK_RE.sub("", str(line or "")).casefold().split()).rstrip(".")
 
 
-def _opens_a_list(line: str, following: str) -> bool:
-    """Is ``line`` the heading of the lines after it? It ends with a colon, is a markdown heading, stands above
-    a deeper line, or is a plain line above a bulleted one."""
+def _names_a_list(line: str) -> bool:
+    """Is ``line`` a heading by its own look: a closing colon, or a markdown heading?"""
     bare = line.strip().rstrip("*_ ")
-    if bare.endswith(":") or bare.startswith("#"):
+    return bare.endswith(":") or bare.startswith("#")
+
+
+def _opens_a_list(line: str, following: str) -> bool:
+    """Is ``line`` the heading of the lines after it? It looks like one (`_names_a_list`), stands above a deeper
+    line, or is a plain line above a bulleted one or above a heading."""
+    if _names_a_list(line):
         return True
     if not following:
         return False
     if len(following) - len(following.lstrip()) > len(line) - len(line.lstrip()):
         return True
-    return not _BULLET_RE.match(line).group(0).strip() and bool(_BULLET_RE.match(following).group(0).strip())
+    return not _BULLET_RE.match(line).group(0).strip() and (
+        bool(_BULLET_RE.match(following).group(0).strip()) or _names_a_list(following))
+
+
+def _numbered_again(line: str, before: str) -> bool:
+    """Is ``line`` a list item that repeats the line directly before it under the next number? (An extractor in a
+    loop wrote one sentence 39 times, numbered.) Names that come back later in a ranking are not."""
+    mark = _BULLET_RE.match(line).group(0)
+    same = _fact_key(line[len(mark):])
+    return any(c.isdigit() for c in mark) and bool(same) and same == _fact_key(_BULLET_RE.sub("", before))
 
 
 def tidy_extract(text: str) -> str:
     """§4UY N15: an extractor's answer as it goes into a report — the "nothing relevant" sentinel (`NONE`)
     removed from an answer that ALSO holds facts (live: facts, then a literal "NONE" line, read as a
     source that both had and did not have facts), and a fact repeated word for word kept once. An answer
-    that is only the sentinel stays exactly "NONE". §5BL: the same words under another heading are another
-    fact ("Model A: / - 89 euro / Model B: / - 89 euro")."""
+    that is only the sentinel stays exactly "NONE".
+
+    §5BL: the same words under another heading are another fact. A heading is told apart by its words AND the
+    headings since it last appeared: "Battery:" after "Model B:" is not the one after "Model A:", whatever the
+    indentation (unsure means kept: a loop of several headings may stay twice, never a fact be lost). A heading
+    that comes back is written again once a kept line follows it, so no fact moves under another one."""
     lines = str(text or "").split("\n")
     content = [ln for ln in lines if ln.strip() and not _SENTINEL_LINE_RE.match(ln)]
     if not content:
         return "NONE" if any(_SENTINEL_LINE_RE.match(ln) for ln in lines if ln.strip()) else str(text or "")
     out: List[str] = []
     seen = set()
-    heading, nth = "", -1
+    heading: tuple = ("", frozenset())
+    since: Dict[str, set] = {}                 # heading → the headings after its last appearance
+    before: set = set()                        # every heading so far
+    held: Dict[str, str] = {}                  # headings that came back, not written yet
+    stands, nth = "", -1                       # the heading the last written line stands under
     for ln in lines:
         if not ln.strip():
             out.append(ln)
@@ -5061,13 +5086,25 @@ def tidy_extract(text: str) -> str:
         nth += 1
         k = _fact_key(ln)
         if k and _opens_a_list(ln, content[nth + 1] if nth + 1 < len(content) else ""):
-            heading, k = k, ("", k)
-        else:
-            k = (heading, k) if k else None
-        if k and k in seen:
-            continue
-        if k:
-            seen.add(k)
+            heading = (k, frozenset(since.get(k, before)))
+            for others in since.values():
+                others.add(k)
+            since[k] = set()
+            before.add(k)
+            if heading in seen:
+                held.pop(k, None)
+                held[k] = ln
+                continue
+            seen.add(heading)
+        elif k:
+            if (heading, k) in seen or (nth and _numbered_again(ln, content[nth - 1])):
+                continue
+            seen.add((heading, k))
+        if next(iter(held), None) == stands:
+            held.pop(stands, None)             # it is still the heading the last written line stands under
+        out.extend(held.values())
+        held.clear()
+        stands = heading[0]
         out.append(ln)
     return "\n".join(out).strip("\n")
 
@@ -5141,12 +5178,12 @@ def extract_prompt(query: str, safe_text: str, question: str = "", about: str = 
     (numbers, names and dates copied exactly, nothing added), a fact's as-of date kept with it (M2), and ONE
     exact answer for "nothing relevant" (`NONE`) instead of a refusal sentence in the worker's own words.
     §5BL: ``about`` (`page_about`) stands before the source text — "It costs 89 euro" of a page titled
-    "X200 review" is a fact about the X200, and "this year" on a page of 2019 is 2019. Its role tags are inert
-    already (`page_meta_line` writes "/" for "|")."""
+    "X200 review" is a fact about the X200, and "this year" on a page of 2019 is 2019."""
     # §5BD M4: the page is text inside a user message here, so its role tags are made inert as in a tool result
     # (a plain-text file now keeps every "<…>" it holds)
     from ..utils.prompt_safety import defuse_text
     safe_text = defuse_text(str(safe_text or ""), tool="deep_research")
+    about = defuse_text(str(about or ""), tool="deep_research")
     named = ("The page's title and date stand before the text: use them only to say which thing or which year a "
              "fact is about. " if about else "")
     q = " ".join(str(query or "").split())

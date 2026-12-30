@@ -171,7 +171,10 @@
   <p>
     <strong>deep_research is kept there too</strong> (&sect;5BL): each source that held facts, with its
     title, date, address and up to <code>DEEP_FINDINGS_SOURCE_CHARS</code> (1,200) characters of its facts,
-    under the same relevance rule and exclusions. Pages that failed, held nothing or are there only as raw
+    under the same relevance rule and exclusions. Reports have their own count
+    (<code>MAIN_LOOP_FINDINGS_MAX_DEEP</code> = 3): a search never replaces one or pushes it out. A query is cut
+    to 200 characters in an entry's heading. A coding leaf's excerpt (<code>findings_excerpt</code>) shares its
+    room between the newest entry and the newest report and spreads it over their sources, addresses whole. Pages that failed, held nothing or are there only as raw
     text are left out. Outside a project no file is written, and a fact check writes none.
   </p>
   <p>

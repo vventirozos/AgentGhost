@@ -429,7 +429,7 @@ class ContextManager:
     _RESEARCH_TOOLS = frozenset({"deep_research", "darkweb_research", "web_search", "darkweb_search"})
 
     #: lines of a source's block that are not its text: always kept
-    _RESEARCH_KEEP = ("[PAGE]", "URL: ", "[Source: ", "[EDGE EXTRACTED FACTS]", "READ FROM PAGES", "NOTE", "[⚠",
+    _RESEARCH_KEEP = ("[PAGE]", "URL: ", "[Source: ", "[Onion: ", "[EDGE EXTRACTED FACTS]", "READ FROM PAGES", "NOTE", "[⚠",
                       "(saved to ")
 
     @classmethod

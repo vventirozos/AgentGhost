@@ -203,6 +203,7 @@ def _gather_research_briefs(store, project_id: str, *, max_briefs: int = 4,
     build target). Returns ``{path: head_excerpt}`` (head only — a brief is for
     consulting, not reproducing). Never raises — returns {} on any problem.
     """
+    from .project_research import MAIN_LOOP_FINDINGS_FILE, findings_excerpt
     root = getattr(store, "sandbox_root", None)
     pid = str(project_id or "").strip().lower()
     if not root or not pid:
@@ -223,11 +224,14 @@ def _gather_research_briefs(store, project_id: str, *, max_briefs: int = 4,
                     continue
                 rel = (Path(dirpath) / fn).relative_to(base).as_posix()
                 try:
+                    _findings = fn == MAIN_LOOP_FINDINGS_FILE
                     content = read_text_nofollow(fn, dir_fd=_dfd, errors="replace",
-                                                 max_bytes=4 * int(per_brief_chars) + 4)   # §4XC leftovers
+                                                 max_bytes=(256_000 if _findings          # §5BL: spread, not cut
+                                                            else 4 * int(per_brief_chars) + 4))   # §4XC leftovers
                 except (OSError, ValueError):
                     continue
-                excerpt = content[:per_brief_chars].rstrip()
+                excerpt = (findings_excerpt(content, per_brief_chars) if _findings
+                           else content[:per_brief_chars].rstrip())
                 if len(content) > per_brief_chars:
                     excerpt += "\n…(brief truncated — read the full file if needed)"
                 remaining = budget_chars - total
