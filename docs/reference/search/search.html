@@ -636,6 +636,9 @@
     <li><strong>4get's date</strong> (unix seconds, or null) starts the snippet: &ldquo;Dated 2026-11-19.&rdquo; Anything that is not clearly a date is left out (<code>_result_date</code>).</li>
     <li><strong>A hung page.</strong> Once one page can be used, the other gets <code>WEB_READ_SECOND_WAIT_S</code> (3 s), not the rest of the 12 s. The NOT READ line gives the real time.</li>
     <li><strong>A repeated search</strong> gets the pages that were read back, not only the first 2,000 characters of the list (<code>fetch_memo._pages_read</code>).</li>
+    <li><strong>A repeated <code>deep_research</code> after folding.</strong> When the report no longer stands whole in the conversation, the repeat gives the whole report again (up to 80,000 characters, both ends of a longer one); nothing is searched twice. <code>fetch_memo.forget_folded</code> compares the text, and only when that call is repeated.</li>
+    <li><strong>The wanted site's own pages.</strong> Rows from a <code>site:</code> host are never hidden as off-topic; those that match no word stand after the site's other rows.</li>
+    <li><strong>Names with a dot.</strong> &ldquo;node.js&rdquo; was only the ordinary word &ldquo;node&rdquo;. A name with a dot is also found joined (&ldquo;nodejs/node&rdquo;) and then counts as one more matching word (<code>_dotted_names</code>); a page without it loses nothing.</li>
     <li><strong>Engine check.</strong> Fewer than <code>CLEAR_MIN_TRIED</code> (10) finished tries say nothing about an engine, and a batch that was read but did not fit the question counts as an answer.</li>
     <li><strong>Pins:</strong> <code>tests/test_5bl_web_search.py</code>.</li>
   </ul>

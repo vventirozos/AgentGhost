@@ -1144,12 +1144,31 @@ def _carries_subject(result: Dict, tokens: List[str]) -> bool:
     return not parts.isdisjoint(words)
 
 
+#: §5BL: a name with a dot inside ("node.js", "asp.net", "example.org"); no number, no abbreviation of single letters
+_DOTTED_NAME_RE = re.compile(r"(?<![\w.])[^\W\d_]{2,}(?:\.[^\W_]{2,})+(?!\w)", re.UNICODE)
+
+
+def _dotted_names(query: str) -> List[str]:
+    """The query's names with a dot, folded. As words "node.js" was only "node", an ordinary word: the project's
+    own releases page, "Releases · nodejs/node", held one word in four of "latest stable node.js version"."""
+    return [n for n in dict.fromkeys(_DOTTED_NAME_RE.findall(_rel_fold(query))) if len(n.replace(".", "")) >= 5]
+
+
+def _names_written_joined(row: Dict, names: List[str]) -> List[str]:
+    """Those of ``names`` the row carries with or without the dot ("Node.js", "nodejs")."""
+    if not names:
+        return []
+    text = _rel_fold(f"{row.get('title') or ''} {row.get('body') or ''} {row.get('href') or row.get('url') or ''}")
+    return [n for n in names if re.search(r"(?<![^\W_])" + r"\.?".join(map(re.escape, n.split("."))) + r"(?![^\W_])", text)]
+
+
 def _score_rows(query: str, rows: List[Dict]) -> Optional[List[Tuple[int, Dict, bool, float]]]:
     """(index, row, passes, coverage) per row — the per-row relevance rule of `prune_off_topic`.
     None when the query is not judged (fewer than 2 content words)."""
     tokens = [t for t in _rel_tokens(query) if not _YEAR_RE.fullmatch(t)]
     if len(tokens) < 2:
         return None
+    names = _dotted_names(query)
     latin_query = _nonlatin_share(query) <= 0.3
     scored = []
     for i, r in enumerate(rows):
@@ -1159,6 +1178,11 @@ def _score_rows(query: str, rows: List[Dict]) -> Optional[List[Tuple[int, Dict, 
             continue
         cov = result_coverage(r, tokens)
         subject = _carries_subject(r, tokens)
+        named = _names_written_joined(r, names)
+        if named:                              # §5BL: judged as if the row spelled the name as the query does
+            r2 = {**r, "body": f"{r.get('body') or ''} {' '.join(named)}"}
+            cov = max(cov, result_coverage(r2, tokens + [n.replace(".", "") for n in named]))
+            subject = subject or _carries_subject(r2, tokens)
         # another script is dropped only when it does not name the subject:
         # a Greek page about the Latin-named thing is still the page
         ok = (cov >= _MIN_RESULT_COVERAGE or subject) and not (
@@ -3111,7 +3135,8 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
                     # the wave outright (measured 6.8% of all searches).
                     # Treat it as a LOSS so the remaining engines — and
                     # then the reformulation wave — still get their turn.
-                    if _results_are_off_topic(query, valid):
+                    _asked_site = bool(strict and strict.sites)  # §5BL: the owner named the site; its pages are not judged
+                    if not _asked_site and _results_are_off_topic(query, valid):
                         pretty_log(
                             "Search Off-Topic",
                             f"{engine} returned {len(valid)} result(s) with no "
@@ -3124,7 +3149,7 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
                         continue
                     valid = rank_on_topic(query, valid)          # §4IL: on-topic first
                     _soft = False
-                    if soft_low:
+                    if soft_low and not _asked_site:
                         try:
                             _soft = prune_off_topic(query, valid)[1]
                         except Exception:  # noqa: BLE001 — a relevance bug never sinks a wave
@@ -3543,13 +3568,19 @@ def _clean_for_cpp(text: str) -> str:
         pass
     return text.replace("{", "[").replace("}", "]").replace("<", "(").replace(">", ")")
 
-def _prune_and_log(query: str, results: List[Dict]) -> Tuple[List[Dict], bool]:
+def _prune_and_log(query: str, results: List[Dict], sites=()) -> Tuple[List[Dict], bool]:
     """§4MX: apply `prune_off_topic` to everything the engine returned (a
     dropped row in the top 8 is backfilled from below), and say what was
     dropped. Never raises — a pruning bug must not sink a search."""
     try:
         top = list(results or [])
         kept, low = prune_off_topic(query, top)
+        # §5BL: a page of the site the query asked for (`site:`) is never hidden as off-topic, only listed after the
+        # matching ones: "<museum> | official site" holds no word of "opening hours"
+        _own = [r for r in top if sites and _on_site(r.get("href") or r.get("url") or "", sites)]
+        if _own:
+            _have = {id(r) for r in kept}
+            kept, low = kept + [r for r in _own if id(r) not in _have], False
     except Exception:  # noqa: BLE001
         logger.debug("search prune skipped", exc_info=True)
         return list(results or []), False
@@ -3574,13 +3605,13 @@ def _title_and_address(r: Dict) -> str:
     return f"{title} <{link}>" if title else link
 
 
-def _prune_report(query: str, results: List[Dict]) -> Tuple[List[Dict], bool, str]:
+def _prune_report(query: str, results: List[Dict], sites=()) -> Tuple[List[Dict], bool, str]:
     """§4PD: `_prune_and_log` plus the line the MODEL gets — the operator's
     log said "dropped 7 of 12" while the model saw five results and no sign
     that anything was hidden; it could neither override the drop nor stop
     re-searching for what it had already been given."""
     top = list(results or [])
-    kept, low = _prune_and_log(query, top)
+    kept, low = _prune_and_log(query, top, sites)
     n = len(top) - len(kept)
     if n <= 0 or low:
         return kept, low, ""
@@ -4045,7 +4076,7 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
         results first, then (§4VA) the batch's Wikipedia rows — after the web
         rows, never instead of one — and the snippet-only rows last. (text, low)."""
         _wiki_in = [r for r in rows if is_wikipedia_row(r)] + wave_wikipedia(rows)
-        rows, low, pnote = _prune_report(query, [r for r in rows if not is_wikipedia_row(r)])
+        rows, low, pnote = _prune_report(query, [r for r in rows if not is_wikipedia_row(r)], _site_hosts)
         web = site_first(rows, _site_hosts)[:8]
         wiki = wikipedia_rows(query, _wiki_in, web, _typed)  # on topic for the ORIGINAL query; no page twice
         if low:

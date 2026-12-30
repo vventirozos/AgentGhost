@@ -12,6 +12,7 @@ import ghost_agent.tools.search as S
 from ghost_agent.core import fetch_memo, link_grounding as LG
 from ghost_agent.memory import search_canary as canary
 from ghost_agent.utils.stylometry import scrub_query
+from tests.test_5au_context import LIVE, loop, text_of, u  # noqa: F401 (loop: the fixture)
 
 
 def sp(*rows):
@@ -383,3 +384,133 @@ def test_a_phrase_and_a_plain_search_have_their_own_cache_entry(web):
     web.says["sp"] = (0, sp(HSF_BLOG))
     ask('"hot standby feedback" vacuum')
     assert "exact phrase" not in ask("hot standby feedback vacuum")[0]
+
+
+# ── a report after the context was folded ──────────────────────────────
+
+RKEY = ("deep_research", "kos ferries", "", "")
+REPORT = "\n".join(f"### SOURCE: https://s{i}.example.com/\nfact {i} about the ferries of Kos: {'word ' * 40}" for i in range(20))
+
+
+def _asked_again(messages, report=REPORT):
+    memo = {}
+    fetch_memo.remember(memo, RKEY, report)
+    fetch_memo.forget_folded(memo, messages, RKEY)
+    return memo, fetch_memo.repeat_result(memo, RKEY)
+
+
+def _tool(text):
+    return {"role": "tool", "name": "deep_research", "content": text}
+
+
+def test_a_folded_report_is_given_whole_again():
+    """Fails where a repeat gets the first 2,000 characters although the folding took the report out of the context."""
+    from ghost_agent.core.context_manager import ContextManager
+    folded = ContextManager()._summarize_tool_output(_tool(REPORT))
+    assert folded["content"] != REPORT
+    for messages in ([folded], [], [_tool(REPORT[:5000] + "\n[... 9 chars dropped by context budget enforcement ...]\n" + REPORT[-900:])],
+                     [{"role": "user", "content": REPORT}]):
+        assert REPORT in _asked_again(messages)[1]
+
+
+def test_a_report_that_still_stands_is_not_sent_twice():
+    """Fails where every repeat brings the whole report again: a note after it, or the repeat itself, counts as gone."""
+    memo, again = _asked_again([_tool(REPORT + "\n\n[Note: saved]")])
+    assert "fact 19" not in again and "From the earlier result" in again
+    _, whole = _asked_again([])
+    fetch_memo.forget_folded(memo, [_tool(whole)], RKEY)
+    assert "fact 19" not in fetch_memo.repeat_result(memo, RKEY)
+
+
+def test_a_very_long_report_keeps_both_ends():
+    """Fails where a report the agent cuts in the middle is called folded each time, or fills the context again."""
+    long = "".join(f"line {i} of the report\n" for i in range(9000))
+    in_context = long[:45000] + "\n...[TRUNCATED]...\n" + long[-45000:]
+    assert "line 8999" not in _asked_again([_tool(in_context)], long)[1]
+    again = _asked_again([], long)[1]
+    assert "line 0 " in again and "line 8999" in again and len(again) < fetch_memo.WHOLE_CHARS + 1000
+
+
+def test_other_calls_do_not_look_at_the_conversation():
+    """Fails where each tool call of a long conversation reads every message."""
+    class Loud(list):
+        def __iter__(self):
+            raise AssertionError("read")
+    memo = {}
+    fetch_memo.remember(memo, RKEY, REPORT)
+    for key in (None, ("web_search", "kos ferries", "", ""), ("deep_research", "other", "", "")):
+        fetch_memo.forget_folded(memo, Loud(), key)
+
+
+# ── the wanted site's own pages ────────────────────────────────────────
+
+def test_a_page_of_the_wanted_site_is_never_off_topic(web):
+    """Fails where the museum's own home page, in Greek, is hidden from a search inside the museum's site."""
+    home = ("Αρχική | Μουσείο | Επίσημος ιστοχώρος", "https://museum.example.org/", "Καλώς ήρθατε στο μουσείο")
+    hours = [(f"Opening hours {i}", f"https://museum.example.org/h{i}", "opening hours of the museum") for i in range(4)]
+    web.says["4g"] = (0, g4(home, *hours))
+    out, _ = ask("site:museum.example.org opening hours tickets")
+    assert "omitted as off-topic" not in out and out.index(hours[3][1]) < out.index("https://museum.example.org/]")
+    S._SEARCH_CACHE.clear()
+    web.says["4g"] = (0, g4(home))
+    out, _ = ask("site:museum.example.org opening hours tickets")
+    assert "[Limited to museum.example.org.]" in out and home[0] in out and S.LOW_RELEVANCE_NOTE not in out
+
+
+def test_other_sites_are_still_judged():
+    """Fails where a `site:` in the query lets every off-topic row through."""
+    rows = [{"title": f"kos ferry timetable {i}", "href": f"https://e.example.com/{i}", "body": ""} for i in range(3)]
+    rows.append({"title": "Garden chairs", "href": "https://chairs.example.com/", "body": "wood"})
+    kept, low, note = S._prune_report("kos ferry timetable", rows, ["port.example.org"])
+    assert len(kept) == 3 and "Garden chairs" in note and not low
+
+
+# ── names with a dot ───────────────────────────────────────────────────
+
+RELEASES = {"title": "Releases · nodejs/node - GitHub", "href": "https://github.com/nodejs/node/releases", "body": "Contribute to nodejs/node development."}
+
+
+def _passes(query, row):
+    return S._score_rows(query, [row])[0][2]
+
+
+def test_a_name_with_a_dot_is_found_joined():
+    """Fails where "node.js" is only the word "node": the project's own releases page was hidden, twice, live."""
+    assert _passes("latest stable node.js version", RELEASES)
+    assert _passes("asp.net session timeout default value setting", {"title": "ASPNET timeout", "href": "https://x.example.com/", "body": ""})
+    assert not _passes("latest stable node.js version", {"title": "Garden nodes", "href": "https://x.example.com/", "body": "a node of the plant"})
+    assert not _passes("latest stable node.js version", {"title": "Renodejsing", "href": "https://x.example.com/", "body": ""})
+
+
+@pytest.mark.parametrize("query,names", [("node.js 26", ["node.js"]), ("python 3.14 e.g. now", []), ("kos v1.2 end. next", []),
+                                         ("ASP.NET core", ["asp.net"]), ("vue.js vs next.js", ["vue.js", "next.js"])])
+def test_what_is_a_dotted_name(query, names):
+    """Fails where a version number or the end of a sentence is read as a name."""
+    assert S._dotted_names(query) == names
+
+
+def test_the_name_never_costs_a_page_its_place():
+    """Fails where the joined form is one more word to miss: a page with two words of six fell under the limit."""
+    row = {"title": "memory leak", "href": "https://x.example.com/", "body": ""}
+    assert _passes("node.js memory leak worker threads debugging", row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fold", [True, False])
+async def test_the_request_loop_gives_a_folded_report_back(loop, monkeypatch, fold):
+    """Fails where the loop answers the repeat without looking whether the report is still in the conversation."""
+    from unittest.mock import AsyncMock
+    from ghost_agent.core.context_manager import ContextManager
+    from ghost_agent.tools.outcome import ToolOutcome
+    r = loop(LIVE)
+    research = AsyncMock(side_effect=lambda **k: ToolOutcome.ok(REPORT))
+    r.agent.available_tools = {"deep_research": research}
+    if fold:
+        monkeypatch.setattr(ContextManager, "compress_if_needed", lambda self, messages, *a, **k: [
+            self._summarize_tool_output(m) if m.get("role") == "tool" and "ALREADY READ" not in str(m.get("content")) else m for m in messages])
+    call = [("deep_research", {"query": "kos ferries"})]
+    r.script = [call, call, "They leave at nine."]
+    assert await r.ask([u("Research the ferries of Kos.")]) == "They leave at nine."
+    assert research.call_count == 1
+    before, mark, last = text_of(r.sent[-1]).rpartition("ALREADY READ")
+    assert mark and ("fact 19 about" in last) is fold and ("fact 10 about" in before) is not fold
