@@ -5118,6 +5118,10 @@ def research_no_facts(has_llm: bool, loaded, degraded, failed_slots: int, lost: 
 NO_FACTS_BANNER_HEAD = "[⚠ NO RELEVANT FACTS:"
 
 
+#: what a page is read for when neither a query nor a question came with it (both research tools)
+NO_QUERY_TOPIC = "the main facts and news this page reports"
+
+
 def extract_prompt(query: str, safe_text: str, question: str = "") -> str:
     """The extractor's prompt — one text for deep_research and darkweb_research (§4NK). It stays strict
     ("ONLY the hard facts explicitly relevant": §4NK measured two looser variants on 72 judged pages, both
@@ -5131,7 +5135,9 @@ def extract_prompt(query: str, safe_text: str, question: str = "") -> str:
     safe_text = defuse_text(str(safe_text or ""), tool="deep_research")
     q = " ".join(str(query or "").split())
     ask = " ".join(str(question or "").split())
-    behind = f" (the question behind it: '{ask[:600]}')" if ask and ask != q else ""
+    # §5BL: pages named without a query were read for "relevant to this query: ''", and the answer was NONE
+    q = q or ask[:600] or NO_QUERY_TOPIC
+    behind = f" (the question behind it: '{ask[:600]}')" if ask and ask[:600] != q else ""
     return (f"Extract ONLY the hard facts explicitly relevant to this query: '{q}'{behind}. "
             f"Use only the source text below: copy numbers, names and dates exactly as written there, and "
             f"add nothing that is not in it. When the text says when a fact was true (an 'as of' date, a year, "

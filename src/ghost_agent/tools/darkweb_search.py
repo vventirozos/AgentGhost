@@ -2593,7 +2593,7 @@ async def _darkweb_research_core(
     query = _sanitize_query(query) if query else ""
     # what the extractor is asked about when the caller gave pages but no query
     question = " ".join(str(question or "").split())[:2000]
-    _topic = query or question or "the main facts and news this page reports"
+    _topic = query or question or _search.NO_QUERY_TOPIC
     _focus = _search.focus_terms(query, question)       # §5BD m6: what picks the parts of a long page
     tor_proxy = _normalize_tor_proxy(tor_proxy)
     pretty_log("Darkweb Research", (query + (f" + {len(_given)} given page(s)" if _given else ""))

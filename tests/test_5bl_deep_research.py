@@ -493,3 +493,24 @@ class _Loose:
 
     def __getattr__(self, name):
         return None
+
+
+# ── what the extractor is asked ──────────────────────────────────────────────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("question, asked", [
+    ("How many night staff has the port?", "relevant to this query: 'How many night staff has the port?'."),
+    (None, "relevant to this query: 'the main facts and news this page reports'."),
+])
+async def test_pages_without_a_query_are_read_for_the_question(monkeypatch, question, asked):
+    """Fails where the extractor is asked for facts relevant to '' and answers NONE for every page named."""
+    _use(monkeypatch, lambda u: "A page about the port of Kos. " * 20)
+    c = _Extractor(lambda t: "NONE")
+    await _call(c, query=None, question=question, urls=["https://a.example.org/p"])
+    assert c.sent and all(asked in t and "question behind it" not in t for t in c.sent)       # the recheck's too
+
+
+def test_a_query_still_carries_the_question_behind_it():
+    """Fails where the question replaces the query, or stands there twice."""
+    assert f"to this query: '{Q}' (the question behind it: 'How much?')." in S.extract_prompt(Q, "t", "How much?")
+    assert "behind it" not in S.extract_prompt(Q, "t", Q) and "behind it" not in S.extract_prompt("", "t", "x" * 900)
