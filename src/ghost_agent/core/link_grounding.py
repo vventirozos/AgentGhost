@@ -284,7 +284,8 @@ OUTPUT_FORM_RE = re.compile(
     r"\b(?:reply|respond|answer)\b(?:\s+back)?\s+(?:only|just|exactly)\s+with\b"
     r"|\b(?:reply|respond|answer)\b(?:\s+with)?\s+(?:only|just)\s+(?:the|a|one)\s+(?:number|word|name|value|figure|digit|letter|line)\b"
     r"|\b(?:just|only)\s+the\s+(?:number|word|name|value|figure|digits?)\b(?!\s+of\b)"
-    r"|\bone[- ]word answer\b"
+    r"|\bone[- ]word answer\b|\bjson\s+only\b"
+    r"|\bnothing else\b(?=\s*(?:please\b|$|[.!?;:,)\n]))"         # at the end of a clause ("with nothing else needed" is a topic)
     r"|\b(?:no|without)\s+(?:links?|urls?|citations?)\b"
     # r3: "no sources (please)", "without sources", "don't include (the) sources" — the word ends the clause
     # ("no sources of lithium" is a topic)
@@ -293,8 +294,9 @@ OUTPUT_FORM_RE = re.compile(
     r"(?:sources|links|urls|citations)\b", re.I)
 #: §5BL: a data format named in the request says nothing by itself ("can it read YAML?" lost its sources): it counts
 #: when the reply HAS that form (`_is_data`)
-_FORMAT_NAMED_RE = re.compile(r"\b(?:csv|yaml|xml)\b", re.I)
-_YAML_LINE_RE = re.compile(r"\s*(?:- )?[\w-]+:(?: .*)?|\s*- \S.*|---")
+_FORMAT_NAMED_RE = re.compile(r"\b(?:csv|tsv|ya?ml|xml|json)\b", re.I)
+_YAML_KEY = r"""(?:[\w./-]+|"[^"\n]*"|'[^'\n]*')"""
+_YAML_LINE_RE = re.compile(r"\s*(?:- +)*" + _YAML_KEY + r"\s*:(?:\s.*)?|\s*-(?: +\S.*)?|\s*#.*|---.*|\.\.\.")
 _PRIVATE_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home.arpa", ".ts.net", ".onion")
 
 
@@ -316,14 +318,40 @@ def is_public_source_url(url: str) -> bool:
 
 
 def _is_data(text: str) -> bool:
-    """A reply that is CSV, YAML or XML from its first line to its last."""
-    lines = [ln for ln in text.splitlines() if ln.strip()]
+    """A reply the owner copies into a file, asked for with a format named: CSV, YAML or XML from its first line to its
+    last, or mostly one code block. In doubt it is data: a missing list costs less than links inside a file."""
+    fences = re.findall(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n(.*?)^[ \t]*\1[ \t]*$", text)
+    if len(fences) == 1 and 2 * len(fences[0][1]) >= len(text):
+        return True
     if text.startswith("<") and text.endswith(">"):
         return True
-    if len(lines) < 2:
-        return False
-    commas = {ln.count(",") for ln in lines}
-    return (len(commas) == 1 and commas != {0}) or all(_YAML_LINE_RE.fullmatch(ln) for ln in lines)
+    return _is_table(text) or _is_yaml(text)
+
+
+def _is_table(text: str) -> bool:
+    """CSV by the csv module: every row has as many fields as the first; one column when no line reads as prose."""
+    import csv
+    for sep in ",;\t":
+        try:
+            rows = [r for r in csv.reader(text.splitlines(), delimiter=sep, strict=True) if r]
+        except csv.Error:
+            continue
+        if len(rows) > 1 and len(rows[0]) > 1 and len({len(r) for r in rows}) == 1:
+            return True
+    lines = text.splitlines()
+    return len(lines) > 1 and all(re.fullmatch(r"""[^\s#*>-].*[^\s.:!?;,]|[^\s#*>-]""", ln.rstrip()) for ln in lines)
+
+
+def _is_yaml(text: str) -> bool:
+    """Every line is a key, a list item or a comment, or stands deeper than the line it continues."""
+    lines, base = [ln for ln in text.splitlines() if ln.strip()], None
+    for ln in lines:
+        indent = len(ln) - len(ln.lstrip())
+        if _YAML_LINE_RE.fullmatch(ln):
+            base = indent
+        elif base is None or indent <= base:
+            return False
+    return len(lines) > 1
 
 
 def reply_takes_sources(reply: str, request: str = "") -> bool:
@@ -494,6 +522,10 @@ def sources_for_reply(reply: str, tools_run, request: str = "", context=None, qu
         from .quote_bound import marker_quotes
         quotes = marker_quotes(str(reply or ""))
     return sources_note(reply, tools_run, request, quotes)
+
+
+def _site(url: str) -> str:
+    return _cite_norm(url).split("/")[0]
 
 
 def _cite_norm(url: str) -> str:
@@ -730,15 +762,20 @@ def _search_for_what_was_read(url: str, hay: str) -> bool:
 _AUTOLINK_RE = re.compile(r"<(https?://[^<>\s]+)>", re.I)
 
 
-def ground_links(reply: str, hay: str, follow_up: bool = False) -> Tuple[str, List[str]]:
-    """Return ``(reply, removed)``. ``hay`` is ``haystack_from(...)``. ``follow_up`` (§5BL): the question came right
-    after a lookup and ran no tool ("where did you get that?"): a removed link leaves its site beside its words. §5AV N-5: an address that is no public page
-    (localhost, a tailnet or private host) is no source: it is a setting, or the agent's own app — kept."""
+def ground_links(reply: str, hay: str, follow_up: str = "") -> Tuple[str, List[str]]:
+    """Return ``(reply, removed)``. ``hay`` is ``haystack_from(...)``. ``follow_up`` (§5BL): the record of the lookup
+    just before, for a reply that ran no tool ("where did you get that?"): only an address on one of ITS sites is
+    checked (the model knows docs.python.org by itself), and a removed link leaves its site beside its words.
+    §5AV N-5: an address that is no public page (localhost, a tailnet or private host) is no source: it is a setting,
+    or the agent's own app — kept."""
     if not reply:
         return reply, []
     removed: List[str] = []
+    sites = {_site(m.group(0)) for m in _URL_RE.finditer(follow_up or "")}
 
     def _url_ok(url: str) -> bool:
+        if follow_up and _site(url) not in sites:
+            return True
         m = _ONION_RE.search(url)
         if m:
             return _onion_ok(m.group(1), hay)
@@ -772,7 +809,7 @@ def ground_links(reply: str, hay: str, follow_up: bool = False) -> Tuple[str, Li
 
     def _bare_onion(m):
         host = m.group(1)
-        if _onion_ok(host, hay):
+        if follow_up or _onion_ok(host, hay):
             return m.group(0)
         removed.append(host)
         return _ONION_MARK

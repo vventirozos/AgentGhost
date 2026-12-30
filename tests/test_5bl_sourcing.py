@@ -54,24 +54,41 @@ def test_a_format_named_in_the_question_keeps_the_sources(ask):
     assert urls(LG.sources_note(ANSWER, [ws()], ask)) == [NEWS]
 
 
-@pytest.mark.parametrize("ask, reply", [
+DATA = [
     ("as JSON please", '{"name": "Tallow", "version": "9.4.1", "date": "2026-12-18"}'),
+    ("as JSON", 'Here it is:\n```json\n{"name": "Tallow", "version": "9.4.1"}\n```'),
     ("as CSV please", "name,version,date\nTallow,9.4.1,2026-12-18\nLard,2.0,2026-11-02"),
+    ("top cars as CSV", 'name,price\n"Model A, long range","45,000"\nModel B,39000\nModel C,28000'),
+    ("top cars as CSV", 'name,note\nModel A,"fast,\nquiet, and cheap"\nModel B,one here'),
+    ("top cars as CSV", "name\nModel A\nModel B\nModel C with long range"),
+    ("a table in TSV", "name\tversion\nTallow\t9.4.1, and later\nLard\t2.0.0, the older one."),
     ("as yaml", "name: Tallow\nversion: 9.4.1\nfixes:\n  - planner is faster\n  - fourteen bugs are gone"),
+    ("as YAML", "# releases\nname: Tallow\nversion: 9.4.1\ndate: 2026-12-18"),
+    ("as YAML", '"9.4.1": "planner is faster"\n"9.4.0": "first of the line"'),
+    ("as YAML", "releases:\n  - version: 9.4.1\n    notes: >\n      The planner is faster,\n      and smaller.\n  - version: 9.3"),
     ("give me XML", "<release><name>Tallow</name><version>9.4.1</version></release>"),
-])
+    ("Write a one-line commit message for it, nothing else.", "Bump Tallow to 9.4.1, which fixes fourteen bugs"),
+    ("The CSV and nothing else please", "Bump Tallow to 9.4.1, which fixes fourteen bugs"),
+]
+
+
+@pytest.mark.parametrize("ask, reply", DATA)
 def test_a_reply_that_is_data_gets_no_list(ask, reply):
     """Fails where links are written under data that the owner pastes into a file."""
     assert LG.sources_note(reply, [ws()], ask) == ""
 
 
 @pytest.mark.parametrize("reply", [
-    "Tallow can export CSV, and more\nSee the manual, it is short", "Two steps:\n- open the file\n- press export, then wait",
-    "Tallow reads YAML and also CSV since version 9.4.1 of the program."])
+    "Two steps:\n- open the file\n- press export, then wait",
+    "Tallow reads YAML and also CSV since version 9.4.1 of the program.",
+    "Tallow can export CSV.\n\nIt cannot read it back.",
+    "Tallow can export CSV with one command. An example:\n```\ntallow export --csv\n```\nThe file lands in your home "
+    "folder, and an older one of the same name is replaced.",
+    "format: yaml\nand then start it again, the export is YAML from there on",
+    "It can. Set this in the config:\nformat: yaml\nand start it again, then the export is YAML."])
 def test_prose_about_a_format_is_no_data(reply):
     """Fails where an answer in sentences about CSV or YAML counts as a CSV or YAML file."""
-    bare = reply.startswith("Tallow can")          # one comma on every line: this one is indistinguishable, and says so
-    assert bool(LG.sources_note(reply, [ws()], "how do I export csv or yaml?")) is not bare
+    assert LG.sources_note(reply, [ws()], "how do I export csv or yaml?")
 
 
 def test_a_quoted_result_with_a_tag_is_the_source():
@@ -194,20 +211,42 @@ def test_the_record_lives_two_days_and_ends_with_the_conversation(monkeypatch):
     assert SM.recall_lookup("a") == ""
     SM.note_lookup("a", "LOOKUP"), SM.forget_last_work("a")
     assert SM.recall_lookup("a") == ""
-    SM.note_lookup("a", "LOOKUP"), SM.forget_lookups()
+    SM.note_lookup("a", "LOOKUP"), SM.forget_all_records()
     assert SM.recall_lookup("a") == "" and SM.render_lookup("") == ""
     for i in range(SM.LAST_WORK_SESSIONS + 3):
         SM.note_lookup(f"s{i}", "x")
     assert len(SM._LAST_LOOKUP) == SM.LAST_WORK_SESSIONS
 
 
-async def test_a_forget_drops_the_records(monkeypatch):
+async def test_a_forget_drops_the_records(monkeypatch, tmp_path):
     """Fails where the owner has something forgotten and the question that named it is shown again for two days."""
     from ghost_agent.tools import memory as T
     monkeypatch.setattr(T, "_member_block", lambda: None)
-    SM.note_lookup("a", "Asked: is Markos in Kos?")
+    def keep():
+        SM.note_lookup("a", "Asked: is Markos in Kos?"), SM.store_last_work("a", "Asked: is Markos ill?")
+    keep()
     await T._forget_words("Markos", [], [], None)
-    assert SM.recall_lookup("a") == ""
+    assert SM.recall_lookup("a") == "" == SM.recall_last_work("a")
+    keep()
+    from ghost_agent.memory.profile import ProfileMemory
+    prof = ProfileMemory(tmp_path)
+    prof.update("relationships", "friend", "Markos")
+    await T.tool_update_profile("relationships", "friend", "", profile_memory=prof, forget=True)
+    assert SM.recall_lookup("a") == "" == SM.recall_last_work("a")
+
+
+def test_forget_it_on_the_page_drops_the_records():
+    """Fails where "Forget it" on the dashboard removes the note and the next prompt still shows the question about it."""
+    from unittest.mock import MagicMock
+    from tests.test_game_move_api import _make_app
+    client, _, memory = _make_app([])
+    SM.note_lookup("a", "Asked: is Markos in Kos?"), SM.store_last_work("a", "Asked: is Markos ill?")
+    memory.delete_fragment = MagicMock(return_value=(False, "no stored fragment matches"))
+    assert client.post("/api/memory/delete", json={"match": "Markos is in Kos"}).status_code == 409
+    assert SM.recall_lookup("a")                                              # nothing was forgotten
+    memory.delete_fragment = MagicMock(return_value=(True, {"deleted_id": "1", "deleted_text": "Markos is in Kos"}))
+    assert client.post("/api/memory/delete", json={"match": "Markos is in Kos"}).status_code == 200
+    assert SM.recall_lookup("a") == "" == SM.recall_last_work("a")
 
 
 # ── whole turns ──────────────────────────────────────────────────────────────
@@ -320,6 +359,17 @@ async def test_only_the_question_right_after_a_lookup_is_checked(talk):
     said = "Start with https://docs.example.org/tutorial/first-steps and take your time."
     assert await talk.say("How do I learn to code?", said) == said
     assert await talk.say("And in another conversation?", said, sid="other") == said
+
+
+async def test_a_link_the_model_knows_by_itself_stays(talk):
+    """Fails where "Thanks. How do I learn it?" right after a lookup loses the address of the official tutorial: only
+    the sites of the lookup are checked."""
+    await talk.say("Latest version of Tallow?", LOOK, "It is 9.4.1.")
+    said = "Start with https://docs.example.org/tutorial/first-steps, or [the video](https://v.example.org/watch/1)."
+    assert await talk.say("Thanks. How do I learn it?", said) == said
+    await talk.say("Latest version of Tallow?", LOOK, "It is 9.4.1.")
+    got = await talk.say("And the notes?", f"{said} The notes: https://www.tallow.example.org/docs/made-up.")
+    assert "/tutorial/first-steps" in got and "made-up" not in got
 
 
 async def test_a_second_search_may_name_the_page_of_the_first(talk):

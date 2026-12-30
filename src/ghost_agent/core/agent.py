@@ -29932,7 +29932,7 @@ class GhostAgent:
                 if _lg_follow:              # nothing the conversation or the prompt's state holds is taken away
                     _hay += "".join("\n" + _lg.haystack_from((_src or {}).get("messages"))
                                     for _src in (body, payload) if isinstance(_src, dict))
-                _grounded, _removed = _lg.ground_links(final_ai_content, _hay, follow_up=_lg_follow)
+                _grounded, _removed = _lg.ground_links(final_ai_content, _hay, follow_up=_lg_before if _lg_follow else "")
                 if _removed:
                     pretty_log("Link Grounding",
                                f"removed {len(_removed)} link(s) seen in no result: "

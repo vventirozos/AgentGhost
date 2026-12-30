@@ -164,3 +164,53 @@ async def test_the_line_stands_in_the_state_note_only(monkeypatch, tmp_path):
         prompts.append(seen[0]["messages"])
     assert "from 2026-12-27" in prompts[1][-1]["content"] and "from 2026-12-27" not in str(prompts[1][:-1])
     assert prompts[0][:-1] == prompts[1][:-1]
+
+
+def test_a_question_sent_again_days_later_is_asked_now():
+    """Fails where an unanswered question, stored with its old time, hides the pause when it is sent again."""
+    rows = [U("price?", at=NOW - 72 * H), A("89 euros", at=NOW - 72 * H), U("and for two?", at=NOW - 72 * H + 5)]
+    assert day(NOW - 72 * H) in S.pause_note(rows, NOW)
+
+
+def _app(tmp_path, handle):
+    from fastapi.testclient import TestClient
+    from tests._5ao_app import KEY, make_app
+    app, agent = make_app(handle_chat=handle)
+    agent.context.session_store = S.SessionStore(tmp_path / "s")
+    return TestClient(app, headers={"X-Ghost-Key": KEY}, raise_server_exceptions=False), agent
+
+
+@pytest.mark.parametrize("at", ["2026-12-30T10:00:00Z", 1000, True, [1]])
+def test_a_time_from_a_client_makes_no_line_and_no_error(tmp_path, at):
+    """Fails where a page that sends its own times gets a 500, or decides what the line says."""
+    got = []
+
+    async def handle(body, *a, **kw):
+        got.append(body)
+        return "ok", 1, "r"
+    web, _ = _app(tmp_path, handle)
+    r = web.post("/api/chat", json={"session_id": "k", "messages": [U("a", at=at), A("b", at=at), U("c", at=at)]})
+    assert r.status_code == 200, r.text
+    assert got[0]["_ghost_pause_note"] == "" and all("at" not in m for m in got[0]["messages"])
+
+
+def test_the_line_is_worked_out_again_after_waiting(tmp_path, monkeypatch):
+    """Fails where a request that waited for another one says "the previous message is from three days ago" although the
+    one in front was answered a moment ago."""
+    from ghost_agent.api import routes as R
+    lines = []
+
+    async def handle(body, *a, **kw):
+        lines.append(body["_ghost_pause_note"])
+        store.append_turn("k", [U("Good morning")], "Morning.")                # the one in front ends while this waits
+        R._stores_finished(agent)["k"] = 99
+        await body["_history_refresh"]()
+        lines.append(body["_ghost_pause_note"])
+        return "ok", 1, "r"
+    web, agent = _app(tmp_path, handle)
+    store, real = agent.context.session_store, S._now
+    monkeypatch.setattr(S, "_now", lambda: real() - 72 * H)
+    store.append_turn("k", [U("price?")], "89 euros")
+    monkeypatch.setattr(S, "_now", real)
+    assert web.post("/api/chat", json={"session_id": "k", "messages": [U("still?")]}).status_code == 200
+    assert lines[0].startswith("The previous message") and 'before the user\'s "Good morning…"' in lines[1]

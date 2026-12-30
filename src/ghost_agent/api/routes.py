@@ -1662,9 +1662,9 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             # every turn, and when the lengths matched it produced an empty
             # tail, so `_persist_session` early-returned and the user's
             # message and the reply were SILENTLY NEVER PERSISTED.
-            _sent = list(messages)
+            from ..core.sessions import model_messages, pause_note, without_times
+            _sent = without_times(messages)                          # §5BL: only the store says when
             _merged, _new_msgs = merge_history_detail(_stored, _sent)
-            from ..core.sessions import model_messages, pause_note
             body["_ghost_pause_note"] = pause_note(_merged)          # §5BL: read before the times go
             # §4KP: client keys never reach the model. §5AU: copies — the turn writes its own
             # system prompt into the message it is given, and that was stored as the client's
@@ -4891,6 +4891,8 @@ async def memory_delete(request: Request):
         return _store_timeout_response(e)
     if not ok:
         return JSONResponse({"ok": False, "error": detail}, 409)
+    from ..core.step_memory import forget_all_records
+    forget_all_records()                    # §5BL: as the forget tool does; a kept question or query may name it
     return {"ok": True, **detail}
 
 

@@ -265,9 +265,9 @@ def recall_lookup(session_id: Any, just_before: bool = False) -> str:
     return text if fresh or not just_before else ""
 
 
-def forget_lookups() -> None:
-    """The owner had something forgotten: a kept question or query may name it."""
-    _LAST_LOOKUP.clear(), _QUOTES.clear()
+def forget_all_records() -> None:
+    """The owner had something forgotten: a kept question, query or command may name it."""
+    _LAST_LOOKUP.clear(), _QUOTES.clear(), _LAST_WORK.clear()
 
 
 def render_lookup(text: str) -> str:

@@ -174,6 +174,11 @@ def model_messages(messages) -> List[dict]:
     return _without(messages, (PREFIX_LEN_KEY, AT_KEY))
 
 
+def without_times(messages) -> List[dict]:
+    """What a client sent, without a time of its own."""
+    return _without(messages, (AT_KEY,))
+
+
 def _without(messages, keys: tuple) -> List[dict]:
     return [({k: v for k, v in m.items() if k not in keys}
              if isinstance(m, dict) and any(k in m for k in keys) else m)
@@ -208,7 +213,7 @@ def pause_note(messages, now: Optional[float] = None) -> str:
     now = _now() if now is None else now
     pause_i, pause_at, last_i, last_at = -1, 0.0, -1, 0.0          # last: the newest row with a known time
     for i, m in enumerate(rows):
-        at = m.get(AT_KEY) or (now if i == len(rows) - 1 else 0)
+        at = now if i == len(rows) - 1 else m.get(AT_KEY)      # an unanswered question sent again is asked now
         if not at:
             continue
         if last_at and m["role"] == "user" and at - last_at >= PAUSE_S:

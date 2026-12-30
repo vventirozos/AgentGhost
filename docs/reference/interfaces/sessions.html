@@ -327,7 +327,7 @@
 <h2 id="5bl">When a message was said <span class="tag">2026-12-30 &sect;5BL</span></h2>
 <p>Each stored message now keeps its time (<code>at</code>, epoch seconds): for a question the moment it was asked, for a reply the moment it was finished. The time stays in the file. Clients and the model never get the field, and a value a client sends is ignored. Messages stored before this, and messages of a lost turn that a client sends again, have none.</p>
 <ul>
-  <li><strong>A long pause is named.</strong> When six hours or more (<code>PAUSE_S</code>) lie before a message of the user, <code>pause_note</code> adds one line to the state note at the end of the prompt: from when the messages before it are, and that prices, versions, schedules and news stated up to then may have changed. Without a known time it says nothing. The start of the prompt does not change.</li>
+  <li><strong>A long pause is named.</strong> When six hours or more (<code>PAUSE_S</code>) lie before a message of the user, <code>pause_note</code> adds one line to the state note at the end of the prompt: from when the messages before it are, and that prices, versions, schedules and news stated up to then may have changed. The newest message always counts as said now, also when an unanswered question is sent again. Without a known time it says nothing. The start of the prompt does not change.</li>
   <li><strong>Recall dates the line itself</strong> (<code>said_at</code>), not the conversation's last activity.</li>
 </ul>
 </main>
