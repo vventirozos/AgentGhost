@@ -155,7 +155,7 @@ export function initUI(stage){
   function userEl(t,entry){ const big=t.length>LONG||t.split('\n').length>10, e=h('div','msg user',big?'':t); if(big) e.append(folded(t)); if(entry){ els.set(entry,e); e.append(X.actions({copy:()=>t,edit:()=>edit(entry)})); } return e; }
   const userMsg=(t,entry)=>{ log.append(userEl(t,entry)); bottom(true); };
   function replyBar(m,entry,text,req,once=true){ els.set(entry,m); m.append(X.actions({copy:()=>text,redo:()=>redo(entry),memory:m,req,key:once?`${sid}|${text.length}|${hash(text)}`:''})); }
-  const sysMsg=t=>{ log.append(h('div','msg sys',t)); if(pinned) bottom(); else say(t,10); };      // to somebody who reads further up it is said under the stage
+  const sysMsg=t=>{ log.append(h('div','msg sys',t)); bottom(); if(!pinned||!stage.reading()) say(t,10); };      // to somebody who reads further up, or has the text put away, it is said under the stage
   function botMsg(){ const m=h('div','msg bot'), fold=h('button','fold'), steps=h('div','steps'), cv=h('canvas','talk'), body=h('div','say'), wait=h('div','wait','Thinking'); fold.type='button'; fold.hidden=steps.hidden=cv.hidden=true; fold.setAttribute('aria-expanded','false'); fold.onclick=()=>{ steps.hidden=!steps.hidden; fold.setAttribute('aria-expanded',!steps.hidden); }; m.append(fold,steps,cv,body,wait); log.append(m); bottom(true); return {m,fold,stepsEl:steps,cv,body,wait}; }
   const pics=new Map();                                              // our files need the key: fetched here, shown from memory
   const oldPics=[];                                                  // §4YG: pictures of earlier turns — still on screen, never served to a new reply
@@ -537,6 +537,6 @@ export function initUI(stage){
       if(turn||sid!==mine) return;
       if(!(last?.role==='user'&&plain(last.content)===f.text)){ const u={role:'user',content:f.text}; userMsg(f.text,u); history.push(u); }
       const T=begin(f.text,false,true); T.task=f.task; T.ask=history[history.length-1]; T.began=f.at||T.began; run(T,()=>api.resume(f.task)); }catch(e){ say('The running request could not be picked up: '+e.message,8); return e; } }
-  X=initExtras({wake:()=>setWake(!wanted),form,input,say,sysMsg,changed:buttons,busy,sid:()=>sid,member:guest,history:()=>history,adopt(messages){ leave(uuid()); fill(messages); show(true); }});
+  X=initExtras({wake:()=>setWake(!wanted),form,input,say,sysMsg,changed:buttons,busy,sid:()=>sid,member:guest,history:()=>history,adopt(messages){ if(guest()) leave(uuid()); else anew(); fill(messages); show(true); }});
   show(false); setSound(); mode(); unbox(true); if(store.get(WAKES)==='1') setWake(true,false); buttons(); window.__dashUI=true; return {step,hover:i=>{ if(i!==over){ over=i; rest=0; } if(i!==quiet) quiet=-1; },toggle:flip,relayout:()=>{ if(stage.split?.()&&!stage.reading()&&log.childElementCount) show(true); relayout(); buttons(); },boot,lively:()=>!!turn||cards.length>0||talking()||!!rec||asking||C.capturing()};
 }

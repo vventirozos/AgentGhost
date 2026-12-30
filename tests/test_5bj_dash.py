@@ -215,9 +215,10 @@ def ready(pg):
 
 
 def ask(pg, t="Go on"):
+    n = pg.locator(".msg.user").count()
     pg.fill("#ask", t)
     pg.keyboard.press("Enter")
-    pg.wait_for_function("document.querySelector('#go').title === 'Stop'")
+    pg.wait_for_function("n => document.querySelectorAll('.msg.user').length > n", arg=n)      # not the Stop button: a short answer is over before one looks
 
 
 def idle(pg):
