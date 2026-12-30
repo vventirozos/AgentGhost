@@ -7,7 +7,7 @@ answers the test sets in `window.__api` ({path: object, or [status, object]}) an
 import json
 import socket
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -15,7 +15,7 @@ import pytest
 
 from tests.test_4rn_turn_clock_browser import _FETCH_DOUBLE, _serve, chromium  # noqa: F401
 
-_STATIC = Path(__file__).resolve().parents[1] / "interface" / "static"
+_INTERFACE = Path(__file__).resolve().parents[1] / "interface"
 _BUBBLES = "[...document.querySelectorAll('.message')].map(m => m.textContent)"
 _RETRY = ".msg-retry-btn"
 _SID = "sess-1"            # the conversation the fetch double opens
@@ -34,8 +34,11 @@ class _Net:
         self.calls, self.cut, self.go = [], False, threading.Event()
         net = self
 
-        class H(BaseHTTPRequestHandler):
+        class H(SimpleHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+
+            def __init__(self, *a):
+                super().__init__(*a, directory=str(_INTERFACE))
 
             def log_message(self, *a):
                 pass
@@ -51,11 +54,9 @@ class _Net:
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 path = urlsplit(self.path).path
                 if path == "/":
-                    return self.answer((_STATIC / "index.html").read_bytes(), "text/html")
-                if path.startswith("/static/"):
-                    f = _STATIC / path[8:]
-                    kind = {".js": "application/javascript", ".css": "text/css"}.get(f.suffix, "application/octet-stream")
-                    return self.answer(f.read_bytes(), kind)
+                    self.path = "/static/index.html"
+                if self.path.startswith("/static/"):
+                    return super().do_GET()
                 net.calls.append(f"{self.command} {path}")
                 if path == "/api/chat" or path.startswith("/api/chat/resume/"):
                     return self.stream(first=path == "/api/chat")
