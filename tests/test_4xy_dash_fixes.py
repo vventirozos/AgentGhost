@@ -51,7 +51,7 @@ def test_the_service_worker_leaves_the_dashboards_files_to_the_server():
     from helpers import eval_js, extract_js_function
     sw = (STATIC / "sw.js").read_text()
     fn = extract_js_function(sw, "routeFor")
-    assert eval_js(fn, "['/', '/static/app.js', '/static/dash/ui.js', '/static/dash/boot.js', '/dash'].map(routeFor)") == ["shell", "static", None, None, None]
+    assert eval_js(fn, "['/', '/static/app.js', '/static/dash/ui.js', '/static/dash/boot.js', '/dash'].map(routeFor)") == ["shell", "static", None, None, "shell"]
 
 
 @D.needs_node

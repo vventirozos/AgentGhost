@@ -398,7 +398,7 @@ def _sse_error_frame(message: str, err_type: str) -> bytes:
 
 def _upstream_error_frame(msg: str) -> bytes:
     """SSE error frame for an upstream chat failure."""
-    return _sse_error_frame(f"upstream chat failed: {str(msg)[:300]}", "UpstreamError")
+    return _sse_error_frame(str(msg)[:400], "UpstreamError")
 
 
 async def _buffer_error_body(resp, *, limit: int = 4096,
@@ -439,7 +439,17 @@ async def _buffer_error_body(resp, *, limit: int = 4096,
             resp._content = b"".join(chunks)[:limit]   # what .text decodes
 
 
-def _upstream_failure(label: str, exc: Exception) -> JSONResponse:
+def _agent_away(exc: BaseException) -> str:
+    """The sentence for a connection to the agent that failed; "" for any other error. The library's own words
+    ("All connection attempts failed") reached the chat at every restart of the agent (§5BJ)."""
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return "The agent is unreachable; it may be restarting. Try again in a moment."
+    if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)):
+        return "The connection to the agent was lost before it finished answering."
+    return ""
+
+
+def _upstream_failure(label: str, exc: Exception, *, agent: bool = True) -> JSONResponse:
     """One place that turns an upstream exception into a client response.
 
     Two defects this closes, both found live (R2 lens A):
@@ -455,6 +465,10 @@ def _upstream_failure(label: str, exc: Exception) -> JSONResponse:
       family, which produced 16 causeless `… proxy error:` lines in the live
       log — one of them a dropped human feedback label.
     """
+    away = _agent_away(exc) if agent else ""      # the speech routes ask another host
+    if away:
+        logger.error("%s: %s: %s", label, type(exc).__name__, exc)
+        return _err_json(502, away)
     detail = str(exc) or type(exc).__name__
     status = 502
     resp = getattr(exc, "response", None)
@@ -579,6 +593,10 @@ AGENT_LOG_PATH = args.agent_log
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("GhostInterface")
+# One line per call to the agent (a page and the push poller ask several times a minute) was 96 % of
+# ghost-client.err, which launchd holds open and nothing rotates. As the Slack bot does (§5BJ).
+for _noisy in ("httpx", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 # Strong references to the startup background tasks. The event loop holds
 # only WEAK references to tasks — an unreferenced create_task() result can
@@ -1529,22 +1547,21 @@ def _sw_precache_list(root: Path | None = None) -> list:
 
 
 def _sw_build_stamp(urls, root: Path | None = None) -> str:
+    """Changes with every file the worker may keep: all of /static except the dashboard's own files, which it
+    leaves to the server. Only the files on the precache list counted before, and one loaded without `?v=`
+    (the vendored three.js) was answered from the old cache for ever (§5BJ)."""
     root = root or static_dir
-    h = hashlib.sha256()
-    for u in urls:
-        h.update(u.encode("utf-8"))
-        path = u.split("?", 1)[0]
-        if path.startswith("/static/"):
-            try:
-                st = (root / path[len("/static/"):]).stat()
-                h.update(f"{st.st_size}:{int(st.st_mtime)}".encode("ascii"))
-            except OSError:
-                h.update(b"missing")
-    try:
-        st = (root / "sw.js").stat()
-        h.update(f"sw:{st.st_size}:{int(st.st_mtime)}".encode("ascii"))
-    except OSError:
-        pass
+    h = hashlib.sha256("\n".join(urls).encode("utf-8"))
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith("dash/") or path.name.startswith("."):
+            continue
+        try:
+            if path.is_file():
+                st = path.stat()
+                h.update(f"\n{rel}:{st.st_size}:{int(st.st_mtime)}".encode("utf-8"))
+        except OSError:
+            continue
     return h.hexdigest()[:12]
 
 
@@ -1787,6 +1804,21 @@ def _last_user_text(payload) -> str:
     return ""
 
 _PUSH_MAX_FAILED_CYCLES = 10   # × 30 s: five minutes of retries
+_PUSH_PER_CYCLE = 5
+#: A notice older than this is not pushed, only acknowledged: it is in the bell. Longer than a night of quiet
+#: hours, which hold notices back; short enough that weeks of refused sends do not arrive at once.
+_PUSH_MAX_AGE_S = 12 * 3600.0
+
+
+def _notice_key(rec: dict) -> str:
+    """One notice's own name: it is sent once however often it is served, and it replaces no other alert."""
+    return hashlib.sha256(json.dumps(
+        [rec.get("ts"), rec.get("phase"), rec.get("summary")], default=str).encode("utf-8")).hexdigest()[:12]
+
+
+def _notice_is_old(rec: dict, now: float) -> bool:
+    ts = rec.get("ts")
+    return isinstance(ts, (int, float)) and now - ts > _PUSH_MAX_AGE_S
 
 
 async def _notify_push_poller():
@@ -1795,9 +1827,16 @@ async def _notify_push_poller():
     steals records from the Slack bot or the in-page bell. Ack AFTER
     pushing (the bell's crash-re-serve convention); at most 5 pushes per
     cycle — overflow records are acked unpushed and stay visible in the
-    bell rather than storming the lock screen."""
+    bell rather than storming the lock screen.
+
+    While the push services refuse every send, it does not ask at all: the
+    agent takes a client that asks for one that delivers, and told the owner
+    a notice was on its way to a phone that never got one (§5BJ). It asks
+    again once a send works (a reply-ready push, a test) or a new device
+    subscribes; the notices wait at the agent meanwhile."""
     consumer = "web-push"
     failed_cycles = 0   # §4ML: undelivered cycles in a row (bounded retry)
+    pushed: set = set()  # notices of the batch not yet acknowledged that did go out: never sent twice
     last_acked = None  # skip re-acking an unchanged watermark: an idle
     # ledger otherwise gets notify_consumers.json rewritten every 30s
     # around the clock, killing that file's mtime staleness diagnostic
@@ -1805,7 +1844,7 @@ async def _notify_push_poller():
     while True:
         try:
             await asyncio.sleep(30)
-            if webpush_notify.subscription_count() == 0:
+            if webpush_notify.subscription_count() == 0 or webpush_notify.delivery_state() == "refused":
                 continue
             client = _get_http_client()
             r = await client.get(
@@ -1823,35 +1862,41 @@ async def _notify_push_poller():
             # to be acked anyway — the records were gone from this consumer
             # though no lock screen ever showed them. Unacked, they are
             # retried next cycle (the Slack consumer's contract).
-            delivered = True
-            for rec in records[:5]:
-                sent = await webpush_notify.broadcast_async(
-                    f"Ghost — {str(rec.get('phase', 'event')).upper()[:40]}",
-                    str(rec.get("summary", ""))[:300],
-                    url=_PUSH_CLICK_URL, tag="ghost-notify")
-                if not sent:
-                    delivered = False
+            batch = [rec for rec in records if not _notice_is_old(rec, time.time())][:_PUSH_PER_CYCLE]
+            for rec in batch:
+                key = _notice_key(rec)
+                if key in pushed:
+                    continue
+                if await webpush_notify.broadcast_async(
+                        f"Ghost — {str(rec.get('phase', 'event')).upper()[:40]}",
+                        str(rec.get("summary", ""))[:300],
+                        url=_PUSH_CLICK_URL, tag="ghost-notify", key=key):
+                    pushed.add(key)
+                elif webpush_notify.delivery_state() == "refused":
                     break
+            undelivered = [rec for rec in batch if _notice_key(rec) not in pushed]
+            if undelivered and webpush_notify.delivery_state() == "refused":
+                continue        # they wait at the agent until a send can work
             watermark = data.get("watermark", 0)
-            if not delivered:
+            if undelivered:
                 failed_cycles += 1
                 if failed_cycles < _PUSH_MAX_FAILED_CYCLES:
                     continue
-                # a subscription that can never be reached (one endpoint on
-                # a rotated VAPID key, never pruned while it is the only one)
-                # must not freeze this consumer forever: give up on THESE
-                # records, say so, and move on
+                # a push service that stays unreachable must not freeze this
+                # consumer forever: give up on THESE records, say so, move on
                 logger.warning("notify push poller: %d record(s) undelivered after %d cycles — "
                                "acknowledged without a push (they stay in the bell)",
-                               len(records[:5]), failed_cycles)
+                               len(undelivered), failed_cycles)
             failed_cycles = 0
             if records or data.get("baseline") or watermark != last_acked:
                 resp = await client.post(
                     "http://localhost:8000/api/notifications/ack",
                     json={"consumer": consumer, "watermark": watermark},
                     headers=_agent_headers(None), timeout=10.0)
-                if resp.status_code == 200:
-                    last_acked = watermark
+                if resp.status_code != 200:
+                    continue
+                last_acked = watermark
+            pushed.clear()
         except asyncio.CancelledError:
             return
         except Exception as e:
@@ -2179,7 +2224,7 @@ async def chat_proxy(request: Request):
                                 nonlocal snippet
                                 async for part in response.aiter_bytes():
                                     snippet += part
-                                    if len(snippet) >= 512:
+                                    if len(snippet) >= _UPSTREAM_BODY_READ:
                                         break
 
                             try:
@@ -2187,10 +2232,9 @@ async def chat_proxy(request: Request):
                                     _read_snippet(), timeout=UPSTREAM_ERROR_SNIPPET_TIMEOUT_S)
                             except Exception:
                                 pass
-                            detail = snippet.decode("utf-8", errors="replace").strip()
-                            msg = f"agent returned HTTP {response.status_code}"
-                            if detail:
-                                msg += f": {detail[:300]}"
+                            detail = _upstream_sentence(snippet.decode("utf-8", errors="replace")).strip()
+                            msg = f"The agent answered with an error (HTTP {response.status_code})"
+                            msg += f": {detail[:300]}" if detail else "."
                             raise RuntimeError(msg) from None
                         async for chunk in response.aiter_bytes(chunk_size=None):
                             # Enforce buffer caps. A stuck client + runaway
@@ -2247,7 +2291,8 @@ async def chat_proxy(request: Request):
                     else:
                         # after the agent's end marker the reply is whole: a connection that
                         # drops while closing is not a failed reply ("Failed" push, error frame)
-                        t["error"] = str(e) or f"{type(e).__name__} contacting the agent"
+                        logger.warning("chat relay ended: %s: %s", type(e).__name__, e)
+                        t["error"] = _agent_away(e) or str(e) or f"{type(e).__name__} contacting the agent"
                     t["done"] = True
                 finally:
                     t["finished_at"] = time.time()
@@ -2370,9 +2415,12 @@ async def push_vapid_key():
 
     `enabled` reads `can_send()`, not `public_key()`: the latter is a weaker
     condition than sending needs, so a corrupt PEM reported push as ON while
-    every send returned 0 (R2 lens A)."""
+    every send returned 0 (R2 lens A).
+
+    `delivery` says what the sends met: "ok" | "refused" | "unknown" (`webpush_notify.delivery_state`)."""
     key = webpush_notify.public_key()
-    return {"enabled": bool(webpush_notify.can_send()), "key": key}
+    return {"enabled": bool(webpush_notify.can_send()), "key": key,
+            "delivery": webpush_notify.delivery_state()}
 
 @app.get("/openapi.json", include_in_schema=False,
          dependencies=[Depends(verify_interface_key)])
@@ -2420,7 +2468,9 @@ async def push_subscribe(request: Request):
                      "refusing to overwrite it. Repair or remove "
                      "~/Data/AI/.ghost_push_subs.json.")
         return _err_json(400, "Malformed push subscription.")
-    return {"ok": True, "count": webpush_notify.subscription_count()}
+    # `"test": true` (the owner has just turned alerts on): one alert to this address, and what became of it
+    test = await webpush_notify.send_test_async(sub["endpoint"]) if body.get("test") is True else None
+    return {"ok": True, "count": webpush_notify.subscription_count(), "test": test}
 
 @app.post("/api/push/unsubscribe", dependencies=[Depends(verify_interface_key)])
 async def push_unsubscribe(request: Request):
@@ -2502,7 +2552,7 @@ async def _cancel_agent_turn(request_id: str, request=None) -> dict:
         ), AGENT_CANCEL_TIMEOUT_S)
     except Exception as e:  # noqa: BLE001 — reported, not raised
         return {"cancelled": False,
-                "error": str(e) or f"{type(e).__name__} contacting the agent"}
+                "error": _agent_away(e) or str(e) or f"{type(e).__name__} contacting the agent"}
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001
@@ -2896,7 +2946,7 @@ async def stt_proxy(request: Request):
     except _ClientDisconnect:
         return _err_json(400, "The client disconnected during the upload.")
     except Exception as e:
-        return _upstream_failure("STT proxy error", e)
+        return _upstream_failure("STT proxy error", e, agent=False)
 
 @app.post("/api/tts", dependencies=[Depends(verify_interface_key)])
 async def tts_proxy(request: Request):
@@ -2922,7 +2972,7 @@ async def tts_proxy(request: Request):
     except HTTPException:
         raise
     except Exception as e:
-        return _upstream_failure("TTS proxy error", e)
+        return _upstream_failure("TTS proxy error", e, agent=False)
 
 # ── Agent API passthrough proxies (2026-07-28) ─────────────────────────
 # The workspace UI (sessions rail, notifications, status strip, memory
