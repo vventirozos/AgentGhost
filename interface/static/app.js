@@ -1,4 +1,4 @@
-import * as matrixGraphFace from './matrix_graph.js?v=19.50';
+import * as matrixGraphFace from './matrix_graph.js?v=19.51';
 import { initEffortSelector, effortForPayload } from './effort.js?v=1.5';   // §4RB
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
@@ -631,11 +631,14 @@ function _b64urlToUint8(base64url) {
 
 //
 // `_pushState` is what the bell says: 'on' only when the server took this
-// device's subscription and its last alerts were not refused.
+// device's subscription and the last alert to THIS address got through
+// (`last`; an older server gives only `delivery`, for all devices together),
+// 'untried' when none was sent to it yet, 'off' with the reason.
 let _pushState = { state: 'unknown', why: '' };
 let _pushRun = null;                                  // one run at a time
 const PUSH_RENEWED_KEY = 'ghost.push.renewed';        // when this browser last replaced a refused subscription
 const PUSH_RENEW_MS = 24 * 60 * 60 * 1000;
+const PUSH_READY_MS = 10000;
 function ensurePushSubscription(test = false) {
     if (_pushRun && !test) return _pushRun;           // the running one answers this too
     const run = Promise.resolve(_pushRun).then(() => _subscribeForPush(test === true))
@@ -663,7 +666,11 @@ async function _subscribeForPush(test) {
     const { enabled, key, delivery } = await res.json();
     if (!enabled || !key) return { state: 'off', why: 'The server has no working key for them.' };
     const want = _b64urlToUint8(key);
-    const manager = (await navigator.serviceWorker.ready).pushManager;
+    // `ready` waits for ever when the worker cannot start
+    const worker = await Promise.race([navigator.serviceWorker.ready,
+        new Promise((done) => { setTimeout(done, PUSH_READY_MS, null); })]);
+    if (!worker) return { state: 'off', why: 'The part of the page that receives them did not start. Reload the page.' };
+    const manager = worker.pushManager;
     const post = async (sub, asTest) => {
         const r = await fetch('/api/push/subscribe', {
             method: 'POST',
@@ -672,7 +679,7 @@ async function _subscribeForPush(test) {
             signal: _timeoutSignal(20000),
         });
         if (!r.ok) throw await _httpError(r);
-        return (await r.json().catch(() => ({}))).test || null;
+        return r.json().catch(() => ({}));
     };
     // A fresh address in place of `old`; the server forgets the old one.
     const renew = async (old) => {
@@ -697,19 +704,26 @@ async function _subscribeForPush(test) {
         const bound = sub.options && sub.options.applicationServerKey;
         const cur = bound ? new Uint8Array(bound) : null;
         const retired = !!cur && !(cur.length === want.length && cur.every((v, i) => v === want[i]));
-        // The key fits and the push service still refuses every device: a new
-        // address is the one repair this page has. Once a day at most, for the
-        // fault may be the server's.
-        const refused = delivery === 'refused'
-            && Date.now() - (Number(safeStorage.get(PUSH_RENEWED_KEY)) || 0) > PUSH_RENEW_MS;
-        if (refused) safeStorage.set(PUSH_RENEWED_KEY, String(Date.now()));
-        if (retired || refused) sub = await renew(sub);
+        if (retired) sub = await renew(sub);
     }
-    let tried = await post(sub, test);
-    if (tried && tried.sent === false && tried.stale === true) tried = await post(await renew(sub), true);
-    if (tried) return tried.sent ? { state: 'on', why: '' } : { state: 'off', why: String(tried.reason || '') };
-    return delivery === 'refused'
-        ? { state: 'off', why: 'The push service refused the last one.' } : { state: 'on', why: '' };
+    let got = await post(sub, test);
+    if (got.test) {
+        if (got.test.sent === false && got.test.stale === true) got = await post(await renew(sub), true);
+        if (got.test && got.test.sent) return { state: 'on', why: '' };
+        // refused a moment ago: another address today would only hide it
+        safeStorage.set(PUSH_RENEWED_KEY, String(Date.now()));
+        return { state: 'off', why: String((got.test && got.test.reason) || '') };
+    }
+    const refused = (g) => (g.last ? g.last === 'refused' : delivery === 'refused');
+    // The key fits and the push service still refuses: a new address is the
+    // one repair this page has. Once a day at most, for the fault may be the
+    // server's.
+    if (refused(got) && Date.now() - (Number(safeStorage.get(PUSH_RENEWED_KEY)) || 0) > PUSH_RENEW_MS) {
+        safeStorage.set(PUSH_RENEWED_KEY, String(Date.now()));
+        got = await post(await renew(sub), false);
+    }
+    if (refused(got)) return { state: 'off', why: 'The push service refused the last one.' };
+    return { state: got.last === 'unknown' ? 'untried' : 'on', why: '' };
 }
 
 // Permission is asked from an EXPLICIT control (the bell panel's
@@ -2996,6 +3010,21 @@ function _endRecoveryForNewTurn(silent = false) {
                      : 'appears when you switch to this session again.'));
 }
 
+// What the recovery ends with. "Recovered" only when a whole reply stands at
+// the end: a question without one, or the agent's note of a cut reply
+// (STREAM_CUT_NOTE in api/routes.py), is said, with a Retry.
+function _sayRecoveryEnded(changed) {
+    const last = chatHistory[chatHistory.length - 1];
+    if (last && last.role === 'user') {
+        addRetryableSystemMessage('The previous request could not be recovered: your last message has no reply.', true);
+    } else if (last && /_\(Reply cut off: [^)]*\)_\s*$/.test(_historyEntryText(last) || '')) {
+        addRetryableSystemMessage('The connection was lost and the reply was cut off before its end.', true);
+    } else {
+        addMessage('system', changed ? 'Recovered the reply that finished while you were away.'
+            : 'The previous request could not be recovered.');
+    }
+}
+
 async function reconcileFromSession(sid, handle) {
     // `handle` is the inflight record this recovery is FOR — which may belong
     // to another (dead) tab we adopted. Terminal cleanups must name it: a
@@ -3075,11 +3104,11 @@ async function reconcileFromSession(sid, handle) {
                     chatHistory = mergeClientLabelKeys(adopted);
                     renderHistoryToLog(chatHistory);
                     saveChatState();
-                    addMessage('system', 'Recovered the reply that finished while you were away.');
+                    _sayRecoveryEnded(true);
                     _reconcileAnnounced = false;
                     _reconcileTries = 0;
                 } else {
-                    addMessage('system', 'The previous request could not be recovered.');
+                    _sayRecoveryEnded(false);
                     // Reset the budget on EVERY terminal exit, not only the
                     // successful one: a later recovery in the same page
                     // otherwise started with whatever was left and gave up
@@ -3088,7 +3117,7 @@ async function reconcileFromSession(sid, handle) {
                     _reconcileTries = 0;
                 }
             } else if (res.status === 404) {
-                addMessage('system', 'The previous request could not be recovered.');
+                _sayRecoveryEnded(false);
                 _reconcileAnnounced = false;
                 _reconcileTries = 0;
             } else {
@@ -4601,6 +4630,7 @@ async function sendMessage(isResume = false, queuedText = null) {
         // left alone, the next reconcile would resurrect the cleared
         // transcript into the freshly minted session.
         clearInflightHandle();
+        currentTaskId = null;            // nor may a waiting reattach bring it back
         // Close the visualizer BEFORE revoking: it may be displaying one
         // of these blobs right now (blank preview + dead Download button
         // otherwise).
@@ -4726,7 +4756,10 @@ async function sendMessage(isResume = false, queuedText = null) {
     // The connection to a running turn broke. Known by WHERE it failed (reading the reply, or asking for it
     // again), never by the error's words: every browser has its own ("Load failed", "network error", …).
     let _connectionLost = false;
-    const _lost = (err) => { _connectionLost = !(err && err.name === 'AbortError'); throw err; };
+    const _lost = (err) => { _connectionLost = true; throw err; };       // (a Stop's AbortError has its own branch)
+    // The conversation this turn belongs to: it cannot change while the turn runs, but it can in the second
+    // between two attempts to reattach.
+    const _sid = window.__ghostSessionId || storedSessionId();
     try {
         // Deliberately omit `model`: the agent validates a supplied model
         // name against its single configured model and returns 404
@@ -4760,7 +4793,6 @@ async function sendMessage(isResume = false, queuedText = null) {
         // (which protects user messages but not assistant ones) then deleted
         // the reply the user was reading. `saveInflightHandle` has had this
         // exact fallback all along (R3 lens B).
-        const _sid = window.__ghostSessionId || storedSessionId();
         if (_sid) payload.session_id = _sid;
         currentChatController = new AbortController();
 
@@ -5143,6 +5175,16 @@ async function sendMessage(isResume = false, queuedText = null) {
                 const _resumeAttempt = () => {
                     if (!currentTaskId) { _settleLostTurns(); return; }   // resumed, or a recovery took it (§4RZ r6a2)
                     if (isProcessingRequest) return;     // the latch's job
+                    if (_sid && !_sessionStillCurrent(_sid)) {
+                        // Another conversation is open: this reply belongs to the
+                        // one that was left, and its saved copy shows it there.
+                        const _lh = readInflightHandle();
+                        if (_lh && _lh.taskId === currentTaskId) clearInflightHandle(_lh);
+                        currentTaskId = null;
+                        _netResumeTries = 0;
+                        _settleLostTurns();
+                        return;
+                    }
                     // §4PR r4: a recovery already owns this turn (the
                     // visibility path found its stream gone); a resume here
                     // 404'd, cleared the recovery and offered a Retry that
@@ -5153,14 +5195,13 @@ async function sendMessage(isResume = false, queuedText = null) {
                         // are settled as unknown (the session copy shows
                         // them), never swept into the next turn
                         _settleQueuedTurn(_myGen, null, 'unknown');
-                        const _gsid = window.__ghostSessionId || storedSessionId();
-                        if (_gsid) {
+                        if (_sid) {
                             // The agent may still be at it: its session copy
                             // brings the reply once the server answers again.
                             const _gh = readInflightHandle();
                             currentTaskId = null;
                             _netResumeTries = 0;
-                            reconcileFromSession(_gsid, _gh);
+                            reconcileFromSession(_sid, _gh);
                             return;
                         }
                         addMessage('system',
@@ -5209,13 +5250,12 @@ async function sendMessage(isResume = false, queuedText = null) {
                     // (404 after a long lock). The agent may still finish or
                     // have finished it: hand over to the session recovery —
                     // a Retry here re-ran a completed turn.
-                    const _rsid = window.__ghostSessionId || storedSessionId();
                     const _rh = readInflightHandle();
                     currentTaskId = null;
-                    if (_rsid) {
+                    if (_sid) {
                         _turnStillLive = true;
                         _settleQueuedTurn(_myGen, null, 'unknown');   // §4RZ: the recovery owns the turn now
-                        setTimeout(() => reconcileFromSession(_rsid, _rh), 0);   // after `finally`
+                        setTimeout(() => reconcileFromSession(_sid, _rh), 0);   // after `finally`
                     } else {
                         addRetryableSystemMessage(`Network Error: ${_m}`, true);
                         clearInflightHandle();
@@ -8032,7 +8072,7 @@ window.GhostCore = {
     toggleLogConsole: () => { if (logToggleBtn) logToggleBtn.click(); },
 };
 
-import('./workspace.js?v=9.19').catch(e => {
+import('./workspace.js?v=9.20').catch(e => {
     // ⚠ VISIBLE, not console-only. This module owns the sessions rail, and
     // with it `window.__ghostSessionId` — so when it fails to load, every
     // turn silently reverts to CLIENT-CARRIED history: no durable session,

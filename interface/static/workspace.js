@@ -13,7 +13,7 @@
 //  modal.
 // ═══════════════════════════════════════════════════════════════
 import { initSessions } from './sessions.js?v=7.15';
-import { initNotifications } from './notifications.js?v=7.3';
+import { initNotifications } from './notifications.js?v=7.4';
 import { initStatus } from './status.js?v=8.4';
 import { initPalette } from './palette.js?v=7.11';
 

@@ -156,7 +156,7 @@ _API = """
     let body = null; try { body = JSON.parse(init.body); } catch (e) {}
     window.__calls.push({ path: u.pathname, query: u.search, body });
     let a = window.__api[u.pathname];
-    if (typeof a === 'function') a = a(body, u);
+    if (typeof a === 'function') a = await a(body, u);
     if (a === undefined) {
       const r = await inner(input, init);
       if (u.pathname.startsWith('/api/chat') && init && init.signal && window.__streams.length) {
@@ -271,6 +271,88 @@ def test_a_server_that_stays_away_hands_the_turn_to_the_saved_conversation(tab):
     assert _paths(tab).count("/api/chat") == 1
 
 
+_OTHER = """window.__api['/api/sessions/other'] = {messages: [{role: 'user', content: 'OTHER q'}, {role: 'assistant', content: 'OTHER a'}]};"""
+
+
+@pytest.mark.parametrize("change", ["switchTo('other')", "newChat()"])
+@pytest.mark.parametrize("tries", [0, 3])
+def test_a_reply_never_lands_in_another_conversation(tab, change, tries):
+    """Fails where a conversation opened in the second between two attempts gets the old reply: streamed into it,
+    or, at the give-up, a line about a request that is not its own; and where the old attempts count for it."""
+    _open(tab, _OTHER)
+    _ask(tab)
+    if tries:
+        tab.evaluate("window.__api['/api/chat/resume/task-1'] = 'down'")
+    tab.evaluate("window.__streams[0].send('Half'); window.__streams[0].kill()")
+    if tries:
+        tab.wait_for_function("window.__calls.filter(c => c.path === '/api/chat/resume/task-1').length === 3")
+    _idle(tab)
+    before = len(_paths(tab))
+    tab.evaluate(f"window.__ghostWorkspace.sessions.{change}")
+    tab.wait_for_timeout(2500)
+    shown = tab.evaluate(_BUBBLES)
+    assert not [t for t in shown if "Half" in t or "recovered" in t or "working" in t], shown
+    assert not [p for p in _paths(tab)[before:] if "resume" in p]
+    assert tab.evaluate("window.GhostCore.getChatHistory().length") == (2 if "other" in change else 0)
+    assert tab.evaluate("Object.keys(localStorage).filter(k => k.startsWith('ghost_inflight_turn')).length") == 0
+    # the next request has its three attempts
+    n = tab.evaluate("window.__streams.length") + 1
+    _ask(tab, "q2", n)
+    tab.evaluate(f"delete window.__api['/api/chat/resume/task-1']; window.__streams[{n - 1}].kill()")
+    tab.wait_for_function(f"window.__streams.length === {n + 1}")
+    assert "resume" in tab.evaluate(f"window.__streams[{n}].path")
+
+
+_CUT = "Some of it.\\n\\n_(Reply cut off: the stream was closed before it ended.)_"
+
+
+@pytest.mark.parametrize("stored,says", [
+    ("[{role: 'user', content: 'q'}, {role: 'assistant', content: 'Whole.'}]", "Recovered the reply"),
+    ("[{role: 'user', content: 'q'}, {role: 'assistant', content: '" + _CUT + "'}]", "cut off before its end"),
+    ("[{role: 'user', content: 'from phone'}, {role: 'assistant', content: 'phone reply'}]", "your last message has no reply"),
+    ("[{role: 'user', content: 'q'}]", "your last message has no reply"),
+    (None, "your last message has no reply"),
+])
+def test_the_recovery_says_what_it_found(tab, stored, says):
+    """Fails where "Recovered the reply" stands under a cut reply or under a question nobody answered, with no
+    Retry left."""
+    sid = _lost_request(tab)
+    tab.evaluate("sid => { window.__api['/api/turns'] = {turns: [{session_id: sid, running: true}]};"
+                 " window.__api['/api/sessions/' + sid] = " + ("{messages: " + stored + "}" if stored else "[404, {}]") + "; }", sid)
+    tab.click(_RETRY)
+    tab.wait_for_function(_BUBBLES + ".some(t => t.includes('still working'))")
+    tab.evaluate("window.__api['/api/turns'] = {turns: []}")
+    tab.wait_for_function("w => " + _BUBBLES + ".some(t => t.includes(w))", arg=says, timeout=15_000)
+    if says.startswith("Recovered"):
+        assert tab.locator(_RETRY).count() == 0
+        tab.reload()                                   # it is kept, not only drawn
+        assert "Whole." in tab.evaluate("JSON.stringify({...localStorage, ...sessionStorage})")
+        return
+    assert not tab.evaluate(_BUBBLES + ".some(t => t.includes('Recovered'))")
+    tab.locator(_RETRY).last.click()
+    tab.wait_for_function("window.__calls.some(c => c.path === '/api/chat')")
+    assert tab.evaluate("window.__calls.find(c => c.path === '/api/chat').body.messages.at(-1).content") == "q"
+
+
+def test_retry_in_a_conversation_that_was_left_sends_nothing(tab):
+    """Fails where a Retry that waits for the server cuts and resends the last question of the conversation the
+    owner opened meanwhile."""
+    _open(tab, _OTHER)
+    _ask(tab)
+    tab.click("#send-btn")
+    tab.wait_for_selector(_RETRY)
+    _idle(tab)
+    tab.evaluate("window.__api['/api/turns'] = () => new Promise(r => { window.__answer = () => r({turns: []}); }); 0")
+    tab.click(_RETRY)
+    tab.wait_for_function("!!window.__answer")
+    tab.evaluate("window.__ghostWorkspace.sessions.switchTo('other')")
+    tab.wait_for_function(_BUBBLES + ".some(t => t.includes('OTHER a'))")
+    tab.evaluate("window.__answer()")
+    tab.wait_for_timeout(400)
+    assert _paths(tab).count("/api/chat") == 1
+    assert tab.evaluate("window.GhostCore.getChatHistory().length") == 2
+
+
 # Retry: `lost` = the request left and no answer came back
 
 def _lost_request(pg):
@@ -282,10 +364,11 @@ def _lost_request(pg):
     return _SID
 
 
-def test_retry_waits_for_the_first_request_when_it_still_runs(tab):
-    """Fails where Retry sends the question a second time beside the one that runs."""
+@pytest.mark.parametrize("state", ["running", "queued"])
+def test_retry_waits_for_the_first_request_when_it_still_runs(tab, state):
+    """Fails where Retry sends the question a second time beside the one that runs or waits its turn."""
     sid = _lost_request(tab)
-    tab.evaluate("sid => { window.__api['/api/turns'] = {turns: [{session_id: sid, running: true}]}; }", sid)
+    tab.evaluate("([sid, s]) => { window.__api['/api/turns'] = {turns: [{session_id: sid, [s]: true}]}; }", [sid, state])
     tab.click(_RETRY)
     tab.wait_for_function(_BUBBLES + ".some(t => t.includes('still working'))")
     assert "/api/chat" not in _paths(tab)
@@ -374,7 +457,7 @@ def test_the_alert_of_a_hidden_tab_says_how_the_request_ended(tab, frame, says):
 # ── lock-screen alerts: the words follow the server ───────────────────────
 
 _VAPID = "window.__api['/api/push/vapid'] = {enabled: true, key: 'BAEC'%s};"      # BAEC = [4, 1, 2]
-_ROW = ".notif-push-row"
+_LAST = "window.__sub = window.__mk('A'); localStorage.setItem('ghost.push.renewed', String(Date.now())); window.__api['/api/push/subscribe'] = {ok: true, last: '%s'};"
 
 
 def _posts(pg, path="/api/push/subscribe"):
@@ -391,6 +474,9 @@ def _row(pg, wanted):
     (_VAPID % ", delivery: 'ok'" + "window.__sub = window.__mk('A');", "alerts are on"),
     (_VAPID % ", delivery: 'unknown'" + "window.__sub = window.__mk('A');", "alerts are on"),
     (_VAPID % ", delivery: 'refused'" + "window.__sub = window.__mk('A');", "do not get through"),
+    (_VAPID % ", delivery: 'ok'" + _LAST % "refused", "do not get through"),                                 # another device's success
+    (_VAPID % ", delivery: 'refused'" + _LAST % "ok", "alerts are on"),
+    (_VAPID % ", delivery: 'ok'" + _LAST % "unknown", "allowed, not tried yet"),
     (_VAPID % "" + "window.__noSub = true;", "do not get through. push service error"),
     ("window.__api['/api/push/vapid'] = {enabled: false, key: null};", "do not get through. The server has no working key"),
     (_VAPID % "" + "window.__api['/api/push/subscribe'] = [503, {error: 'store unreadable'}];", "do not get through. store unreadable"),
@@ -402,20 +488,22 @@ def test_the_bell_says_whether_alerts_work(tab, setup, wanted):
     assert all("test" not in b for b in _posts(tab)), "a page load must not send a test alert"
 
 
-def test_a_refused_device_gets_a_new_address_once_a_day(tab):
+@pytest.mark.parametrize("server", [", delivery: 'refused'};", ", delivery: 'ok'}; window.__api['/api/push/subscribe'] = "
+                                    "b => ({ok: true, last: b.subscription.endpoint.endsWith('OLD') ? 'refused' : 'unknown'});"])
+def test_a_refused_device_gets_a_new_address_once_a_day(tab, server):
     """Fails where a browser whose address the push service refuses offers the same address at every load, and
     where it makes a new one at every load."""
-    _open(tab, _NOTIFY + _VAPID % ", delivery: 'refused'" + "window.__sub = window.__mk('OLD');")
-    tab.wait_for_function("window.__calls.some(c => c.path === '/api/push/subscribe')")
-    assert [b["subscription"]["endpoint"][-4:] for b in _posts(tab)] == ["NEW1"]
+    _open(tab, _NOTIFY + "window.__api['/api/push/vapid'] = {enabled: true, key: 'BAEC'" + server + "window.__sub = window.__mk('OLD');")
+    tab.wait_for_function("window.__calls.filter(c => c.path === '/api/push/subscribe').length === 2")
+    assert [b["subscription"]["endpoint"][-4:] for b in _posts(tab)] == ["/OLD", "NEW1"]
     assert [b["endpoint"][-3:] for b in _posts(tab, "/api/push/unsubscribe")] == ["OLD"]
     tab.reload()
     tab.wait_for_function("window.__calls.some(c => c.path === '/api/push/subscribe')")
+    tab.wait_for_timeout(300)
     assert [b["subscription"]["endpoint"][-3:] for b in _posts(tab)] == ["OLD"]        # (the double starts anew)
     tab.evaluate("localStorage.setItem('ghost.push.renewed', String(Date.now() - 25 * 3600 * 1000))")
     tab.reload()
-    tab.wait_for_function("window.__calls.some(c => c.path === '/api/push/subscribe')")
-    assert [b["subscription"]["endpoint"][-4:] for b in _posts(tab)] == ["NEW1"]
+    tab.wait_for_function("window.__calls.filter(c => c.path === '/api/push/subscribe').length === 2")
 
 
 def test_an_address_made_for_an_older_key_is_replaced(tab):
@@ -446,6 +534,48 @@ def test_turning_alerts_on_tries_one(tab, answers, row, tests):
     assert any(("alerts on" in t) == ("are on" in row) and "alerts" in t for t in _toasts(tab)), _toasts(tab)
 
 
+_ENABLE = "window.__perm = 'default'; Notification.requestPermission = async () => { window.__perm = 'granted'; %s return 'granted'; };"
+
+
+def test_a_refused_test_is_still_said_when_the_bell_opens_again(tab):
+    """Fails where the bell answers a refusal of a minute ago with a new address and "not tried yet"."""
+    _open(tab, _NOTIFY + _ENABLE % "" + _VAPID % ", delivery: 'refused'" + "window.__api['/api/push/subscribe'] ="
+          " b => ({ok: true, last: 'refused', ...(b.test ? {test: {sent: false, stale: false, reason: 'No.'}} : {})});")
+    tab.click("#notif-btn")
+    tab.click(".notif-push-btn")
+    tab.wait_for_function("document.querySelector('.notif-push-row').textContent.includes('get through. No.')")
+    tab.click("#notif-close")
+    _row(tab, "refused the last one")
+    assert {b["subscription"]["endpoint"][-4:] for b in _posts(tab)} == {"NEW1"}
+
+
+def test_the_test_alert_goes_out_beside_a_check_that_runs(tab):
+    """Fails where turning alerts on joins a check that is under way: no test alert is asked for."""
+    _open(tab, _NOTIFY + _ENABLE % "window.GhostCore.checkPush();" + "window.__api['/api/push/vapid'] = async () => {"
+          " await new Promise(r => setTimeout(r, 200)); return {enabled: true, key: 'BAEC'}; };")
+    tab.click("#notif-btn")
+    tab.click(".notif-push-btn")
+    tab.wait_for_function("window.__calls.filter(c => c.path === '/api/push/subscribe').length === 2")
+    assert [b.get("test") for b in _posts(tab)] == [None, True]
+
+
+def test_a_check_with_nothing_to_check_leaves_the_state_alone(tab):
+    """Fails where a page without the permission loses its push state: the bell then breaks once it is given."""
+    _open(tab, _NOTIFY + "window.__perm = 'default';")
+    tab.evaluate("window.GhostCore.checkPush()")
+    tab.evaluate("window.__perm = 'granted'; window.__api['/api/push/vapid'] = () => new Promise(() => {}); 0")
+    _row(tab, "alerts are allowed in this browser")
+
+
+def test_a_worker_that_never_starts_is_said(tab):
+    """Fails where turning alerts on waits for ever for a service worker that cannot start."""
+    _open(tab, _NOTIFY + "navigator.serviceWorker.ready = new Promise(() => {});" + _ENABLE % "" + _VAPID % "")
+    tab.click("#notif-btn")
+    tab.click(".notif-push-btn")
+    tab.wait_for_function("document.querySelector('.notif-push-row').textContent.includes('did not start')", timeout=14_000)
+    assert not _posts(tab)
+
+
 # ── the bell's list ───────────────────────────────────────────────────────
 
 _NOTE = """(() => { let served = false; window.__api['/api/notifications/pending'] = () => {
@@ -468,6 +598,68 @@ def test_notifications_survive_a_reload(tab):
     tab.reload()
     tab.wait_for_function("window.__ghostWorkspace !== undefined")
     assert tab.evaluate("window.__ghostWorkspace.notifications.count()") == 0
+
+
+def test_what_was_shown_is_confirmed_to_the_server(tab):
+    """Fails where the position is never confirmed: the server serves the same records for ever."""
+    _open(tab, _NOTE)
+    tab.wait_for_function("window.__calls.some(c => c.path === '/api/notifications/ack')")
+    ack = tab.evaluate("window.__calls.find(c => c.path === '/api/notifications/ack').body")
+    assert ack == {"consumer": tab.evaluate("localStorage.getItem('ghost_bell_reader')"), "watermark": 7}
+
+
+def test_a_record_that_arrives_in_the_open_panel_is_read(tab):
+    """Fails where the bell counts as unread what stands before the owner's eyes."""
+    _open(tab)
+    tab.click("#notif-btn")
+    tab.evaluate(_NOTE)
+    tab.evaluate("window.__ghostWorkspace.notifications.poll()")
+    assert "The Kos report failed" in tab.inner_text("#notif-list")
+    tab.click("#notif-close")
+    assert not tab.is_visible("#notif-badge")
+
+
+def test_the_list_has_a_limit(tab):
+    """Fails where the kept list grows without end in the browser's storage."""
+    _open(tab)
+    tab.evaluate("window.__api['/api/notifications/pending'] = {enabled: true, watermark: 7, records:"
+                 " [...Array(130).keys()].map(i => ({ts: i, phase: 'x', summary: 's' + i}))}")
+    tab.evaluate("window.__ghostWorkspace.notifications.poll()")
+    assert tab.evaluate("JSON.parse(localStorage.getItem('ghost_bell_notes')).list.map(r => r.ts)") == list(range(129, 29, -1))
+
+
+_TWO_NAMES = """{ let known = false; window.__old = OLD; window.__api['/api/notifications/ack'] = () => { known = true; return {ok: true}; };
+window.__api['/api/notifications/pending'] = (b, u) => u.searchParams.get('consumer') === 'web-ui' ? window.__old
+  : {enabled: true, records: [], watermark: 9, baseline: !known}; }"""
+_NOW = "Date.now() / 1000"
+
+
+@pytest.mark.parametrize("old,count", [
+    ("{enabled: true, watermark: 9, records: [{ts: " + _NOW + " - 3600, phase: 'x', summary: 'waiting'}]}", 1),
+    ("{enabled: true, watermark: 9, records: [{ts: " + _NOW + " - 40 * 86400, phase: 'x', summary: 'last month'}]}", 0),
+    ("{enabled: true, watermark: 9, records: [], baseline: true}", 0),
+])
+def test_what_waits_under_the_old_name_is_shown_once(tab, old, count):
+    """Fails where the first load after the update skips the notices that wait under the name all browsers
+    shared, and where a browser new next month gets everything since."""
+    _open(tab, _TWO_NAMES.replace("OLD", old))
+    tab.wait_for_function("window.__calls.some(c => c.path === '/api/notifications/ack')")
+    assert tab.evaluate("window.__ghostWorkspace.notifications.count()") == count
+    tab.evaluate("window.__ghostWorkspace.notifications.poll()")
+    assert tab.evaluate("window.__calls.filter(c => c.query.includes('consumer=web-ui&')).length") == 1
+
+
+@pytest.mark.parametrize("held", ["[503, {}]", "{enabled: true, records: [], watermark: 3, quiet_hours: true, held: 1}"])
+def test_a_baseline_waits_for_what_the_old_name_holds(tab, held):
+    """Fails where the new name starts at the end while the old one cannot be read, or holds a notice for the
+    quiet hours: that notice is then never shown."""
+    _open(tab, _TWO_NAMES.replace("OLD", held))
+    tab.wait_for_function("window.__calls.some(c => c.query.includes('consumer=web-ui&'))")
+    tab.wait_for_timeout(200)
+    assert "/api/notifications/ack" not in _paths(tab)
+    tab.evaluate("window.__old = {enabled: true, watermark: 9, records: [{ts: Date.now() / 1000, phase: 'x', summary: 'late'}]}")
+    tab.evaluate("window.__ghostWorkspace.notifications.poll()")
+    assert tab.evaluate("window.__ghostWorkspace.notifications.count()") == 1
 
 
 def test_a_record_served_twice_is_listed_once(tab):
