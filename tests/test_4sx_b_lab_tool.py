@@ -1121,12 +1121,12 @@ async def test_r4_pins(tmp_path, fake, scope, monkeypatch):
     inv.record_destroy(LAB, by="conversation:conv1")
     inv.record_destroy(LAB, by="expired")
     assert inv.get(LAB)["destroyed_by"] == "conversation:conv1"
-    # put refuses a file over the cap, before any request
+    # put refuses a file over the cap, before any write (§5BK: it first asks whether a deploy would ship it)
     monkeypatch.setattr(L, "PUT_MAX_BYTES", 4)
     (c.sandbox_dir / "big.bin").write_bytes(b"12345")
     n = len(fake.calls)
     r = await L.tool_lab(c, action="put", lab_id=LAB, member="db", sandbox_path="big.bin", path="/x")
-    assert r.status is OutcomeStatus.REJECTED and "max 4" in r and len(fake.calls) == n
+    assert r.status is OutcomeStatus.REJECTED and "over 4 bytes" in r and {x.method for x in fake.calls[n:]} <= {"GET"}
     # busy is in flux (the guard must not freeze a retry)
     fake.on("POST", f"/v1/labs/{LAB}/exec", (409, {"error": "busy", "message": "lab is busy"}))
     r = await L.tool_lab(c, action="exec", lab_id=LAB, member="db", cmd="x")

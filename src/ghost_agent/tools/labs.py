@@ -3168,6 +3168,7 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
         if err:
             return ToolOutcome(f"LAB ERROR (bad_request): {err}", status=OutcomeStatus.REJECTED,
                                reason_code="lab_bad_request", world_changed=False)
+        data, _seed_note = b"", ""
         if not src.is_dir():
             try:
                 # read through dir fds with O_NOFOLLOW (review 11-05 CRIT: a link swapped in after the path check made
@@ -3177,7 +3178,7 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
                 return ToolOutcome(f"LAB ERROR (bad_request): no file {shown_path(context, src)} in the workspace "
                                    "(or it is a link — `put` sends regular files only)",
                                    status=OutcomeStatus.REJECTED, reason_code="lab_bad_request", world_changed=False)
-        det, _seed_note = None, ""
+        det = None
         try:
             _pst, _pdet = await _call(context, "GET", f"/v1/labs/{lab_id}", origin=origin, timeout=15)
         except LabsNoAnswer as e:
