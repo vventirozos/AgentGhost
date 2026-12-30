@@ -1602,6 +1602,11 @@ async def test_fc_a_folder_put_sends_the_deploy_walk_and_never_a_link_or_an_env_
     assert f.status is OutcomeStatus.OK and "put folder" not in f
 
 
+def _puts(fake):
+    """What was SENT (§5BK: a put first asks what the lab is — a kept app's code goes by a deploy)."""
+    return [x for x in fake.calls if x.method != "GET"]
+
+
 async def test_fc_folder_put_bounds_and_an_older_host(tmp_path, fake, scope, monkeypatch):
     c = _ctx(tmp_path)
     scope(c)
@@ -1611,11 +1616,11 @@ async def test_fc_folder_put_bounds_and_an_older_host(tmp_path, fake, scope, mon
         (d / f"f{i}").write_text("x")
     monkeypatch.setattr(L, "TREE_MAX_ENTRIES", 3)
     r = await L.tool_lab(c, action="put", lab_id=LAB, member="app", sandbox_path="many", path="/srv/x")
-    assert r.status is OutcomeStatus.REJECTED and "more than 3 files" in r and fake.calls == []
+    assert r.status is OutcomeStatus.REJECTED and "more than 3 files" in r and not _puts(fake)
     monkeypatch.setattr(L, "TREE_MAX_ENTRIES", 2000)
     monkeypatch.setattr(L, "DEPLOY_MAX_BYTES", 2)
     r = await L.tool_lab(c, action="put", lab_id=LAB, member="app", sandbox_path="many", path="/srv/x")
-    assert r.status is OutcomeStatus.REJECTED and "is over" in r and fake.calls == []
+    assert r.status is OutcomeStatus.REJECTED and "is over" in r and not _puts(fake)
     monkeypatch.setattr(L, "DEPLOY_MAX_BYTES", 20 * 1024 * 1024)
     fake.on("PUT", f"/v1/labs/{LAB}/tree", (404, {"detail": "Not Found"}))
     old = await L.tool_lab(c, action="put", lab_id=LAB, member="app", sandbox_path="many", path="/srv/x")
@@ -2023,6 +2028,7 @@ def test_m1_no_workspace_write_in_the_lab_tool_goes_around_the_helper():
         "_open_inside": {"open"},                           # read-only directory fds of the deploy / put walk
         "_tar_walk": {"open", "fdopen"},                    # reads the files it packs; tarfile.open on a BytesIO
         "_read_deployignore": {"open", "fdopen"},           # §4UL: reads the folder's .deployignore (no follow)
+        "_archive_facts": {"open"},                         # §5BK: tarfile.open on the bytes just packed: reads names
         "tree_entries": {"open"},                           # tarfile.open on the bounded bytes: reads
         # not the workspace:
         "_transcript": {"mkdir", "open"},                   # a probe's transcript, under the agent's memory dir
@@ -2295,7 +2301,7 @@ async def test_m1_a_cancel_says_killed_only_for_a_command_the_host_confirmed(tmp
 def test_m6_the_turn_loop_reads_the_lab_tool_s_own_lists():
     from ghost_agent.core import agent as A
     assert A._LAB_WS_WRITERS is L.WORKSPACE_WRITE_ACTIONS
-    assert L.ORDER_CLASSES["files"] is L.FILE_ACTIONS and L.WORKSPACE_WRITE_ACTIONS == {"get", "screenshot"}
+    assert L.ORDER_CLASSES["files"] is L.FILE_ACTIONS and L.WORKSPACE_WRITE_ACTIONS == {"get", "put", "screenshot"}
     assert L.WORKSPACE_WRITE_ACTIONS <= L.FILE_ACTIONS
     from ghost_agent.core.request_effects import call_only_reads
     for act in sorted(L.FILE_ACTIONS):          # §5AU C-1: none of them may run beside another call of its batch
@@ -2371,7 +2377,7 @@ def test_m6_the_loop_drops_its_workspace_listing_after_every_lab_action_that_wri
     got = {act for act in L.ACTIONS
            for spelled in (act, f" {act.upper()} ")
            if eval(code, {"_LAB_WS_WRITERS": A._LAB_WS_WRITERS}, {"_cname": "lab", "t_args": {"action": spelled}})}
-    assert got == {"get", "screenshot"} == set(L.WORKSPACE_WRITE_ACTIONS)
+    assert got == {"get", "put", "screenshot"} == set(L.WORKSPACE_WRITE_ACTIONS)
     assert not eval(code, {"_LAB_WS_WRITERS": A._LAB_WS_WRITERS}, {"_cname": "lab", "t_args": {}})
 
 
@@ -2421,7 +2427,7 @@ async def test_r2_n4_a_folder_put_counts_folders_as_the_host_does(tmp_path, fake
     (d / "y").write_text("y")
     monkeypatch.setattr(L, "TREE_MAX_ENTRIES", 3)
     r = await L.tool_lab(c, action="put", lab_id=LAB, member="app", sandbox_path="mixed", path="/srv/x")
-    assert r.status is OutcomeStatus.REJECTED and "more than 3 files and folders" in r and fake.calls == []
+    assert r.status is OutcomeStatus.REJECTED and "more than 3 files and folders" in r and not _puts(fake)
     monkeypatch.setattr(L, "TREE_MAX_ENTRIES", 4)
     data, skipped, err = L.tar_folder(d, max_entries=4, with_dirs=True)
     assert err == "" and data

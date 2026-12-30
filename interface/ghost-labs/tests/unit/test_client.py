@@ -182,3 +182,71 @@ def test_config_file_under_the_environment(tmp_path):
     assert C.settings({"GHOST_LABS_SSH": "envhost", "HOME": "/x"}, f)["GHOST_LABS_SSH"] == "envhost"
     assert C.labs_base(s) == "http://10.1.1.1:8700" and C.ssh_host(s) == "hostx"
     assert C.settings({}, tmp_path / "none") == {}
+
+
+@pytest.mark.parametrize("argv,lab,extra", [
+    (["psql", "--", "-c", "select 1"], "lab_1a2b3c4d", ["-c", "select 1"]),
+    (["psql", "-c", "select 1"], "lab_1a2b3c4d", ["-c", "select 1"]),
+    (["psql", "0000", "--", "-c", "select 1"], "lab_0000aaaa", ["-c", "select 1"]),
+    (["psql", "0000", "-f", "a.sql", "--", "x"], "lab_0000aaaa", ["-f", "a.sql", "--", "x"]),
+    (["psql"], "lab_1a2b3c4d", []), (["psql", "0000"], "lab_0000aaaa", [])])
+def test_psql_arguments_are_psqls_and_the_lab_stays_optional(monkeypatch, argv, lab, extra):
+    """Fails where `lab psql -- -c "select 1"` (the documented call) answers "no lab of yours matches '-c'"."""
+    seen = []
+    monkeypatch.setattr(C, "run_interactive", lambda api, lab_id, a, runner: seen.append((lab_id, a)) or 0)
+    api = FakeApi(labs=[{**PG, "lab_id": "lab_0000aaaa", "created_at": 1}, PG])
+    assert C.main(argv, api) == 0
+    assert seen[0][0] == lab
+    assert shlex.split(seen[0][1][-1])[-len(extra) - 1:] == ["psql"] + extra
+
+
+class _In(io.StringIO):
+    def __init__(self, text="", tty=False):
+        super().__init__(text)
+        self._tty = tty
+
+    def isatty(self):
+        return self._tty
+
+
+class SecretApi(FakeApi):
+    """Two kept apps and a temporary lab."""
+    APPS = {"lab_00000001": "shop", "lab_00000002": "blog"}
+
+    def call(self, method, path, body=None, timeout=60):
+        self.calls.append((method, path, body))
+        if path == "/v1/labs":
+            return {"labs": [{"lab_id": k, "lifetime": "kept"} for k in self.APPS] + [{"lab_id": "lab_00000003",
+                                                                                      "lifetime": "disposable"}]}
+        if method == "GET":
+            return {"app": {"name": self.APPS[path.rsplit("/", 1)[1]]}}
+        return {"secrets": ["API_KEY"], "app": {"state": "up"}}
+
+
+def test_a_secret_goes_to_the_named_app_and_its_value_is_never_shown():
+    """Fails where the owner cannot give an app its real key, the value lands in another app, or it is printed."""
+    api, said = SecretApi(), []
+    a = SimpleNamespace(app="blog", name="API_KEY")
+    assert C.cmd_secret(api, a, out=said.append, ask=lambda q: "s3cr3t", stdin=_In(tty=True)) == 0
+    assert api.calls[-1] == ("PUT", "/v1/labs/lab_00000002/secrets", {"secret_values": {"API_KEY": "s3cr3t"}})
+    assert said == ["API_KEY is set for blog; the app is up now"]
+    C.cmd_secret(api, a, out=said.append, ask=lambda q: 1 / 0, stdin=_In("piped\n"))
+    assert api.calls[-1][2] == {"secret_values": {"API_KEY": "piped"}}
+
+
+@pytest.mark.parametrize("app,name,value,why", [("cart", "API_KEY", "x", "there are: blog, shop"), ("shop", "api-key", "x", "capital"),
+                                                ("shop", "API_KEY", "", "nothing was changed")])
+def test_a_secret_that_cannot_be_set_changes_nothing(app, name, value, why):
+    """Fails where a wrong name or an empty line overwrites a stored secret."""
+    api = SecretApi()
+    with pytest.raises(C.LabCliError, match=why):
+        C.cmd_secret(api, SimpleNamespace(app=app, name=name), ask=lambda q: value, stdin=_In(tty=True))
+    assert not [c for c in api.calls if c[0] == "PUT"]
+
+
+def test_an_app_name_on_two_labs_is_never_guessed():
+    """Fails where one of two apps of the same name is picked."""
+    api = SecretApi()
+    api.APPS = {"lab_00000001": "shop", "lab_00000002": "shop"}
+    with pytest.raises(C.LabCliError, match="2 kept labs"):
+        C.cmd_secret(api, SimpleNamespace(app="shop", name="K"), ask=lambda q: "v", stdin=_In(tty=True))

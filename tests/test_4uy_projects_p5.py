@@ -278,6 +278,9 @@ def _workspace(c):
     (d / "js" / "data").mkdir(parents=True, exist_ok=True)
     (d / "js" / "data" / "prices.json").write_text('{"asOf": "today"}')
     (d / "index.html").write_text("<h1>shop</h1>")
+    # §5BK: the kept app was deployed from this folder — a put into its code is a deploy of it
+    from ghost_agent.memory.lab_inventory import inventory_for
+    inventory_for(c).note_deploy(LAB, {"folder": f"projects/{PID}", "params": {}})
     return d
 
 
@@ -295,11 +298,11 @@ _F = f"projects/{PID}"
 #: one call per way of publishing: {name: (kwargs, the host write it makes)}
 PUBLISH_CALLS = {
     "put": (dict(action="put", lab_id=LAB, member="web", sandbox_path=f"{_F}/js/data/prices.json",
-                 path="/app/js/data/prices.json"), ("PUT", f"/v1/labs/{LAB}/files")),
+                 path="/app/js/data/prices.json"), ("POST", f"/v1/labs/{LAB}/deploy")),
     "put-data": (dict(action="put", lab_id=LAB, member="web", sandbox_path=f"{_F}/js/data/prices.json",
                       path="/data/js/data/prices.json"), ("PUT", f"/v1/labs/{LAB}/files")),
     "put-folder": (dict(action="put", lab_id=LAB, member="web", sandbox_path=f"{_F}/js", path="/app/js"),
-                   ("PUT", f"/v1/labs/{LAB}/tree")),
+                   ("POST", f"/v1/labs/{LAB}/deploy")),
     "deploy": (dict(action="deploy", lab_id=LAB, params={"folder": f"/workspace/{_F}"}),
                ("POST", f"/v1/labs/{LAB}/deploy")),
     "restore": (dict(action="restore", lab_id=LAB, params={"backup_id": "b1"}),
@@ -311,7 +314,7 @@ PUBLISH_CALLS = {
 
 
 def _writes(fake):
-    return [(c.method, c.path) for c in fake.calls if c.method != "GET"]
+    return [(c.method, c.path) for c in fake.calls if c.method != "GET" and not c.path.endswith("/exec")]
 
 
 def test_the_publish_calls_cover_every_publish_action():
@@ -420,12 +423,12 @@ async def test_put_into_a_disposable_lab_runs_in_a_question_request(ctx, fake, s
     scope(ctx)
     _workspace(ctx)
     _routes(fake, lifetime="disposable")
-    kw, write = PUBLISH_CALLS["put"]
+    kw, _ = PUBLISH_CALLS["put"]
     with _req("req-elena-disp", "Does prices.json parse on that machine?"):
         out = await _lab(ctx, **kw)
         tree = await _lab(ctx, **PUBLISH_CALLS["put-folder"][0])
     assert out.status is OutcomeStatus.OK and tree.status is OutcomeStatus.OK, (str(out), str(tree))
-    assert _writes(fake) == [write, PUBLISH_CALLS["put-folder"][1]]
+    assert _writes(fake) == [("PUT", f"/v1/labs/{LAB}/files"), ("PUT", f"/v1/labs/{LAB}/tree")]
 
 
 @pytest.mark.parametrize("answer", [(500, {"error": "boom"}), (200, "not a dict"), RuntimeError("down"),
@@ -593,7 +596,7 @@ def test_every_host_write_that_publishes_sits_behind_the_one_gate():
       `_put_tree`);
     * that table is entered only through `tool_lab`, which asks `_question_wall` before it dispatches;
     * every "this went live" record (`_note_project_push(how=…)`) names a publish action."""
-    hows, entered_from = set(), {"_dispatch": set(), "_kept_action": set(), "_put_tree": set()}
+    hows, entered_from = set(), {"_dispatch": set(), "_publish_put": set(), "_kept_action": set(), "_put_tree": set()}
     for path in SRC.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         rel = path.relative_to(SRC).as_posix()
@@ -616,7 +619,9 @@ def test_every_host_write_that_publishes_sits_behind_the_one_gate():
                         assert rel == "tools/labs.py" and fn.name in entered_from, (rel, fn.name, method, tail)
     assert hows and hows <= L.PUBLISH_ACTIONS, hows
     assert entered_from["_dispatch"] == {("tools/labs.py", "tool_lab")}
-    assert entered_from["_kept_action"] == {("tools/labs.py", "_dispatch")}
+    # §5BK: a put into a kept app's code ends as a deploy — `_publish_put`, entered from the table only (behind the wall)
+    assert entered_from["_kept_action"] == {("tools/labs.py", "_dispatch"), ("tools/labs.py", "_publish_put")}
+    assert entered_from["_publish_put"] == {("tools/labs.py", "_dispatch")}
     # §4XQ-1: a temporary static-site lab's `deploy` puts the folder into /app — `_kept_action` is entered from
     # `_dispatch` only (above), so it is behind the same wall
     assert entered_from["_put_tree"] == {("tools/labs.py", "_dispatch"), ("tools/labs.py", "_kept_action")}

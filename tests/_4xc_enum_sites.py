@@ -982,6 +982,8 @@ SITES = {
         "§4XC r2: reads a kept version from the HOST version store (GHOST_HOME/system, outside the sandbox bind mount, its path verified by _real_store); the workspace side is written relative to the pinned parent's fd",
     ('tools/health_internals.py', '_damaged', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('tools/labs.py', '_archive_facts', '.open'):
+        "tarfile.open on the bytes of the archive just packed (BytesIO): reads the names in it, no path",
     ('tools/labs.py', '_open_inside', 'os.open'):
         'the fd-walk primitive: the base is the resolved workspace root, every part O_NOFOLLOW dir_fd-relative',
     ('tools/labs.py', '_prune_transcripts', '.unlink'):

@@ -57,6 +57,8 @@ DEFAULT_KEY_FILE = "~/Data/AI/.ghost_labs_key"
 #: stdout tail — and lose stderr and the exit line (review r2 MAJOR G)
 OUT_CAP = 6 * 1024
 #: exec default / ceiling (the service's own ceiling still applies)
+#: the longest recipe `spec` shows (under the loop's 16,000-character tool-output shield)
+SPEC_CAP = 14_000
 EXEC_DEFAULT_S = 120
 EXEC_MAX_S = 900
 #: seconds kept back from the turn's remaining time for the reply (the loop's
@@ -92,7 +94,11 @@ DEPLOY_EXCLUDE = (".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy
 DEPLOY_SECRETS = (".npmrc", ".netrc", ".git-credentials", ".pgpass", ".pypirc", ".ssh", ".aws", ".docker", ".gnupg",
                   ".kube", ".azure", ".config/gcloud", ".config/gh", "credentials.json", ".vault-token", ".s3cfg")
 #: re-review: credential NAME patterns (any depth, case-insensitive): private keys and cloud credential files
-DEPLOY_SECRET_GLOBS = ("id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "*.pem", "*.key", ".cargo/credentials*")
+DEPLOY_SECRET_GLOBS = ("id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "*.pem", "*.key", ".cargo/credentials*",
+                       # §5BK: `prod.env` and `config/secrets.yml` went out, and a static site served them
+                       "*.env", "secrets.yml", "secrets.yaml", "secrets.toml", "secrets.json")
+#: §5BK: shipped (an app may need them), but NAMED in the result: a static site serves them to whoever asks
+DEPLOY_NAMED_GLOBS = ("*.sql", "*.dump", "*.bak", "*.sqlite", "*.sqlite3", "*.db")
 
 
 def _secret_path(rel: str, name: str) -> bool:
@@ -166,15 +172,15 @@ def _not_served_note(det: Dict[str, Any], path: str) -> str:
             f"folder to path={STATIC_SITE_ROOT}, or `lab deploy` it (params.folder).")
 
 
-async def _with_not_served_note(context, origin: str, lab_id: str, a: Dict[str, Any], out):
-    """§4XQ-1: a successful put, with `_not_served_note` when its path is outside a static-site lab's root."""
+def _with_put_notes(det: Optional[Dict[str, Any]], path: Any, out, body: Any = None):
+    """A successful put, with what the model must know about it: outside a static-site lab's root (§4XQ-1), or — the
+    host says so — into a kept app's code without being published (§5BK)."""
     if getattr(getattr(out, "status", None), "value", None) != "ok":
         return out
-    try:
-        det = await _lab_detail(context, origin, lab_id)
-    except Exception:  # noqa: BLE001 — the note is advice; the put is done
-        return out
-    note = _not_served_note(det or {}, a.get("path"))
+    note = _not_served_note(det or {}, path)
+    if isinstance(body, dict) and body.get("published") is False:
+        note += ("\nNOT PUBLISHED: this is the code of a kept app — the running app may still use the old file, and the next "
+                 "deploy removes it. `lab deploy` (params.folder) with the change in the folder publishes it.")
     if not note:
         return out
     from .outcome import with_text as _with_text
@@ -324,7 +330,8 @@ LINEAGE_ACTIONS = frozenset((KEPT_ACTIONS - READ_ACTIONS) | {"destroy"})
 #: actions that move workspace files
 FILE_ACTIONS = frozenset({"put", "get", "deploy", "screenshot"})
 #: … and of those, the ones that WRITE into the workspace (core/agent.py drops its cached workspace listing after one)
-WORKSPACE_WRITE_ACTIONS = frozenset({"get", "screenshot"})
+#: (§5BK: a `put` into a kept app's code may copy the file into the project's folder)
+WORKSPACE_WRITE_ACTIONS = frozenset({"get", "put", "screenshot"})
 #: every action is in at least one class; a new action in ACTIONS with no class fails tests/test_4ud_labs.py
 ORDER_CLASSES = {"read": READ_ACTIONS, "lineage": LINEAGE_ACTIONS, "files": FILE_ACTIONS,
                  "lab": frozenset({"create", "exec", "member", "extend", "cancel"})}
@@ -615,8 +622,25 @@ def _cap(text: str, what: str) -> str:
     text = text or ""
     if len(text) <= OUT_CAP:
         return text
-    return (f"[{what} truncated: {len(text)} chars, the last {OUT_CAP} kept — use `lab get` for a full log file]\n"
-            + text[-OUT_CAP:])
+    more = ("`lab exec` with grep or tail reads the rest on the member" if what == "logs" else
+            "to read all of it, send the output to a file on the member and read that in parts")
+    return f"[{what} truncated: {len(text)} chars, the last {OUT_CAP} kept — {more}]\n" + text[-OUT_CAP:]
+
+
+def _cap_head(text: str, what: str) -> str:
+    """The START of a page (§5BK): "is my app up, does it show X?" is answered by its title and headings, and the
+    tail that `_cap` keeps lost both."""
+    text = text or ""
+    if len(text) <= OUT_CAP:
+        return text
+    return (text[:OUT_CAP] + f"\n[{what} cut: the first {OUT_CAP} of at least {len(text)} chars are shown — `lab exec` "
+            "with `curl … | grep` on the member finds text further down]")
+
+
+#: §5BK: a member that is not running, in plain words (the host's `state` beside its `not_ready`)
+_MEMBER_DOWN = {"paused": "\nThe member is paused: nothing was done. `lab member op=unpause` wakes it, then try again.",
+                "exited": "\nThe member is stopped: nothing was done. `lab member op=start` starts it, then try again.",
+                "stopped": "\nThe member is stopped: nothing was done. `lab member op=start` starts it, then try again."}
 
 
 class LabReply(ToolOutcome):
@@ -677,6 +701,8 @@ def _service_reply(status: int, reply: Any, context=None, lab_id: str = "") -> T
         elif row:
             extra = "\nIt is gone from the labs host (labs expire after their TTL)."
         extra += " Create a new lab (from the recipe, if one is saved) instead of retrying this id."
+    if code == "not_ready" and str(body.get("state") or "") in _MEMBER_DOWN:
+        extra += _MEMBER_DOWN[str(body["state"])]
     text = f"LAB ERROR ({code}): {msg}{extra}" + (f"\nHINT: {hint}" if hint else "")
     # §4XL: the host's new refusals change nothing there either — a second kept lab of an app (`app_exists`), a
     # MySQL/Patroni lab asked to be kept (`not_keepable`), a removed route (`removed`, HTTP 410)
@@ -1014,6 +1040,79 @@ def _transcript(context, owner: str, lab_id: str, row: Dict[str, Any]) -> None:
         logger.debug("lab transcript not written", exc_info=True)
 
 
+# ------------------------------------------------------------------ misplaced and unknown inputs (§5BK)
+
+#: the inputs of `params`, per action (a key given beside `params` instead of in it is moved there)
+PARAM_KEYS = {"keep": ("app", "data", "secrets", "cron", "backup", "lan"),
+              "deploy": ("folder", "subdir", "dotfiles", "requirements", "build", "data_seed"),
+              "restore": ("backup_id",), "app": ("reinit",), "backup": (), "backups": (),
+              "create": ("mem_mb", "ports", "cap_add", "cpus", "egress", "members")}
+#: the settings of `params.app` a keep sends
+APP_KEYS = ("name", "member", "port", "cmd", "health", "workdir", "build", "subdir")
+#: keys with an answer of their own further on (a refusal, or a note of the deploy)
+_ANSWERED_KEYS = {"keep": ("lineage", "secret_values"), "deploy": ("app", "files", "paths", "file")}
+
+
+def _is_project_folder(context, path: str) -> bool:
+    """Does ``path`` name an existing folder of the workspace, as a deploy's folder may be spelled? An absolute path
+    outside /workspace is a path on the MEMBER (`/app`), never a folder here."""
+    path = path.strip()
+    if path.startswith("/") and not path.startswith("/workspace"):
+        return False
+    folder, err = _sandbox_path(context, path)
+    return not err and folder.is_dir()
+
+
+def settle_params(action: str, params: Any, top: Dict[str, Any], extra: Dict[str, Any],
+                  is_folder=lambda _path: False) -> Tuple[Any, str]:
+    """(params, note): the inputs of a call where the action reads them. ``top`` = the schema's own arguments,
+    ``extra`` = arguments the schema does not have. Seen: `lab deploy folder="dist"` shipped the WHOLE project and
+    answered OK, and `keep` dropped params.lan and params.app.env in silence. A value inside ``params`` wins; what no
+    one reads is named in the result. A ``params`` that is no object is left to the action's own refusal.
+    ``is_folder(path)``: is this a folder of the project (then a deploy's `path=` / `workdir=` means params.folder)."""
+    p, err = _params_of({"params": params})
+    if err or p is None:
+        return params, ""
+    given = params
+    p, extra = dict(p), {k: v for k, v in extra.items() if not str(k).startswith("_") and v is not None}
+    ignored = []
+    for k in PARAM_KEYS.get(action, ()):
+        if k in extra and p.setdefault(k, extra[k]) == extra[k]:
+            extra.pop(k)                                         # (another value than in ``params``: named below)
+    if action == "deploy":
+        for k in ("sandbox_path", "path", "workdir"):
+            for where, v in (("", top.get(k)), ("params.", p.pop(k, None))):
+                if not str(v or "").strip():
+                    continue
+                if not p.get("folder") and ((k == "sandbox_path" and not where) or is_folder(str(v))):
+                    p["folder"] = v
+                elif v != p.get("folder"):
+                    ignored.append(where + k)
+    if action == "keep" and isinstance(p.get("app", {}), dict):
+        app = dict(p.get("app") or {})
+        for k in APP_KEYS:
+            for src in (p, extra):
+                if k in src:
+                    app.setdefault(k, src.pop(k))
+            if top.get(k) not in (None, ""):
+                app.setdefault(k, top[k])
+        if "lan" in app:
+            p.setdefault("lan", app.pop("lan"))
+        if str(app.get("port", "")).strip() in ("0", "0.0"):
+            app.pop("port")                                  # 0 = not given, as `http` reads it
+        ignored += [f"params.app.{k}" for k in app if k not in APP_KEYS]
+        p["app"] = {k: v for k, v in app.items() if k in APP_KEYS}
+    if action in PARAM_KEYS and action != "create":          # (create's own params are the template's: the host answers)
+        ignored += [f"params.{k}" for k in p if k not in PARAM_KEYS[action] + _ANSWERED_KEYS.get(action, ())]
+    ignored += [str(k) for k in extra]
+    note = ""
+    if ignored:
+        note = f"\nIGNORED, no input of `lab {action}`: {', '.join(_q(k, 40) for k in ignored[:8])}."
+        if "params.app.env" in ignored:
+            note += " A setting goes into the cmd (`MODE=demo python3 app.py`), a secret's NAME into params.secrets."
+    return (p if action in PARAM_KEYS and (p or given is not None) else given), note
+
+
 # ------------------------------------------------------------------ the tool
 
 async def tool_lab(context, action: str = "", lab_id: str = "", template: str = "", params: Any = None,
@@ -1041,6 +1140,9 @@ async def tool_lab(context, action: str = "", lab_id: str = "", template: str = 
     if refusal:
         return ToolOutcome(f"LAB ERROR (not_allowed): {refusal}.", status=OutcomeStatus.REJECTED,
                            reason_code="lab_not_allowed", world_changed=False)
+    params, _ignored = settle_params(action, params, {"sandbox_path": sandbox_path, "member": member, "port": port,
+                                                      "cmd": cmd, "workdir": workdir, "path": path}, kwargs,
+                                     lambda f: _is_project_folder(context, f))
     lab_id = str(lab_id or "").strip()
     _qwall = await _question_wall(context, action, origin, lab_id)       # §4UY P5: before any argument error
     if _qwall is not None:
@@ -1115,7 +1217,8 @@ async def tool_lab(context, action: str = "", lab_id: str = "", template: str = 
                                status=OutcomeStatus.REJECTED, reason_code="lab_not_allowed", world_changed=False)
         if not owner and action in ("create", "list"):
             # review r3 #2: no owner means no filter on the host — unattended work with no project sees/makes nothing
-            return ToolOutcome("LAB ERROR (not_allowed): unattended work with no project uses no lab.",
+            return ToolOutcome("LAB ERROR (not_allowed): unattended work with no project uses no lab. The state of the "
+                               "owner's kept apps: `run status`.",
                                status=OutcomeStatus.REJECTED, reason_code="lab_not_allowed", world_changed=False)
         if action in KEPT_ACTIONS:                 # production: refused before any host call
             return ToolOutcome(f"LAB ERROR (not_allowed): {_kept_refusal(origin, context)}.",
@@ -1162,6 +1265,9 @@ async def tool_lab(context, action: str = "", lab_id: str = "", template: str = 
         # appended, never prepended: the head of a lab result is what the failure / no-answer readers match
         from .outcome import with_text as _with_text
         out = _with_text(out, str(out) + member_note)
+    if _ignored and isinstance(out, ToolOutcome):
+        from .outcome import with_text as _with_text
+        out = _with_text(out, str(out) + _ignored)
     return out
 
 
@@ -1170,7 +1276,8 @@ async def _autopilot_owner_refusal(context, lab_id: str, owner: str, action: str
     ``who``="autopilot": a KEPT (production) lab is refused for everything but `status` even when it is the
     project's own (review 11-05 m5: exec/put/get/logs/http on production reached the host, and get/logs/http were
     guarded on neither side). ``who``="probe": the probe tier touches only labs it made (review 11-05 m6)."""
-    if not owner and who == "autopilot":
+    reads_status = who == "autopilot" and action == "status"
+    if not owner and who == "autopilot" and not reads_status:
         return "unattended work with no project touches no lab"
     try:
         st, d = await _call(context, "GET", f"/v1/labs/{lab_id}", origin=who)
@@ -1183,6 +1290,11 @@ async def _autopilot_owner_refusal(context, lab_id: str, owner: str, action: str
         # r13 R2: a probe that switched into an OWNER's project has that project's owner key — the key alone made
         # the owner's labs "its own" (destroy, exec, get from kept). A probe's lab is one the host says a probe made
         return f"{lab_id} was not made by a probe — a probe touches only labs it made."
+    if (reads_status and st == 200 and isinstance(d, dict) and str(d.get("lifetime") or "") == "kept"
+            and _kept_app_of_owner(context, str(d.get("owner") or ""))):
+        return ""                  # §5BK: "every morning, is my shop up?" — the STATE of the owner's apps, read only
+    if not owner and who == "autopilot":
+        return "unattended work with no project reads only the state of the owner's kept apps"
     if not owner:
         # a probe with no project and no conversation (probes carry no conversation key): the labs it made have no
         # owner and origin probe on the host — those, and only those (review 11-05 r12 F7)
@@ -1219,8 +1331,15 @@ async def _autopilot_owner_refusal(context, lab_id: str, owner: str, action: str
         if who == "probe":
             return f"{lab_id} belongs to {theirs or 'someone else'} — a probe touches only labs it made."
         return (f"{lab_id} belongs to {theirs or 'someone else'} — unattended work uses only its own "
-                f"project's labs ({owner}); create one.")
+                f"project's labs ({owner})" + ("." if reads_status else "; create one."))
     return ""
+
+
+def _kept_app_of_owner(context, lab_owner: str) -> bool:
+    """Is ``lab_owner`` a project of THIS agent (the labs host is shared), and the request not a member's?"""
+    from ..utils.logging import requester_is_member
+    from .runs import _is_own_project
+    return not requester_is_member() and _is_own_project(context, lab_owner)
 
 
 #: what unattended work may ask of a KEPT (production) machine: its status, nothing else
@@ -1816,6 +1935,8 @@ def _app_view(a: Dict[str, Any]) -> str:
     elif a.get("address"):
         # §4UL: a database (TCP health) is published as raw TCP — a host:port for psql & co, not a web URL
         bits.append(f"TCP {a['address']} (not a web URL: {tcp_example(a['address'])})")
+    if a.get("lan_url"):
+        bits.append(f"on the home network: {a['lan_url']}")
     if a.get("last_error") and a.get("state") != "up":
         bits.append(f"last error: {str(a['last_error'])[:200]}")
     if a.get("held"):
@@ -1971,6 +2092,27 @@ async def _wait_kept(context, origin: str, lab_id: str, det: Dict[str, Any]) -> 
             det = d
 
 
+def _secret_how(app: Any, name: str = "API_KEY") -> str:
+    """How a secret gets its real value (§5BK: "the operator sets it" named no way)."""
+    return (f"the owner sets a value in a terminal with the labs client: `lab secret {app or 'APP'} {name}` (it asks for "
+            "the value and restarts the app)")
+
+
+def _not_changed_by_keep(p: Dict[str, Any], app: Dict[str, Any], have: Dict[str, Any]) -> str:
+    """What a REPEATED keep asked for and cannot change (§5BK: a new cron got "already KEPT with this config")."""
+    new = [n for n in (p.get("secrets") or []) if n not in (have.get("secrets") or [])]
+    out = [k for k in ("cron", "backup", "data") if k in p and p[k] != have.get(k)
+           and not (k == "backup" and isinstance(have.get(k), dict) and p[k] == have[k].get("cmd"))
+           and (p[k] or have.get(k))]
+    if "lan" in p and _truthy(p["lan"]) != bool(have.get("lan")):
+        out.append("lan")
+    if app.get("member") and have.get("member") and app["member"] != have["member"]:
+        out.append("app.member")
+    text = (f" NOT changed: {', '.join(out)} — set only by the first keep of a lab; a new value needs a new lab, and "
+            "destroying this one removes the app's data and address: tell the owner before that." if out else "")
+    return text + (f" NOT added: secret {', '.join(map(str, new))} — {_secret_how(have.get('name'), new[0])}." if new else "")
+
+
 async def _kept_action(context, action: str, origin: str, owner: str, a) -> ToolOutcome:
     why = _kept_refusal(origin, context)
     if why:
@@ -2017,12 +2159,12 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
         if "lineage" in p:
             return bad("lineage is set by the system (the lab's project) — leave it out")
         if "secret_values" in p:
-            return bad("secret values are never passed through the model — name them in params.secrets; the "
-                       "operator sets their values")
+            return bad("secret values are never passed through the model — name them in params.secrets; "
+                       + _secret_how(app.get("name")))
         if "secrets" in p and not (isinstance(p["secrets"], list)
                                    and all(isinstance(n, str) and _SECRET_NAME_RE.match(n) for n in p["secrets"])):
-            return bad("params.secrets is a list of NAMES (like [\"API_KEY\"]) — never values; the operator sets "
-                       "the values")
+            return bad("params.secrets is a list of NAMES (like [\"API_KEY\"]) — never values; "
+                       + _secret_how(app.get("name")))
         try:
             st, det = await _call(context, "GET", f"/v1/labs/{lab_id}", origin=origin)
         except LabsNoAnswer as e:                    # code r1 #13: nothing was sent yet
@@ -2070,9 +2212,10 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                                        status=OutcomeStatus.FAILED, reason_code="lab_serves_other",
                                        world_changed=False)
                 change = {**change, **_fix}
+            _fixed = _not_changed_by_keep(p, app, have)
             if not change:
                 return ToolOutcome(f"{lab_id} is already KEPT with this config: {_app_view(have)}{note}. "
-                                   "`lab deploy` ships new code.", status=OutcomeStatus.OK, world_changed=False)
+                                   f"`lab deploy` ships new code.{_fixed}", status=OutcomeStatus.OK, world_changed=False)
             try:
                 st, out = await _long_call(context, "PUT", f"/v1/labs/{lab_id}/app/config", origin, change)
             except LabsNoAnswer as e:
@@ -2085,7 +2228,7 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                                + f"{lab_id} was already KEPT — its config is updated "
                                f"({', '.join(map(str, out.get('changed') or sorted(change)))}): "
                                f"{_app_view(out.get('app'))}; {_probe_view(probe)}{note}"
-                               + (f". Note: {str(out['note'])[:300]}" if out.get("note") else ""),
+                               + (f". Note: {str(out['note'])[:300]}" if out.get("note") else "") + _fixed,
                                status=OutcomeStatus.OK if ok else OutcomeStatus.FAILED,
                                reason_code=None if ok else "lab_app_not_up", world_changed=True)
         lab_owner = str(det.get("owner") or "")
@@ -2131,6 +2274,8 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
         for k in ("data", "secrets", "cron", "backup"):
             if k in p:
                 body[k] = p[k]
+        if "lan" in p:
+            body["lan"] = _truthy(p["lan"])
         _lost = False
         try:
             st, det2 = await _long_call(context, "POST", f"/v1/labs/{lab_id}/keep", origin, body)
@@ -2167,7 +2312,7 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                            + (" This is a second, STAGED version: it can no longer be switched in — `lab deploy` "
                               "to the lab that serves, and `lab destroy` this one."
                               if a2.get("state") == "staged" else " Next: `lab deploy` the app's folder.")
-                           + (f" Secrets {', '.join(sec)} hold generated values; the operator sets real ones."
+                           + (f" Secrets {', '.join(sec)} hold generated values; {_secret_how(a2.get('name'), sec[0])}."
                               if sec else "")
                            + (f" Note: {str(_kept_note)[:300]}" if _kept_note else ""),
                            status=OutcomeStatus.OK, world_changed=True)
@@ -2194,8 +2339,13 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
             # §4UL: the subfolder the app was kept with (a site's dist/) — the host keeps it, the agent ships it
             try:
                 _st, _det = await _call(context, "GET", f"/v1/labs/{lab_id}", origin=origin, timeout=15)
-            except (LabsNoAnswer, LabsUnreachable):
-                _st, _det = 0, {}
+            except LabsNoAnswer as e:
+                # §5BK: the app's own subfolder (dist/) is not known — the whole source folder went out as "OK"
+                return ToolOutcome(f"LAB ERROR (no_answer): the labs host did not say how {lab_id} is kept ({e}) — "
+                                   "nothing was sent; try again shortly.", status=OutcomeStatus.UNRESOLVED,
+                                   reason_code="lab_no_answer", world_changed=False)
+            if _st >= 500 or _st == 200 and not isinstance(_det, dict):
+                return _service_reply(_st, _det, context, lab_id)     # (a 404 / 403: the deploy below gets it too)
             if _st == 200 and isinstance(_det.get("app"), dict):
                 subdir = _det["app"].get("subdir")
         subdir = str(subdir or "").strip().strip("/")
@@ -2222,16 +2372,18 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                 return bad(f"{lab_id} is temporary and not a static site: it takes no deploy"
                            + (" — `lab keep` (params.app {name, member, port, cmd}) first"
                               if _owned_by_project(_ddet) else
-                              " and cannot be kept (only a project's lab can) — `lab put` the folder to a member "
-                              "and start it with `lab exec`"))
+                              " and cannot be kept (only a project's lab can) — `lab put` the folder to a member, "
+                              f"then {_run_start(lab_id, '<member>')}"))
             _mem, _url = _site_member_and_url(_ddet)
             if not _mem:
                 return bad(f"{lab_id} has no member to serve the folder")
             # review r1 m2: the deploy's own filter (.deployignore, dotfiles) — the put walk alone ignored them
             _tflt = _DeployFilter(dotfiles=bool(_truthy(p.get("dotfiles"))))
-            out = await _put_tree(context, origin, lab_id, {"member": _mem, "path": STATIC_SITE_ROOT}, root, _tflt)
+            _sent: List[str] = []
+            out = await _put_tree(context, origin, lab_id, {"member": _mem, "path": STATIC_SITE_ROOT}, root, _tflt, _sent)
             if getattr(getattr(out, "status", None), "value", None) != "ok":
                 return out
+            _old = await _drop_old_files(context, origin, lab_id, _mem, _sent)
             return ToolOutcome(f"DEPLOYED to temporary lab {lab_id}: {str(out)}\n"
                                f"Served by nginx from {STATIC_SITE_ROOT}"
                                + (f" at {_url}" if _url else "")
@@ -2240,6 +2392,7 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                                   + (f" (+{len(_tflt.left_out) - 12} more)" if len(_tflt.left_out) > 12 else "")
                                   + " (dotfiles, agent files; .deployignore / params.dotfiles change it)"
                                   if _tflt.left_out else "")
+                               + _old + _named_files(_sent)
                                + ". Check it with `lab http` before you say it serves."
                                # live 12-15: the reply offered to "keep it as a proper app" — not for this lab
                                + ("" if _owned_by_project(_ddet) else " It stays temporary: only a project's lab "
@@ -2255,6 +2408,7 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
             return bad(f"{folder}: {err} — deploy only what the app needs (a .deployignore at its top leaves "
                        "more out)")
         body = {"archive_b64": base64.b64encode(data).decode()}
+        _names, _digest = await asyncio.to_thread(_archive_facts, data)
         if isinstance(p.get("requirements"), dict):
             body["requirements"] = {k: [str(x) for x in (p["requirements"].get(k) or [])] for k in ("pip", "apt")}
         if "build" in p:
@@ -2262,12 +2416,27 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
             body.setdefault("requirements", {})["build"] = "none" if p["build"] in (None, False, "") else str(p["build"])
         if isinstance(p.get("data_seed"), list):
             body["data_seed"] = [str(x) for x in p["data_seed"]]
+        _SHIPPED.pop(lab_id, None)            # until this one is known to be up, no version is on record as live
+        # … and until the host answers, not from which folder the app runs (unless it is the same one again)
+        _given = subdir if "subdir" in p or "subdir" in _app_p else None
+        _spec = _deploy_spec(context, _root0, p, _given)
+        _put_back = _open_deploy_record(context, lab_id, _spec)
         try:
             st, out = await _long_call(context, "POST", f"/v1/labs/{lab_id}/deploy", origin, body)
         except LabsNoAnswer as e:
             return no_answer("deploy", e)
+        except (LabsUnreachable, _NoTurnTime):
+            _put_back()                       # nothing was sent
+            raise
         if st != 200:
+            # `internal` may come from before or after the swap of the code; every other refusal comes before it
+            if isinstance(out, dict) and str(out.get("error") or "internal") != "internal":
+                _put_back()
             return _service_reply(st, out, context, lab_id)
+        if not out.get("rolled_back"):
+            _note_deploy_spec(context, lab_id, _spec)     # this folder is the app's code now, up or not (held, crashed)
+        elif not out.get("rollback_error"):
+            _put_back()
         probe = out.get("probe")
         shipped = f"{folder.rstrip('/')}/{subdir}" if subdir else folder
         tail = ((f". Note: deploy ships the whole folder ({shipped}) — params.{', params.'.join(_file_keys)} is "
@@ -2278,8 +2447,9 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                    + " (dotfiles, agent files; .deployignore / params.dotfiles change it)" if flt.left_out else "")
                 + (f". Left out (credential pattern, never shipped): {', '.join(_q(x) for x in flt.secret_out[:12])}"
                    + (f" (+{len(flt.secret_out) - 12} more)" if len(flt.secret_out) > 12 else "")
-                   + " — if one is public (a certificate the site serves), add it with `lab put`"
+                   + " — a secret file the app reads goes under /data (`lab put`); a public one needs another name"
                    if flt.secret_out else "")
+                + _named_files(_names)
                 + (f". Note: {str(out['note'])[:300]}" if out.get("note") else "")
                 + (f". Note: {str(out['built_not_saved'])[:200]}" if out.get("built_not_saved") else "")
                 + (f". WARNING: {str(out['hook_error'])[:300]}" if out.get("hook_error") else "")
@@ -2334,7 +2504,9 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
         if out.get("still_starting") or not isinstance(probe, dict) or probe.get("ok") is not False:
             # §4UM: the version that serves now is this folder (a legacy STAGED second version never serves:
             # nothing is marked live for it)
-            await _note_project_push(context, origin, lab_id, _root0, how="deploy", whole=True, staged=_staged)
+            await _note_project_push(context, origin, lab_id, _root0, how="deploy", staged=_staged)
+            if _digest:
+                _SHIPPED[lab_id] = _digest
         if out.get("still_starting"):
             return ToolOutcome(f"{lab_id}: deployed {shipped} ({len(data)} bytes) — still starting (the host keeps "
                                f"checking): {_probe_view(probe)}. `lab status lab_id={lab_id}` shows when it is up"
@@ -2405,6 +2577,272 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                        + f"{lab_id}: app {op} — {_app_view(out.get('app'))}; {_probe_view(out.get('probe'))}",
                        status=OutcomeStatus.OK if ok else OutcomeStatus.FAILED,
                        reason_code=None if ok else "lab_app_not_up", world_changed=True)
+
+
+def _archive_facts(data: bytes) -> Tuple[List[str], str]:
+    """(file names, digest of the content) of a deploy archive; ([], "") when it cannot be read back."""
+    import gzip
+    import io
+    import tarfile
+    try:
+        raw = gzip.decompress(data)                      # the gzip header carries the time: hash what is inside
+        with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+            return [m.name for m in tar.getmembers() if m.isfile()], hashlib.sha256(raw).hexdigest()
+    except (OSError, EOFError, tarfile.TarError):
+        return [], ""
+
+
+def _named_files(names: List[str]) -> str:
+    """§5BK: files that were shipped and are worth a second look, named ('' = none)."""
+    import fnmatch
+    hit = [n for n in names if any(fnmatch.fnmatchcase(n.rsplit("/", 1)[-1].lower(), g) for g in DEPLOY_NAMED_GLOBS)]
+    return (f". Shipped too: {', '.join(_q(n) for n in hit[:6])}" + (f" (+{len(hit) - 6} more)" if len(hit) > 6 else "")
+            + " — a site serves such files to whoever asks; a line in .deployignore keeps one out") if hit else ""
+
+
+async def _drop_old_files(context, origin: str, lab_id: str, member: str, names: List[str]) -> str:
+    """A deploy REPLACES the site: files of an earlier one that are not in ``names`` are removed (§5BK: a page taken out
+    of the folder was still served). Runs after the new files are there, so the site is never empty."""
+    if not names:
+        return ""                              # what was sent is not known: nothing is removed on a guess
+    cmd = (f"cd {STATIC_SITE_ROOT} && export LC_ALL=C && t=$(mktemp -d) && tr '\\n' '\\0' | sort -z > $t/new && "
+           "[ -s $t/new ] && find . \\( -type f -o -type l \\) -print0 | sort -z | comm -z -23 - $t/new > $t/old && "
+           "xargs -0 -r rm -f -- < $t/old && tr '\\0' '\\n' < $t/old && find . -mindepth 1 -type d -empty -delete && "
+           "rm -rf $t")
+    try:
+        st, r = await _call(context, "POST", f"/v1/labs/{lab_id}/exec", origin=origin, timeout=60,
+                            json_body={"member": member, "cmd": cmd, "timeout_s": 30,
+                                       "stdin": "".join(f"./{n}\n" for n in names)})
+    except (LabsUnreachable, LabsNoAnswer):
+        st, r = 0, {}
+    if st != 200 or not isinstance(r, dict) or r.get("exit_code") != 0:
+        return ". Files of an earlier deploy that are no longer in the folder may still be served"
+    gone = [x[2:] for x in str(r.get("stdout") or "").splitlines() if x.startswith("./")]
+    return f". Removed from the site (not in the folder any more): {', '.join(_q(x) for x in gone[:8])}" + (
+        f" (+{len(gone) - 8} more)" if len(gone) > 8 else "") if gone else ""
+
+
+# ------------------------------------------------------------------ a change to a kept app is a deploy (§5BK)
+
+#: {lab_id: digest of the archive its last good deploy shipped} — this process only: a second `lab put` of the same
+#: batch finds its change already live and does not deploy again
+_SHIPPED: Dict[str, str] = {}
+
+
+def _deploy_spec(context, folder: Path, p: Dict[str, Any], subdir: Optional[str]) -> Optional[Dict[str, Any]]:
+    """What the next `lab put` into the app repeats of this deploy: its folder and options. ``subdir`` = the one the
+    call gave (None = the app's own, which the host keeps)."""
+    try:
+        rel = Path(folder).resolve().relative_to(Path(context.sandbox_dir).resolve()).as_posix()
+    except (ValueError, OSError):
+        return None
+    # (the pip/apt packages stay in the machine, and data_seed is for the first deploy: neither is repeated)
+    return {"folder": rel, "params": {**({} if subdir is None else {"subdir": subdir}),
+                                      **{k: p[k] for k in ("dotfiles", "build") if k in p}}}
+
+
+def _note_deploy_spec(context, lab_id: str, spec: Optional[Dict[str, Any]]) -> None:
+    from ..memory.lab_inventory import inventory_for
+    inv = inventory_for(context)
+    if inv is not None and spec:
+        inv.note_deploy(lab_id, spec)
+
+
+def _open_deploy_record(context, lab_id: str, spec: Optional[Dict[str, Any]]):
+    """Before a deploy is sent: another folder than the recorded one takes the record away — with no answer, which of
+    the two the app runs is not known, and the next put must not ship the old one. Returns the way back."""
+    from ..memory.lab_inventory import inventory_for
+    inv = inventory_for(context)
+    old = inv.deploy_spec(lab_id) if inv is not None else None
+    if not old or old == spec:
+        return lambda: None
+    inv.forget_deploy(lab_id)
+    return lambda: inv.note_deploy(lab_id, old)
+
+
+def _deploy_leaves_out(root: Path, rel: str, dotfiles: bool) -> bool:
+    """Would a deploy of ``root`` leave the file ``rel`` out (a credential name, a dotfile, .deployignore …)?"""
+    flt = _DeployFilter(dotfiles=dotfiles, ignore_text=_read_deployignore(root, None))
+    parts = rel.split("/")
+    for i, name in enumerate(parts):
+        sub = "/".join(parts[:i + 1])
+        if name in DEPLOY_EXCLUDE or name == ".deps" or _secret_path(sub, name) or flt.skip(sub, name, i < len(parts) - 1):
+            return True
+    return False
+
+
+async def _member_sha(context, origin: str, lab_id: str, member: str, path: str) -> str:
+    """The sha256 of a file on a member, 'missing' when it is not there, '' when it could not be read."""
+    import shlex
+    q = shlex.quote(path)
+    try:
+        st, r = await _call(context, "POST", f"/v1/labs/{lab_id}/exec", origin=origin, timeout=40,
+                            json_body={"member": member, "cmd": f"if [ -f {q} ]; then sha256sum < {q}; else echo missing; fi",
+                                       "timeout_s": 20})
+    except (LabsUnreachable, LabsNoAnswer):
+        return ""
+    m = re.match(r"^(missing|[0-9a-f]{64})\b", str(r.get("stdout") or "").strip()) if st == 200 and isinstance(r, dict) else None
+    return m.group(1) if m else ""
+
+
+def _is_app_code(det: Any, member: str, path: str) -> bool:
+    """Does a put to ``path`` on ``member`` go into the code of a KEPT app (what a deploy replaces)? A kept database
+    is a service: nothing is ever deployed to it."""
+    if not isinstance(det, dict) or str(det.get("lifetime") or "") != "kept" or not isinstance(det.get("app"), dict):
+        return False
+    app = det["app"]
+    return (not app.get("service") and str(det.get("template") or "") != "pg-single"
+            and str(app.get("member") or "") == member and _in_app_workdir(path, app.get("workdir")))
+
+
+def _seeded_path(det: Dict[str, Any], src: Path, path: str) -> str:
+    """Where on /data a put into the app's code really goes, when the app keeps that file there (params.data_seed: the
+    code has a link to it, and a deploy never replaces what it points to). '' = it is ordinary code."""
+    app = det["app"]
+    workdir = os.path.normpath("/" + str(app.get("workdir") or "/app").strip("/"))
+    rel = os.path.relpath(os.path.normpath("/" + str(path).lstrip("/")), workdir)
+    if src.is_file() and (rel == "." or str(path).endswith("/")):
+        rel = os.path.normpath(f"{rel}/{src.name}")
+    for seed in app.get("data_seed") or []:
+        if rel == seed or rel.startswith(f"{seed}/"):
+            return f"/data/{rel}"
+    return ""
+
+
+async def _publish_put(context, origin: str, owner: str, lab_id: str, a: Dict[str, Any], src: Path,
+                       det: Dict[str, Any]) -> ToolOutcome:
+    """`lab put` into the code of a kept app (§5BK, the owner's decision: a kept app changes only by a full deploy, so
+    nothing is lost at the next one and "live" is true). Seen: the put answered OK and the project was recorded as
+    live, while the running process served the old version.
+
+        the deploy folder of the last deploy …        | the put
+        whatever it has: a file the app keeps on /data | a plain put there (`_seeded_path`, before this)
+        has the change already (it IS the file sent)   | a deploy of that folder; the file is checked on the app
+        lacks the file                                 | the file is copied into it, then the deploy
+        has ANOTHER version of the file                | nothing sent: which one is right is not known here
+        is not known / is in another project           | nothing sent: the one call that publishes
+        never ships such a file (.env, a dotfile …)    | nothing sent: where it belongs
+        was shipped a moment ago, with the change      | nothing to do: already live"""
+    app = det["app"]
+
+    def refuse(why: str, what_next: str) -> ToolOutcome:
+        return ToolOutcome(f"LAB ERROR (not_published): NOTHING was sent, the app is unchanged. {lab_id} is a KEPT app, and "
+                           f"its code changes only by a full deploy: {why}. {what_next}",
+                           status=OutcomeStatus.REJECTED, reason_code="lab_not_published", world_changed=False)
+
+    why = _kept_refusal(origin, context)
+    if why:
+        return ToolOutcome(f"LAB ERROR (not_allowed): {why}.", status=OutcomeStatus.REJECTED,
+                           reason_code="lab_not_allowed", world_changed=False)
+    from .file_system import project_scoped_sandbox
+    ws = Path(context.sandbox_dir).resolve()
+    scope = Path(project_scoped_sandbox(context)[0] or ws).resolve()
+    workdir = os.path.normpath("/" + str(app.get("workdir") or "/app").strip("/"))
+    raw = str(a["path"] or "")
+    rel = os.path.relpath(os.path.normpath("/" + raw.lstrip("/")), workdir)
+    rel = "" if rel == "." else rel
+
+    def deploy_call(folder: Path, params: Optional[Dict[str, Any]] = None) -> str:
+        shown = "." if folder == scope else folder.relative_to(scope).as_posix()
+        return (f"`lab deploy lab_id={lab_id} params="
+                f"{json.dumps({'folder': shown, **(params or {})}, ensure_ascii=False)}`")
+
+    from ..memory.lab_inventory import inventory_for
+    inv = inventory_for(context)
+    spec = inv.deploy_spec(lab_id) if inv is not None else None
+    if not spec:
+        # the folder that would hold this file at this place, else the project's own
+        guess, tail = src, [x for x in (str(app.get("subdir") or "").strip("/") + "/" + rel).split("/") if x]
+        while tail and guess != scope and guess.name == tail[-1]:
+            guess, tail = guess.parent, tail[:-1]
+        folder = guess if not tail and guess.is_dir() and (guess == scope or scope in guess.parents) else scope
+        return refuse("the folder of its last deploy is not on record here",
+                      f"With the change in the folder that holds the WHOLE app, this publishes it: {deploy_call(folder)} "
+                      "(check the folder first: a deploy replaces all of the app's code).")
+    params = dict(spec.get("params") or {})
+    base = (ws / str(spec.get("folder") or ".")).resolve()
+    if base != scope and scope not in base.parents:
+        return refuse(f"it is deployed from {shown_path(context, base)}, outside the folder this conversation works in",
+                      "Switch to its project (`manage_projects action=switch`), make the change there, then `lab deploy`.")
+    subdir = str(params.get("subdir", app.get("subdir")) or "").strip().strip("/")
+    root = (base / subdir).resolve() if subdir not in ("", ".") else base
+    if not root.is_dir():
+        return refuse(f"the folder it is deployed from, {shown_path(context, root)}, is gone",
+                      "Deploy the folder that holds the whole app: `lab deploy` (params.folder).")
+    target = root / rel if rel else root
+    if src.is_file() and (not rel or raw.endswith("/") or target.is_dir()):
+        target, rel = target / src.name, f"{rel}/{src.name}".lstrip("/")
+    call = deploy_call(base, params)
+    if target != src and target.is_symlink():
+        return refuse(f"{shown_path(context, target)} is a link", f"Make it a real file; then {call} publishes it.")
+    if rel and _deploy_leaves_out(root, rel, bool(_truthy(params.get("dotfiles")))):
+        secret = any(_secret_path("/".join(rel.split("/")[:i + 1]), x) for i, x in enumerate(rel.split("/")))
+        return refuse(f"a deploy never ships {rel}" if secret else f"a deploy of this folder leaves {rel} out",
+                      f"A file the app only reads goes under /data (`lab put path=/data/{src.name}`; it survives every "
+                      "deploy)" + ("; a secret can also be named in params.secrets of the first keep." if secret else
+                                   f". If the app needs it in its code: a line `!{rel}` in .deployignore, then {call}."))
+    copied = ""
+    if src.is_dir():
+        if src != target:
+            return refuse(f"{shown_path(context, src)} is not the folder it is deployed from ({shown_path(context, target)})",
+                          (f"If it holds the WHOLE app: {deploy_call(src)}." if not rel and (src == scope or scope in src.parents)
+                           else f"Put the change into {shown_path(context, target)}; then {call} publishes it."))
+        data = b""
+    else:
+        try:
+            data = _read_inside(context, src, PUT_MAX_BYTES + 1)
+        except (OSError, ValueError):
+            return refuse(f"no file {shown_path(context, src)} in the workspace (or it is a link)", "Name the changed file.")
+        if len(data) > PUT_MAX_BYTES:
+            return refuse(f"{shown_path(context, src)} is over {PUT_MAX_BYTES} bytes, the most one `lab put` sends",
+                          f"{call} ships it." if src == target else
+                          f"Copy it to {shown_path(context, target)}; then {call} ships it.")
+        if src != target:
+            try:
+                same = _read_inside(context, target, PUT_MAX_BYTES + 1) == data
+            except FileNotFoundError:
+                same = None
+            except (OSError, ValueError):
+                same = False
+            if same is False:
+                return refuse(f"the app is deployed from {shown_path(context, root)}, and {shown_path(context, target)} there "
+                              f"is not the file you sent ({shown_path(context, src)})",
+                              f"Make the change in {shown_path(context, target)}; then {call} publishes it.")
+            if same is None:
+                if _long_timeout() is None:
+                    raise _NoTurnTime()
+                try:
+                    await _ws_write(context, target, data)
+                except (WriteRefused, OSError, ValueError) as e:
+                    return refuse(f"the file could not be copied to {shown_path(context, target)} ({e})",
+                                  f"Put it there; then {call} publishes it.")
+                copied = f" The file was copied to {shown_path(context, target)}, so the next deploy has it too."
+    want = hashlib.sha256(data).hexdigest() if not src.is_dir() else ""
+    on_app = f"{workdir.rstrip('/')}/{rel}"
+    member = str(app["member"])
+    if want and _SHIPPED.get(lab_id) and app.get("state") == "up":
+        try:
+            now, _s, _e = await asyncio.to_thread(tar_folder, root, ws, None, False,
+                                                  _DeployFilter(dotfiles=bool(_truthy(params.get("dotfiles")))))
+        except OSError:
+            now = b""
+        if (now and (await asyncio.to_thread(_archive_facts, now))[1] == _SHIPPED[lab_id]
+                and await _member_sha(context, origin, lab_id, member, on_app) == want):
+            return ToolOutcome(f"{on_app} is ALREADY LIVE: the last deploy of {lab_id} shipped it, and the folder has not "
+                               f"changed since. {_app_view(app)}", status=OutcomeStatus.OK, world_changed=False)
+    spelled = "." if base == scope else base.relative_to(scope).as_posix()
+    out = await _kept_action(context, "deploy", origin, owner, {"lab_id": lab_id, "params": {**params, "folder": spelled}})
+    from .outcome import with_text as _with_text
+    if out.status is OutcomeStatus.OK and want and await _member_sha(context, origin, lab_id, member, on_app) not in ("", want):
+        return ToolOutcome(f"{out}\nBUT {on_app} on the app is not the file you sent: the app's build writes it. Change its "
+                           f"source, then {call}.{copied}", status=OutcomeStatus.PARTIAL,
+                           reason_code="lab_not_published", world_changed=True)
+    fate = (f"shipped the whole folder {shown_path(context, root)}." if out.status in (OutcomeStatus.OK, OutcomeStatus.PARTIAL)
+            else "was run as one; the change is NOT live." if out.status in (OutcomeStatus.FAILED, OutcomeStatus.REJECTED)
+            else f"was run as one; whether the change is live is NOT KNOWN: `lab status lab_id={lab_id}` shows the app"
+                 + (f", and `lab exec lab_id={lab_id} member={member} cmd=\"sha256sum {on_app}\"` its file (yours is "
+                    f"{want[:12]}…)." if want else "."))
+    return _with_text(out, f"{out}\n(A kept app changes only by a full deploy, so this `lab put` {fate}{copied})")
 
 
 async def _deploy_serves_other(context, origin, lab_id, root: Path, app) -> str:
@@ -2498,23 +2936,21 @@ def _in_app_workdir(path: str, workdir: str) -> bool:
     return p == w or p.startswith(w.rstrip("/") + "/")
 
 
-async def _note_project_push(context, origin: str, lab_id: str, src: Optional[Path], *, how: str,
-                             whole: bool = False, det: Optional[Dict[str, Any]] = None,
-                             member: str = "", path: str = "", staged: bool = False) -> None:
-    """§4UM: files pushed into a KEPT lab owned by ``project:<id>`` are the project going live — the project's
-    change log records it (``note_change_push``): which changes are live now, and where.
+async def _note_project_push(context, origin: str, lab_id: str, src: Optional[Path], *, how: str = "deploy",
+                             staged: bool = False) -> None:
+    """§4UM: a deploy into a KEPT lab owned by ``project:<id>`` is the project going live — the project's change log
+    records it (``note_change_push``): which changes are live now, and where.
 
-        push                                   | what it marks
-        deploy of a folder inside the project  | every change made before it (the version is built from the
-          (``whole``; the project or a subfolder)|   project, whatever folder or build output it ships)
-        deploy into a STAGED version (``staged``)| nothing: a legacy second version never serves (§4XL)
-        put of a file / folder                 | only into the app member's workdir (else not live, nothing);
-                                               |   the changes whose files it carried (a folder as "dir/")
-        anything sent from outside the project | no change; the deploy entry and the URL only
+        deploy of                              | what it marks
+        a folder inside the project            | every change made before it (the version is built from the
+                                               |   project, whatever folder or build output it ships)
+        a folder outside the project           | no change; the deploy entry and the URL only
+        a STAGED version (``staged``)          | nothing: a legacy second version never serves (§4XL)
 
-    Probes and simulated turns record nothing. Never raises — the push itself already succeeded."""
+    §5BK: a `lab put` is never recorded here — into a kept app's code it ends as a deploy, and anywhere else nothing
+    goes live. Probes and simulated turns record nothing. Never raises — the push itself already succeeded."""
     try:
-        if origin not in ("owner", "autopilot"):
+        if origin not in ("owner", "autopilot") or staged:
             return
         if getattr(context, "simulated", False):
             # §4WF review 2: a task turn of the owner's own request is simulated too — its files are in the
@@ -2527,44 +2963,29 @@ async def _note_project_push(context, origin: str, lab_id: str, src: Optional[Pa
             return
         seen = _KEPT_LAB_SEEN.get(lab_id)
         if seen is None:
-            if det is None:
-                st, det = await _call(context, "GET", f"/v1/labs/{lab_id}", origin=origin, timeout=15)
-                if st != 200 or not isinstance(det, dict):
-                    return
-            if str(det.get("lifetime") or "") != "kept":
+            st, det = await _call(context, "GET", f"/v1/labs/{lab_id}", origin=origin, timeout=15)
+            if st != 200 or not isinstance(det, dict) or str(det.get("lifetime") or "") != "kept":
                 return
             app = det.get("app") if isinstance(det.get("app"), dict) else {}
             seen = (str(det.get("owner") or ""), str(app.get("url") or ""), str(app.get("member") or ""),
                     str(app.get("workdir") or "/app"))
             if seen[0].startswith("project:"):
                 _KEPT_LAB_SEEN[lab_id] = seen
-        owner, url, app_member, app_workdir = seen
+        owner, url = seen[:2]
         if not owner.startswith("project:"):
             return
         pid = owner.split(":", 1)[1]
         from ..memory.projects import note_change_push
-        if staged:
-            return
-        if how == "put" and ((app_member and member and member != app_member)
-                             or not _in_app_workdir(path, app_workdir)):
-            return                              # not into what the app serves: not live
-        before_t = None
         files: Optional[List[str]] = []
         ws = store._default_workspace(pid) if hasattr(store, "_default_workspace") else ""
         if ws and src is not None:
             try:
-                rel = Path(src).resolve().relative_to(Path(ws).resolve()).as_posix()
+                Path(src).resolve().relative_to(Path(ws).resolve())
+                files = None
             except (ValueError, OSError):
-                rel = None
-            if rel is not None:
-                if whole:
-                    files = None
-                elif rel in ("", "."):
-                    files = [""]
-                else:
-                    files = [rel + "/"] if Path(src).is_dir() else [rel]
-        note_change_push(store, pid, files, url=url, lab_id=lab_id, app="", how=how, before_t=before_t)
-        pretty_log("Project Live", f"{pid} {how} → {lab_id} ({'whole version' if files is None else files[:3]})",
+                pass
+        note_change_push(store, pid, files, url=url, lab_id=lab_id, app="", how=how)
+        pretty_log("Project Live", f"{pid} {how} → {lab_id} ({'whole version' if files is None else 'from outside'})",
                    icon=Icons.LAB_CREATE)
     except Exception:  # noqa: BLE001
         logger.debug("project push not noted for %s", lab_id, exc_info=True)
@@ -2621,6 +3042,31 @@ def _int(v, default: int, lo: int, hi: int) -> int:
         return max(lo, min(hi, int(v)))
     except (TypeError, ValueError):
         return default
+
+
+_SECONDS_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(s|sec|m|min|h)?$", re.I)
+
+
+def timeout_arg(v) -> Tuple[int, str, str]:
+    """(seconds, note, error) of an exec's ``timeout_s`` (§5BK: "10m" became 120 and 1800 became 900 in silence)."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return EXEC_DEFAULT_S, "", ""
+    m = None if isinstance(v, bool) else _SECONDS_RE.match(str(v).strip())
+    n = float(m.group(1)) * {"m": 60, "h": 3600}.get((m.group(2) or "s")[0].lower(), 1) if m else 0
+    if n < 1:
+        return 0, "", f"timeout_s must be seconds (1 to {EXEC_MAX_S}, like 600), not {str(v)[:40]!r}"
+    if n > EXEC_MAX_S:
+        return EXEC_MAX_S, (f" (timeout cut to {EXEC_MAX_S} s, the most one exec may take: `run start lifetime=job` runs "
+                            "longer)"), ""
+    return int(n), "", ""
+
+
+def _int_error(name: str, v, lo: int, hi: int) -> str:
+    """Why a number argument cannot be used ('' = it can, or it was left out)."""
+    if v in (None, "") or (not isinstance(v, bool) and re.match(r"^\d+(\.0+)?$", str(v).strip())
+                           and lo <= float(v) <= hi):
+        return ""
+    return f"{name} must be a whole number from {lo} to {hi}, not {str(v)[:40]!r}"
 
 
 async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
@@ -2699,7 +3145,12 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
                                f"by {r['destroyed_by']}")
                 elif not r.get("destroyed_at"):
                     out.append(await _settle_unlisted(context, origin, inv, r))
-        return ToolOutcome("\n".join(out), status=OutcomeStatus.OK, world_changed=False)
+        _apps = ""
+        if params is not None and not any(str(l.get("lifetime") or "") == "kept" for l in labs):
+            from ..memory.run_registry import registry_for
+            from .runs import apps_elsewhere_line
+            _apps = await apps_elsewhere_line(context, registry_for(context), owner, origin)
+        return ToolOutcome("\n".join(out) + _apps, status=OutcomeStatus.OK, world_changed=False)
 
     if action == "status":
         st, body = await _call(context, "GET", f"/v1/labs/{lab_id}", origin=origin)
@@ -2712,39 +3163,62 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
     if action == "cancel":
         return await _cancel(context, origin, a)
 
-    if action == "screenshot":
-        return await _screenshot(context, origin, lab_id, a)
-
     if action == "put":
         src, err = _sandbox_path(context, a["sandbox_path"])
         if err:
             return ToolOutcome(f"LAB ERROR (bad_request): {err}", status=OutcomeStatus.REJECTED,
                                reason_code="lab_bad_request", world_changed=False)
-        if src.is_dir():
-            out = await _put_tree(context, origin, lab_id, a, src)         # §4UD F-C: a folder
-            return await _with_not_served_note(context, origin, lab_id, a, out)
+        data, _seed_note = b"", ""
+        if not src.is_dir():
+            try:
+                # read through dir fds with O_NOFOLLOW (review 11-05 CRIT: a link swapped in after the path check made
+                # `put` send a host file — e.g. the labs key — to a lab, where `lab exec cat` showed it)
+                data = _read_inside(context, src, PUT_MAX_BYTES + 1)
+            except (OSError, ValueError):
+                return ToolOutcome(f"LAB ERROR (bad_request): no file {shown_path(context, src)} in the workspace "
+                                   "(or it is a link — `put` sends regular files only)",
+                                   status=OutcomeStatus.REJECTED, reason_code="lab_bad_request", world_changed=False)
+        det = None
         try:
-            # read through dir fds with O_NOFOLLOW (review 11-05 CRIT: a link swapped in after the path check made
-            # `put` send a host file — e.g. the labs key — to a lab, where `lab exec cat` showed it)
-            data = _read_inside(context, src, PUT_MAX_BYTES + 1)
-        except (OSError, ValueError):
-            return ToolOutcome(f"LAB ERROR (bad_request): no file {shown_path(context, src)} in the workspace "
-                               "(or it is a link — `put` sends regular files only)",
-                               status=OutcomeStatus.REJECTED, reason_code="lab_bad_request", world_changed=False)
-        if len(data) > PUT_MAX_BYTES:
-            return ToolOutcome(f"LAB ERROR (bad_request): {shown_path(context, src)} is {len(data)} bytes "
-                               f"(max {PUT_MAX_BYTES})", status=OutcomeStatus.REJECTED,
+            _pst, _pdet = await _call(context, "GET", f"/v1/labs/{lab_id}", origin=origin, timeout=15)
+        except LabsNoAnswer as e:
+            # §5BK: whether this is a kept app's code is not known — nothing is sent on a guess
+            return ToolOutcome(f"LAB ERROR (no_answer): the labs host did not say what {lab_id} is ({e}) — nothing was "
+                               "sent; try again shortly.", status=OutcomeStatus.UNRESOLVED,
+                               reason_code="lab_no_answer", world_changed=False)
+        if _pst >= 500:
+            return _service_reply(_pst, _pdet, context, lab_id)
+        if _pst == 200 and isinstance(_pdet, dict):
+            det = _pdet
+        if _is_app_code(det, a["member"], a["path"]):
+            _on_data = _seeded_path(det, src, a["path"])
+            if not _on_data:
+                return await _publish_put(context, origin, owner, lab_id, a, src, det)
+            _seed_note = (f"\n(The app keeps this on /data: {a['path']} is a link there, so it was put to {_on_data}. It is "
+                          "live data: no deploy is needed, and none replaces it.)")
+            a = {**a, "path": _on_data}
+        if src.is_dir():
+            out = await _put_tree(context, origin, lab_id, a, src, det=det)      # §4UD F-C: a folder
+            from .outcome import with_text as _with_text
+            return _with_text(out, f"{out}{_seed_note}") if _seed_note and out.status is OutcomeStatus.OK else out
+        if len(data) > PUT_MAX_BYTES:                            # (after the kept app's code: there a deploy ships it)
+            return ToolOutcome(f"LAB ERROR (bad_request): {shown_path(context, src)} is over {PUT_MAX_BYTES} bytes, the "
+                               "most one `lab put` sends", status=OutcomeStatus.REJECTED,
+                               reason_code="lab_bad_request", world_changed=False)
+        if str(a["path"]).endswith("/") and "put_into_folder" not in await host_features(context, origin):
+            # an older labs host DELETES the folder and leaves a file in its place
+            return ToolOutcome(f"LAB ERROR (bad_request): name the file on the member: path={a['path']}{src.name} — "
+                               "nothing was sent.", status=OutcomeStatus.REJECTED,
                                reason_code="lab_bad_request", world_changed=False)
         st, body = await _call(context, "PUT", f"/v1/labs/{lab_id}/files", origin=origin, timeout=120,
-                               json_body={"member": a["member"], "path": a["path"],
+                               json_body={"member": a["member"], "path": a["path"], "name": src.name,
                                           "content_b64": base64.b64encode(data).decode()})
         if st != 200:
             return _service_reply(st, body, context, lab_id)
-        await _note_project_push(context, origin, lab_id, src, how="put", member=a["member"],
-                                 path=a["path"])                              # §4UM: a kept lab = live
-        return await _with_not_served_note(context, origin, lab_id, a, ToolOutcome(
-            f"[{lab_id}/{a['member']}] put {shown_path(context, src)} → {a['path']} ({body.get('bytes')} bytes)",
-            status=OutcomeStatus.OK, world_changed=True))
+        _landed = str(body.get("path") or a["path"])        # the host says where: inside a folder, with the name
+        return _with_put_notes(det, _landed, ToolOutcome(
+            f"[{lab_id}/{a['member']}] put {shown_path(context, src)} → {_landed} ({body.get('bytes')} bytes){_seed_note}",
+            status=OutcomeStatus.OK, world_changed=True), body)
 
     if action == "get":
         dst, err = _sandbox_path(context, a["sandbox_path"], write=True)
@@ -2797,6 +3271,16 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
                            + (" (isolated from the lab network)" if body.get("isolated") else ""),
                            status=OutcomeStatus.OK, world_changed=True)
 
+    if action in ("logs", "http", "screenshot"):
+        _bad = (_int_error("tail", a["tail"], 1, 10**9) if action == "logs" else
+                _int_error("port", None if a["port"] in (0, "0") else a["port"], 1, 65535))
+        if _bad:
+            return ToolOutcome(f"LAB ERROR (bad_request): {_bad}", status=OutcomeStatus.REJECTED,
+                               reason_code="lab_bad_request", world_changed=False)
+
+    if action == "screenshot":
+        return await _screenshot(context, origin, lab_id, a)
+
     if action == "logs":
         st, body = await _call(context, "GET", f"/v1/labs/{lab_id}/logs", origin=origin,
                                params={"member": a["member"], "tail": _int(a["tail"], 200, 1, 2000)})
@@ -2822,7 +3306,7 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
                                # not: the same call fails the same way until the command changes (§4UD r2)
                                world_changed=not body.get("loopback_only"))
         return ToolOutcome(f"[{lab_id}/{body.get('member')}:{body.get('port')}{body.get('path')}] "
-                           f"HTTP {body.get('status')}\n" + _cap(str(body.get("body_head") or ""), "body")
+                           f"HTTP {body.get('status')}\n" + _cap_head(str(body.get("body_head") or ""), "page")
                            + (f"\n[the answer was cut after {body.get('deadline_s') or 15:g} s — a stream or a slow "
                               "page: this is what had arrived]" if body.get("truncated") else ""),
                            status=OutcomeStatus.OK, world_changed=False)
@@ -2941,8 +3425,16 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
         st, body = await _call(context, "GET", f"/v1/labs/{lab_id}/spec", origin=origin)
         if st != 200:
             return _service_reply(st, body, context, lab_id)
-        return ToolOutcome("The lab's recipe (save it in the workspace to recreate the lab later):\n"
-                           + _cap(json.dumps(_recipe_without_leaf(body), indent=1), "spec"),
+        # §5BK: never cut — a recipe without its beginning is no JSON, and the text says "save it"
+        recipe = json.dumps(_recipe_without_leaf(body), indent=1)
+        if len(recipe) > SPEC_CAP:
+            recipe = json.dumps(_recipe_without_leaf(body), separators=(",", ":"))
+        if len(recipe) > SPEC_CAP:
+            return ToolOutcome(f"LAB ERROR (too_long): the recipe of {lab_id} is {len(recipe)} characters, too long to "
+                               "show whole, and a cut one cannot recreate the lab. Keep the inputs of its `lab create` "
+                               "in the workspace instead.", status=OutcomeStatus.FAILED,
+                               reason_code="lab_spec_too_long", world_changed=False)
+        return ToolOutcome("The lab's recipe (save it in the workspace to recreate the lab later):\n" + recipe,
                            status=OutcomeStatus.OK, world_changed=False)
     raise AssertionError(action)
 
@@ -3173,6 +3665,24 @@ async def _host_id(context, origin: str) -> str:
 
 
 #: §4UL: what an OWNER's create may compose beyond a template (the host's OVERRIDE_KEYS, plus `members`)
+#: §5BK: what `lab keep` needs, per shipped template (one sentence said "{name} makes it permanent" of every lab: false
+#: for a mysql lab, refused for a python app). tests/test_5bk_labs_tool.py checks it against the template files.
+KEEP_NEEDS_CMD = ("python-app", "python-pg")
+KEEP_NAME_ONLY = ("node-app", "pg-single")
+NOT_KEEPABLE = ("mysql-single", "patroni-3", "web")
+
+
+def _keep_hint(template: str) -> str:
+    """The "next step" of a project's new lab."""
+    if template in NOT_KEEPABLE:
+        return "This lab is temporary: a lab of this template cannot be kept."
+    if template == "pg-single":
+        return ("To make this database permanent: `lab keep` (params.app {name}) BEFORE loading data; it needs no deploy.")
+    app = ("{name}" if template in KEEP_NAME_ONLY else "{name, cmd}, e.g. cmd \"python3 app.py\"" if template in KEEP_NEEDS_CMD
+           else "{name, member, port, cmd}")
+    return f"To publish an app: `lab keep` (params.app {app}) makes it permanent, then `lab deploy`."
+
+
 _COMPOSE_KEYS = ("mem_mb", "ports", "cap_add", "cpus", "egress")
 
 
@@ -3329,11 +3839,10 @@ async def _create(context, origin: str, owner: str, a: Dict[str, Any]) -> str:
                      + ("; `lab keep` (params.app {name}) first makes it a permanent app of the project."
                         if _owned_by_project(d) else " — it stays temporary (only a project's lab can be kept)."))
         elif _owned_by_project(d):
-            text += ("\nNext, to publish an app: `lab keep` (params.app {name}) makes it permanent, then "
-                     "`lab deploy`; a disposable lab takes no deploy.")
+            text += "\n" + _keep_hint(str(d.get("template") or ""))
         else:
             text += ("\nThis temporary lab takes no deploy and cannot be kept (only a project's lab can): "
-                     "`lab put` files to a member and start them with `lab exec`.")
+                     f"`lab put` files to a member. A server: {_run_start(lab_id, _site_member_and_url(d)[0] or '<member>')}.")
     return ToolOutcome(text, status=OutcomeStatus.OK, world_changed=True)
 
 
@@ -3410,7 +3919,8 @@ _NO_TREE = ("this labs host moves single files only (an older build) — pack th
 
 
 async def _put_tree(context, origin: str, lab_id: str, a: Dict[str, Any], src: Path,
-                    deploy: Optional["_DeployFilter"] = None) -> ToolOutcome:
+                    deploy: Optional["_DeployFilter"] = None, sent: Optional[List[str]] = None,
+                    det: Optional[Dict[str, Any]] = None) -> ToolOutcome:
     """`lab put` of a workspace FOLDER (§4UD F-C): packed by `tar_folder` — the deploy walk: dir fds, no symlink
     followed, links/devices/fifos skipped and named, `.env*` and DEPLOY_EXCLUDE never sent — and unpacked by the
     host under ``path``, which checks every entry again.
@@ -3422,6 +3932,7 @@ async def _put_tree(context, origin: str, lab_id: str, a: Dict[str, Any], src: P
         over 20 MB, or more than 2000 files+folders | REJECTED, nothing sent
         an unattended build, a folder outside its
           project / a released project             | REJECTED by `_sandbox_path`, as for a file
+        the code of a KEPT app                     | never here: `_publish_put`
         a KEPT lab                                 | the owner only (the host's rule for put; unattended work is
                                                    |   refused before any call)
         an older labs host (no /tree)              | REJECTED: how to do it with one archive file"""
@@ -3444,13 +3955,13 @@ async def _put_tree(context, origin: str, lab_id: str, a: Dict[str, Any], src: P
                            reason_code="lab_not_supported", world_changed=False)
     if st != 200:
         return _service_reply(st, body, context, lab_id)
-    await _note_project_push(context, origin, lab_id, src, how="put", member=a["member"],
-                             path=a["path"])                                  # §4UM: a kept lab = live
-    return ToolOutcome(f"[{lab_id}/{a['member']}] put folder {shown_path(context, src)}/ → {a['path']}/ "
+    if sent is not None:
+        sent.extend((await asyncio.to_thread(_archive_facts, data))[0])
+    return _with_put_notes(det, a["path"], ToolOutcome(f"[{lab_id}/{a['member']}] put folder {shown_path(context, src)}/ → {a['path']}/ "
                        f"({body.get('entries')} entries, {body.get('bytes')} bytes)"
                        + (f". Skipped (links/devices): {', '.join(_q(x) for x in skipped[:10])}" if skipped else "")
-                       + ". Not sent, by rule: .env*, .git, node_modules, virtualenvs, caches.",
-                       status=OutcomeStatus.OK, world_changed=True)
+                       + ". Not sent, by rule: .env*, .git, node_modules, virtualenvs, caches, credential files.",
+                       status=OutcomeStatus.OK, world_changed=True), body)
 
 
 def tar_bytes_bounded(data: bytes, limit: int) -> bytes:
@@ -3738,14 +4249,21 @@ async def _cancel(context, origin: str, a: Dict[str, Any]) -> ToolOutcome:
                        reason_code="lab_cancel_not_killed" if stuck and not killed else None, world_changed=True)
 
 
+def _run_start(lab_id: str, member: str) -> str:
+    """The call that keeps a server running on a lab, whole (§5BK: every text said "start it with `lab exec`")."""
+    return f"`run start name=web where={lab_id}/{member} lifetime=server port=8080 command=\"…\"`"
+
+
 async def _exec(context, origin: str, owner: str, a: Dict[str, Any]) -> str:
     lab_id, member, cmd = a["lab_id"], str(a["member"] or ""), str(a["cmd"] or "")
     if not member or not cmd:
         return ToolOutcome("LAB ERROR (bad_request): exec needs member and cmd", status=OutcomeStatus.REJECTED,
                            reason_code="lab_bad_request", world_changed=False)
-    want = _int(a["timeout_s"], EXEC_DEFAULT_S, 1, EXEC_MAX_S)
+    want, clamped, _terr = timeout_arg(a["timeout_s"])
+    if _terr:
+        return ToolOutcome(f"LAB ERROR (bad_request): {_terr}", status=OutcomeStatus.REJECTED,
+                           reason_code="lab_bad_request", world_changed=False)
     left = _time_left_s()
-    clamped = ""
     if left is not None:
         room = int(left - TURN_RESERVE_S)
         if room < 5:
@@ -3786,6 +4304,9 @@ async def _exec(context, origin: str, owner: str, a: Dict[str, Any]) -> str:
                     "may STILL be running on the member (`lab cancel` again, or `lab member op=restart`, ends it).")
         else:
             fate = f"{word}: the command was ended {why}."
+        if r.get("timed_out") and not r.get("cancelled"):
+            fate += (f" For something that keeps running (a server): {_run_start(lab_id, member)}; for a command of "
+                     "over 15 minutes the same with lifetime=job and no port (45 min at most).")
         head = f"[{lab_id}/{member} {EXEC_HEADS[3]} after {dur} s]" if r.get("cancelled") else \
             f"[{lab_id}/{member} {EXEC_HEADS[1]} after {want} s]"
         return ToolOutcome(f"{head}{clamped}\n{fate} It has no exit code, and what it had done by then "
@@ -3798,6 +4319,10 @@ async def _exec(context, origin: str, owner: str, a: Dict[str, Any]) -> str:
                            f"The labs host reported no exit code for this command.\n{body_txt}",
                            status=OutcomeStatus.UNRESOLVED, reason_code="lab_no_exit_code", world_changed=True)
     head = f"[{lab_id}/{member} {EXEC_HEADS[0]}{code} {dur}s]{clamped}\nEXIT CODE: {code}\n"
+    if code == 0 and re.search(r"(?<!&)&\s*$", cmd):
+        # §5BK (seen): `python3 app.py &` answered exit 0, and the server dropped every request
+        body_txt += (f"NOTE: a process left behind with `&` loses its output and may answer nothing. A server: "
+                     f"{_run_start(lab_id, member)}.\n")
     # a failing command is booked like `execute`'s: not known to have changed
     # anything, so the repeat guard can see the same failure twice (r3 minor 2)
     return ToolOutcome(head + body_txt, status=OutcomeStatus.OK if code == 0 else OutcomeStatus.FAILED,
@@ -3812,28 +4337,26 @@ LAB_TOOL_DEFINITION = {
         "name": "lab",
         "description": (
             "Disposable MACHINES on the labs host for the system under test: databases, clusters, servers, root, "
-            "ports, network faults. Build in the workspace, RUN here; labs expire, so save recipes and results to the "
-            "workspace (`spec`, `get`). The workspace and the browser cannot reach a lab: use exec/http. `templates` "
-            "→ `create`; each exec names lab_id + member (`cancel` stops one; `screenshot` → a "
-            "workspace .png); `destroy` when done. Templates: python-app, node-app, static-site, pg-single, python-pg "
-            "(+postgres), mysql-single, patroni-3, web, blank-dev. The OWNER may compose: "
+            "ports, network faults. Build in the workspace, RUN here; labs expire: save recipes and results "
+            "(`spec`, `get`). The workspace and the browser cannot reach a lab: use exec/http. `templates` "
+            "→ `create` (python-pg = app + postgres) → `exec` (`cancel` stops one) → `destroy`. exec is for commands that END; a server, or "
+            "a job over 15 min: the `run` tool, where=<lab_id>/<member>. The OWNER may compose: "
             "params mem_mb / ports / cap_add / cpus / egress (a value, or {member: value}), or params.members "
-            "[{name, image, mem_mb, ports}] with no template. A PROJECT's lab can be KEPT as production (owner origin "
-            "only): `keep` (params.app {name, member, port, cmd, health {http: path|null, tcp}, workdir, build, "
-            "subdir}; templates fill what they know; static-site: {name} only) → `deploy` (params.folder, default "
-            "the project's; params.subdir ships e.g. dist/) → a stable tailnet URL (TCP apps: host:port). The app gets $PORT and "
-            "DATA_DIR=/data: ONLY /data survives a deploy and is backed up (every member's; postgres is stopped for "
-            "the copy; a restore puts it back — with postgres a hook's restore_cmd never runs); params.data_seed "
-            "moves listed paths there on the first deploy. Deploy ships the folder minus "
-            "dotfiles, credentials, agent files and what .deployignore lists (params.dotfiles: true ships dotfiles), "
-            "then builds IN THE NEW folder: requirements.txt → pip into .deps (run plain python3: -I/-E ignore it), "
-            "package.json → npm ci + npm run build (params.build: a command, or \"none\"); a failed build changes "
-            "nothing. A new version that exits or answers an HTTP error while the old one was up is rolled back "
-            "automatically. params.requirements {pip, apt} install into the machine. A repeated keep with changed app "
-            "fields updates it. Also `backup`/`backups`/`restore` "
-            "(params.backup_id) and `app` op=start|stop|restart (a failed restore: restore a good backup, or "
-            "params.reinit: true = use /data as it is). Update a kept app by `deploy` to its lab (one kept lab "
-            "per app; of databases only pg-single)."),
+            "[{name, image, mem_mb, ports}] with no template. A PROJECT's lab can be KEPT as production (owner "
+            "origin only): `keep` params {app: {name, member, port, cmd, health {http: path|null, tcp}, workdir, "
+            "build, subdir}, secrets: [NAMES] (the owner sets the values), lan: true (home network too), cron, backup}; "
+            "templates fill what they know; static-site, node-app, pg-single: {name} only. Then `deploy` params "
+            "{\"folder\": \"site\", \"subdir\": \"dist\"} (default the project's folder) → a stable tailnet URL "
+            "(TCP apps: host:port). Update a kept app ONLY by `deploy` to its lab (a `put` into its code runs one); one "
+            "kept lab per app; of databases only pg-single. The app gets $PORT and DATA_DIR=/data: ONLY /data survives "
+            "a deploy and is backed up (postgres is stopped for the copy; with postgres a hook's restore_cmd never "
+            "runs); params.data_seed moves listed paths there on the first deploy. Deploy ships the folder minus "
+            "dotfiles, credentials, agent files and .deployignore's (params.dotfiles: true ships dotfiles), then "
+            "builds: requirements.txt → pip into .deps (python3 -I/-E ignore it), package.json → npm ci + npm run build "
+            "(params.build: a command, or \"none\"); params.requirements {pip, apt} for the machine. A version that "
+            "does not come up is rolled back automatically. A repeated keep changes app fields. "
+            "`backup`/`backups`/`restore` (params.backup_id); `app` op=start|stop|restart (after a failed restore: "
+            "restore a good backup, or params.reinit: true = use /data as it is)."),
         "parameters": {
             "type": "object",
             "properties": {
@@ -3848,7 +4371,7 @@ LAB_TOOL_DEFINITION = {
                 "purpose": {"type": "string", "description": "create: one line, why this lab exists"},
                 "member": {"type": "string", "description": "exec/put/get/logs/http/member/screenshot: the member name"},
                 "cmd": {"type": "string", "description": "exec: a bash command run on the member"},
-                "timeout_s": {"type": "integer", "description": "exec: default 120"},
+                "timeout_s": {"type": "integer", "description": "exec: seconds, default 120, max 900"},
                 "workdir": {"type": "string"},
                 "stdin": {"type": "string"},
                 "path": {"type": "string", "description": "put/get: absolute path on the member (a file, or a folder "

@@ -275,6 +275,10 @@ async def _probe(context, row: Dict[str, Any], origin: str) -> Tuple[str, str, D
             # §4UD F12 (r2): the host refuses a job's answer (it carries the output) on a KEPT lab to a caller
             # that may not touch it. ``refused``: `logs`/`collect` answer with the kept rule, never an empty OK
             return "unknown", "its lab is kept (production): its jobs are read by the owner", {"refused": "owner_only"}
+        if st == 409 and body.get("error") == "not_ready":
+            # §5BK: a paused member keeps its jobs — not lost, only not readable now
+            return "unknown", ("its machine is paused or not answering, so its state cannot be read now; the run is NOT "
+                               "lost (`lab member op=unpause` wakes a paused machine)"), {}
         if st >= 300:
             return "unknown", f"labs host answered {st} {body.get('error') or ''}".strip(), {}
         state = str(body.get("state") or "")
@@ -735,9 +739,18 @@ async def _tool_run(context=None, action: str = None, name: str = None, command:
         # review: a job's wake turn and a scheduled task run with no project and no conversation — they still read,
         # collect and cancel the workspace jobs THEY may reach (the jobs tool's own §4NS rule: the owner's turn, or
         # the job's starter / its wake), as `run status/collect/stop name=<job id>`
+        from ..memory.run_registry import registry_for as _rf0
+        _reg0 = _rf0(context)
         if action == "status" and not _jn:
             from .delegate import tool_jobs
-            return await tool_jobs(action="status", context=context)
+            _jobs = await tool_jobs(action="status", context=context)
+            _apps = await apps_elsewhere_line(context, _reg0, "", origin)
+            return ToolOutcome(f"{_jobs}{_apps}", status=getattr(_jobs, "status", OutcomeStatus.OK),
+                               reason_code=getattr(_jobs, "reason_code", None), world_changed=False) if _apps else _jobs
+        if _reg0 is not None:
+            _app = await _app_elsewhere(context, _reg0, "", origin, action, _jn)
+            if _app is not None:
+                return _app
         if (action == "collect" and not _jn) or (action in ("status", "collect", "stop") and _JOB_ID_RE.fullmatch(_jn)):
             return await _job_by_id(context, action, _jn)
         return _refuse("this request has no project and no conversation — runs are filed under one. A background "
@@ -829,7 +842,8 @@ async def _tool_run(context=None, action: str = None, name: str = None, command:
                            + (" — it has no address now" if action == "url" else "")
                            + (f"; {_restart_hint(context, last, name)}" if _restart_hint(context, last, name)
                               else ""), "run_ended")
-        return _refuse(_no_run_here(reg, owner, origin, name, action), "run_unknown")
+        _app = await _app_elsewhere(context, reg, owner, origin, action, name)
+        return _app if _app is not None else _refuse(_no_run_here(reg, owner, origin, name, action), "run_unknown")
     _wall = _change_wall(row, origin, action)
     if _wall is not None:
         return _wall
@@ -1957,17 +1971,70 @@ def _conversation_runs_note(context, reg, owner: str, origin) -> str:
                         for r in rows[:12]))
 
 
+def _apps_elsewhere(context, reg, owner: str, origin, name: str = "") -> list:
+    """The live kept-app rows of the owner's OTHER projects (§5BK: in a new conversation "is my app up?" got "No runs
+    here" and "Labs of conversation:…: 0" while the shop was up). For the owner's turn and for the owner's unattended
+    work, which reads their state only; never for a member, a probe or an unattended build."""
+    try:
+        from ..core.lab_waits import BUILD_KEY
+        from ..utils.logging import requester_is_member
+        if origin not in ("owner", "autopilot") or requester_is_member() or (origin == "autopilot" and BUILD_KEY.get()):
+            return []
+        return [r for r in reg.rows(None, live_only=True)
+                if r["backend"] == "labs_app" and r["owner"] != owner and r.get("origin") != "probe"
+                and (not name or r["name"] == name) and _is_own_project(context, str(r["owner"]))]
+    except Exception:  # noqa: BLE001
+        logger.debug("apps elsewhere not read", exc_info=True)
+        return []
+
+
+async def apps_elsewhere_line(context, reg, owner: str, origin) -> str:
+    """One line naming them, asked of the labs host now (at most 3, 8 s in all); '' when there is none."""
+    rows = _apps_elsewhere(context, reg, owner, origin) if reg is not None else []
+    if not rows:
+        return ""
+
+    async def one(row) -> str:
+        from ..utils.aio import wait_for
+        try:
+            state, _note, d = await wait_for(_probed(context, reg, row, origin), 8.0)
+        except Exception:  # noqa: BLE001 — a hint: the call it stands under has its answer
+            state, d = "state not known now", {}
+        title = str((context.project_store.get_project(str(row["owner"]).partition(":")[2]) or {}).get("title") or "")
+        where = d.get("url") or d.get("address") or _meta(row).get("url") or _meta(row).get("address") or ""
+        return f"{row['name']} (project {title[:40]!r}): {state}" + (f", {where}" if where else "")
+    got = await asyncio.gather(*(one(r) for r in rows[-3:]))
+    return ("\nThe owner's kept apps in other projects: " + "; ".join(got)
+            + (f" (+{len(rows) - 3} more)" if len(rows) > 3 else "") + ". `run status name=<app>` shows one.")
+
+
+async def _app_elsewhere(context, reg, owner: str, origin, action: str, name: str) -> Optional[ToolOutcome]:
+    """`run status|url name=<app>` for a kept app of another project of the owner: its state, read only. None when that
+    name is not exactly one such app."""
+    rows = _apps_elsewhere(context, reg, owner, origin, name) if action in ("status", "url") and name else []
+    if len(rows) != 1:
+        return None
+    if action == "url":
+        return await _app_url(context, reg, rows[0], origin)
+    # (its command and its run id are the owner's own turn's)
+    out = await _status_rows(context, reg, origin, rows, one=_owner_turn(origin))
+    return out if _owner_turn(origin) else _out(re.sub(r"  \[run_[0-9a-f]{8}\]", "", str(out)), out.status, changed=False)
+
+
 async def _status(context, reg, owner, origin, name) -> ToolOutcome:
     rows = reg.rows(owner)
     if name:
         name = str(name).strip()
         rows = [r for r in rows if r["name"] == name]
         if not rows:
-            return _refuse(_no_run_here(reg, owner, origin, name, "status"), "run_unknown")
+            app = await _app_elsewhere(context, reg, owner, origin, "status", name)
+            return app if app is not None else _refuse(_no_run_here(reg, owner, origin, name, "status"), "run_unknown")
         return await _status_rows(context, reg, origin, rows[-1:], one=True)
     live = [r for r in rows if r["ended_at"] is None]
     ended = _recent_ended_servers(reg, owner)
     conv = _conversation_runs_note(context, reg, owner, origin)
+    if not any(r["backend"] == "labs_app" for r in live):
+        conv += await apps_elsewhere_line(context, reg, owner, origin)
     if not live and not ended:
         return _out("No runs here. (`run start name=… command=… where=workspace|lab_<id>/<member> "
                     "lifetime=job|server`)" + conv, OutcomeStatus.OK, changed=False)
@@ -3585,8 +3652,8 @@ RUN_TOOL_DEFINITION = {
             "start: a `server` gets a port (the command reads $PORT — in the workspace and on a lab; it must "
             "listen on 0.0.0.0, not 127.0.0.1); a `job` runs to its end (45 min at most) and `collect` reads its "
             "result; a server on a lab runs until stopped or its lab goes. An `app` is made by `lab keep` and is "
-            "started/stopped/restarted here by name. status: this conversation's/project's live runs with their "
-            "probed state, plus servers that ended in the last 7 days (one run by `name` also shows its stored "
+            "started/stopped/restarted here by name; status/url name=<app> work from any conversation. status: the live "
+            "runs here, probed now, plus servers that ended in the last 7 days (by `name`: also its "
             "command). logs: the run's recent output (a workspace server's log keeps its newest 200 MB). url: where a server/app answers. restart: a server again "
             "with its stored command — also one that ended (stopped, exited, failed), unless its lab is gone or its "
             "project is archived. A start is NOT proof the "
