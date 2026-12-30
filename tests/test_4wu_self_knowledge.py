@@ -453,7 +453,8 @@ def test_changes_filter_by_text_hours_and_limit(tmp_path):
     assert "2026-12-02 — Second thing" not in SK.changes_text(store, hours=24 * 7 + 10, now=now)
     assert "2026-11-30 — First thing" not in SK.changes_text(store, hours=24 * 8 + 9, now=now)
     out = SK.changes_text(store, limit=2, now=now)
-    assert out.count("\n\n") == 3 and "(4 older not shown;" in out
+    assert out.count("\n\n") == 3 and "(4 older not shown in full; limit up to 40 gives more in full; " in out
+    assert "\n- 2026-12-02 — Second thing\n- 2026-11-30 — First thing\n" in out        # §5BJ: named, not only counted
     assert SK.changes_text(store, query="zzz", now=now).endswith("\nNothing matches.")
 
 
@@ -1500,3 +1501,52 @@ def test_a_damaged_row_never_stops_a_start(tmp_path, clock, bad):
     with open(sysd / "self" / SK.DEPLOYS_FILE, "a") as fh:
         fh.write(json.dumps({"version": SK.read_deploys(sysd)[0]["version"], "at": _h(1).isoformat(), **bad}) + "\n")
     assert not SK.record_deploy(sysd, repo, now=_h(2))["changed"]
+
+
+# ── §5BJ: "what changed in the last 4 days" did not fit, and the advice led nowhere ──
+def _many(store, n, body=1200, title="Entry"):
+    log = "".join(f"## 2026-{11 - i // 28:02d}-{28 - i % 28:02d} — {title} number {n - i}\n" + "w" * body + "\n\n" for i in range(n))
+    (SK.current(store)[1] / SK.CHANGELOG_NAME).write_text(log)
+
+
+def test_5bj_entries_that_do_not_fit_are_named(store):
+    """Fails where the answer stops at its size cap and only counts what is missing: the model raised
+    the limit twice, as told, and got the same text."""
+    _many(store, 30)
+    out = SK.changes_text(store, limit=40, now=T0)
+    assert all(f"Entry number {k}\n" in out or f"Entry number {k} [" in out for k in range(1, 31)), out[-900:]
+    assert out.count("w" * 1200) >= 8 and len(out) <= SK.CHANGES_MAX_CHARS
+    assert "limit up to" not in out and "hours" not in out.rsplit("(", 1)[1]
+
+
+def test_5bj_the_advice_is_only_given_where_it_helps(store):
+    """Fails where a higher limit is advised though the size, not the limit, ended the list."""
+    _many(store, 30, body=20)
+    few = SK.changes_text(store, limit=3, now=T0)
+    assert "limit up to 40 gives more in full" in few and len(SK.changes_text(store, limit=40, now=T0)) > len(few)
+    _many(store, 30)
+    assert "limit up to" not in SK.changes_text(store, limit=39, now=T0)
+    _many(store, 30)
+    assert "w" * 1200 in SK.changes_text(store, query="number 7", now=T0).split("Entry number 7 [")[1]      # the named way works
+
+
+def test_5bj_titles_have_a_cap_too_and_say_what_is_left_out(store):
+    """Fails where hundreds of titles push the answer over its cap, or vanish without a word."""
+    _many(store, 200, title="T" * 300)
+    out = SK.changes_text(store, limit=40, now=T0)
+    assert len(out) <= SK.CHANGES_MAX_CHARS and "older titles" in out.rsplit("(Left out entirely", 1)[1]
+
+
+def test_5bj_the_real_changelog_names_every_entry_of_four_days(store):
+    """Fails where the days of many deploys (12-26 to 12-30: more than twenty entries) do not fit one answer."""
+    entries = [e for e in SK.parse_changelog((ROOT / "CHANGELOG.md").read_text()) if "2026-12-26" <= e["date"] <= "2026-12-30"]
+    (SK.current(store)[1] / SK.CHANGELOG_NAME).write_text((ROOT / "CHANGELOG.md").read_text())
+    out = SK.changes_text(store, limit=40, now=T0.replace(year=2026, month=12, day=30), hours=24 * 5)
+    assert len(entries) > 15 and [e["title"] for e in entries if e["title"][:80] not in out] == []
+
+
+def test_5bj_a_repeated_introspect_ends_in_an_answer_that_names_the_gap():
+    """Fails where the loop breaker gives a lookup in the agent's own records the words for a code fix."""
+    from ghost_agent.core import agent as A
+    told = A.no_progress_final_steer("introspect", "", 3)
+    assert "name plainly each part of the question they do not answer" in told and "devtools" not in told

@@ -1179,7 +1179,7 @@ _FORCED_FINAL_ANSWER_DIRECTIVE = (
 #: Not `browser` (second review): its repeats are clicks and form steps on one
 #: page — "answer from what you found" is the wrong exit for an interaction.
 _LOOKUP_TOOLS = frozenset({"web_search", "darkweb_search", "deep_research", "darkweb_research",
-                           "fact_check", "recall", "knowledge_base"})
+                           "fact_check", "recall", "knowledge_base", "introspect"})
 
 
 #: The longest reply a trajectory row stores.
