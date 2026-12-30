@@ -168,3 +168,208 @@ def test_the_tag_behind_an_address_is_not_part_of_it():
     out = "### 1. Kos\nAn island.\n[Source: https://en.example.org/Kos — Wikipedia]"
     assert pr._extract_sources(out) == ["https://en.example.org/Kos"]
     assert pr.parse_search_results(out)[0]["url"] == "https://en.example.org/Kos"
+
+
+# ── the research call itself ─────────────────────────────────────────────────
+
+Q = "Kos ferry prices"
+
+
+class _Extractor:
+    """A worker that answers what `reply(prompt)` says and plans `chars` characters a page."""
+
+    def __init__(self, reply, chars=20_000, took=0.0):
+        self.reply, self.chars, self.took, self.sent = reply, chars, took, []
+
+    def plan_distill(self, budget_s, **kw):
+        from ghost_agent.core.node_throughput import DistillPlan
+        return DistillPlan(self.chars, 300, True, "", 220.0, 12.0, 5, 4.0)
+
+    def note_distill_density(self, *a, **k):
+        return False
+
+    async def chat_completion(self, payload, **kw):
+        self.sent.append(payload["messages"][-1]["content"])
+        await asyncio.sleep(self.took)
+        return {"choices": [{"message": {"content": self.reply(self.sent[-1])}, "finish_reason": "stop"}]}
+
+
+def _rows(n):
+    return [{"href": f"https://s{i}.example{i}.org/p", "title": f"Kos ferry prices, guide {i}",
+             "body": "Kos ferry prices for every line and season, listed by port. " * 3} for i in range(n)]
+
+
+def _use(monkeypatch, fetch, rows=(), wave_s=0.0):
+    waves = []
+
+    async def _wave(q, proxy, wave, max_results=15, stats=None):
+        waves.append(q)
+        await asyncio.sleep(wave_s)
+        return list(rows)
+
+    async def _fetch(url, **k):
+        r = fetch(url)
+        return await r if asyncio.iscoroutine(r) else r
+    monkeypatch.setattr(S, "_race_search_wave", _wave)
+    monkeypatch.setattr(S, "helper_fetch_url_content", _fetch)
+    return waves
+
+
+async def _call(client, **kw):
+    kw.setdefault("query", Q)
+    return await S.tool_deep_research(llm_client=client, tor_proxy="socks5h://127.0.0.1:9", max_context=500_000, **kw)
+
+
+LONG = "Report of the port of Kos. " + "Traffic and harbour matters. " * 6_000
+
+
+@pytest.mark.asyncio
+async def test_a_page_read_in_part_says_so(monkeypatch):
+    """Fails where the facts of a ninth of a report stand under the report's name with no word about the rest."""
+    _use(monkeypatch, lambda u: LONG if "long" in u else "A short page about Kos ferries. " * 20)
+    out = str(await _call(_Extractor(lambda t: "- traffic rose"), query="Kos port traffic",
+                          urls=["https://long.example.org/r.pdf", "https://short.example.org/a"]))
+    long, short = out.split("### SOURCE: ")[1:3]
+    assert f"of {len(LONG):,} characters) | Title:" in long.split("\n")[1] and "(the extractor read " in long
+    assert "extractor read" not in short.split("\n")[1]
+
+
+@pytest.mark.asyncio
+async def test_nothing_relevant_in_a_part_is_not_nothing_relevant(monkeypatch):
+    """Fails where a long page of which a part was read is listed like one that was read whole, or the mark
+    breaks the list of pages read."""
+    _use(monkeypatch, lambda u: LONG if "long" in u else "A short page about Kos ferries. " * 20)
+    urls = ["https://long.example.org/r.pdf", "https://short.example.org/a"]
+    out = str(await _call(_Extractor(lambda t: "NONE"), query="", question="How many night staff?", urls=urls))
+    assert "(2): https://long.example.org/r.pdf (read in part) https://short.example.org/a\n" in out
+    assert "(1 of them a long page read only in part)" in out
+    assert S.nothing_relevant_urls(out) == urls
+
+
+def test_a_page_title_cannot_say_it_for_the_tool():
+    """Fails where the title, which is the page's own text, is read as the tool's mark."""
+    line = S.page_meta_line('x (the extractor read 1 of 2 characters)')
+    assert not S.block_read_in_part(f"### SOURCE: https://a.example.org/\n{line}\nNONE")
+    assert S.read_part_note(10, 10) == S.read_part_note(10, 0) == ""
+
+
+@pytest.mark.asyncio
+async def test_raw_text_after_a_failed_extract_is_not_called_extracted_in_part(monkeypatch):
+    """Fails where the mark is set although the extractor's answer was lost and the page is there as raw text."""
+    _use(monkeypatch, lambda u: LONG)
+    out = str(await _call(_Extractor(lambda t: ""), urls=["https://long.example.org/r"]))
+    assert "extractor read" not in out and "[...truncated...]" in out
+
+
+def _price(text):
+    import re
+    n = int(re.search(r"PG(\d+)", text).group(1))
+    return f"- line {n} costs {n * 7 + 3} euro" if n in (0, 9, 10, 11, 12) else "NONE"
+
+
+def _guide(url):
+    n = int(url.split("https://s", 1)[1].split(".", 1)[0])
+    return f"PG{n} Kos ferry prices. " * 60
+
+
+@pytest.mark.asyncio
+async def test_pages_that_hold_nothing_are_followed_by_the_next_results(monkeypatch):
+    """Fails where seven of eight pages hold nothing and the results left over, four of them good, stay unread —
+    or where the extra pages are reported as replacing failed ones."""
+    _use(monkeypatch, _guide, _rows(15))
+    c = _Extractor(_price)
+    out = await _call(c)
+    assert "- line 9 costs 66 euro" in out and "- line 10 costs 73 euro" in out
+    assert "SOURCE FAILURES" not in out and "failed to load" not in out
+    assert out.reason_code != "research_sources_partial"
+
+
+@pytest.mark.asyncio
+async def test_an_extra_page_that_fails_is_no_lost_source(monkeypatch):
+    """Fails where the slot of a page that loaded counts as failed because the extra page did not load."""
+    from ghost_agent.utils.helpers import FetchError
+    _use(monkeypatch, lambda u: _guide(u) if int(u[9:].split(".")[0]) < 8 else FetchError("Error: Received status 404"),
+         _rows(15))
+    out = await _call(_Extractor(_price))
+    assert "could not be fetched" not in out and "Received status 404" in out
+
+
+def test_the_extra_pages_never_make_the_call_longer():
+    """Fails where a page is started without the time for its whole fetch and extract, or takes the recheck's."""
+    some = [[("u", "### SOURCE: u\n[EDGE EXTRACTED FACTS]:\n- a\n")], [("v", "### SOURCE: v\n[EDGE EXTRACTED FACTS]:\nNONE\n")]]
+    none = some[1:]
+    count = lambda slots, left: S.refill_count(slots, left, fetch_s=44.5, distill_s=25.0, width=3, recheck_s=41.0)
+    assert [count(some, t) for t in (-5, 69.4, 69.5, 119.5, 188.9, 189.0)] == [0, 0, 1, 3, 3, 4]
+    assert count(none, 110.4) == 0 and count(none, 110.5) == 1
+    assert count(some, 10_000) == S.RESEARCH_MAX_RESERVES
+
+
+@pytest.mark.asyncio
+async def test_no_extra_page_when_the_time_is_nearly_up(monkeypatch):
+    """Fails where the extra pages ignore the caller's own bound (fact_check's)."""
+    _use(monkeypatch, _guide, _rows(15))
+    c = _Extractor(_price)
+    await _call(c, deadline_s=60.0)
+    assert len(c.sent) == 8
+
+
+@pytest.mark.asyncio
+async def test_a_page_the_owner_names_does_not_wait_for_the_search(monkeypatch):
+    """Fails where the named page is opened only after every search wave, and a search nobody answers is
+    reworded twice more before it."""
+    t0, opened = time.monotonic(), []
+
+    def fetch(url):
+        opened.append((url, time.monotonic() - t0))
+        return "Kos ferry prices, the page. " * 30
+    waves = _use(monkeypatch, fetch, wave_s=0.3)
+    out = str(await _call(_Extractor(lambda t: "- 12 euro"), urls=["https://given.example.org/a"]))
+    assert opened == [("https://given.example.org/a", opened[0][1])] and opened[0][1] < 0.25      # once, at once
+    assert waves == [Q, Q] and "- 12 euro" in out
+
+
+@pytest.mark.asyncio
+async def test_eight_named_pages_all_come_in(monkeypatch):
+    """Fails where the pages waiting for their early fetch hold the places those fetches need."""
+    async def page(url):
+        await asyncio.sleep(0.05)
+        return "Kos ferry prices, the page. " * 30
+    _use(monkeypatch, page)
+    urls = [f"https://g{i}.example{i}.org/a" for i in range(8)]
+    t0 = time.monotonic()
+    out = str(await _call(_Extractor(lambda t: "- 12 euro"), urls=urls))
+    assert out.count("- 12 euro") == 8 and time.monotonic() - t0 < 5
+
+
+@pytest.mark.asyncio
+async def test_a_stop_during_the_search_ends_the_early_fetches(monkeypatch):
+    """Fails where the named pages' fetches go on after the request was stopped."""
+    ended = []
+
+    async def page(url):
+        try:
+            await asyncio.sleep(30)
+        finally:
+            ended.append(url)
+    _use(monkeypatch, page, wave_s=30)
+    task = asyncio.create_task(_call(_Extractor(lambda t: "NONE"), urls=["https://given.example.org/a"]))
+    await asyncio.sleep(0.1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.05)
+    assert ended == ["https://given.example.org/a"]
+
+
+@pytest.mark.parametrize("fact, page, tagged", [
+    ("- rose to 200 euro", "rose to two hundred euro", False),
+    ("- 1,500,000 people", "1.5 million people", False),
+    ("- 2,000 seats", "Two-thousand seats", False),
+    ("- 200,000 tons", "two hundred thousand tons", False),
+    ("- 300 euro", "rose to two hundred euro", True),
+    ("- 250 euro", "hundreds of euro", True),
+])
+def test_a_round_number_written_in_words_is_on_the_page(fact, page, tagged):
+    """Fails where "200" from a page that says "two hundred" is tagged as not on the page (the reader is told
+    not to rely on it), or where any number word excuses any number."""
+    assert (S.NOT_IN_PAGE_TAG in S.mark_unsupported_numbers(fact, page)) is tagged

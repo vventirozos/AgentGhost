@@ -2994,6 +2994,10 @@ async def _darkweb_research_core(
             # which every later link guard then accepted as "seen"
             preview = "[EDGE EXTRACTED FACTS]:\n" + _neutralise(keep_page_onions(
                 (summary_data["choices"][0]["message"].get("content") or "").strip(), f"{text} {url}"))
+            # §5BL: as deep_research, the block says when only a part of a long page was read
+            _part = _search.read_part_note(len(safe_text), len(text) if len(text) > _chars else 0)
+            if _part:
+                _page_meta[url] = {**(_page_meta.get(url) or {}), "read_part": _part}
         except Exception as _sum_exc:
             # ⚠ SAY SO. This was a bare `except Exception:` with no
             # log at all, so every degradation here was invisible:

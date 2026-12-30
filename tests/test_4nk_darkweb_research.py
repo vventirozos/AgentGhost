@@ -304,7 +304,7 @@ async def test_a_none_recheck_never_replaces_a_block():
     texts = {u: (u + " x" * i, 200, 1.0) for i, u in enumerate(urls)}
     seq = iter(["- fact", "", "No relevant information found."])
     r = await S.recheck_all_none(blocks, urls, texts, "q", _Scripted(lambda t: next(seq)), "m",
-                                 deadline=time.monotonic() + 35, slot_wait=1.0, fanout=1)
+                                 deadline=time.monotonic() + 35, slot_wait=1.0)
     assert r.fixed == 1 and r.unchecked == 0
     assert sum("No relevant information found." in b for b in r.contents) == 2
 
