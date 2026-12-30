@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-30 — Ghost AI points at things
+
+- Ask "where do I click?" and Ghost draws a ring on your screen at the place, with a label. It only shows; you click. "Show where" brings the ring back.
+- When the screen has changed since you asked, it draws no ring and marks the place in the picture instead. (§5BO)
+
 ## 2026-12-30 — Ghost AI: files and selected text
 
 - Drop a file on the ghost in the menu bar and it eats it. Then ask about it, or click Summarise, What needs my attention or Keep this. The file goes to Ghost's workspace when you ask, and the conversation is on the dashboard too.

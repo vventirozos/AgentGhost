@@ -272,6 +272,20 @@ enum SelfTest {
             let nameless = await spoken("nameless"); try? await Task.sleep(for: .milliseconds(300))
             check("without a task id nothing is acknowledged", nameless.last == .finished && fake.seen("POST /nameless/api/chat/ack").isEmpty)
             check("a task id that is not an id is not put in an address", VoiceWire.ackRequest(task: "../x", base: URL(string: here)!, key: "k") == nil && VoiceWire.ackRequest(task: "", base: URL(string: here)!, key: "k") == nil)
+            // pointing: asked for with a picture, taken out of the text, never without one
+            let pc = Chat(watcher: Watcher()); var pointed: [(Point?, Bool)] = []
+            pc.pointAt = { pointed.append(($0.point, $1)) }
+            let ws = (Settings.address, Settings.keyForCheck); Settings.address = here; Settings.keyForCheck = "k"
+            pc.pin(shot(0, 1)); pc.ask("where-is-it"); await settle { !pc.working }
+            let pb = fake.seen("POST /api/chat ").last?.body ?? ""
+            check("a question with a picture asks for the place", pb.contains("[point: x, y, label]") && pb.contains("image_url"))
+            check("the ring is asked for once, and the text is free of the line", pointed.count == 1 && pointed[0].0 == Point(x: 0.25, y: 0.5, label: "Save button") && pointed[0].1 && pc.exchanges.last?.shown == "Up there." && pc.exchanges.last?.seen != nil)
+            pc.textOnly = true; pc.ask("words only, where-is-it"); await settle { !pc.working }
+            check("without a picture nothing is pointed at, and the earlier question goes unchanged", pointed.count == 1 && (fake.seen("POST /api/chat ").last?.body ?? "").components(separatedBy: "[point: x, y, label]").count == 2)
+            let was0 = pc.exchanges[0].asked; pc.watcher.forget()
+            check("a forgotten picture can not be pointed at, and the row stays as it was", pc.exchanges[0].seen == nil && pc.exchanges[0].asked == was0)
+            Settings.address = ws.0; Settings.keyForCheck = ws.1
+
             // a file: stored first, under the name the agent gives it, then asked about in the same conversation
             let was = (Settings.keyForCheck, Settings.dashboard)
             Settings.keyForCheck = "k"; Settings.dashboard = here
@@ -430,6 +444,53 @@ enum SelfTest {
             check("the end of a reply is read whole", rules.speech("Done. See you.", first: false, final: true).chunks == ["Done.", "See you."])
         } else { check("the listening rules load (GHOST_AI_RULES names them outside the app)", false) }
 
+        check("a place is read from a reply, however it is dressed", Point.find("Top.\n\n[point: 902, 20, trash can]") == Point(x: 0.902, y: 0.02, label: "trash can") && Point.find("**[Point: 1, 2]**") == Point(x: 0.001, y: 0.002, label: "")
+              && Point.find("x\n[point: 5, 6, cell [A1]]")?.label == "cell [A1]" && Point.find("[point: 1, 1, a]\n[point: 2, 2, b]")?.label == "b")
+        check("what is no place is none", Point.find("[point: 1200, 5, x]") == nil && Point.find("[point: left, top]") == nil && Point.find("The point: 5, 6") == nil && Point.find("[point: nan, 5]") == nil)
+        check("the line never shows, not even half written", ["[", "[po", "[point:", "[point: 12", "[point: 12, 40, Sa"].allSatisfy { Point.without("Click it.\n\n" + $0) == "Click it." } && Point.without("Click it.\n[point: 1, 2, a]\n") == "Click it." && Point.without("See [this") == "See [this" && Point.without("a [1]\n") == "a [1]\n")
+        let abox = NSRect(x: 456, y: 100, width: 600, height: 700), desk = NSRect(x: 0, y: 0, width: 1512, height: 945)
+        func freed(_ p: NSPoint) -> Bool { Pointer.aside(abox, from: p, in: desk).map { !NSRect(origin: $0, size: abox.size).contains(p) && desk.contains(NSRect(origin: $0, size: abox.size)) } ?? false }
+        check("the box makes room for the ring, and stays when it is not in the way", freed(NSPoint(x: 700, y: 400)) && freed(NSPoint(x: 800, y: 400)) && freed(NSPoint(x: 500, y: 790)) && Pointer.aside(abox, from: NSPoint(x: 100, y: 100), in: desk) == abox.origin
+              && Pointer.aside(NSRect(x: 0, y: 0, width: 1400, height: 900), from: NSPoint(x: 700, y: 400), in: desk) == nil)
+        // a table as crowded as a real one: 11-point type, rows that differ in a few letters
+        func table(_ dy: CGFloat, lit: Bool = false, plain: CGFloat? = nil, k: CGFloat = 2) -> CGImage {
+            let c = CGContext(data: nil, width: Int(900 * k), height: Int(600 * k), bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            c.scaleBy(x: k, y: k)
+            c.setFillColor(CGColor(gray: plain ?? 1, alpha: 1)); c.fill(CGRect(x: 0, y: 0, width: 900, height: 600))
+            if plain != nil { return c.makeImage()! }
+            NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: false)
+            let who = ["Elena", "Markos", "Dora", "Petros", "Ioanna"], pier = ["Kos", "Naxos", "Samos"]
+            for i in -8..<40 {
+                let y = 600 - CGFloat(i) * 21 - 21 + dy, n = i + 8
+                c.setFillColor(CGColor(gray: 0.85, alpha: 1)); c.fill(CGRect(x: 0, y: y, width: 900, height: 1))
+                for (x, s) in [(10, "\(2200 + n)"), (120, who[(n * 7) % 5]), (260, pier[(n * 5) % 3]), (400, "2027-0\(1 + (n * 3) % 9)-\(10 + (n * 7) % 18)"), (560, n % 4 == 0 ? "Open" : "Paid"), (700, "\(80 + (n * 137) % 820)")] {
+                    NSAttributedString(string: s, attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.black]).draw(at: NSPoint(x: CGFloat(x), y: y + 3))
+                }
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            if lit { c.setFillColor(CGColor(srgbRed: 0.2, green: 0.4, blue: 0.9, alpha: 0.25)); c.fill(CGRect(x: 396, y: 290, width: 28, height: 18)) }
+            return c.makeImage()!
+        }
+        /// As a question's picture is made: smaller than the screen, and a JPEG.
+        func shrunk(_ i: CGImage) -> CGImage {
+            let c = CGContext(data: nil, width: 1337, height: 891, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            c.interpolationQuality = .high; c.draw(i, in: CGRect(x: 0, y: 0, width: 1337, height: 891))
+            return NSBitmapImageRep(data: Pixels.jpeg(c.makeImage()!, quality: 0.8)!)!.cgImage!
+        }
+        let desk0 = CGRect(x: 0, y: 0, width: 900, height: 600), first = shrunk(table(0))
+        /// The place at (x, y) of the first picture against the whole screen as `now` shows it.
+        func still(_ now: CGImage, _ x: CGFloat = 400, _ y: CGFloat = 300, _ then: CGImage? = nil) -> Bool {
+            let r = Patch.around(CGPoint(x: x, y: y), in: desk0)
+            return Patch.same(then ?? first, CGRect(x: r.minX / 900, y: r.minY / 600, width: r.width / 900, height: r.height / 600), now: now, strip: r, shown: desk0)
+        }
+        check("an unchanged place is known again: from a smaller picture, with a button lit up, in the corners", still(table(0)) && still(table(0, lit: true)) && still(table(0), 30, 20) && still(table(0), 880, 590))
+        let scrolled = [-105, -63, -42, -21, -10, 7, 21, 42, 63, 84, 105].filter { still(table(CGFloat($0))) }
+        check("a scrolled table is not, whichever row comes to the place \(scrolled)", scrolled.isEmpty)
+        check("plain places are told apart by their colour", still(table(0, plain: 0.91), 400, 300, table(0, plain: 0.9)) && !still(table(0, plain: 0.2), 400, 300, table(0, plain: 0.9)) && !still(table(0, plain: 1)))
+        check("the place that is compared stays inside the window", Patch.around(CGPoint(x: 5, y: 5), in: desk0) == CGRect(x: 0, y: 0, width: 480, height: 160) && Patch.around(CGPoint(x: 50, y: 20), in: CGRect(x: 0, y: 0, width: 90, height: 40)) == CGRect(x: 0, y: 0, width: 90, height: 40))
+        let ring = Pointer(); ring.show(CGPoint(x: 300, y: 300), label: "Here", shared: false); let up = ring.visible; ring.hide()
+        check("the ring comes and goes", up && !ring.visible)
+
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--render"), args.count > i + 1 { render(args[i + 1]) }
         if let i = args.firstIndex(of: "--voice"), args.count > i + 1 { if await !voiceCheck(Array(args[(i + 1)...])) { bad += 1 } }
@@ -564,6 +625,11 @@ enum SelfTest {
         fv.clearFilesForPicture(); picture(FilesView(chat: fv), "files-chat"); try? FileManager.default.removeItem(at: tmp)
         let qv = Chat(watcher: Watcher()); qv.take("The harbour office informs you that from 1 June the mooring fee is calculated by the overall length of the vessel, including bowsprit and any fixed fittings, and no longer by the length of the waterline.", from: "Mail")
         picture(PanelView(chat: qv), "text")
+        picture(RingView(at: CGPoint(x: 160, y: 60), label: "Save button", size: CGSize(width: 320, height: 150)), "ring")
+        picture(RingView(at: CGPoint(x: 300, y: 130), label: "Do not ask again", size: CGSize(width: 320, height: 150)), "ring-edge")
+        let sp = s(0).0, pv2 = Chat(watcher: Watcher()); pv2.tallest = 420
+        pv2.exchanges = [Exchange(question: "Where do I save this?", shots: [(sp, "now · Editor")], answer: "Top right: the **Save** button.\n\n[point: 330, 350, Save button]", done: true, seen: sp, points: true)]
+        picture(PanelView(chat: pv2), "point-chat"); picture(Enlarged(image: sp.image!, mark: Point(x: 0.33, y: 0.35, label: "Save button")).frame(width: 640, height: 360), "point-picture")
         voice.pose(.listening, left: 0.7, level: 0.4)
         picture(VoiceBarView(voice: voice), "bar-listening")
         voice.pose(.waiting, speaking: true, said: "What time does the ferry leave tomorrow?", reply: "The ferry leaves at 9:40 tomorrow, from pier two.")
@@ -636,6 +702,9 @@ final class FakeAgent: @unchecked Sendable {
         } else if path.contains("/api/upload") {
             if full { status = "507 Insufficient Storage"; out = #"{"detail":"The disk is full: the file was not stored."}"# }
             else { out = #"{"status":"success","filename":"stored-2.txt"}"# }
+        } else if path.hasSuffix("/api/chat"), body.contains("where-is-it") {
+            type = "text/event-stream"
+            out = "data: {\"choices\":[{\"delta\":{\"content\":\"Up there.\\n\\n[poi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"nt: 250, 500, Save button]\"}}]}\n\ndata: [DONE]\n\n"
         } else if path.hasSuffix("/api/chat") {
             type = "text/event-stream"
             if !path.hasPrefix("/nameless/") { extra = "X-Task-ID: task-7\r\n" }

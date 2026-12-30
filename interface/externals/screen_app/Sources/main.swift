@@ -63,6 +63,7 @@ final class App: NSObject, NSApplicationDelegate {
     private var talkKeyWorks = false
     private var panel: AskPanel!
     private var enlarged: AskPanel?
+    private let pointer = Pointer()
     let files = FileChat()
     private var filePanel: AskPanel!
     private var mouth: CGFloat = 0, chewing: Timer?
@@ -96,6 +97,8 @@ final class App: NSObject, NSApplicationDelegate {
         chat.enlarge = { [weak self] s, c in self?.enlarge(s, c) }
         // on the next turn: New and the toggles forget from inside the view that is replaced
         chat.forgotten = { [weak self] in DispatchQueue.main.async { self.map { $0.panel.show(PanelView(chat: $0.chat)); $0.chat.focusTick += 1 } } }
+        chat.pointAt = { [weak self] e, itself in self?.point(e, itself) }
+        chat.unpoint = { [weak self] in self?.pointer.hide() }
         chat.closeEnlarged = { [weak self] in self?.enlarged?.close() }
         NSApp.mainMenu = editMenu()
         NSApp.servicesProvider = self; NSUpdateDynamicServices()
@@ -325,7 +328,28 @@ final class App: NSObject, NSApplicationDelegate {
         chat.opened()
     }
 
-    private func enlarge(_ s: Shot, _ caption: String) {
+    /// The ring at the place an answer names, with the box out of its way. When the screen no longer shows it, the
+    /// place is marked in the picture instead: at once when it was asked for, with a word about it when not.
+    private func point(_ e: Exchange, _ itself: Bool) {
+        guard let p = e.point, let s = e.seen else { return }
+        let begun = watcher.epoch
+        Task {
+            let at = await watcher.spot(p, in: s)
+            guard watcher.epoch == begun, panel.isVisible, !(itself && chat.working) else { return }       // closed, or asked on, meanwhile
+            if let at {
+                let q = NSPoint(x: at.x, y: (NSScreen.screens.first?.frame.height ?? 0) - at.y), home = NSScreen.screens.first { NSMouseInRect(q, $0.frame, false) }
+                if let v = home?.visibleFrame, let to = Pointer.aside(panel.frame, from: q, in: v) {
+                    enlarged?.close()
+                    if to != panel.frame.origin { panel.setFrame(NSRect(origin: to, size: panel.frame.size), display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) }
+                    pointer.show(at, label: p.label, shared: panel.inScreenshots)
+                    return
+                }
+            }
+            if itself { chat.notice = "The screen has changed since. “Show where” marks the place in the picture." } else { enlarge(s, e.shots.first?.caption ?? s.caption(now: Date()), mark: p) }
+        }
+    }
+
+    private func enlarge(_ s: Shot, _ caption: String, mark: Point? = nil) {
         guard let img = s.image, let r = img.representations.first, let screen = panel.screen ?? NSScreen.main else { return }
         enlarged?.close()
         let v = screen.visibleFrame, k = screen.backingScaleFactor
@@ -335,7 +359,7 @@ final class App: NSObject, NSApplicationDelegate {
                          styleMask: [.nonactivatingPanel, .titled, .closable, .resizable], backing: .buffered, defer: false)
         w.title = caption; w.isReleasedWhenClosed = false; w.isRestorable = false; w.inScreenshots = panel.inScreenshots
         w.level = .floating; w.hidesOnDeactivate = false; w.collectionBehavior = panel.collectionBehavior
-        w.contentView = NSHostingView(rootView: Enlarged(image: img))
+        w.contentView = NSHostingView(rootView: Enlarged(image: img, mark: mark))
         w.onClose = { [weak self, weak w] in
             w?.contentView = nil                         // the picture goes with the window
             if self?.enlarged === w { self?.enlarged = nil }

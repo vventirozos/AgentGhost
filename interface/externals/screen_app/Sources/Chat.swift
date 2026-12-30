@@ -31,6 +31,8 @@ final class Chat: ObservableObject {
     private var previewing: Task<Void, Never>?
     var enlarge: (Shot, String) -> Void = { _, _ in }
     var closeEnlarged: () -> Void = {}
+    var pointAt: (Exchange, Bool) -> Void = { _, _ in }         // draw the ring; true: by itself, as the answer ends
+    var unpoint: () -> Void = {}
     var close: () -> Void = {}
     var forgotten: () -> Void = {}                  // the view has to be made anew: SwiftUI keeps shown pictures alive
     var tallest: CGFloat = 620
@@ -49,9 +51,9 @@ final class Chat: ObservableObject {
     /// Locking, hiding an app, new words: the pictures go from the conversation too, the words stay.
     private func dropPictures() {
         last = nil
-        for i in exchanges.indices { exchanges[i].shots = [] }       // a question under way has its own copy in the request
+        for i in exchanges.indices { exchanges[i].shots = []; exchanges[i].seen = nil }       // a question under way has its own copy in the request
         preview = []; previewNote = ""; pinned = nil; unqueue(); dropQuote()
-        closeEnlarged(); forgotten()
+        closeEnlarged(); unpoint(); forgotten()
         if previewing != nil { opened() }
     }
 
@@ -169,7 +171,7 @@ final class Chat: ObservableObject {
         ask(e.question, instruction: e.instruction)
     }
     func copy(_ e: Exchange) {
-        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.answer, forType: .string)
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.shown, forType: .string)
         copied = e.id
         Task { try? await Task.sleep(for: .seconds(1.5)); if copied == e.id { copied = nil } }
     }
@@ -201,7 +203,7 @@ final class Chat: ObservableObject {
         guard ready else { settings(); return }                 // the question stays where it was typed
         if working { if queued == nil, text == nil { queued = q; draft = "" }; return }      // one waits; its picture is taken when it goes
         if text == nil { draft = "" }
-        notice = ""
+        notice = ""; unpoint()
         let begun = watcher.epoch
         working = true
         following = true
@@ -209,7 +211,7 @@ final class Chat: ObservableObject {
         textOnly = aboutText; pinned = nil
         preview = []; previewNote = ""
         let sent = Wire.withPictures(exchanges)                 // pictures too old to be sent again are not kept
-        for i in exchanges.indices where !sent.contains(exchanges[i].id) { exchanges[i].shots = [] }
+        for i in exchanges.indices where !sent.contains(exchanges[i].id) { exchanges[i].shots = []; exchanges[i].seen = nil }
         let e = Exchange(question: q, shots: [], status: "Looking…", quote: quote, instruction: instruction)
         quote = nil; quoteFrom = ""
         exchanges.append(e)
@@ -252,7 +254,7 @@ final class Chat: ObservableObject {
             let now: Shot
             if let pin { now = pin } else { now = try await watcher.now(target: aim) }
             let shots = Chat.toSend(now, last: last), t = Date()
-            edit(id) { $0.shots = shots.map { ($0, $0.caption(now: t)) } }
+            edit(id) { $0.shots = shots.map { ($0, $0.caption(now: t)) }; $0.seen = now; $0.points = true }
             last = now
         } catch {
             edit(id) { $0.error = Task.isCancelled ? "Stopped." : error.localizedDescription; $0.status = "" }
@@ -261,7 +263,7 @@ final class Chat: ObservableObject {
             if case ScreenError.hidden = error {} else { edit(id) { $0.done = true }; return }
         } }
         if Task.isCancelled || watcher.epoch != begun {          // Stop, New, or something was hidden meanwhile
-            edit(id) { $0.shots = []; $0.done = true; $0.status = ""; if $0.error.isEmpty { $0.error = "Stopped." } }
+            edit(id) { $0.shots = []; $0.seen = nil; $0.done = true; $0.status = ""; if $0.error.isEmpty { $0.error = "Stopped." } }
             last = nil
             return
         }
@@ -287,7 +289,7 @@ final class Chat: ObservableObject {
         ended(id)
         showText(id)
         edit(id) {
-            $0.done = true; $0.status = ""; if watcher.epoch != begun { $0.shots = [] }
+            $0.done = true; $0.status = ""; if watcher.epoch != begun { $0.shots = []; $0.seen = nil }
             if $0.answer.isEmpty && $0.error.isEmpty { $0.error = Task.isCancelled ? "Stopped." : "The agent sent no answer." }
         }
         if watcher.epoch != begun { last = nil }
@@ -295,6 +297,7 @@ final class Chat: ObservableObject {
         if let e = exchanges.first(where: { $0.id == id }), e.done, !e.answer.isEmpty {
             AccessibilityNotification.Announcement("Answer ready").post()
             answered()
+            if e.error.isEmpty, e.point != nil, e.seen != nil { pointAt(e, true) }
         }
     }
 }
@@ -465,6 +468,7 @@ struct ExchangeView: View {
     let e: Exchange
     var enlarge: (Shot, String) -> Void = { _, _ in }
     var voice: Voice?
+    var show: (() -> Void)?             // the place it points at, again
     var retry: (() -> Void)?            // only for the last one, when it failed
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -485,15 +489,19 @@ struct ExchangeView: View {
                     Text(e.error).fixedSize(horizontal: false, vertical: true)
                 }.font(.system(size: 12))
             }
-            if !e.answer.isEmpty { Reply(text: e.answer).font(.system(size: 13)).accessibilityElement(children: .contain).accessibilityLabel("Answer") }
+            if !e.shown.isEmpty { Reply(text: e.shown).font(.system(size: 13)).accessibilityElement(children: .contain).accessibilityLabel("Answer") }
             if !e.status.isEmpty {
                 HStack(spacing: 7) { ProgressView().controlSize(.small); Text(e.status).font(.system(size: 12)).foregroundStyle(.secondary) }
             }
             if e.done {
                 HStack(spacing: 14) {
-                    if !e.answer.isEmpty { CopyButton(text: e.answer, label: "Copy answer") }
+                    if let show, let p = e.point, e.seen != nil {
+                        Button { show() } label: { Label("Show where", systemImage: "scope").font(.system(size: 11, weight: .semibold)) }
+                            .buttonStyle(.plain).foregroundStyle(Look.accent).help(p.label.isEmpty ? "Show the place on the screen" : "Show it on the screen: " + p.label)
+                    }
+                    if !e.answer.isEmpty { CopyButton(text: e.shown, label: "Copy answer") }
                     if !e.answer.isEmpty, let v = voice {
-                        Button { v.readAloud(e.answer) } label: { Label("Read aloud", systemImage: "speaker.wave.2").font(.system(size: 11)) }
+                        Button { v.readAloud(e.shown) } label: { Label("Read aloud", systemImage: "speaker.wave.2").font(.system(size: 11)) }
                             .buttonStyle(.plain).foregroundStyle(.secondary).help("Read this answer aloud")
                     }
                     if let retry, e.answer.isEmpty || !e.error.isEmpty {
@@ -576,7 +584,7 @@ struct PanelView: View {
         ScrollViewReader { p in
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    ForEach(chat.exchanges) { e in ExchangeView(e: e, enlarge: chat.enlarge, voice: chat.voice, retry: e.id == chat.exchanges.last?.id && !chat.working ? { chat.retry(e.id) } : nil).id(e.id) }
+                    ForEach(chat.exchanges) { e in ExchangeView(e: e, enlarge: chat.enlarge, voice: chat.voice, show: { chat.pointAt(e, false) }, retry: e.id == chat.exchanges.last?.id && !chat.working ? { chat.retry(e.id) } : nil).id(e.id) }
                 }
                 Color.clear.frame(height: 1).id("end")
             }
@@ -698,7 +706,10 @@ struct PanelView: View {
 /// One picture at the size it is sent, or as large as the window allows.
 struct Enlarged: View {
     let image: NSImage
-    var body: some View { Image(nsImage: image).resizable().aspectRatio(contentMode: .fit).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
+    var mark: Point?
+    var body: some View { Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+        .overlay { if let m = mark { GeometryReader { g in RingView(at: CGPoint(x: m.x * g.size.width, y: m.y * g.size.height), label: m.label, size: g.size) } } }
+        .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
         .accessibilityLabel("The picture, enlarged") }
 }
 

@@ -69,6 +69,22 @@ enum CaptureCheck {
                     note(what + (seen ? " fills an area marked over it" : " is not in an area marked over it"), seen ? m > 0.9 : m == 0, String(format: "%.4f", m))
                 } catch { note("an area", false, error.localizedDescription) }
             }
+            if title == "ghost check plain", let win = Watcher.windows().first(where: { $0.pid == p.processIdentifier && $0.title == title }) {
+                // the ring: places in a picture of the window and of the display come out where the window is
+                let w = Watcher(), wanted = CGPoint(x: win.frame.minX + 0.1 * win.frame.width, y: win.frame.minY + 0.9 * win.frame.height)
+                func off(_ q: CGPoint?) -> Double { q.map { hypot($0.x - wanted.x, $0.y - wanted.y) } ?? 9999 }
+                if let s = try? await w.now(target: .window(win.id)) {
+                    let d = off(await w.spot(Point(x: 0.1, y: 0.9, label: ""), in: s)); note("a place in a window is found on the screen", d < 2, String(format: "%.1f points off", d))
+                    var moved = s; moved.place?.frame.size.width += 40
+                    note("not when the window has another size", await w.spot(Point(x: 0.1, y: 0.9, label: ""), in: moved) == nil)
+                    var other = s; other.place = Place(frame: win.frame.offsetBy(dx: 60, dy: -45))
+                    note("nor when something else is there", await w.spot(Point(x: 0.1, y: 0.9, label: ""), in: other) == nil)
+                } else { note("a picture of the marker window", false) }
+                if let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber).map({ CGDirectDisplayID($0.uint32Value) }), let s = try? await w.now(target: .display(id)), let f = s.place?.frame {
+                    let d = off(await w.spot(Point(x: (wanted.x - f.minX) / f.width, y: (wanted.y - f.minY) / f.height, label: ""), in: s))
+                    note("a place in a picture of the display is found", d < 2, String(format: "%.1f points off", d))
+                } else { note("a picture of the display", false) }
+            }
             note("it was there all along", before && p.isRunning && Watcher.windows().contains { $0.pid == p.processIdentifier })
             p.terminate(); p.waitUntilExit()
         }

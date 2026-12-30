@@ -65518,3 +65518,11 @@ Open: formulas stay raw; the text after a landscape page starts a new page.
 - **Found on the way:** `try? JSONSerialization…(try await checked(r))` swallows the network error too. In `VoiceWire.hear` a speech service that was down looked like silence, so the rule that keeps the words and tries again never ran.
 - "Draft a reply" first said "do not promise anything I have not said" and the model wrote one empty sentence; "leave a gap in square brackets where I decide" gave a usable reply.
 - **Pointing test** (not built): 30 invented screens with known positions plus 6 questions without a place, through the real screen path as a probe. The question ends with a request for one line `[point: x, y, label]`, 0 to 1000. 29 of 30 on the right thing (28 within 15 points of the element, one on the checkbox's label), one answer without the line, no point where none belonged; median 12 s. The line reaches the app unharmed. The screens were tidy: real, crowded ones are not measured.
+
+## §5BO — Ghost AI points at things on the screen (operator 12-30: "proceed with the pointing")
+
+- `Point.swift`: the request line, `Point.find/without`, `Patch` (is it still the same place), `Watcher.spot`, `Pointer` (the ring), `RingView`. `Shot.place` = where the picture was on the screen; `Exchange.seen/points`. Mac side only.
+- **The place is checked by looking again**, not by window rules: one comparison covers scrolled, moved, covered and closed. First version (160 × 100 points, limit 0.80) took a table scrolled by one row for unchanged (0.95): measured before it shipped. Now 480 × 160, limit 0.94, and tried 60 points up and down: 165 of 165 kept, 0 of 264 scrolled.
+- **Crowded screen** (34 rows, 24 toolbar buttons, 11-point type): 11 of 12, no false points on 3. The miss: "Print" pointed 65 points to the right on the toolbar, with the right label.
+- **Found only on a real screen** (`--check-capture`): a window's picture is empty at its rounded corners, the screen is not, so places near the edge were refused. The strip keeps 14 points off a window's edge. After it: 0.0 points off, for a window and for a display.
+- `points` stays on the row when its picture is forgotten, so the earlier rows never change and nothing is read again.

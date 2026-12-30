@@ -12,8 +12,18 @@ struct Exchange: Identifiable {
     var quote: String? = nil            // text the owner selected in another app: it goes with the question
     var instruction = ""                // what a one-click question asks, in full
 
+    var seen: Shot?                     // the picture the answer is about, also when it went with an earlier question
+    var points = false                  // a place in it was asked for (it stays so when the picture is gone: the row must not change)
+
+    var point: Point? { points ? Point.find(answer) : nil }
+    /// The answer as the owner reads it.
+    var shown: String {
+        guard points else { return answer }
+        let t = Point.without(answer)
+        return t.isEmpty ? point.map { $0.label.isEmpty ? "Here." : $0.label } ?? "" : t
+    }
     /// The question as the agent gets it.
-    var asked: String { quote.map { Exchange.about($0, instruction.isEmpty ? question : instruction) } ?? question }
+    var asked: String { (quote.map { Exchange.about($0, instruction.isEmpty ? question : instruction) } ?? question) + (points ? Point.request : "") }
     /// Selected text is whatever a page or a mail says: it goes marked as a quotation, and can not end the mark itself.
     static func about(_ text: String, _ question: String) -> String {
         let t = text.replacingOccurrences(of: "selected_text", with: "selected-text", options: .caseInsensitive)

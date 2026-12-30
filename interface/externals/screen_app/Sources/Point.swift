@@ -1,0 +1,201 @@
+import AppKit
+import SwiftUI
+
+/// "Where do I click?": the answer may end with a line `[point: x, y, label]`, in thousandths of the picture. The app
+/// takes the line out of the text and draws a ring at that place. It only shows: the click stays the owner's.
+struct Point: Equatable {
+    let x: Double, y: Double            // 0 to 1, from the top left of the picture
+    let label: String
+
+    /// Asked with every question that has a picture (this wording was measured: 29 of 30 places, none invented).
+    static let request = "\n\n(My app can draw a circle on my screen. If the answer is a place in this picture, end your reply with one line: "
+        + "[point: x, y, label] where x and y are the middle of that place, from 0 to 1000 of the picture's width and height, and label is at most four words. "
+        + "If the answer is not a place in the picture, leave that line out. Do not mention the line.)"
+
+    private static let line = #/[ \t>*`]*\[point:(?<inside>[^\n]*)\][ \t.*`]*(?=\n|$)/#.ignoresCase()
+
+    /// The last place named in a reply, if it is one.
+    static func find(_ reply: String) -> Point? {
+        guard let m = reply.matches(of: line).last else { return nil }
+        let p = m.inside.split(separator: ",", maxSplits: 2, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard p.count >= 2, let x = Double(p[0]), let y = Double(p[1]), (0...1000).contains(x), (0...1000).contains(y) else { return nil }
+        return Point(x: x / 1000, y: y / 1000, label: p.count > 2 ? String(p[2].trimmingCharacters(in: CharacterSet(charactersIn: "\"“”'")).prefix(40)) : "")
+    }
+    /// The reply without the line, also while it is still being written.
+    static func without(_ reply: String) -> String {
+        var t = reply.replacing(line, with: "")
+        if let r = t.range(of: "[", options: .backwards), !t[r.lowerBound...].contains("\n") {
+            let tail = t[r.lowerBound...].lowercased()
+            if "[point:".hasPrefix(tail) || (tail.hasPrefix("[point:") && !tail.contains("]")) { t = String(t[..<r.lowerBound]) }
+        }
+        guard t != reply else { return reply }
+        while let c = t.last, c.isWhitespace { t.removeLast() }
+        return t
+    }
+}
+
+/// Where on the screen a picture was taken, in the window list's points (from the top left of the main display).
+struct Place: Equatable {
+    var frame: CGRect
+    var window: CGWindowID?             // a picture of one window: it may have moved since
+}
+
+/// Does a place still look as it did in the picture? A strip around it is compared, wide enough to tell the rows of a
+/// table apart, and it is also tried higher and lower: when it fits better there, the page has scrolled.
+/// Measured on a crowded table: 165 of 165 unchanged places kept (also with a button lit up), 0 of 264 scrolled ones.
+enum Patch {
+    static let size = CGSize(width: 480, height: 160)           // points
+    static let reach: CGFloat = 60                              // points it is tried up and down
+    static let alike = 0.94
+    static let corner: CGFloat = 14
+    /// The part of `frame` around `p` that is compared, inside the frame.
+    static func around(_ p: CGPoint, in frame: CGRect) -> CGRect {
+        let w = min(size.width, frame.width), h = min(size.height, frame.height)
+        return CGRect(x: min(max(p.x - w / 2, frame.minX), frame.maxX - w), y: min(max(p.y - h / 2, frame.minY), frame.maxY - h), width: w, height: h)
+    }
+    /// A part of a picture (in fractions of it, from the top left) as `w` × `h` colour samples, row by row from the top.
+    static func samples(_ image: CGImage, _ part: CGRect, _ w: Int, _ h: Int) -> [Double] {
+        var px = [UInt8](repeating: 0, count: w * h * 4)
+        px.withUnsafeMutableBytes { b in
+            guard let c = CGContext(data: b.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+            c.interpolationQuality = .high
+            let W = CGFloat(w) / part.width, H = CGFloat(h) / part.height         // (drawn whole: cutting it out first rounds to pixels)
+            c.draw(image, in: CGRect(x: -part.minX * W, y: -(1 - part.maxY) * H, width: W, height: H))
+        }
+        var out = [Double](); out.reserveCapacity(w * h * 3)
+        for i in stride(from: 0, to: px.count, by: 4) { out.append(Double(px[i])); out.append(Double(px[i + 1])); out.append(Double(px[i + 2])) }
+        return out
+    }
+    /// 1: the same but for brightness; 0: nothing in common.
+    static func likeness(_ a: ArraySlice<Double>, _ b: ArraySlice<Double>) -> Double {
+        let n = Double(a.count), ma = a.reduce(0, +) / n, mb = b.reduce(0, +) / n
+        var aa = 0.0, bb = 0.0, ab = 0.0
+        for (x, y) in zip(a, b) { let u = x - ma, v = y - mb; aa += u * u; bb += v * v; ab += u * v }
+        if aa / n < 9, bb / n < 9 { return abs(ma - mb) < 12 ? 1 : 0 }            // both plain: the colour decides
+        return aa > 0 && bb > 0 && abs(ma - mb) < 40 ? ab / (aa * bb).squareRoot() : 0
+    }
+    /// `part` of the picture against the screen now, of which `now` shows `strip` with some more above and below
+    /// (`shown`); both in points.
+    static func same(_ then: CGImage, _ part: CGRect, now: CGImage, strip: CGRect, shown: CGRect) -> Bool {
+        let w = max(4, Int(strip.width / 2.5)), h = max(4, Int(strip.height / 2.5)), rows = Int(strip.height), all = Int(shown.height), top = Int((strip.minY - shown.minY).rounded())
+        let x = (strip.minX - shown.minX) / shown.width, wide = strip.width / shown.width
+        let at = CGRect(x: x, y: (strip.minY - shown.minY) / shown.height, width: wide, height: strip.height / shown.height)
+        guard likeness(samples(then, part, w, h)[...], samples(now, at, w, h)[...]) >= alike else { return false }
+        let a = samples(then, part, w, rows), b = samples(now, CGRect(x: x, y: 0, width: wide, height: 1), w, all), row = w * 3
+        var near = 0.0, far = 0.0
+        for y in 0...max(0, all - rows) {
+            let d = abs(y - top); if d == 2 || d == 3 { continue }
+            let l = likeness(a[...], b[(y * row)..<((y + rows) * row)])
+            if d < 2 { near = max(near, l) } else { far = max(far, l) }
+        }
+        return far <= near
+    }
+}
+
+extension Shot {
+    var pixels: CGImage? { image?.cgImage(forProposedRect: nil, context: nil, hints: nil) }
+}
+
+extension Watcher {
+    /// The place on the screen now, or nil when something else is there: scrolled, covered, closed, resized. The screen
+    /// is looked at once more for it, only around the place; that picture is compared and thrown away.
+    func spot(_ p: Point, in shot: Shot) async -> CGPoint? {
+        guard let place = shot.place, !locked else { return nil }
+        let begun = epoch
+        var f = place.frame
+        if let id = place.window {
+            guard let w = Watcher.windows().first(where: { $0.id == id }), abs(w.frame.width - f.width) < 1, abs(w.frame.height - f.height) < 1 else { return nil }
+            f = w.frame
+        }
+        let at = CGPoint(x: f.minX + p.x * f.width, y: f.minY + p.y * f.height)
+        var id: CGDirectDisplayID = 0, n: UInt32 = 0
+        guard CGGetDisplaysWithPoint(at, 1, &id, &n) == .success, n > 0 else { return nil }
+        let seen = f.intersection(CGDisplayBounds(id))                       // a window may hang over the edge
+        // (a window's picture is empty at its rounded corners, where the screen shows what lies behind: keep off them)
+        let edge = place.window != nil && seen.width > 80 && seen.height > 80 ? Patch.corner : 0
+        let r = Patch.around(at, in: seen.insetBy(dx: edge, dy: edge))
+        let more = r.insetBy(dx: 0, dy: -Patch.reach).intersection(CGDisplayBounds(id))
+        guard r.width > 8, r.height > 8, let now = try? await area(more, on: id).pixels, epoch == begun, let then = shot.pixels else { return nil }
+        let part = CGRect(x: (r.minX - f.minX) / f.width, y: (r.minY - f.minY) / f.height, width: r.width / f.width, height: r.height / f.height)
+        return await Task.detached { Patch.same(then, part, now: now, strip: r, shown: more) }.value ? at : nil
+    }
+}
+
+/// The ring on the screen. It takes no clicks, is in no screenshot, and goes at the first click or scroll, or by itself.
+@MainActor
+final class Pointer {
+    static let stays: TimeInterval = 20
+    private var layer: NSPanel?
+    private var gone: Task<Void, Never>?
+    private var watch: Any?
+    var visible: Bool { layer != nil }
+
+    func show(_ at: CGPoint, label: String, shared: Bool) {
+        hide()
+        let main = NSScreen.screens.first?.frame.height ?? 0, p = NSPoint(x: at.x, y: main - at.y)
+        guard let s = NSScreen.screens.first(where: { NSMouseInRect(p, $0.frame, false) }) else { return }
+        let l = NSPanel(contentRect: s.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        l.setFrame(s.frame, display: false)
+        l.level = .statusBar; l.isOpaque = false; l.backgroundColor = .clear; l.hasShadow = false; l.ignoresMouseEvents = true; l.hidesOnDeactivate = false
+        l.isReleasedWhenClosed = false; l.collectionBehavior = [.fullScreenAuxiliary, .transient]; l.sharingType = shared ? .readOnly : .none
+        l.title = "Ghost AI ring"
+        l.contentView = NSHostingView(rootView: RingView(at: CGPoint(x: p.x - s.frame.minX, y: s.frame.maxY - p.y), label: label, size: s.frame.size))
+        layer = l
+        l.orderFrontRegardless()
+        AccessibilityNotification.Announcement(label.isEmpty ? "Shown on the screen" : "Shown on the screen: \(label)").post()
+        // (what is clicked elsewhere, not what: macOS tells this without a permission; clicks in our own box do not count)
+        watch = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .scrollWheel]) { [weak self] _ in MainActor.assumeIsolated { self?.hide() } }
+        gone = Task { [weak self] in try? await Task.sleep(for: .seconds(Pointer.stays)); if !Task.isCancelled { self?.hide() } }
+    }
+    func hide() {
+        gone?.cancel(); gone = nil
+        if let w = watch { NSEvent.removeMonitor(w); watch = nil }
+        layer?.orderOut(nil); layer?.contentView = nil; layer = nil
+    }
+
+    /// Where the question box has to go so that it does not lie over the ring: the nearest free place. The same
+    /// origin when it is not in the way; nil when there is no room.
+    nonisolated static func aside(_ box: NSRect, from p: NSPoint, in v: NSRect) -> NSPoint? {
+        let keep = NSRect(x: p.x - 90, y: p.y - 80, width: 180, height: 130)          // the ring and its label
+        if !box.intersects(keep) { return box.origin }
+        let y = min(max(box.minY, v.minY), max(v.minY, v.maxY - box.height)), x = min(max(box.minX, v.minX), max(v.minX, v.maxX - box.width))
+        let free = [NSPoint(x: keep.minX - box.width, y: y), NSPoint(x: keep.maxX, y: y), NSPoint(x: x, y: keep.minY - box.height), NSPoint(x: x, y: keep.maxY)]
+            .filter { v.insetBy(dx: -1, dy: -1).contains(NSRect(origin: $0, size: box.size)) }
+        return free.min { hypot($0.x - box.minX, $0.y - box.minY) < hypot($1.x - box.minX, $1.y - box.minY) }
+    }
+}
+
+struct Ring: View {
+    var body: some View {
+        ZStack {
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { circle(0) }
+            else { TimelineView(.animation) { t in circle(t.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4) } }
+        }.frame(width: 110, height: 110)
+    }
+    private func circle(_ k: Double) -> some View {
+        ZStack {
+            Circle().stroke(Look.accent.opacity(0.8 * (1 - k)), lineWidth: 3).frame(width: 52 + 50 * k, height: 52 + 50 * k)
+            Circle().stroke(.white, lineWidth: 7).frame(width: 52, height: 52).shadow(color: .black.opacity(0.5), radius: 4)
+            Circle().stroke(Look.accent, lineWidth: 4).frame(width: 52, height: 52)
+        }
+    }
+}
+struct RingView: View {
+    let at: CGPoint, label: String, size: CGSize
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear
+            Ring().position(at)
+            if !label.isEmpty {
+                HStack(spacing: 6) {
+                    Ghost().fill(.white).frame(width: 14, height: 14)
+                    Text(verbatim: label).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                }
+                .padding(.horizontal, 12).frame(height: 28).background(Capsule().fill(Look.accent).shadow(color: .black.opacity(0.4), radius: 5))
+                .fixedSize()
+                .position(x: min(max(at.x, 150), max(150, size.width - 150)), y: at.y + 50 > size.height - 20 ? at.y - 50 : at.y + 50)
+            }
+        }.frame(width: size.width, height: size.height).accessibilityHidden(true)
+    }
+}

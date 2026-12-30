@@ -10,11 +10,12 @@ struct Shot: Identifiable {
     let jpeg: Data
     var whole = false           // the whole display, with that window in front
     var area = false            // a part of the screen the owner marked
+    var place: Place?           // where that was on the screen, to point at something in it
 
     let image: NSImage?        // decoded once, for the thumbnails
 
-    init(at: Date, app: String, title: String, jpeg: Data, whole: Bool = false, area: Bool = false) {
-        (self.at, self.app, self.title, self.jpeg, self.whole, self.area) = (at, app, title, jpeg, whole, area)
+    init(at: Date, app: String, title: String, jpeg: Data, whole: Bool = false, area: Bool = false, place: Place? = nil) {
+        (self.at, self.app, self.title, self.jpeg, self.whole, self.area, self.place) = (at, app, title, jpeg, whole, area, place)
         image = NSImage(data: jpeg)
     }
     var dataURL: String { "data:image/jpeg;base64," + jpeg.base64EncodedString() }
@@ -129,11 +130,15 @@ final class Watcher {
 
     /// The display the window is on, without the hidden apps and ourselves.
     /// `without` are the apps left out: a caption must not name one of them.
-    static func display(holding f: Win) async throws -> (image: CGImage, without: Set<pid_t>) {
-        try await picture(of: { c in
+    static func display(holding f: Win) async throws -> (image: CGImage, without: Set<pid_t>, frame: CGRect) {
+        var frame = CGRect.null
+        let p = try await picture(of: { c in
             func shared(_ d: SCDisplay) -> CGFloat { let r = d.frame.intersection(f.frame); return r.isNull ? 0 : r.width * r.height }
-            return c.displays.max(by: { shared($0) < shared($1) })
+            let d = c.displays.max(by: { shared($0) < shared($1) })
+            frame = d?.frame ?? .null
+            return d
         }, fit: { Pixels.fit($0) })
+        return (p.image, p.without, frame)
     }
 
     /// A display, or an area of one (in its own points, from the top left), without the hidden apps and ourselves.
@@ -214,7 +219,7 @@ final class Watcher {
             guard epoch == begun else { throw ScreenError.unsettled }
             guard let j = Pixels.jpeg(p.image, quality: 0.8) else { throw ScreenError.nothing }
             let name = Watcher.displays().count > 1 ? Watcher.displays().first { $0.id == id }?.name ?? "" : ""
-            return Shot(at: Date(), app: "Screen", title: name, jpeg: j, whole: true)
+            return Shot(at: Date(), app: "Screen", title: name, jpeg: j, whole: true, place: Place(frame: CGDisplayBounds(id)))
         }
         let whole = wholeScreen && target == .front, chosenOne = target != .front
         for attempt in 0..<3 {
@@ -224,11 +229,11 @@ final class Watcher {
             else { chosen = Watcher.front(before) }
             guard let f = chosen else { throw ScreenError.nothing }
             if Hidden.window(f, among: before) { throw target == .front ? ScreenError.hiding(f) : ScreenError.gone }
-            let image: CGImage, kids = !Hidden.pids(before).contains(f.pid)
+            let image: CGImage, place: Place, kids = !Hidden.pids(before).contains(f.pid)
             if whole {
                 let d = try await Watcher.display(holding: f)
                 if d.without.contains(f.pid) { throw ScreenError.hidden(f.app, "another of its windows must not be captured") }      // it would be a picture without it
-                image = d.image
+                image = d.image; place = Place(frame: d.frame)
             } else {
                 // every Space: a window chosen from the list may be behind others, on another display or another Space
                 let c = try await Watcher.content(onScreen: !chosenOne)
@@ -237,6 +242,7 @@ final class Watcher {
                 let k = CGFloat(filter.pointPixelScale)
                 image = try await Watcher.capture(filter, Pixels.fit(CGSize(width: w.frame.width * k, height: w.frame.height * k)),
                                                   children: kids)     // a pop-up of its hidden window
+                place = Place(frame: w.frame, window: f.id)
                 try await Task.sleep(for: .milliseconds(120))
             }
             let after = Watcher.windows(everywhere: chosenOne)
@@ -248,7 +254,7 @@ final class Watcher {
             if !whole, kids, Hidden.pids(after).contains(f.pid) { continue }      // one opened while we looked
             if Hidden.window(g, among: after) { throw target == .front ? ScreenError.hiding(g) : ScreenError.gone }
             guard let j = Pixels.jpeg(image, quality: 0.8) else { throw ScreenError.nothing }
-            return Shot(at: Date(), app: f.app, title: settled ? f.title : "", jpeg: j, whole: whole)
+            return Shot(at: Date(), app: f.app, title: settled ? f.title : "", jpeg: j, whole: whole, place: place)
         }
         throw ScreenError.unsettled
     }
@@ -262,6 +268,6 @@ final class Watcher {
         let q = try await Watcher.picture(of: { $0.displays.first { $0.displayID == id } }, area: part, fit: { Pixels.fit($0) })
         guard epoch == begun else { throw ScreenError.unsettled }
         guard let j = Pixels.jpeg(q.image, quality: 0.85) else { throw ScreenError.nothing }
-        return Shot(at: Date(), app: "Screen", title: "", jpeg: j, area: true)
+        return Shot(at: Date(), app: "Screen", title: "", jpeg: j, area: true, place: Place(frame: r))
     }
 }

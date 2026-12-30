@@ -96,6 +96,14 @@
     <li>With the box closed the app takes no pictures at all. Until 2026-12-30 it kept pictures of the last 5 minutes in memory (“Last 5 minutes”, “Pause looking”); that was removed (§5BM). With the box open no new one is taken while nobody has used the Mac for a minute.</li>
   </ul>
 
+  <h2 id="point">Pointing</h2>
+  <ul>
+    <li>Every question with a picture ends with a request for one line, <code>[point: x, y, label]</code> in thousandths of the picture, when the answer is a place in it (<code>Point.request</code>). The app takes the line out of what is shown, copied and read aloud, also while it is being written. The agent is not involved.</li>
+    <li>Each picture remembers where it was on the screen. Before the ring is drawn the window is looked up again (it may have moved) and a strip of 480 × 160 points around the place is captured and compared with the picture the model saw, also shifted up and down. Scrolled, covered, resized or closed: no ring, but a word about it, and <em>Show where</em> marks the place in the picture. That strip is thrown away.</li>
+    <li>The ring's window takes no clicks and is in no screenshot, unless the question box is set to be. Locking the Mac, New and hiding an app remove it.</li>
+    <li>Measured through the agent with invented screens: 29 of 30 places on simple ones, 11 of 12 on a crowded one, no ring for 9 questions without a place. The comparison: 165 of 165 unchanged places kept, 0 of 264 scrolled ones.</li>
+  </ul>
+
   <h2 id="text">Selected text</h2>
   <ul>
     <li><em>Ask Ghost</em> in the Services menu of any app (<code>NSServices</code> in <code>Info.plist</code>, <code>askGhost</code> in <code>main.swift</code>) hands the selected text to the question box. It goes the way of a screen question, <code>X-Ghost-Screen: 1</code>, without a picture, and is kept nowhere.</li>
