@@ -26678,6 +26678,8 @@ class GhostAgent:
                         from .fetch_memo import is_local_url as _is_loc
                         if _is_loc(_fk[1]):
                             _fk = None                     # §4TP r1 M1: render it again
+                    from .fetch_memo import forget_folded as _ffolded
+                    _ffolded(_memo, messages, _fk)         # §5BL: a report the folding cut is given whole again
                     _rep = _frepeat(_memo, _fk) if isinstance(_memo, dict) else None
                     from .fetch_memo import is_refetch as _is_refetch
                     if _is_refetch(_memo, _fk):

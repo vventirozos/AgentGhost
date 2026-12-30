@@ -65,6 +65,8 @@ class _Kept(str):
     """A remembered text with the moment it was read."""
     at: float                 # monotonic: the age
     clock: str                # the time of day, for the model
+    whole: Tuple[str, ...] = ()   # §5BL: a deep_research report as it was, for a repeat after the context was folded
+    folded = False            # …and whether it no longer stands whole in the conversation (`forget_folded`)
 
 
 def fresh_for(key: Key) -> float:
@@ -221,6 +223,9 @@ def remember(memo: Dict[Key, str], key: Optional[Key], text: Any) -> bool:
     if key[0] == "web_search":
         kept += _pages_read(str(text or ""))
     _put(memo, key, kept)
+    if key[0] == "deep_research":
+        raw, half = str(text or ""), WHOLE_CHARS // 2
+        memo[key].whole = (raw,) if len(raw) <= WHOLE_CHARS else (raw[:half], raw[-half:])
     memo.pop(failed_key(key), None)             # a later success clears an earlier failure
     memo.pop(retry_key(key), None)
     return True
@@ -317,6 +322,27 @@ def _put(memo: Dict[Key, str], key: Key, value: str) -> None:
     memo[key] = kept
 
 
+#: §5BL: the most of a report that is kept whole. The agent cuts the middle out of a result over 80,000 characters
+#: at the earliest, so both halves of a longer one stand in its message as they do here
+WHOLE_CHARS = 80_000
+
+
+def forget_folded(memo: Optional[Dict[Key, str]], messages: Any, key: Optional[Key]) -> None:
+    """§5BL: is the deep_research report remembered under ``key`` still whole in the conversation? When the context was
+    folded, a repeat got its first 2,000 characters for a report the model could no longer read; then
+    `repeat_result` gives the whole report again (nothing is searched twice). Looks only when that very call is
+    repeated, and only at tool messages long enough to hold the report."""
+    if not key or key[0] != "deep_research" or not isinstance(memo, dict) or not getattr(memo.get(key), "whole", ()):
+        return
+    parts = [" ".join(p.split()) for p in memo[key].whole]
+    size = sum(map(len, parts))
+    memo[key].folded = not any(
+        all(p in flat for p in parts)
+        for flat in (" ".join(m["content"].split()) for m in messages or []
+                     if isinstance(m, dict) and m.get("role") == "tool" and isinstance(m.get("content"), str)
+                     and len(m["content"]) >= size))
+
+
 def _still_fresh(memo: Dict[Key, str], key: Key) -> bool:
     """Is the entry there and young enough to answer? After an old one the call runs again (`is_refetch`)."""
     return key in memo and time.monotonic() - getattr(memo[key], "at", float("-inf")) < fresh_for(key)
@@ -352,7 +378,10 @@ def repeat_result(memo: Dict[Key, str], key: Optional[Key]) -> Optional[str]:
         return None
     what = "page" if _is_page(key) else "search"
     how = f" with the same {key[2]}" if key[0] == "browser" else ""
+    kept = memo[key]
+    again = (f"The earlier result was shortened in this conversation, so here it is again:\n\n"
+             + "\n...[TRUNCATED]...\n".join(kept.whole)) if getattr(kept, "folded", False) else f"From the earlier result:\n\n{kept}"
     return (f"ALREADY READ this request: this exact {what} ({key[1][:120]}){how} was fetched at "
             f"{memo[key].clock}, {int(time.monotonic() - memo[key].at)} s ago, and was NOT looked at again now: it may have "
             f"changed since. The same call runs again {_span(fresh_for(key))} after that time; to watch it for a "
-            f"change, wait first. From the earlier result:\n\n{memo[key]}")
+            f"change, wait first. {again}")
