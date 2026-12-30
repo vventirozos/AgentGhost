@@ -16,7 +16,9 @@ Entries before 2026-12-08 were written afterwards from that journal.
 - **Your question goes first.** Background work steps back when you ask something.
 - **Reports with Qwen.** With a chosen thinking level, the final report of a long request could get lost. That is fixed.
 - **No raw technical text.** When Muse makes a mistake in a tool call, its text no longer ends up in the answer.
-- **Short paragraphs stay.** "Option A is cheaper." and "Option B is cheaper." used to lose the first one. (§5BI)
+- **Short paragraphs stay.** "Option A is cheaper." and "Option B is cheaper." used to lose the first one.
+- **"Forget" really forgets.** "Forget where I live" now also removes the sentence you said it in, the notes made from it and its history, and nothing else. Similar notes stay; Ghost names them. The text of the conversation itself stays until you delete it, and backups and logs keep older text for some days.
+- **Corrections replace.** "My dentist is Dr. Markos now" no longer leaves the old name beside the new one. (§5BI)
 
 ## 2026-12-29 — Mood, character and self-knowledge, reviewed
 

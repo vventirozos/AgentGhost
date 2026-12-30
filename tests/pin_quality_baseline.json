@@ -47,7 +47,7 @@
     "test_browser_interact_evaluate.py": 1,
     "test_browser_service_proxy_bypass.py": 1,
     "test_browser_wallclock_ceiling.py": 2,
-    "test_bug_hunt_fixes.py": 9,
+    "test_bug_hunt_fixes.py": 8,
     "test_bughunt_unit18_agent.py": 1,
     "test_bughunt_unit27to28.py": 5,
     "test_bughunt_unit4_tools_infra.py": 2,
@@ -104,7 +104,7 @@
     "test_kv_pin_stable_prefix.py": 4,
     "test_learning_health.py": 1,
     "test_learning_stack_audit.py": 10,
-    "test_llm_contention_fixes.py": 14,
+    "test_llm_contention_fixes.py": 11,
     "test_llm_r5_fixes.py": 2,
     "test_llm_token_usage.py": 4,
     "test_log_audit_fixes_2026_07_29.py": 8,
@@ -130,7 +130,7 @@
     "test_open_audit_fixes.py": 16,
     "test_parse_failure_recovery_fixes.py": 9,
     "test_parser_audit_fixes.py": 2,
-    "test_parser_flood_and_leak_fix.py": 37,
+    "test_parser_flood_and_leak_fix.py": 35,
     "test_post_mortem_smart_memory_gating.py": 4,
     "test_preflight_guard.py": 1,
     "test_probe_before_hypothesis.py": 5,
@@ -196,5 +196,5 @@
     "test_workspace_cleanup_deletion_guards.py": 1,
     "test_workspace_tidy.py": 3
   },
-  "total_textual": 744
+  "total_textual": 738
 }

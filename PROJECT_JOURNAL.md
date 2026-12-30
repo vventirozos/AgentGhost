@@ -64973,7 +64973,7 @@ stored cause is shown until the next event (a live mood that says "it wore off" 
 
 ## §5BI — The connection to the model, reviewed (2026-12-29/30)
 
-Three readers, five fixers, a fresh reader for each part until "ready". Operator's decisions: a running request waits up to 60 s for a model server that restarts and says so; kept notes only if the real model answers as well with them; two conversations at once (follows separately, off until proven). "Forget" and "two at once" are not in this deploy.
+Three readers, five fixers, a fresh reader for each part until "ready". Operator's decisions: a running request waits up to 60 s for a model server that restarts and says so; kept notes only if the real model answers as well with them; two conversations at once (left out, see the end).
 
 ### (a) The end of an answer, and a server that is away (`core/server_wait.py`)
 - **A killed Splash looked like a finished answer.** Splash streams with `Connection: close` and no length, so a kill and
@@ -65115,5 +65115,48 @@ Still low on Qwen4: indented JSON 0.79, minified code 0.77. Too high on Muse: nu
 ### Tried with the real model on eve (throwaway agent, invented files)
 - Kept notes against the old way, 12 tasks in which an old note could mislead (changed folder, finished job, rule taken back, stopped request …), Muse's own profile, 2 rounds each: 23 of 24 right with, 24 of 24 without; about 300 s against 385 s a round; about 1,160 against 1,850 tokens read again per large request. The failed one ("And with two pumps, the first two?", can be read two ways) repeated 20 times each way: 20 and 20 right, 189 s against 260 s. That other reading came up 3 times with the notes in all runs, never without: may be chance; look there first if follow-ups get mixed up. Switch: `GHOST_KEEP_TAIL_NOTES=0`.
 - **Mistake:** the first 6 rounds ran without Muse's profile (a fresh home has no `system/model_profiles`, the agent took "generic"). A throwaway agent needs `GHOST_MODEL_PROFILES`; read the "model profile" line of its log first.
-- Found by these runs, not by any reader: `</commentary>` and half a call in replies (d); "a.txt" / "c.txt" as two paragraphs lost the first; "forget" leaves the value in recall (own branch).
+- Found by these runs, not by any reader: `</commentary>` and half a call in replies (d); "a.txt" / "c.txt" as two paragraphs lost the first; "forget" leaves the value in recall (e); a correction kept both values.
 - Splash finishes the running answer on an orderly restart; only a killed engine cuts one.
+
+### (e) "Forget" takes everything written for an entry, and nothing else
+What was wrong (throwaway stores, invented data): `update_profile` with an empty value removed the profile entry only. The fact
+history, the note, the past request and its search copy, the diary, the waiting message and the conversation still said "Vesper,
+berth 41", and a new conversation answered with it as "a past value". `forget 'boat'` said "done:" over entries it only listed.
+
+First repair (rejected in review): one rule of words per deleted entry. 200 texts, 40 deletions: 30 lost something unrelated. It
+also hid later messages and took a rename and "I no longer work at Acme" for deletions. Removed completely (`forgotten.py`).
+
+Now by ORIGIN:
+- `memory/origins.py`, `fact_origins.db` beside the profile, fingerprints only: each stored or repeated value notes its request,
+  message and the sentences that said it. Notes carry `req_id`.
+- `tools/forget_entry.py`: a deletion removes the key's graph relations, history and earlier values, the notes with its key or from
+  that message, and that one sentence in the past request, diary, tone log, waiting queue and in what recall quotes. Undo copy first
+  (`deleted_rows.jsonl`, 30 days). A sentence that also backs another live entry stays.
+- Every other text with the value is named (three at a time) with the forget call that removes it. "all" takes only what was shown.
+- Only the flag `forget=true` forgets; without it an empty value means "no longer true" (past value kept). No word of the message
+  is read any more. A new value under the same key stays and the old one still goes; the same value saved again = nothing removed.
+- Entries from before origins: request and clause from the history rows, the message from past request, conversation or diary.
+- On a list `forget=true` with a stored value erases that one only (it had kept it and erased the others); an unknown value erases nothing.
+- Ghost's own later replies in that conversation that repeat a whole forgotten value are not stored or quoted, until it is stored again.
+- A part that is a bare number counts only beside another part in the sentence ("Bus 41").
+- "Vesper, berth 41" is looked for whole and in parts; as one string it matched no sentence, so nothing was named (live run).
+- The PAST note in recall/introspect printed the forgotten value, and the model repeated it: it is value-free now.
+- `replace=true`: the new value takes the place of all stored ones; without it the result says BOTH are stored.
+- The extraction checks before and after each write. Later messages are learned and found as usual.
+- A deletion cut short by a crash or a failing store is finished at the next start (`main.py`).
+- `reset_all` drops the graph history and the waiting queue and says what it keeps.
+
+Limits: a message that says the value in other words is named, not cut. The conversation file is never rewritten. Backups, turn records and
+the log keep the text until they expire. The scratchpad, workspace notes and the old narrative are not searched for the value here
+(`forget '<name>'` does that).
+
+Lessons:
+- `hasattr(store, "name")` as a guard hid two methods that did not exist: the search for past requests and graph relations never
+  ran, without an error. The end-to-end test found one, the corpus the other.
+- A harness that excuses "texts that name the key" excuses the very losses it looks for; tightened before its result was used.
+- "all" on a list that shows three of many is a wrong deletion waiting to happen.
+
+**With the real model** (tell, ask, forget, search, new conversation; invented data): before 0 of 4; first version by origin 2 of 3; then boat 3 of 4, "forget where I live" with a quiz note on the same city 4 of 4, "my dentist is Dr. Markos now" 4 of 4 (before: the old name came first in 1 of 2). The failed one was Ghost's own reply after the forget, stored again; fixed after that run.
+
+### Left out: two conversations answered at once (branch `mc-d2`)
+Built, limit 1 by default, 0 crossings owner to member in about 590 runs; but a download that overlaps the other turn's command loses its outside label, and a page's sentence got into the profile. Operator, 12-30: near impossible case with this traffic, a lesser fix will do. What there is instead: background work stands back for the owner's question (b).
