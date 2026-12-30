@@ -15,6 +15,9 @@ struct Exchange: Identifiable {
     var seen: Shot?                     // the picture the answer is about, also when it went with an earlier question
     var points = false                  // a place in it was asked for (it stays so when the picture is gone: the row must not change)
 
+    var aloud = false                   // asked by voice: the answer is read to the owner
+    static let short = "\n\n(I said this aloud and your answer is read to me: a few short sentences, no lists or tables.)"
+
     var point: Point? { points ? Point.find(answer) : nil }
     /// The answer as the owner reads it.
     var shown: String {
@@ -23,7 +26,7 @@ struct Exchange: Identifiable {
         return t.isEmpty ? point.map { $0.label.isEmpty ? "Here." : $0.label } ?? "" : t
     }
     /// The question as the agent gets it.
-    var asked: String { (quote.map { Exchange.about($0, instruction.isEmpty ? question : instruction) } ?? question) + (points ? Point.request : "") }
+    var asked: String { (quote.map { Exchange.about($0, instruction.isEmpty ? question : instruction) } ?? question) + (aloud ? Exchange.short : "") + (points ? Point.request : "") }
     /// Selected text is whatever a page or a mail says: it goes marked as a quotation, and can not end the mark itself.
     static func about(_ text: String, _ question: String) -> String {
         let t = text.replacingOccurrences(of: "selected_text", with: "selected-text", options: .caseInsensitive)

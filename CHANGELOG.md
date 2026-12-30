@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-30 — "Hey Ghost, look at my screen"
+
+- In the Mac app, say "Hey Ghost, look at my screen, what is this error?". Ghost takes one picture, reads the answer aloud and points at the place. Follow-ups need no phrase: "and the one below it?".
+- Only that opening takes a picture. It is private, like a typed question about the screen: Ghost does not remember it. Nothing is taken at a locked Mac or of a hidden app, and Ghost says so. (§5BP)
+
 ## 2026-12-30 — Ghost AI points at things
 
 - Ask "where do I click?" and Ghost draws a ring on your screen at the place, with a label. It only shows; you click. "Show where" brings the ring back.

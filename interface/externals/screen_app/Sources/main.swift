@@ -52,6 +52,7 @@ final class AskPanel: NSPanel {
 final class App: NSObject, NSApplicationDelegate {
     let watcher = Watcher()
     lazy var chat = Chat(watcher: watcher)
+    lazy var eyes = Chat(watcher: watcher)          // what is asked about the screen by voice: a conversation of its own
     let voice = Voice()
     let shell = Shell()
     private var item: NSStatusItem!
@@ -64,6 +65,7 @@ final class App: NSObject, NSApplicationDelegate {
     private var panel: AskPanel!
     private var enlarged: AskPanel?
     private let pointer = Pointer()
+    private var pointing = 0                        // goes up when a ring that is still being placed is not wanted any more
     let files = FileChat()
     private var filePanel: AskPanel!
     private var mouth: CGFloat = 0, chewing: Timer?
@@ -98,6 +100,12 @@ final class App: NSObject, NSApplicationDelegate {
         // on the next turn: New and the toggles forget from inside the view that is replaced
         chat.forgotten = { [weak self] in DispatchQueue.main.async { self.map { $0.panel.show(PanelView(chat: $0.chat)); $0.chat.focusTick += 1 } } }
         chat.pointAt = { [weak self] e, itself in self?.point(e, itself) }
+        voice.eyes = eyes
+        voice.sight = { Settings.wholeScreen ? "Looking at the screen" : Watcher.front().map { "Looking at \($0.app)" } ?? "Looking at the screen" }
+        eyes.pointAt = { [weak self] e, _ in self?.pointAside(e) }
+        eyes.worksOn = { [weak self] in self?.voice.say(Chat.notStopped) }
+        eyes.unpoint = { [weak self] in self?.pointing += 1; self?.pointer.hide() }
+        voice.unpoint = { [weak self] in self?.eyes.unpoint() }
         chat.unpoint = { [weak self] in self?.pointer.hide() }
         chat.closeEnlarged = { [weak self] in self?.enlarged?.close() }
         NSApp.mainMenu = editMenu()
@@ -346,6 +354,25 @@ final class App: NSObject, NSApplicationDelegate {
                 }
             }
             if itself { chat.notice = "The screen has changed since. “Show where” marks the place in the picture." } else { enlarge(s, e.shots.first?.caption ?? s.caption(now: Date()), mark: p) }
+        }
+    }
+
+    /// The ring for a question asked by voice: the question box is not needed for it, and the voice bar goes out of its way.
+    private func pointAside(_ e: Exchange) {
+        guard let p = e.point, let s = e.seen else { return }
+        let begun = watcher.epoch, mine = pointing
+        Task {
+            let at = await watcher.spot(p, in: s)
+            guard watcher.epoch == begun, pointing == mine, !eyes.working else { return }
+            guard let at else { voice.say("The screen has changed since, so the place is not marked. Ask again."); return }
+            let q = NSPoint(x: at.x, y: (NSScreen.screens.first?.frame.height ?? 0) - at.y)
+            if let v = NSScreen.screens.first(where: { NSMouseInRect(q, $0.frame, false) })?.visibleFrame {
+                if bar.isVisible, let to = Pointer.aside(bar.frame, from: q, in: v), to != bar.frame.origin {
+                    barTop = NSPoint(x: to.x + bar.frame.width / 2, y: to.y + bar.frame.height); bar.setFrameOrigin(to)
+                }
+                if panel.isVisible, let to = Pointer.aside(panel.frame, from: q, in: v), to != panel.frame.origin { panel.setFrameOrigin(to) }
+            }
+            pointer.show(at, label: p.label, shared: panel.inScreenshots)
         }
     }
 

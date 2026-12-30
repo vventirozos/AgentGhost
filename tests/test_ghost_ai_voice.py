@@ -14,8 +14,8 @@ const host = { began: () => H.began || 0, openMic: () => { log.push('mic'); retu
   loud: () => H.loud, silence: () => log.push('silence'), dictating: () => H.dictating, refused: () => log.push('refused'), closeMic: () => log.push('mic closed'),
   hear: () => Promise.resolve(answers.length ? answers.shift() : { text: '', ended: true }),
   speaking: () => H.speaking, sounding: () => H.sounding, working: () => H.working, aloud: () => H.aloud, lastReply: () => H.lastReply, wasRead: () => H.wasRead,
-  send: (t) => { log.push('send:' + t); H.working = true; H.began = clock; },      // the app marks the request as running before it returns
-  add: (t) => log.push('add:' + t), cancel: () => log.push('cancel'),
+  send: (t, eyes) => { log.push((eyes ? 'eyes:' : 'send:') + t); H.working = true; H.began = clock; },      // the app marks the request as running before it returns
+  add: (t, eyes) => log.push((eyes ? 'eyes+' : 'add:') + t), fell: () => log.push('fell'), cancel: () => { log.push('cancel'); if (H.stops) { H.working = false; V.stopped(); } },
   hush: () => { if (H.speaking) log.push('hush'); H.speaking = false; }, mute: () => log.push('mute'), pause: () => {}, duck: () => {},
   chime: (up) => log.push(up ? 'chime up' : 'chime down'), note: (t) => log.push('note:' + t), changed: () => {}, retry: () => log.push('retry') };
 const V = createVoice(host);
@@ -179,3 +179,106 @@ def test_ending_the_reading_silences_the_reply_and_a_new_request_only_cuts_it():
     assert "silence" in over["all"] and "mute" not in over["all"]
     more = run(WAKE + "H.working = true; await say('Hey Ghost, and make it short.');")
     assert "mute" in more["all"] and "silence" not in more["all"]
+
+
+ANSWERED = "await quiet(500); H.working = false; H.wasRead = true; H.lastReply = 'It says so.'; await quiet(300);"
+
+
+def test_only_the_fixed_opening_looks_at_the_screen():
+    """Operator 12-30. Fails where another wording takes a picture nobody asked for, or where the opening does not."""
+    for t in ("Look at my screen, what is this error?", "Please look at my screen. What is this?", "Can you look at the screen and tell me what this means?", "Could you please look at this screen: is it right?"):
+        assert run(WAKE + "await say(%r);" % ("Hey Ghost, " + t))["log"] == ["eyes:" + t], t
+    for t in ("What is on my screen?", "Look at my screen time for this week.", "Look at my screenshots folder.", "Why does he look at my screen all day?", "Look at the weather."):
+        assert run(WAKE + "await say(%r);" % ("Hey Ghost, " + t))["log"] == ["send:" + t], t
+
+
+def test_the_opening_alone_listens_for_the_question():
+    out = run(WAKE + "await say('Hey Ghost, look at my screen.'); log.push(V.state()); await say('What is this error?');")
+    assert [x for x in out["log"] if not x.startswith("note:")] == ["chime up", "listening", "eyes:What is this error?"]
+    out = run(WAKE + "await say('Hey Ghost, look at my screen.'); await quiet(11000); await say('What is this error?');")
+    assert [x for x in out["log"] if not x.startswith("note:")] == ["chime up", "chime down"] and out["state"] == "waiting"
+
+
+def test_a_follow_up_stays_with_the_screen_until_hey_ghost_begins_something_else():
+    """The last case is the phrase said while Ghost listens without it: it was taken for a question about the screen."""
+    begin = WAKE + "await say('Hey Ghost, look at my screen, what is this?');" + ANSWERED
+    out = run(begin + "await say('And the one below it?');" + ANSWERED + "await say('Hey Ghost, what time is it?');" + ANSWERED + "await say('And in Athens?');")
+    assert [x for x in out["log"] if not x.startswith("chime")] == ["eyes:Look at my screen, what is this?", "eyes:And the one below it?", "send:What time is it?", "send:And in Athens?"]
+    out = run(begin + "await quiet(11000); await say('Hey Ghost, what time is it?');")
+    assert out["log"][-1] == "send:What time is it?"
+
+
+def test_someone_who_begins_just_before_the_window_opens_is_in_it():
+    out = run(WAKE + "await say('Hey Ghost, look at my screen, what is this?'); await quiet(500); H.working = false; await reading('It is a map.');"
+              "answers.push({text: 'And the one below it?', ended: true}); await sound(96, .1); H.speaking = H.sounding = false; await sound(700, .1); await quiet(1500);")
+    assert out["log"][-1] == "eyes:And the one below it?", out["log"]
+
+
+def test_with_the_talk_button_a_follow_up_has_twenty_seconds():
+    talk = "V.talk(); await quiet(400); await say('Look at my screen, what is this?');" + ANSWERED
+    assert run(talk + "await say('And below it?');")["log"][-1] == "eyes:And below it?"
+    assert run(talk + "await quiet(21000); await say('What time is it?');")["log"][-1] == "send:What time is it?"
+    assert run(talk + "V.talk(); await quiet(200); V.talk(); await quiet(400); await say('What time is it?');")["log"][-1] == "send:What time is it?"
+
+
+def test_a_question_about_the_screen_heard_too_late_takes_no_picture():
+    """The transcriber was down: the words come later, and the screen shows something else by then."""
+    out = run(WAKE + "await say('Hey Ghost, look at my screen, what is this?');" + ANSWERED + "const h = host.hear; host.hear = () => Promise.reject(new Error('down'));"
+              "await sound(600, .1); await quiet(9000); host.hear = () => Promise.resolve({ text: 'And the one below it?', ended: true }); await quiet(60000);")
+    assert not [x for x in out["log"][1:] if x.startswith(("eyes", "send"))] and any("too late to look" in x for x in out["log"]), out["log"]
+
+
+def test_said_while_ghost_works_each_goes_its_own_way():
+    out = run(WAKE + "await say('Hey Ghost, look at my screen, what is this?'); await say('Hey Ghost, what is the weather?'); await say('Hey Ghost, look at my screen, and this?');")
+    assert out["log"] == ["eyes:Look at my screen, what is this?", "add:What is the weather?", "eyes+Look at my screen, and this?"]
+
+
+def test_words_for_the_question_box_are_never_a_look():
+    out = run("H.dictating = true; V.talk(); await quiet(400); await say('Look at my screen, what is this?');")
+    assert out["log"] == ["send:Look at my screen, what is this?"]
+
+
+def test_a_new_conversation_ends_the_questions_about_the_screen():
+    out = run(WAKE + "await say('Hey Ghost, look at my screen, what is this?');" + ANSWERED + "V.fresh(); await say('And below it?');")
+    assert out["log"][-1] == "send:And below it?"
+
+
+def test_after_a_stopped_request_nothing_is_listened_to():
+    """Review 12-30: Esc left the window open, and "Dinner is ready" took a picture. Also after "stop"."""
+    ask = WAKE + "await say('Hey Ghost, look at my screen, what is this?');"
+    out = run(ask + "H.working = false; V.forget(); V.stopped(); await quiet(300); log.push(V.state()); await say('Dinner is ready, come down.');")
+    assert out["log"] == ["eyes:Look at my screen, what is this?", "waiting"], out["log"]
+    talk = "H.stops = true; V.talk(); await quiet(400); await say('Look at my screen, what is this?'); await say('Stop.'); await say('What time is it?');"
+    assert run(talk)["log"] == ["eyes:Look at my screen, what is this?", "cancel", "send:What time is it?"]
+
+
+def test_the_opening_alone_and_no_question_leaves_nothing_behind():
+    """Review 12-30: "and tomorrow?" after the weather took a picture."""
+    out = run(WAKE + "await say('Hey Ghost, what is the weather?'); await say('Hey Ghost, look at my screen.'); await quiet(11000);" + ANSWERED + "await say('And tomorrow?');")
+    assert out["log"][-1] == "send:And tomorrow?", out["log"]
+
+
+def test_the_opening_alone_works_after_a_long_quiet():
+    """Review 12-30: the quiet before the phrase was counted as time to ask, so the listening closed at once."""
+    for ms in (7000, 15000, 40000):
+        out = run(WAKE + "await quiet(%d); await say('Hey Ghost, look at my screen.'); await quiet(5000); await say('What is this error?');" % ms)
+        assert [x for x in out["log"] if not x.startswith("note:")] == ["chime up", "eyes:What is this error?"], (ms, out["log"])
+
+
+def test_with_the_talk_button_the_opening_alone_listens_too():
+    out = run("V.talk(); await quiet(15000); await say('Look at my screen.'); await quiet(3000); await say('What is this error?');")
+    assert [x for x in out["log"] if not x.startswith("note:")] == ["chime up", "eyes:What is this error?"]
+
+
+def test_a_kept_follow_up_does_not_lose_its_mark_to_a_later_hey_ghost():
+    """Review 12-30: one flag for all sentences, so a private follow-up went into the remembered conversation."""
+    out = run(WAKE + "V.talk(); await quiet(400); await say('Look at my screen, what is this?');" + ANSWERED +
+              "let down = true; host.hear = () => down ? Promise.reject(new Error('down')) : Promise.resolve(answers.length ? answers.shift() : { text: '', ended: true });"
+              "await sound(600, .1); await quiet(4000); down = false; answers = [{ text: 'Hey Ghost, what time is it?', ended: true }, { text: 'And the one below it?', ended: true }]; await sound(700, .1); await quiet(8000);")
+    assert not [x for x in out["log"] if "below" in x and x.startswith(("send", "add", "eyes"))], out["log"]
+    assert any("too late to look" in x for x in out["log"]) and any(x.endswith(":What time is it?") for x in out["log"]), out["log"]
+
+
+def test_with_hey_ghost_switched_off_the_whole_phrase_is_understood():
+    out = run("V.talk(); await quiet(400); await say('Hey Ghost, look at my screen, what is this?');")
+    assert out["log"] == ["eyes:Look at my screen, what is this?"]

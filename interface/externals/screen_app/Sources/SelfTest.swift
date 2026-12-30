@@ -286,6 +286,58 @@ enum SelfTest {
             check("a forgotten picture can not be pointed at, and the row stays as it was", pc.exchanges[0].seen == nil && pc.exchanges[0].asked == was0)
             Settings.address = ws.0; Settings.keyForCheck = ws.1
 
+            // "Hey Ghost, look at my screen": from the microphone's frames to the answer, against the same agent
+            do {
+                let ws = (Settings.address, Settings.keyForCheck, Settings.dashboard, Settings.speak)
+                Settings.address = here; Settings.keyForCheck = "k"; Settings.dashboard = here; Settings.speak = true
+                let v = Voice(), sight = Chat(watcher: Watcher()); v.eyes = sight; v.sight = { "Looking at Editor" }
+                var taken = 0, fail: ScreenError?, rings = 0, steps: [String] = []
+                sight.picture = { _ in if let fail { throw fail }; taken += 1; steps.append(v.step); return shot(0, UInt8(taken)) }
+                sight.pointAt = { _, _ in rings += 1 }; var unpoints = 0; v.unpoint = { unpoints += 1 }
+                v.start(); v.wakeForCheck()
+                func hears(_ t: String) async {
+                    fake.heard = t
+                    for _ in 0..<3 { for _ in 0..<9 { v.feed([Float](repeating: 0.1, count: 512)); try? await Task.sleep(for: .milliseconds(2)) }; v.feed([Float](repeating: 0.002, count: 512)) }
+                    for _ in 0..<50 { v.feed([Float](repeating: 0.001, count: 512)); try? await Task.sleep(for: .milliseconds(8)) }
+                    fake.heard = ""
+                }
+                func rest() async { for _ in 0..<60 where v.working || v.speaking { v.feed([Float](repeating: 0.001, count: 512)); try? await Task.sleep(for: .milliseconds(50)) } }
+                func screens() -> [FakeAgent.Asked] { fake.seen("POST /api/chat ").filter { $0.head.lowercased().contains("x-ghost-screen: 1") } }
+                for _ in 0..<15 { v.feed([Float](repeating: 0.001, count: 512)) }
+                let s0 = screens().count, all0 = fake.seen("POST /api/chat ").count
+                await hears("Hey Ghost, look at my screen, where-is-it?"); await rest()
+                let b1 = screens().last?.body ?? ""
+                check("a spoken question about the screen goes privately, once, with one picture", taken == 1 && screens().count == s0 + 1 && fake.seen("POST /api/chat ").count == all0 + 1 && b1.contains("image_url") && b1.contains("Look at my screen, where-is-it?") && b1.contains("is read to me"))
+                check("the bar says at once what is looked at", steps.first == "Looking at Editor" && v.seeing && v.said == "Look at my screen, where-is-it?")
+                check("the answer is read without the line for the ring, and the ring is asked for", v.trace?.filter { $0.hasPrefix("read") } == ["read: Up there."] && v.answer == "Up there." && rings == 1)
+                for _ in 0..<8 { v.feed([Float](repeating: 0.001, count: 512)); try? await Task.sleep(for: .milliseconds(20)) }
+                await hears("And the one below it?"); await rest()
+                let b2 = screens().last?.body ?? ""
+                check("what is said in the time to answer is about the screen too, with a new picture", taken == 2 && screens().count == s0 + 2 && b2.contains("where-is-it") && b2.contains("And the one below it?"))
+                await hears("Hey Ghost, what time is it?"); await rest()
+                let plain = fake.seen("POST /api/chat ").last
+                check("with the phrase and without the words it is an ordinary request, which knows nothing of the screen", taken == 2 && screens().count == s0 + 2 && plain?.body.contains("What time is it?") == true && plain?.body.contains("where-is-it") == false && plain?.body.contains("one below") == false && !v.seeing)
+                fail = .hidden("Bank", "it is on your never-capture list"); let n1 = fake.seen("POST /api/chat ").count
+                await hears("Hey Ghost, look at my screen, what is this?"); await rest()
+                check("a hidden app: nothing is sent, and the reason is said aloud", fake.seen("POST /api/chat ").count == n1 && v.trace?.last { $0.hasPrefix("read") } == "read: I did not look: Bank must not be captured." && v.note.contains("never-capture list") && !v.working)
+                fail = nil
+                await hears("Hey Ghost, look at my screen, take-your-time."); 
+                for _ in 0..<40 where !v.working || sight.turn == nil { try? await Task.sleep(for: .milliseconds(25)) }
+                let busy = v.working, c0 = fake.seen("POST /api/turn/cancel").count, n2 = fake.seen("POST /api/chat ").count
+                await hears("Hey Ghost, what is the weather?")
+                check("an ordinary request said meanwhile waits for its turn", busy && v.working && v.note.hasPrefix("Next: ") && fake.seen("POST /api/chat ").count == n2)
+                v.esc(); await settle { fake.seen("POST /api/turn/cancel").count > c0 && !sight.working }
+                check("Esc stops the question on the agent, and what waited is dropped", !v.working && v.note == "Stopped." && fake.seen("POST /api/turn/cancel").count == c0 + 1 && !sight.working && fake.seen("POST /api/chat ").count == n2)
+                await hears("Hey Ghost, look at my screen, what now?"); await rest()
+                check("after Esc the next question goes through", v.answer == "Hi there")
+                let u0 = unpoints; v.newConversation(); check("a new conversation forgets the questions about the screen, and the ring", unpoints > u0 && sight.exchanges.isEmpty && !v.seeing)
+                v.wake = false; (Settings.address, Settings.keyForCheck, Settings.dashboard, Settings.speak) = ws
+            }
+            check("a locked Mac is not looked at", await {
+                let w = Watcher(); w.lockForCheck()
+                do { _ = try await w.now(); return false } catch { if case ScreenError.locked = error { return true }; return false }
+            }())
+
             // a file: stored first, under the name the agent gives it, then asked about in the same conversation
             let was = (Settings.keyForCheck, Settings.dashboard)
             Settings.keyForCheck = "k"; Settings.dashboard = here
@@ -501,13 +553,19 @@ enum SelfTest {
     }
 
     /// `--voice a.wav [pause b.wav …]`: recordings (16 kHz mono 16-bit) as the microphone, in real time, against the
-    /// real services (GHOST_AI_DASH and GHOST_SCREEN_KEY). Nothing is played: every clip only takes its time. A number
+    /// real services (GHOST_AI_DASH and GHOST_SCREEN_KEY; GHOST_AI_AGENT and GHOST_AI_PICTURE for questions about the screen). Nothing is played: every clip only takes its time. A number
     /// between two files is the silence in seconds; `during` plays the next file while the reply is read.
     private static func voiceCheck(_ items: [String]) async -> Bool {
         let env = ProcessInfo.processInfo.environment
         guard let dash = env["GHOST_AI_DASH"], let key = env["GHOST_SCREEN_KEY"] else { print("FAIL  --voice needs GHOST_AI_DASH and GHOST_SCREEN_KEY"); return false }
         Settings.keyForCheck = key; Settings.dashboard = dash; Settings.wake = false; Settings.speak = true
         let v = Voice(); v.start(); v.wakeForCheck()
+        let sight = Chat(watcher: Watcher())
+        if let a = env["GHOST_AI_AGENT"], let f = env["GHOST_AI_PICTURE"], let d = try? Data(contentsOf: URL(fileURLWithPath: f)) {      // questions about the screen: this picture is the screen
+            Settings.address = a; v.eyes = sight; v.sight = { "Looking at a picture" }
+            sight.picture = { _ in v.trace?.append("picture"); return Shot(at: Date(), app: "Harbour", title: "", jpeg: d) }
+            sight.pointAt = { e, _ in v.trace?.append("ring: \(e.point.map { "\(Int($0.x * 1000)), \(Int($0.y * 1000)), \($0.label)" } ?? "")") }
+        }
         let began = Date(); var n = 0
         func frame(_ f: [Float]) async {
             n += 1; v.feed(f)
@@ -636,6 +694,10 @@ enum SelfTest {
         picture(VoiceBarView(voice: voice), "bar-reading")
         voice.pose(.waiting, working: true, said: "What time does the ferry leave tomorrow?")
         picture(VoiceBarView(voice: voice), "bar-working")
+        voice.pose(.waiting, working: true, said: "Look at my screen, what is this error?", looks: "Looking at Safari")
+        picture(VoiceBarView(voice: voice), "bar-looking")
+        voice.pose(.off, said: "Look at my screen, what is this error?", reply: "The certificate of this page ran out yesterday.", looks: ""); voice.open = true
+        picture(VoiceBarView(voice: voice), "bar-looked"); voice.open = false
         voice.pose(.off, said: "What time does the ferry leave tomorrow?", reply: "The ferry leaves at **9:40** tomorrow, from pier two.\n\n- Tickets: at the kiosk, from 8:30\n- The 11:15 does not run on Sundays\n\nShall I set a reminder?")
         voice.open = true
         picture(VoiceBarView(voice: voice), "bar-open")
@@ -660,6 +722,7 @@ final class FakeAgent: @unchecked Sendable {
     private let fd: Int32, lock = NSLock()
     private var asked: [Asked] = []
     var full = false                 // the next uploads find no room
+    var heard = "Hello"              // what the speech service writes down
 
     init?() {
         let s = socket(AF_INET, SOCK_STREAM, 0)
@@ -671,12 +734,19 @@ final class FakeAgent: @unchecked Sendable {
             bind(s, p, n) == 0 && listen(s, 8) == 0 && getsockname(s, p, &n) == 0 } }
         guard bound else { close(s); return nil }
         fd = s; port = Int(UInt16(bigEndian: a.sin_port))
-        Thread.detachNewThread { [self] in while true { let c = accept(s, nil, nil); if c < 0 { return }; serve(c) } }
+        Thread.detachNewThread { [self] in while true { let c = accept(s, nil, nil); if c < 0 { return }; Thread.detachNewThread { [self] in serve(c) } } }
     }
     func stop() { close(fd) }
     /// The requests whose first line contains this.
     func seen(_ part: String) -> [Asked] { lock.lock(); defer { lock.unlock() }; return asked.filter { $0.line.contains(part) } }
 
+    /// A tenth of a second of nothing, as the speech service sends it.
+    static let wav: Data = {
+        var d = Data("RIFF".utf8); let n = 4800
+        func u32(_ v: Int) -> Data { withUnsafeBytes(of: UInt32(v).littleEndian) { Data($0) } }
+        d += u32(36 + n); d += Data("WAVEfmt ".utf8); d += Data([16, 0, 0, 0, 1, 0, 1, 0, 0xC0, 0x5D, 0, 0, 0x80, 0xBB, 0, 0, 2, 0, 16, 0]); d += Data("data".utf8); d += u32(n)
+        return d + Data(count: n)
+    }()
     private func serve(_ c: Int32) {
         defer { close(c) }
         var on: Int32 = 1; setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
@@ -692,17 +762,22 @@ final class FakeAgent: @unchecked Sendable {
         let line = head.components(separatedBy: "\r\n").first ?? "", body = String(decoding: data[cutAt.upperBound...], as: UTF8.self)
         lock.lock(); asked.append(Asked(line: line, head: head, body: body)); lock.unlock()
         let path = line.split(separator: " ").dropFirst().first.map(String.init) ?? ""
-        var status = "200 OK", type = "application/json", extra = "", out = #"{"ok":true}"#
+        var status = "200 OK", type = "application/json", extra = "", out = #"{"ok":true}"#, sound: Data?
         if path.hasSuffix("/api/turn/cancel") {
             if body.contains(#""gone""#) { status = "404 Not Found"; out = #"{"cancelled":false,"error":"no active turn"}"# }
             else if body.contains(#""refuses""#) { out = #"{"cancelled":false,"error":"busy"}"# }
             else { out = #"{"cancelled":true}"# }
         } else if path.hasSuffix("/api/stt") {
-            if full { status = "503 Service Unavailable"; out = #"{"error":"The speech service is down"}"# } else { out = #"{"text":"Hello","ended":true}"# }
+            if full { status = "503 Service Unavailable"; out = #"{"error":"The speech service is down"}"# } else { out = "{\"text\":\"\(heard)\",\"ended\":true}" }
+        } else if path.hasSuffix("/api/tts") {
+            type = "audio/wav"; sound = FakeAgent.wav
         } else if path.contains("/api/upload") {
             if full { status = "507 Insufficient Storage"; out = #"{"detail":"The disk is full: the file was not stored."}"# }
             else { out = #"{"status":"success","filename":"stored-2.txt"}"# }
-        } else if path.hasSuffix("/api/chat"), body.contains("where-is-it") {
+        } else if path.hasSuffix("/api/chat"), body.contains("take-your-time"), !body.contains("what now?") {
+            type = "text/event-stream"; Thread.sleep(forTimeInterval: 2.5)
+            out = "data: [DONE]\n\n"
+        } else if path.hasSuffix("/api/chat"), body.components(separatedBy: "\"role\":\"user\"").count == 2, body.contains("where-is-it") {
             type = "text/event-stream"
             out = "data: {\"choices\":[{\"delta\":{\"content\":\"Up there.\\n\\n[poi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"nt: 250, 500, Save button]\"}}]}\n\ndata: [DONE]\n\n"
         } else if path.hasSuffix("/api/chat") {
@@ -711,7 +786,8 @@ final class FakeAgent: @unchecked Sendable {
             out = "data: {\"id\":\"chatcmpl-probe-ab12\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: {\"id\":\"chatcmpl-probe-ab12\",\"choices\":[{\"delta\":{\"content\":\" there\"}}]}\n\n"
                 + (path.hasPrefix("/cut/") || body.contains("cut-me-off") ? "" : "data: [DONE]\n\n")
         }
-        let reply = Array("HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\n\(extra)Content-Length: \(out.utf8.count)\r\nConnection: close\r\n\r\n\(out)".utf8)
+        let b = sound ?? Data(out.utf8)
+        let reply = Array("HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\n\(extra)Content-Length: \(b.count)\r\nConnection: close\r\n\r\n".utf8) + Array(b)
         _ = reply.withUnsafeBytes { write(c, $0.baseAddress, reply.count) }
     }
 }

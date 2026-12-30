@@ -65526,3 +65526,12 @@ Open: formulas stay raw; the text after a landscape page starts a new page.
 - **Crowded screen** (34 rows, 24 toolbar buttons, 11-point type): 11 of 12, no false points on 3. The miss: "Print" pointed 65 points to the right on the toolbar, with the right label.
 - **Found only on a real screen** (`--check-capture`): a window's picture is empty at its rounded corners, the screen is not, so places near the edge were refused. The strip keeps 14 points off a window's edge. After it: 0.0 points off, for a window and for a display.
 - `points` stays on the row when its picture is forgotten, so the earlier rows never change and nothing is read again.
+
+## §5BP — "Hey Ghost, look at my screen" (operator 12-30: private yes, follow-ups yes, the Whole screen switch yes)
+
+- `voice.js`: `LOOK` (one opening, do not grow it), `follows`, `byName`; `send/add(text, eyes)`. `Voice.see/take/refuse`, `Voice.eyes` = a second `Chat`, `Chat.ask(aloud:)` + `Chat.Heard`, `App.pointAside`. Mac side only.
+- **Decided when the talk begins** (`tag().eyes`), not when the words are known. "Hey Ghost" said while Ghost already listens gives no `woke`, so the phrase is also looked for in what the transcriber wrote (`byName`): the first version sent "Hey Ghost, what time is it?" to the screen. Found by the test that runs from sound frames to the request.
+- `Watcher.now` did not check for a locked Mac (only the preview and the ring did): added, also from the session itself.
+- **A reader who did not write it found six faults** before it was installed. The worst: after Esc a window stayed open (older behaviour) and any talk in the room took a picture; the opening said alone left its mark for a later, ordinary follow-up; after 10 quiet seconds the opening alone closed at once (the test had waited 0.4 s). Fixed with a test for each: `stopped()`, `wants`/`armed`, `called` (by the words, not one flag), `pointing`.
+- **Checks:** 12 of 12 recordings (4 voices, 3 wordings) written down so that the opening is found; whole conversations against the live services: right answers, ring inside the item 3 of 3, the bracketed line never read.
+- The app's self-test shares its settings store between processes: never two at the same time.

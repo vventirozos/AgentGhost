@@ -93,7 +93,7 @@
     <li>Esc, Command-W or the &times; closes the box, and the preview with it; the conversation stays until New. With a picture enlarged, the first Esc closes that one.</li>
     <li>The box is left out of screenshots, recordings and shared screens. "Show in Screenshots" in the menu lets it in until it is switched off or the app restarts; the settings window, which holds the key, stays out. The pictures sent to the agent never hold the app's own windows either way.</li>
     <li>With a question go the front window (or the whole screen) at up to 3.1 million pixels, what the model reads at most. The box shows exactly what was sent. A picture the agent already has is not sent twice.</li>
-    <li>With the box closed the app takes no pictures at all. Until 2026-12-30 it kept pictures of the last 5 minutes in memory (“Last 5 minutes”, “Pause looking”); that was removed (§5BM). With the box open no new one is taken while nobody has used the Mac for a minute.</li>
+    <li>With the box closed the app takes a picture only for a <a href="#look">spoken question about the screen</a>. Until 2026-12-30 it kept pictures of the last 5 minutes in memory (“Last 5 minutes”, “Pause looking”); that was removed (§5BM). With the box open no new one is taken while nobody has used the Mac for a minute.</li>
   </ul>
 
   <h2 id="point">Pointing</h2>
@@ -102,6 +102,17 @@
     <li>Each picture remembers where it was on the screen. Before the ring is drawn the window is looked up again (it may have moved) and a strip of 480 × 160 points around the place is captured and compared with the picture the model saw, also shifted up and down. Scrolled, covered, resized or closed: no ring, but a word about it, and <em>Show where</em> marks the place in the picture. That strip is thrown away.</li>
     <li>The ring's window takes no clicks and is in no screenshot, unless the question box is set to be. Locking the Mac, New and hiding an app remove it.</li>
     <li>Measured through the agent with invented screens: 29 of 30 places on simple ones, 11 of 12 on a crowded one, no ring for 9 questions without a place. The comparison: 165 of 165 unchanged places kept, 0 of 264 scrolled ones.</li>
+  </ul>
+
+  <h2 id="look">“Look at my screen”, by voice</h2>
+  <ul>
+    <li><strong>One fixed opening</strong> starts it: “look at my / the / this screen”, with “please”, “can you” or “could you” before it (<code>LOOK</code> in <code>voice.js</code>). “What is on my screen?” does not: every other wording would be a guess, and a wrong guess takes a picture nobody asked for.</li>
+    <li><strong>What follows stays with the screen</strong> while Ghost listens for the reply (10 or 20 seconds; 20 in a conversation begun with Talk), each time with a new picture. “Hey Ghost” without the opening, the Talk button and New Voice Conversation end that.</li>
+    <li><strong>It goes the question box's private way</strong>: a second <code>Chat</code> (<code>eyes</code>), to the agent itself with <code>X-Ghost-Screen: 1</code>, never through the dashboard. The voice conversation does not know about it, nor the other way round. After 10 minutes the next question begins a new one. The “Whole screen” switch counts here too.</li>
+    <li><strong>No picture</strong> when the Mac is locked, when the app in front is hidden, or when the words were written down late (the screen is another one by then). Nothing is sent then, and Ghost says why.</li>
+    <li>What is said while Ghost works on such a question, or a screen question said while it works on something else, waits and is asked next, in its order. Esc stops it like any spoken request.</li>
+    <li>The line for the ring is taken out before anything is read. The ring needs no question box; the voice bar moves aside when it would cover it.</li>
+    <li>Tested with recordings against the live services: <code>--voice</code> with <code>GHOST_AI_AGENT</code> and <code>GHOST_AI_PICTURE</code> (a picture that stands for the screen).</li>
   </ul>
 
   <h2 id="text">Selected text</h2>

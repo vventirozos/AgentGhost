@@ -42,7 +42,7 @@ enum Pixels {
 }
 
 enum ScreenError: LocalizedError {
-    case noPermission, hidden(String, String), nothing, unsettled, slow, gone
+    case noPermission, hidden(String, String), nothing, unsettled, slow, gone, locked
     /// Why the window is left out, in words the owner can act on.
     static func hiding(_ w: Win) -> ScreenError {
         if Settings.isHidden(bundle: w.bundle, title: nil) { return .hidden(w.app, "it is on your never-capture list") }
@@ -56,7 +56,16 @@ enum ScreenError: LocalizedError {
         case .unsettled: return "The windows kept changing while the picture was taken. Ask again."
         case .slow: return "macOS did not deliver a picture of the screen. Ask again."
         case .nothing: return "There is no window to look at."
+        case .locked: return "The Mac is locked: no picture was taken."
         case .gone: return "The window you chose is closed or hidden now. It is back to the window in front."
+        }
+    }
+    /// The same, to be read aloud.
+    var spoken: String {
+        switch self {
+        case .noPermission: return "I may not see the screen yet. Allow it in System Settings."
+        case .hidden(let a, _): return "I did not look: \(a) must not be captured."
+        default: return errorDescription ?? ""
         }
     }
 }
@@ -89,7 +98,7 @@ enum Hidden {
 final class Watcher {
     /// Goes up whenever what was seen must be forgotten: a picture begun before that is thrown away.
     private(set) var epoch = 0
-    var onForget: () -> Void = {}
+    var onForget: [() -> Void] = []
     private(set) var locked = false
     nonisolated static let mine = ProcessInfo.processInfo.processIdentifier
 
@@ -103,9 +112,12 @@ final class Watcher {
         }
     }
 
+    /// As the system says it: the app may have been started while the Mac was locked.
+    static var sessionLocked: Bool { (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false }
     static var nobodyThere: Bool { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!) >= 60 }
 
-    func forget() { epoch += 1; onForget() }
+    func lockForCheck() { locked = true }
+    func forget() { epoch += 1; for f in onForget { f() } }
 
     // MARK: what is on the screen
 
@@ -212,6 +224,7 @@ final class Watcher {
 
     /// The picture for a question: the front window in full detail, or the whole screen.
     func now(wholeScreen: Bool = Settings.wholeScreen, target: Target = .front) async throws -> Shot {
+        guard !locked, !Watcher.sessionLocked else { throw ScreenError.locked }       // (a voice can ask at a locked Mac)
         guard CGPreflightScreenCaptureAccess() else { throw ScreenError.noPermission }
         let begun = epoch
         if case .display(let id) = target {

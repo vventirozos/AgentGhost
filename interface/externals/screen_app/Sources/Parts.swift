@@ -254,7 +254,8 @@ struct VoiceBarView: View {
                     } else {                                              // a note is read whole: two lines, and smaller
                         Text(s.text).font(.system(size: 12)).foregroundStyle(.primary).lineLimit(2).minimumScaleFactor(0.8).fixedSize(horizontal: false, vertical: true)
                         if voice.note.contains("System Settings") {
-                            Button("Open the Microphone settings") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!) }
+                            let screen = voice.note.contains("Screen & System Audio")
+                            Button(screen ? "Open the Screen Recording settings" : "Open the Microphone settings") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + (screen ? "ScreenCapture" : "Microphone"))!) }
                                 .buttonStyle(.link).font(.system(size: 11, weight: .semibold))
                         }
                     }
@@ -304,7 +305,7 @@ struct VoiceBarView: View {
                 }
                 if !voice.answer.isEmpty {
                     Divider()
-                    HStack { CopyButton(text: voice.answer, label: "Copy reply"); Spacer(); Text("Kept in this conversation on the dashboard").font(.system(size: 10)).foregroundStyle(.secondary) }
+                    HStack { CopyButton(text: voice.answer, label: "Copy reply"); Spacer(); Text(voice.seeing ? "About your screen: not kept in the conversation" : "Kept in this conversation on the dashboard").font(.system(size: 10)).foregroundStyle(.secondary) }
                         .padding(.horizontal, 16).padding(.vertical, 8)
                 }
             }

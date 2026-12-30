@@ -37,6 +37,7 @@ final class Chat: ObservableObject {
     var forgotten: () -> Void = {}                  // the view has to be made anew: SwiftUI keeps shown pictures alive
     var tallest: CGFloat = 620
     let watcher: Watcher
+    var picture: (Target) async throws -> Shot      // takes it
     private var session = UUID().uuidString
     private var job: Task<Void, Never>?
     private var last: Shot?                         // the newest picture the agent already has
@@ -45,7 +46,8 @@ final class Chat: ObservableObject {
 
     init(watcher: Watcher) {
         self.watcher = watcher
-        watcher.onForget = { [weak self] in self?.dropPictures() }
+        picture = { try await watcher.now(target: $0) }
+        watcher.onForget.append { [weak self] in self?.dropPictures() }
     }
 
     /// Locking, hiding an app, new words: the pictures go from the conversation too, the words stay.
@@ -177,15 +179,20 @@ final class Chat: ObservableObject {
     }
 
     func clear() {
-        stop(); exchanges = []; last = nil; session = UUID().uuidString; watcher.forget()
+        restart(); watcher.forget()
     }
+    func restart() { stop(); exchanges = []; last = nil; session = UUID().uuidString }
+
+    /// What a question asked by voice tells the voice while it is answered.
+    enum Heard: Equatable { case text(String), retract, step(String), refused(String, aloud: String), ended(String, error: String) }
     /// Stop closes the stream and tells the agent: a turn nobody reads would otherwise run on.
     func stop() {
         queued = nil; job?.cancel(); job = nil
         guard let t = turn else { return }
         turn = nil
-        Task { if !(await tellStop(t.name, t.reported)) { notice = Chat.notStopped } }
+        Task { if !(await tellStop(t.name, t.reported)) { notice = Chat.notStopped; worksOn() } }
     }
+    var worksOn: () -> Void = {}
     static let notStopped = "The agent could not be told to stop: it may work on."
     /// The request under way as the agent knows it: our own name for it until the agent's first line names it.
     private(set) var turn: (exchange: UUID, name: String, reported: Bool)?
@@ -197,7 +204,8 @@ final class Chat: ObservableObject {
     func named(_ exchange: UUID, _ name: String) { if turn?.exchange == exchange { turn = (exchange, name, true) } }
     func ended(_ exchange: UUID) { if turn?.exchange == exchange { turn = nil } }
 
-    func ask(_ text: String? = nil, instruction: String = "") {
+    /// `aloud`: asked by voice. It is told all of the answer so far (without the line for the ring), and last how it ended.
+    func ask(_ text: String? = nil, instruction: String = "", aloud: ((Heard) -> Void)? = nil) {
         let q = (text ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         guard ready else { settings(); return }                 // the question stays where it was typed
@@ -212,11 +220,14 @@ final class Chat: ObservableObject {
         preview = []; previewNote = ""
         let sent = Wire.withPictures(exchanges)                 // pictures too old to be sent again are not kept
         for i in exchanges.indices where !sent.contains(exchanges[i].id) { exchanges[i].shots = []; exchanges[i].seen = nil }
-        let e = Exchange(question: q, shots: [], status: "Looking…", quote: quote, instruction: instruction)
+        var e = Exchange(question: q, shots: [], status: "Looking…", quote: quote, instruction: instruction)
+        e.aloud = aloud != nil
         quote = nil; quoteFrom = ""
         exchanges.append(e)
         job = Task {
-            await run(e.id, words: words, pin: pin, target: aim, begun: begun); working = false; focusTick += 1
+            await run(e.id, words: words, pin: pin, target: aim, begun: begun, aloud: aloud); working = false
+            if let aloud { let x = exchanges.first { $0.id == e.id }; aloud(.ended(x?.shown ?? "", error: x?.error ?? "Stopped.")) }
+            focusTick += 1
             if let q = queued { queued = nil; ask(q) } else if previewing != nil { opened() }
         }
     }
@@ -241,7 +252,7 @@ final class Chat: ObservableObject {
         edit(id) { $0.answer += t; $0.status = "" }
     }
 
-    private func run(_ id: UUID, words: Bool = false, pin: Shot? = nil, target aim: Target = .front, begun: Int) async {
+    private func run(_ id: UUID, words: Bool = false, pin: Shot? = nil, target aim: Target = .front, begun: Int, aloud: ((Heard) -> Void)? = nil) async {
         guard let url = Settings.endpoint(Settings.address), !Settings.key.isEmpty else {
             edit(id) { $0.error = "Set the agent's address and key first (menu bar → Settings)."; $0.done = true; $0.status = "" }
             return
@@ -252,7 +263,7 @@ final class Chat: ObservableObject {
         }
         if !words { do {
             let now: Shot
-            if let pin { now = pin } else { now = try await watcher.now(target: aim) }
+            if let pin { now = pin } else { now = try await picture(aim) }
             let shots = Chat.toSend(now, last: last), t = Date()
             edit(id) { $0.shots = shots.map { ($0, $0.caption(now: t)) }; $0.seen = now; $0.points = true }
             last = now
@@ -260,6 +271,10 @@ final class Chat: ObservableObject {
             edit(id) { $0.error = Task.isCancelled ? "Stopped." : error.localizedDescription; $0.status = "" }
             if case ScreenError.gone = error, target == aim { target = .front }
             if case ScreenError.nothing = error, case .display = aim, target == aim { target = .front }
+            if let aloud {                                      // nobody looks at the box: without a picture nothing is asked
+                if let s = error as? ScreenError { aloud(.refused(s.localizedDescription, aloud: s.spoken)) }
+                edit(id) { $0.done = true }; return
+            }
             if case ScreenError.hidden = error {} else { edit(id) { $0.done = true }; return }
         } }
         if Task.isCancelled || watcher.epoch != begun {          // Stop, New, or something was hidden meanwhile
@@ -272,7 +287,14 @@ final class Chat: ObservableObject {
             let rid = Wire.newID()
             let r = try Wire.request(url: url, key: Settings.key, session: session, chat: exchanges, id: rid)
             began(id, turn: rid)
+            var whole = ""
             await Wire.ask(r, named: { [weak self] n in self?.named(id, n) }) { [weak self] ev in
+                switch ev {
+                case .text(let t): whole += t; aloud?(.text(Point.without(whole)))
+                case .retract: whole = ""; aloud?(.retract)
+                case .step(let s): aloud?(.step(s))
+                default: break
+                }
                 if case .text(let t) = ev { self?.later(id, t); return }
                 self?.showText(id)
                 self?.edit(id) { e in

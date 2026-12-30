@@ -293,7 +293,14 @@ final class Voice: ObservableObject {
     private var voiced = false, cut = false, held = false
     private var fetching = 0, voiceTurn = 0, added = 0
     private var dictating = false, micStale = false     // the dictation has begun to listen; another microphone was chosen meanwhile
-    private var later: [String] = []                    // said while Ghost worked and not taken into that request
+    private var later: [(text: String, eyes: Bool)] = []       // said while Ghost worked and not taken into that request
+    /// Answers questions about the screen. They go the private way, with a picture, and are no part of this conversation.
+    var eyes: Chat?
+    var unpoint: () -> Void = {}                                    // the ring of the last answer goes
+    var sight: () -> String = { "Looking at the screen" }           // what it looks at, for the bar
+    @Published private(set) var seeing = false          // the last request was about the screen
+    private var given = "", seenAt = Date.distantPast   // of its answer: what was handed on already; when the last one ended
+    static let remembers: TimeInterval = 600            // after that a question about the screen begins a new conversation
     private var clock: Timer?
     private var byVoice = false, failTone = false, began = 0.0      // of the last request: when it was sent, in seconds since 1970
     private var retry: Task<Void, Never>?
@@ -385,7 +392,8 @@ final class Voice: ObservableObject {
     private func micChanged() { micStale = micOpen || micOpening > 0; refresh() }
 
     /// For the self-test's pictures of the bar: a moment of a conversation, made up.
-    func pose(_ s: State, working w: Bool = false, speaking sp: Bool = false, said q: String = "", reply a: String = "", left l: Double? = nil, level lv: Double = 0) {
+    func pose(_ s: State, working w: Bool = false, speaking sp: Bool = false, said q: String = "", reply a: String = "", left l: Double? = nil, level lv: Double = 0, looks: String? = nil) {
+        seeing = looks != nil; step = looks ?? ""
         state = s; working = w; speaking = sp; said = q; reply = a; left = l; level = lv; answer = a
         let seed: Double = sp ? 5 : 2
         trail = (0..<22).map { (i: Int) -> Double in
@@ -415,13 +423,13 @@ final class Voice: ObservableObject {
         if speaking { voiced = false; hush() } else if listened { rules?.call("drop") } else if working { cancel() }
         note = ""; refresh()
     }
-    func newConversation() { rules?.call("forget"); failTone = false; cancel(); hush(); history = []; session = UUID().uuidString; said = ""; reply = ""; lastReply = ""; answer = ""; past = []; open = false; recent = false }
+    func newConversation() { rules?.call("forget"); rules?.call("fresh"); unpoint(); eyes?.restart(); seeing = false; failTone = false; cancel(); hush(); history = []; session = UUID().uuidString; said = ""; reply = ""; lastReply = ""; answer = ""; past = []; open = false; recent = false }
     /// A typed or dictated request from elsewhere in the app, in the same conversation.
     func ask(_ t: String) { if working { add(t) } else { send(t, spoken: false) } }
     /// One sentence read aloud on request (an answer about the screen).
     func readAloud(_ t: String) { hush(); reply = ""; aside = true; open = false; speakText(rules?.speech(t, first: false, final: true).chunks ?? [], always: true) }
 
-    private func say(_ t: String) {
+    func say(_ t: String) {
         note = t; noteTask?.cancel()
         noteTask = Task { try? await Task.sleep(for: .seconds(t.contains("System Settings") ? 30 : 8)); if !Task.isCancelled, note == t { note = ""; refresh() } }
         refresh()
@@ -434,6 +442,7 @@ final class Voice: ObservableObject {
         func flag(_ f: @escaping @MainActor () -> Bool) -> @convention(block) () -> Bool { { MainActor.assumeIsolated { f() } } }
         func word(_ f: @escaping @MainActor () -> String) -> @convention(block) () -> String { { MainActor.assumeIsolated { f() } } }
         func take(_ f: @escaping @MainActor (String) -> Void) -> @convention(block) (String) -> Void { { s in MainActor.assumeIsolated { f(s) } } }
+        func asked(_ f: @escaping @MainActor (String, Bool) -> Void) -> @convention(block) (String, Bool) -> Void { { s, b in MainActor.assumeIsolated { f(s, b) } } }
         func set(_ f: @escaping @MainActor (Bool) -> Void) -> @convention(block) (Bool) -> Void { { b in MainActor.assumeIsolated { f(b) } } }
         let openMic: @convention(block) () -> JSValue = { [weak self] in MainActor.assumeIsolated { self?.promise {
             // a microphone that does not open ends a dictation: what is said later is a request again
@@ -462,7 +471,7 @@ final class Voice: ObservableObject {
             "wasRead": flag { [weak self] in self?.read ?? false },
             "aloud": word { [weak self] in self?.speaker.aloud.joined(separator: " ") ?? "" },
             "lastReply": word { [weak self] in self?.lastReply ?? "" },
-            "began": moment, "send": take { [weak self] t in self?.send(t) }, "add": take { [weak self] t in self?.byVoice = true; self?.add(t) },
+            "began": moment, "send": asked { [weak self] t, eyes in self?.send(t, eyes: eyes) }, "add": asked { [weak self] t, eyes in self?.byVoice = true; self?.add(t, eyes: eyes) },
             "note": take { [weak self] t in self?.say(t) },
             "cancel": on { [weak self] in self?.cancel() }, "hush": on { [weak self] in self?.hush() },
             "mute": on { [weak self] in guard let self, self.working, self.speaker.busy || self.fetching > 0 || !self.text.isEmpty else { return }; self.cut = true; self.pending = "" },
@@ -506,15 +515,12 @@ final class Voice: ObservableObject {
     // MARK: requests
 
     /// `follow`: asked by the app itself right after a reply (words that waited): that reply goes on being read.
-    private func send(_ t: String, follow: Bool = false, spoken: Bool = true) {
+    private func send(_ t: String, follow: Bool = false, spoken: Bool = true, eyes look: Bool = false) {
         if dictated(t) { return }
+        if look, let eyes { see(t, eyes, follow: follow); return }
         guard let base = Settings.interfaceURL, !Settings.key.isEmpty else { say("Set the dashboard's address and the key in Settings first."); return }
         trace?.append("send: " + t)
-        if !follow { hush() }
-        if !said.isEmpty, !answer.isEmpty { past.append(Turn(said: said, answer: answer)); if past.count > 12 { past.removeFirst() } }
-        aside = false; byVoice = spoken; failTone = false; began = Date().timeIntervalSince1970
-        working = true; said = t; reply = ""; step = ""; text = ""; pending = ""; first = false; read = false; task = ""; turnID = ""; note = ""
-        voiced = speak; cut = false; held = false; added = 0; answer = ""; recent = false
+        begin(t, follow: follow, spoken: spoken); seeing = false
         history.append(["role": "user", "content": t])
         if history.count > 40 { history.removeFirst(history.count - 40) }
         let messages = history, id = session, turn = voiceTurn
@@ -540,6 +546,56 @@ final class Voice: ObservableObject {
         }
         refresh()
     }
+    /// What every request begins with: the bar and the reading start over.
+    private func begin(_ t: String, follow: Bool, spoken: Bool) {
+        unpoint()
+        if !follow { hush() }
+        if !said.isEmpty, !answer.isEmpty { past.append(Turn(said: said, answer: answer)); if past.count > 12 { past.removeFirst() } }
+        aside = false; byVoice = spoken; failTone = false; began = Date().timeIntervalSince1970
+        working = true; said = t; reply = ""; step = ""; text = ""; pending = ""; first = false; read = false; task = ""; turnID = ""; note = ""
+        voiced = speak; cut = false; held = false; added = 0; answer = ""; recent = false
+    }
+    /// A question about the screen: the question box's way, private, with a picture of now, and the answer read aloud.
+    private func see(_ t: String, _ eyes: Chat, follow: Bool) {
+        guard eyes.ready else { say("Set the agent's address and the key in Settings first."); return }
+        trace?.append("look: " + t)
+        begin(t, follow: follow, spoken: true); seeing = true; given = ""; step = sight()
+        let turn = voiceTurn
+        job = Task {
+            for _ in 0..<60 where eyes.working { try? await Task.sleep(for: .milliseconds(50)) }       // one that was stopped is still ending
+            guard voiceTurn == turn, !Task.isCancelled else { return }
+            guard !eyes.working else { finish("The last question about the screen has not ended yet. Ask again."); return }
+            if Date().timeIntervalSince(seenAt) > Voice.remembers { eyes.restart() }
+            var refused = ""
+            eyes.ask(t) { [weak self] h in
+                guard let self, self.voiceTurn == turn else { return }
+                switch h {
+                case .text(let whole): self.step = ""; self.take(whole)
+                case .retract: self.text = ""; self.answer = ""; self.given = ""; self.pending = ""; self.first = false; self.cut = false; self.hush()
+                case .step(let s): self.step = s; self.cut = false
+                case .refused(let why, let aloud): refused = aloud; self.say(why)
+                case .ended(let whole, let error):
+                    self.seenAt = Date()
+                    if !refused.isEmpty { self.refuse(refused) } else { if error.isEmpty { self.take(whole) }; self.finish(error) }
+                }
+            }
+        }
+        refresh()
+    }
+    /// All of the answer so far. Only what is new goes to the voice; the line for the ring was taken out before.
+    private func take(_ whole: String) {
+        guard whole.hasPrefix(given) else { return }
+        let new = String(whole.dropFirst(given.count))
+        given = whole; text = whole; answer = whole
+        if !new.isEmpty { heard(new) }
+    }
+    /// There is no picture: the reason is said, for somebody who does not look at the bar.
+    private func refuse(_ aloud: String) {
+        let why = note
+        text = ""
+        speakText(rules?.speech(aloud, first: false, final: true).chunks ?? [])
+        finish(why); failTone = false
+    }
     /// A piece of the reply as it is written: whole sentences go to the voice.
     private func heard(_ piece: String) {
         if !speaking { reply = String(text.suffix(160)) }
@@ -563,25 +619,31 @@ final class Voice: ObservableObject {
             if !(speak && voiced) { open = true }
             recent = true
         }
-        if answer.isEmpty { if history.last?["role"] == "user" { history.removeLast() } } else { history.append(["role": "assistant", "content": answer]); lastReply = answer }
+        if !seeing { if answer.isEmpty { if history.last?["role"] == "user" { history.removeLast() } } else { history.append(["role": "assistant", "content": answer]) } }
+        if !answer.isEmpty { lastReply = answer } else if seeing { lastReply = "" }
         trace?.append(failure.isEmpty ? "answer: " + answer : "failed: " + failure)
         if speak, byVoice, !failure.isEmpty || answer.isEmpty { failTone = true }      // the clock sounds it, when nothing is read any more
         if !failure.isEmpty { say(failure) } else if answer.isEmpty && !Task.isCancelled { say("The agent sent no answer.") }
         working = false; step = ""; job = nil; task = ""; turnID = ""
         let unread = added > 0; added = 0
-        if !later.isEmpty { let t = later.joined(separator: "\n"); later = []; send(t, follow: true, spoken: byVoice) }
+        if let kind = later.first?.eyes {             // in the order it was said; what goes the same way goes together
+            let now = later.prefix { $0.eyes == kind }.map(\.text); later.removeFirst(now.count)
+            send(now.joined(separator: "\n"), follow: true, spoken: byVoice, eyes: kind)
+        }
         if unread, let base = Settings.interfaceURL {              // said meanwhile, accepted, and never read by the agent
             let id = session, turn = voiceTurn
             Task {
                 let left = await VoiceWire.leftovers(session: id, base: base, key: Settings.key)
                 guard !left.isEmpty, session == id, voiceTurn == turn else { return }
-                if working { later += left } else { send(left.joined(separator: "\n"), follow: true, spoken: byVoice) }
+                if working { later += left.map { ($0, false) } } else { send(left.joined(separator: "\n"), follow: true, spoken: byVoice) }
             }
         }
         refresh()
     }
-    private func add(_ t: String) {
+    private func add(_ t: String, eyes look: Bool = false) {
         if dictated(t) { return }
+        // the agent can not take it into what it does now: a picture belongs to its own question, and a private one takes nothing
+        if look && eyes != nil || seeing { later.append((t, look)); say("Next: “" + (t.count > 80 ? t.prefix(80) + "…" : t) + "”"); return }
         guard let base = Settings.interfaceURL else { return }
         let id = session, turn = voiceTurn
         said = t; voiced = speak; added += 1
@@ -589,16 +651,22 @@ final class Voice: ObservableObject {
             let (path, status) = (try? await VoiceWire.add(t, session: id, base: base, key: Settings.key)) ?? ("queue", "")
             guard session == id, voiceTurn == turn else { return }          // stopped meanwhile: it was for that request
             if path == "status" { say(status); speakText(rules?.speech(status, first: false, final: true).chunks ?? []) }
-            if path == "queue" || path.isEmpty { if working { later.append(t) } else { send(t) } }
+            if path == "queue" || path.isEmpty { if working { later.append((t, false)) } else { send(t) } }
         }
     }
     private func cancel() {
         guard working else { return }
+        rules?.call("stopped"); unpoint()
         let t = task, id = turnID
+        if seeing { job?.cancel() } else
         // without a name yet the stream is kept until the name comes (the interface works on when a client only hangs up)
         if t.isEmpty, id.isEmpty, let j = job { orphan?.job.cancel(); orphan = (voiceTurn, j) } else { job?.cancel() }
         let named = !(t.isEmpty && id.isEmpty)
         voiceTurn += 1; job = nil; later = []
+        if seeing {
+            working = false; step = ""; hush(); say("Stopped."); eyes?.stop()
+            return
+        }
         if history.last?["role"] == "user" { history.removeLast() }
         working = false; step = ""; task = ""; turnID = ""
         hush(); say("Stopped.")

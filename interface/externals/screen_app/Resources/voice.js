@@ -5,7 +5,7 @@
 //
 // host = { openMic() -> Promise<name>, closeMic(), hear(wavBytes, turn) -> Promise<{text, ended}>,
 //          speaking(), sounding(), working(), aloud() -> the last sentences read, lastReply() -> text, wasRead(),
-//          send(text), add(text) (to the request that runs), cancel(), hush(), pause(on), duck(on),
+//          send(text, eyes), add(text, eyes) (to the request that runs; eyes: the question is about the screen), cancel(), hush(), pause(on), duck(on),
 //          mute() (the rest of what is being written is not read; the agent's next step is), silence() (nothing more of
 //          this reply is read), dictating() (the words go to a text field: no rule reads them), refused() (no microphone
 //          permission: "Hey Ghost" goes off), began() -> when the last request was sent (Date.now()), chime(up), fell() (the tone of something that failed), note(text), changed(), retry() }
@@ -14,6 +14,11 @@
 const NO_MORE = /^(?:(?:no|nah|oh|ah|ok|okay|well|actually|sorry) )*(?:(?:nothing|never ?mind|it s nothing|it is nothing|leave it|not now)(?: (?:it|that|then|now|really|thanks|thank you|sorry))*(?: |$))+$/;
 function wantsNothing(text) { return NO_MORE.test(words(text).join(' ').replace(/^ghost | ghost$/g, '')); }
 
+// "Look at my screen, ...": the one way a spoken question gets a picture of the screen. Only at the start, and only this
+// wording: every other one would be a guess, and a wrong guess takes a picture nobody asked for.
+const LOOK = /^\W*(?:(?:please|can you|could you)\W+)*look at (?:my|the|this) screen(?![\p{L}\p{N}])(?!\W+(?:time|saver|shots?|recordings?)(?![\p{L}\p{N}]))/iu;
+const looksAt = (t) => LOOK.test(t), onlyLooks = (t) => looksAt(t) && !words(t.replace(LOOK, '')).some((w) => w !== 'please' && w !== 'ghost');
+
 function createVoice(host) {
   // of something said earlier: the reply is not started again under somebody who talks now
   const goOn = () => { if (!C.capturing()) host.pause(false); };
@@ -21,6 +26,17 @@ function createVoice(host) {
   const dropped = () => { if (keeps && !C.waiting()) { keeps = false; host.note('What you said was dropped.'); } };
   const READ_MS = 10000, TEXT_MS = 20000, MISSES = 3;
   let chat = false, cutIn = false, cutOff = false, over = false, misses = 0, wakes = false, frame = null, lost = null, told = false;
+  // A question about the screen stays with it: what is said in the time to answer is the next one (a new picture, no
+  // phrase again), until "Hey Ghost" or the Talk button begins something else.
+  // calm: when Ghost last worked or read. It is decided when the talk begins, not when its words are known
+  let look = false, phrase = false, calm = 0, resting = null;
+  // the opening alone was said. wants: a time to ask is to open; armed: when it did. It counts for that time only
+  let wants = false, armed = 0;
+  // what was just written down behind the phrase, also where the phrase was not needed: by its words, because an older
+  // sentence may be written down in the middle of a newer one
+  let called = [];
+  const byName = (t) => afterWake(t) !== null || called.some((x) => x && t.startsWith(x));
+  const follows = () => !phrase && (look && (host.working() || host.speaking() || Date.now() - calm <= TEXT_MS) || !!armed && Date.now() - armed <= TEXT_MS);
   // Ghost's last words were a question: "ok, thanks" is the answer to it
   const asks = () => !host.working() && /[?;]\W*$/.test(String(host.lastReply() || '').trim());
   const lastPart = (t) => (String(t).match(/[^.!?…,]+/g) || []).filter((x) => /\p{L}/u.test(x)).at(-1) || '';
@@ -39,20 +55,26 @@ function createVoice(host) {
       if (C.left() != null) host.chime(false);
       return host.working() && chat;
     }
+    const own = afterWake(t); if (own !== null && looksAt(own)) t = own;      // (with "Hey Ghost" switched off nobody took the phrase away)
+    const eyes = looksAt(t) || !!(i.tag && i.tag.eyes) && !byName(t);
+    // the screen is another one by now: no picture of it
+    if (eyes && i.late) { host.note('Heard too late to look at the screen, ask again: “' + t + '”'); host.fell(); return false; }
+    if (onlyLooks(t)) { phrase = false; host.mute(); host.hush(); if (i.once) wants = true; else { armed = Date.now(); host.chime(true); } host.note('What do you want to know about your screen?'); return null; }      // (what runs keeps its own time to answer)
     const working = host.working(); host.mute(); host.hush();
-    if (working) host.add(t); else host.send(t);
+    look = eyes; phrase = false; armed = 0;
+    if (working) host.add(t, eyes); else host.send(t, eyes);
     return true;
   }
 
   const on = {
     openMic: (f, l) => { frame = f; lost = l; return Promise.resolve(host.openMic()).then((name) => ({ name: String(name || ''), close: () => host.closeMic() })); },
-    hear: (wav) => host.hear(new Uint8Array(wav), true),
+    hear: (wav) => Promise.resolve(host.hear(new Uint8Array(wav), true)).then((r) => { const x = afterWake(String(r && r.text || '').trim()); if (x) called.push(x); return r; }),
     speaking: () => !!host.speaking(), working: () => !!host.working(), loud: () => !!(host.loud && host.loud()),
     // through loudspeakers the microphone hears the reply itself: while it is read, and for a moment after, no sound
     // starts anything. Not "stop", not "Hey Ghost": the owner's Esc does (interrupt, below)
     deaf: () => misses >= MISSES || on.loud(),
     // box: these words are for the question box, also when they are written down late
-    tag: () => ({ aloud: String(host.aloud() || ''), box: !!host.dictating() }), speech() { host.pause(true); host.changed(); return on.tag(); },
+    tag() { const a = C.asleep(), g = { aloud: String(host.aloud() || ''), box: !!host.dictating(), eyes: !a && follows() }; called = []; if (a) resting = g; return g; }, speech() { host.pause(true); host.changed(); return on.tag(); },
     nothing(i) { if (i.over && ++misses === MISSES) host.note('The microphone seems to hear the loudspeakers. Stop this reply with the button, and set “Ghost is heard through” to Speakers in Settings.'); host.pause(false); host.changed(); },
     words(t, i) {
       if (i.over && i.after < TALK.echoMs && !isStopWord(t) && !endsReading(t, i.tag.aloud) && isEcho(t, i.tag.aloud)) { host.note('That sounded like Ghost’s own voice, so it was not sent.'); on.nothing(i); return false; }
@@ -88,13 +110,14 @@ function createVoice(host) {
       else { if (/\p{L}/u.test(t) && !(t.trim().includes(' ') && isEcho(t, reply))) host.note('Heard “' + (t.length > 60 ? t.slice(0, 60) + '…' : t) + '” and read on'); return; }
       host.silence(); host.hush(); return true;
     },
-    window() { if (cutIn) return READ_MS; if (!chat || host.working() || host.speaking()) return 0; return host.wasRead() ? READ_MS : TEXT_MS; },
-    opened(early) { cutOff = cutIn; chat = cutIn = false; misses = 0; if (!early) host.chime(true); host.changed(); },
+    window() { if (wants || cutIn) return READ_MS; if (!chat || host.working() || host.speaking()) return 0; return host.wasRead() ? READ_MS : TEXT_MS; },
+    // (who began just before the window opened is in it)
+    opened(early) { phrase = false; armed = wants ? Date.now() : 0; chat = chat && wants; wants = false; if (early && resting) resting.eyes = follows(); cutOff = cutIn; cutIn = false; misses = 0; if (!early) host.chime(true); host.changed(); },
     // the bare phrase gets a sound; with a request behind it the answer is the sign
-    woke(bare) { misses = 0; cutIn = false; if (bare) { host.mute(); host.hush(); host.chime(true); } host.changed(); },
+    woke(bare) { phrase = true; wants = false; armed = 0; misses = 0; cutIn = false; if (bare) { host.mute(); host.hush(); host.chime(true); } host.changed(); },
     dead(name) { host.note((name || 'The microphone') + ' gives only silence. It may be muted: choose another one.'); },
     closed(why, awake, timed) {
-      host.pause(false); cutIn = cutOff = false;
+      host.pause(false); cutIn = cutOff = false; armed = 0;
       if (why === 'reading') chat = true; else if (why === 'owner' || !host.working()) chat = false;
       if (why === 'idle' && timed) host.chime(false);
       if (wakes) { if (!C.asleep()) host.retry(); if (why === 'lost' && awake) host.note('The microphone went away. Ghost listens again when it is back.'); }
@@ -107,17 +130,21 @@ function createVoice(host) {
   return {
     /** A frame of the microphone, and the clock (seconds since the last call). */
     frame(samples, rate) { if (frame) frame(samples, rate); },
-    tick(seconds) { C.tick(seconds); },
+    tick(seconds) { if (host.working() || host.speaking()) calm = Date.now(); C.tick(seconds); },
     micLost() { if (lost) lost(); },
     /** "Hey Ghost" on or off: on, the microphone opens and waits for the phrase. */
     setWake(v) { wakes = !!v; told = false; if (wakes) { if (!C.on() && !C.asleep()) C.open(true); } else if (!C.on()) C.shut(); host.changed(); },
     /** The app tries again after a failure, or with another microphone. */
     again(fresh) { if (fresh && (C.asleep() || !C.on())) C.shut(); if (wakes && !C.on() && !C.asleep()) C.open(true); },
     /** The Talk button: start listening now, or end the conversation (what is being said still counts, what waited does not). */
-    talk() { misses = 0; told = false; if (C.on()) { C.forget(); dropped(); C.close(true); return; } C.open(); host.changed(); },
+    talk() { misses = 0; told = false; if (C.on()) { C.forget(); dropped(); C.close(true); return; } phrase = true; C.open(); host.changed(); },
     /** Esc while Ghost reads through loudspeakers, where words cannot: the reading ends and Ghost listens for what is
      *  wanted instead, as after "stop" said over it. Whatever the agent works on goes on. */
     interrupt() { if (!host.speaking()) return; if (C.asleep()) cutIn = true; chat = false; host.silence(); host.hush(); host.changed(); },
+    /** A new conversation: what is said next is not about the screen. */
+    fresh() { look = wants = false; armed = 0; },
+    /** The request was stopped: nobody waits for an answer, so nothing is listened to after it, least of all for the screen. */
+    stopped() { look = wants = chat = false; armed = 0; },
     /** Stop listening without sending. all: also what waits to be written down. */
     drop(all) { if (all) { C.drop(); dropped(); } if (C.on()) C.close(false); },
     /** Esc, the bar's button, a new conversation: nothing said until now is sent. The listening goes on. */

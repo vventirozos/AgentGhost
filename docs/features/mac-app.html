@@ -62,11 +62,12 @@
   </table></div>
   <p>Below the buttons: <em>Listen for “Hey Ghost”</em>, <em>Read replies aloud</em>, and a choice of microphone and speaker. The microphone line shows a live level, so you can see that the right one is picked.</p>
   <p id="point"><strong>Ghost points.</strong> Ask “where do I turn this off?” and Ghost draws a ring on your screen at the place it means, with a short label. The question box moves out of the way. The ring goes when you click or scroll, or after 20 seconds; <em>Show where</em> under the answer brings it back. You do the clicking.</p>
+  <p id="look"><strong>By voice, with no window open.</strong> Say “Hey Ghost, look at my screen, what is this error?”. Ghost takes one picture, reads the answer to you, and draws the ring when the answer is a place. The bar says at once what it looks at. For the next question just talk: “and the one below it?” takes a new picture, as long as Ghost listens for your reply. “Hey Ghost, …” without those words is an ordinary request again. Say only “Hey Ghost, look at my screen” and it asks what you want to know.</p>
   <p id="text"><strong>Selected text.</strong> Select text in another app, right-click and choose <em>Services → Ask Ghost</em> (or the app's own menu → Services). The question box opens with the text and four one-click questions: Explain, Translate, Shorten, Draft a reply. You can also type your own. Ghost changes nothing in the other app: copy the answer if you want it.</p>
   <p>Two kinds of conversation live in the app, and they are kept apart on purpose:</p>
   <ul>
-    <li><strong>What you say by voice, and what you ask about a file,</strong> is an ordinary request. Ghost remembers it like anything typed on the dashboard, and the dashboard lists the conversation.</li>
-    <li><strong>What you ask about the screen or about selected text</strong> is private. The question, the pictures or the text, and the answer are not kept in Ghost's memory, diary or recordings. The box carries a green “Private” badge.</li>
+    <li><strong>What you say by voice (except “look at my screen”), and what you ask about a file,</strong> is an ordinary request. Ghost remembers it like anything typed on the dashboard, and the dashboard lists the conversation.</li>
+    <li><strong>What you ask about the screen, typed or spoken, or about selected text</strong> is private. The question, the pictures or the text, and the answer are not kept in Ghost's memory, diary or recordings. The box carries a green “Private” badge.</li>
   </ul>
 
   <h2 id="try">Try it</h2>
@@ -114,7 +115,7 @@
     <li>If your words cannot be written down, Ghost keeps them, tries again and sends them when it works, for two minutes. After that they are given up, with a note. Esc, Stop and a new conversation drop them. Three quiet falling notes mean that a spoken request failed.</li>
     <li>After a reply Ghost listens for your next words without the phrase: 10 seconds after a reply it read aloud, 20 after one it only showed.</li>
   </ol>
-  <p>For a screen question the app takes a picture of the front window when you ask and sends it with your question. While the question box is open it shows a preview, renewed every 3 seconds; with the box closed it takes no pictures at all. Pictures live in the app's memory only and are never written to disk. Password managers are never captured, and a window whose title holds a word like “bank” or “incognito” is left out.</p>
+  <p>For a screen question the app takes a picture of the front window when you ask and sends it with your question. While the question box is open it shows a preview, renewed every 3 seconds; with the box closed, and unless you say “look at my screen”, it takes no pictures at all. Pictures live in the app's memory only and are never written to disk. Password managers are never captured, and a window whose title holds a word like “bank” or “incognito” is left out.</p>
 
   <h2 id="where">Where it runs</h2>
   <p>The app runs on your Mac. Everything it needs is on your own network: the agent, the dashboard server, and the speech services behind it. See <a href="voice.html">Voice</a> for those services. Nothing goes to a cloud service.</p>
