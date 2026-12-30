@@ -17,7 +17,7 @@ M = [
      "_BOOLEAN_OPERATOR_RE = re.compile(r'(?<=\\S\\s)(?:OR|AND|or|and)(?=\\s+[^\\s-])')", "_BOOLEAN_OPERATOR_RE = re.compile(r'(?<!\\w)(?:or|and)(?!\\w)', re.IGNORECASE)"),
     ("M3 adjacent-operator strip dropped (dangling or/and left)", S, "    q = _ADJACENT_BOOLEAN_RE.sub(' ', q)              # or/and beside a removed operator\n", ""),
     ("M43 adjacent rule widened to a leading-operator strip", S, "_ADJACENT_BOOLEAN_RE = re.compile(r'(?:(?<!\\w)(?:or|and)\\s+)*\\x00(?:\\s+(?:or|and)(?!\\w))*', re.IGNORECASE)", "_ADJACENT_BOOLEAN_RE = re.compile(r'^\\s*(?:or|and)\\s+|\\x00', re.IGNORECASE)"),
-    ("M4 operator note never built", S, "    if _BOOLEAN_OPERATOR_RE.search(q):\n        found.append(\"OR/AND\")", "    pass"),
+    ("M4 operator note never built", S, "        found.append(\"OR/AND\")", "        pass"),
     ("M5 brace rewrite regardless of the grammar", S, "        if not _grammar_enabled():\n            return text", "        pass"),
     ("M6 prune note dropped", S, "    if n <= 0 or low:\n        return kept, low, \"\"", "    if True:\n        return kept, low, \"\""),
     ("M7 prune log without titles", S, "                   + (\" — hidden: \" + \" | \".join(_dropped[:3]) if _dropped else \"\"),", "                   ,"),

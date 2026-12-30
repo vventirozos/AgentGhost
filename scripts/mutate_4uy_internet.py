@@ -145,7 +145,7 @@ MUT = [
         return ""
     return (f"NOTE: the recency limit''', r'''    return ""
     return (f"NOTE: the recency limit'''),
-    ("N12b win-not-recorded", SE, r'''                        stats["timelimit_ignored_by"] = (engine if timelimit''', r'''                        stats["timelimit_ignored_by"] = (None if timelimit'''),
+    ("N12b win-not-recorded", SE, r'''            stats["timelimit_ignored_by"] = engine if timelimit''', r'''            stats["timelimit_ignored_by"] = None if timelimit'''),
     ("N12c noise-counted", SE, r'''        ok = any(limited.get(k) != plain1.get(k) for k in (set(limited) | set(plain1)) - noise)''', r'''        ok = any(limited.get(k) != plain1.get(k) for k in (set(limited) | set(plain1)))'''),
     # N14 — the dark first wave; the dark page date
     ("N14a grace-never", DW, r'''                grace_end = time.monotonic() + DARK_GRACE_AFTER_ANSWER_S''', r'''                grace_end = None'''),
