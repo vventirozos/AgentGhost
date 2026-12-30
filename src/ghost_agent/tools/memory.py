@@ -7096,6 +7096,26 @@ async def _reset_traces(kw) -> str:
                    "(forget removes one subject from them).")
 
 
+async def _forget_one(category, key, item, prof, memory_system, graph_memory, bus, kw) -> str:
+    """§5BI: ``forget=true`` with a value that is stored: that one goes, with what was written for it, and the others stay."""
+    from . import forget_entry as _FE
+    from ..memory.profile import ProfileMemory as _PM
+    entry = _PM.canonicalize(str(category).strip().lower(), str(key).strip().lower())
+    private = _hidden_unopened(prof, category, key)
+    before = _profile_field_value(prof, *entry)
+    pretty_log("Profile Update", f"forget one value of {'.'.join(entry)}", icon=Icons.USER_ID)
+    res = str(await asyncio.to_thread(prof.remove_item, *entry, item))
+    if not res.startswith("Removed"):
+        return ToolOutcome.failed(res if res.startswith("Error") else f"Error: {res}", reason_code="profile_write_refused")
+    ms = memory_system if memory_system is not None else getattr(bus, "vector", None)
+    await sync_owner_mirrors(*entry, prof, graph_memory if graph_memory is not None else getattr(bus, "graph", None), ms, previous=before)
+    left = _profile_field_value(prof, *entry)
+    left = [str(x) for x in (left if isinstance(left, list) else [left]) if x not in (None, "")]
+    msg = f"Removed that value from {'.'.join(entry)}." + (
+        f" Still stored there: {'; '.join(left)[:300] if not private else len(left)}." if left else " Nothing else is stored there.")
+    return await _FE.after_delete(msg, entry, [item], True, private, prof, memory_system, graph_memory, bus, kw, whole=False)
+
+
 def _all_kept(prof, category, key, before) -> str:
     """§5BI: "my dentist is Dr. Markos now" was filed BESIDE Dr. Kosmas and reported as updated; a new conversation named the old
     one first. The words that say several values stand there now, "" when they do not."""
@@ -7104,7 +7124,7 @@ def _all_kept(prof, category, key, before) -> str:
         return ""
     values = "" if _hidden_unopened(prof, category, key) else f" ({'; '.join(str(x) for x in now)[:300]})"
     return (f" {'BOTH' if len(now) == 2 else f'ALL {len(now)}'} values are stored under {key} now{values}. If the new one takes the "
-            "place of the old, call this again with replace=true.")
+            "place of the old, call this again with replace=true; to erase one, with that value and forget=true.")
 
 
 def _said_again(prof, category, key, value) -> None:
@@ -7156,7 +7176,9 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
     # It is given only when a recall in THIS request already opened the field
     # (the §4WL case: the recalled address saved again); otherwise the wall
     # answers first.
-    _early = not _hidden_unopened(_prof0, category, key)
+    from .forget_entry import yes as _yes
+    _replace, _forget = _yes(kwargs.get("replace")), _yes(kwargs.get("forget"))
+    _early = not _hidden_unopened(_prof0, category, key) and (_replace or not _forget)
     if isinstance(value, str) and value != "" and _early:
         _held = _profile_field_value(_prof0, category, key)
         # a single stored value only, as the check further down always was: a
@@ -7251,9 +7273,15 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
         return msg
 
     # §5BI: the old value is to be forgotten and a new one takes its place, in one call
-    from .forget_entry import yes as _yes
-    _replace, _gone_note = _yes(kwargs.get("replace")), ""
-    if _yes(kwargs.get("forget")) and _profile_field_value(_prof0, category, key) not in (None, "", []):
+    _gone_note, _held_now = "", _profile_field_value(_prof0, category, key)
+    _stored = [str(x) for x in (_held_now if isinstance(_held_now, list) else [_held_now]) if x not in (None, "")]
+    if _forget and not _replace:
+        _is = [x for x in _stored if x.strip().casefold() in (value.strip().casefold(), _anchor_temporal(value).strip().casefold())]
+        if _is:                              # the value that is forgotten, not a new one
+            return await _forget_one(category, key, _is[0], _prof0, memory_system, graph_memory, memory_bus, kwargs)
+    if _forget and len(_stored) > 1:         # which of them is meant is not known: "chess" erased sailing and kept chess
+        _gone_note = " Nothing was erased."
+    elif _forget and _stored:
         _gone_note = "\n" + str(await tool_update_profile(category, key, "", profile_memory, memory_system, graph_memory, memory_bus,
                                                           **{**kwargs, "forget": True}))
     _before = _profile_field_value(_prof0, category, key)

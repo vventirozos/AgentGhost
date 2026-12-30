@@ -43,7 +43,7 @@ def _fp(text) -> str:
 def _words(text) -> List[str]:
     from .profile import _fold
     # one letter keeps its case: the blood type A is not the article
-    return [w if len(w) == 1 else _fold(w) for w in re.findall(r"[^\W_]+", str(text or ""))]
+    return [w if len(w) == 1 else _fold(w) for w in re.findall(r"[^\W_]+[+#]*", str(text or ""))]     # (C++ is not C)
 
 
 def text_fp(text) -> str:
@@ -67,18 +67,52 @@ def value_fp(value) -> list:
 
 
 def value_parts(value) -> List[list]:
-    """The value and, when it is a list in one line ("Vesper, berth 41"), each of its parts."""
+    """The value and, when it is a list in one line ("Vesper, berth 41"), each of its parts. ``[print, words]``; a part that is
+    a bare number carries the other parts too (``[…, longer values, others]``): "Bus 41" is not "Vesper, 41"."""
     parts = [p for p in re.split(r"[,;/()|]+|\s+(?:and|&|–|—)\s+", str(value or "")) if _words(p)]
-    return [value_fp(value)] + ([value_fp(p) for p in parts] if len(parts) > 1 else [])
+    if len(parts) < 2:
+        return [value_fp(value)]
+    return [value_fp(value)] + [value_fp(p) if re.search(r"[^\W\d_]", p) else
+                                [*value_fp(p), [], [value_fp(o) for o in parts if o != p]] for p in parts]
 
 
-def holds(text, vals: Iterable) -> bool:
-    """Does ``text`` hold one of the values, all its words one after the other?"""
+def _inside(value, longer) -> bool:
+    a, b = _words(value), _words(longer)
+    return 0 < len(a) < len(b) and any(b[i:i + len(a)] == a for i in range(len(b) - len(a) + 1))
+
+
+def _besides(parts, texts, live) -> List[list]:
+    """``parts`` (of the values ``texts``), each with the live values that contain it: "speed chess" does not say "chess"."""
+    out = []
+    for part in parts:
+        fp, n, _none, *others = [*part, []] if len(part) == 2 else part
+        longer = [value_fp(x) for x in live if any(value_fp(p)[0] == fp and _inside(p, x) for p in texts)]
+        out.append([fp, n, longer, *others] if longer or others and others[0] else [fp, n])
+    return out
+
+
+def holds(text, vals: Iterable, numbers: bool = True) -> bool:
+    """Does ``text`` hold one of the values, all its words one after the other? ``numbers=False``: not a value that is a bare number."""
     ws = _words(text)
-    for fp, n in vals:
-        if n and any(_fp(" ".join(ws[i:i + n])) == fp for i in range(len(ws) - n + 1)):
+
+    def at(fp, n, words) -> set:
+        return {i for i in range(len(words) - n + 1) if _fp(" ".join(words[i:i + n])) == fp} if n else set()
+    for fp, n, *more in vals:
+        longer, others = (more + [[], []])[:2]
+        found = {i for i in at(fp, n, ws) if numbers or not "".join(ws[i:i + n]).isdigit()}
+        if found and longer:                 # not where it stands inside a longer value that is still stored
+            found = {i for i in found if not any(j <= i and i + n <= j + m for lfp, m in longer for j in at(lfp, m, ws))}
+        if found and others:                 # a bare number: beside another part, in one sentence
+            found = [s for s, _gap in _parts(text) if at(fp, n, _words(s)) and holds(s, others)]
+        if found:
             return True
     return False
+
+
+def spared(sentence, vals) -> bool:
+    """The sentence speaks of a longer value that is still stored, and not of the deleted one inside it."""
+    longer = [x for v in vals if len(v) > 2 for x in v[2]]
+    return bool(longer) and holds(sentence, longer) and not holds(sentence, vals)
 
 
 def _parts(text) -> List[tuple]:
@@ -106,12 +140,12 @@ def without_values(text, vals) -> str:
     return _cut(text, lambda i, _s: i in gone)
 
 
-def without_sentences(text, sents) -> str:
-    return _cut(text, lambda _i, s: text_fp(s) in sents)
+def without_sentences(text, sents, vals=()) -> str:
+    return _cut(text, lambda _i, s: text_fp(s) in sents and not spared(s, vals))
 
 
-def without_numbers(text, numbers) -> str:
-    return _cut(text, lambda i, _s: i in numbers)
+def without_numbers(text, numbers, vals=()) -> str:
+    return _cut(text, lambda i, s: i in numbers and not spared(s, vals))
 
 
 def _flat(text) -> str:
@@ -119,9 +153,12 @@ def _flat(text) -> str:
     return redact_pii(str(text or "")).strip().replace("\n", " ")
 
 
-def message_marks(message, values: Iterable, said: str = "") -> dict:
+def message_marks(message, values: Iterable, said: str = "", parts: Iterable = ()) -> dict:
     """What identifies the message ``values`` (texts) were said in, and which of its sentences said them: those with the
-    owner's clause ``said`` when it is known, those that hold a value, and for "Vesper, berth 41" those with its parts."""
+    owner's clause ``said`` when it is known, those that hold a value, and for "Vesper, berth 41" those with its parts.
+    ``parts``: what is deleted, with the longer values that stay (`_besides`)."""
+    held = list(parts)
+
     def saying(text) -> set:
         clause = " ".join(_words(str(said or "").rstrip("…")))
         parts = [f' {" ".join(_words(p[0]))} ' for p in _parts(text)]
@@ -137,7 +174,7 @@ def message_marks(message, values: Iterable, said: str = "") -> dict:
                 if not any(holds(_parts(text)[i][0], [part]) for i in got):
                     got |= _holders(text, [part])
             got |= one
-        return got
+        return {i for i in got if not spared(_parts(text)[i][0], held)}
     values = list(values)
     numbers, flat = saying(message), _flat(message)
     return {"msg": message_fp(message), "head": head_fp(message),
@@ -279,6 +316,9 @@ def begin(profile_memory, category, key, values, whole: bool, rid: str = "", mes
     values = list(dict.fromkeys(values))
     vals = [v for v in map(value_fp, values) if v[1]]
     parts = [json.loads(x) for x in dict.fromkeys(json.dumps(p) for v in values for p in value_parts(v) if p[1])]
+    if hasattr(profile_memory, "load_raw"):
+        live = [t for sub in (profile_memory.load_raw() or {}).values() if isinstance(sub, dict) for t in texts_of(list(sub.values()))]
+        parts = _besides(parts, [x for v in values for x in [v, *re.split(r"[,;/()|]+|\s+(?:and|&|–|—)\s+", str(v))]], live)
     also = [list(e) for e in also]
     with _LOCK, closing(_conn(path)) as c, c:
         rows = [(r, json.loads(r["marks"])) for r in c.execute("SELECT * FROM origin ORDER BY id")]
@@ -295,7 +335,7 @@ def begin(profile_memory, category, key, values, whole: bool, rid: str = "", mes
                     msgs.setdefault((r["rid"], m["msg"], r["value"]), {**m, "rid": r["rid"], "value": r["value"]})
         msgs = list(msgs.values())
         if rid and str(message or "").strip():
-            msgs.append({"rid": rid, "value": "", "asks": True, "session": str(session or ""), **message_marks(message, values)})
+            msgs.append({"rid": rid, "value": "", "asks": True, "session": str(session or ""), **message_marks(message, values, parts=parts)})
         cur = c.execute("INSERT INTO deletion(at, rid, category, key, whole, vals, parts, also, msgs) VALUES (?,?,?,?,?,?,?,?,?)",
                         (time.time(), str(rid or ""), cat, k, int(bool(whole)), json.dumps(vals), json.dumps(parts),
                          json.dumps(also), json.dumps(msgs)))
@@ -328,6 +368,10 @@ def decided(profile_memory, d: dict, msgs) -> None:
     with _LOCK, closing(_conn(_path(profile_memory))) as c, c:
         c.execute("UPDATE deletion SET done = 2, msgs = ?, parts = ? WHERE id = ?",
                   (json.dumps(msgs), json.dumps(d["parts"]), d["id"]))
+    whole = [p for p in d["parts"] if p[0] in {fp for fp, _n in d["vals"]}]
+    for m in msgs if whole else ():
+        if m.get("asks") and m.get("session"):          # what is said there from now on: `_from_here`
+            leave_out(profile_memory, m["session"], _AFTER + m["msg"], [], whole)
 
 
 def written_after(profile_memory, d: dict) -> List[str]:
@@ -385,6 +429,26 @@ def leave_out(profile_memory, session: str, msg: str, sents, vals) -> None:
                    json.dumps(v + [list(x) for x in vals if list(x) not in v]), time.time()))
 
 
+_AFTER = "after:"                        # a `left_out` row: from this message on, the replies of the conversation
+
+
+def _from_here(c, session=None) -> dict:
+    """``{session: {the message that asked: [(value, the messages that told it again)]}}``."""
+    out: dict = {}
+    for r in c.execute("SELECT * FROM left_out WHERE msg LIKE ?" + (" AND session = ?" if session else ""),
+                       (_AFTER + "%", session) if session else (_AFTER + "%",)).fetchall():
+        out.setdefault(r["session"], {})[r["msg"][len(_AFTER):]] = [(v, {
+            json.loads(o["marks"]).get("msg") for o in c.execute(
+                "SELECT marks FROM origin WHERE value = ? AND at > ? AND marks NOT LIKE '%dropped%'", (v[0], r["at"]))})
+            for v in json.loads(r["vals"])]
+    return out
+
+
+def _unsaid(text, vals) -> str:
+    """A reply without its sentences that repeat a whole forgotten value."""
+    return _cut(text, lambda _i, s: holds(s, vals, numbers=False)) if vals else text
+
+
 def session_view(profile_memory):
     """``view(session id, messages) -> messages`` as recall may quote them, or None when nothing is left out. Never raises."""
     try:
@@ -395,6 +459,7 @@ def session_view(profile_memory):
         with _LOCK, closing(_conn(path)) as c:
             for r in c.execute("SELECT * FROM left_out"):
                 out.setdefault(r["session"], {})[r["msg"]] = (set(json.loads(r["sents"])), json.loads(r["vals"]))
+            after = _from_here(c)
     except Exception as exc:  # noqa: BLE001
         logger.warning("sentences left out of recall: not read (%s: %s)", type(exc).__name__, exc)
         return None
@@ -403,17 +468,20 @@ def session_view(profile_memory):
         marks = out.get(str(session))
         if not marks:
             return messages
-        shown, reply = [], None
+        shown, reply, bound, asked = [], None, [], after.get(str(session), {})
         for m in messages:
             text = m.get("content")
             if isinstance(text, str) and m.get("role") == "user":
-                sents, reply = marks.get(message_fp(text), (None, None))
+                fp = message_fp(text)
+                sents, reply = marks.get(fp, (None, None))
+                bound = [b for b in bound + asked.get(fp, []) if fp not in b[1]]
                 m = {**m, "content": without_sentences(text, sents)} if sents else m
             elif isinstance(text, str) and m.get("role") == "assistant":
                 own = marks.get("reply:" + message_fp(text))
                 for vals in (reply, own[1] if own else None):
                     if vals:
                         m = {**m, "content": without_values(m["content"], vals)}
+                m = {**m, "content": _unsaid(m["content"], [v for v, _told in bound])}
             shown.append(m)
         return shown
     return view if out else None
@@ -428,12 +496,12 @@ def strip_item(profile_memory_dir, item: dict) -> Optional[dict]:
         for d in deletions(_At(profile_memory_dir)) if rid else ():
             for m in d["msgs"]:
                 if m["rid"] == rid and m["sents"]:
-                    left = without_sentences(data.get("user"), m["sents"])
+                    left = without_sentences(data.get("user"), m["sents"], d["parts"])
                     if not left:
                         return None
                     # (the arc's copy of the message: its lines carry "USER: " in front)
                     text = _cut(data.get("text"), lambda _i, s, _m=m: text_fp(
-                        re.sub(r"^\s*USER:\s*", "", s, flags=re.IGNORECASE)) in _m["sents"])
+                        re.sub(r"^\s*USER:\s*", "", s, flags=re.IGNORECASE)) in _m["sents"] and not spared(s, d["parts"]))
                     if "USER:" in str(data.get("text")) and "USER:" not in text:
                         text = "USER: " + text
                     data = {**data, "user": left, "text": text}
@@ -463,13 +531,18 @@ def deleted_since(profile_memory, rid: str, at, text, field: str = "") -> bool:
         return False
 
 
-def without_deleted(profile_memory, rid: str, text) -> str:
+def without_deleted(profile_memory, rid: str, text, reply_in: str = "") -> str:
     """What the request ``rid`` said, as its own diary row and past request may hold it: without the sentences that hold a value
-    it had deleted. Never raises."""
+    it had deleted. ``reply_in``: the text is the agent's reply in this conversation; what was forgotten there earlier is not
+    repeated, until it is stored again. Never raises."""
     try:
         for d in deletions(profile_memory) if rid else ():
             if d["done"] and d["rid"] == str(rid):          # (not decided yet: the rows are cut when it is)
                 text = without_values(text, d["parts"])
+        path = _path(profile_memory) if reply_in else None
+        if path is not None and path.exists():
+            with _LOCK, closing(_conn(path)) as c:
+                text = _unsaid(text, [v for vals in _from_here(c, str(reply_in)).get(str(reply_in), {}).values() for v, told in vals if not told])
     except Exception as exc:  # noqa: BLE001
         logger.warning("deletions not read (%s: %s)", type(exc).__name__, exc)
     return str(text or "")
