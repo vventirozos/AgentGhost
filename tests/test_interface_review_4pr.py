@@ -313,7 +313,7 @@ def test_order_a_post_that_never_left_is_reported_not_resumed():
     """ORDER check (sendMessage is a closure no harness boots): the silent
     resume branch requires a task id."""
     app = _js("app.js")
-    assert "if (currentTaskId && (errMsg.includes('load failed')" in app
+    assert "if (currentTaskId && _connectionLost) {" in app
 
 
 def test_order_a_loaded_workspace_is_saved_after_the_rebind():

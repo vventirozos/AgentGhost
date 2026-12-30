@@ -255,8 +255,7 @@ def test_delete_all_sessions_button():
 
 def test_notifications_watermark_contract():
     js = _read("notifications.js")
-    assert "CONSUMER = 'web-ui'" in js, \
-        "consumer name must be ours — watermarks are per-consumer (Slack keeps its own)"
+    # (the consumer name is per browser since §5BJ: tests/test_5bj_classic_page.py reads it off the wire)
     assert "/api/notifications/pending" in js
     assert "/api/notifications/ack" in js
     assert "data.baseline" in js, "first contact must ack the baseline silently"
@@ -266,7 +265,7 @@ def test_notifications_watermark_contract():
     # vacuous).
     poll = js.split("async function poll", 1)[1].split("function openPanel", 1)[0]
     assert poll.index("fresh.length") < poll.rindex("ack(data.watermark)")
-    assert poll.index("records = [") < poll.rindex("ack(data.watermark)")
+    assert poll.index("write({ list:") < poll.rindex("ack(data.watermark)")
 
 
 # ---------------------------------------------------------------------------

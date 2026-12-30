@@ -343,7 +343,7 @@ globalThis.CustomEvent = class { constructor(t, o) { this.type = t; this.detail 
     def test_update_offer_posts_skip_waiting_only_on_reload_click(self, app_js):
         fn = extract_js_function(app_js, "_offerServiceWorkerUpdate")
         out = eval_js("""
-let _swReloadPending = false;
+let _swReloadPending = false, _swOffer = null;
 const made = [];
 function addMessage(role, text) { const d = { role, text, kids: [], appendChild(c) { this.kids.push(c); } }; made.push(d); return d; }
 globalThis.document = { createElement: (t) => ({ tag: t, on: {}, addEventListener(ev, fn) { this.on[ev] = fn; }, setAttribute() {} }),
@@ -587,6 +587,6 @@ def test_touched_modules_bumped():
     index = (_STATIC / "index.html").read_text()
     app = (_STATIC / "app.js").read_text()
     ws = (_STATIC / "workspace.js").read_text()
-    assert "app.js?v=19.49" in index
-    assert "workspace.js?v=9.18" in app and "matrix_graph.js?v=19.49" in app
+    assert "app.js?v=19.50" in index
+    assert "workspace.js?v=9.19" in app and "matrix_graph.js?v=19.50" in app
     assert "sessions.js?v=7.15" in ws and "status.js?v=8.4" in ws

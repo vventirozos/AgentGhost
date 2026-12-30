@@ -33,7 +33,7 @@ export function initPalette(ctx) {
             // fixed (R3 lens B). 'Agent status' and 'Turn queue…' (the
             // status panel with per-turn Stop/Force) were removed
             // 2026-09-05 at the operator's request, along with the panel.
-            { label: 'Stop MY turn', hint: 'cooperative cancel of this tab\'s turn', run: () => Core.cancelOwnTurn(false) },
+            { label: 'Stop MY turn', hint: 'cooperative cancel of this tab\'s turn', run: () => Core.cancelOwnTurn() },
             { label: 'Toggle voice interrupt', hint: 'talk over spoken replies', run: () => Core.toggleBargeIn() },
             { label: 'Toggle density', hint: 'compact / comfortable', run: toggleDensity },
             // §4UT: the agent's steps above a reply — live (the last few while it works) → folded (one line) → off

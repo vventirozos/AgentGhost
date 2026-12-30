@@ -347,7 +347,7 @@ class TestFallbackAndQuota:
         src = (_STORAGE_SHIM.replace("_mkStorage(0);\nglobalThis.sessionStorage", f"_mkStorage({quota_at});\nglobalThis.sessionStorage")
                + _consts(app_js)
                + _helpers(app_js, "storedSessionId", "_historyKey", "_slimHistoryForStorage",
-                          "_isQuotaError", "saveChatState"))
+                          "_isQuotaError", "_toast", "saveChatState"))
         return eval_js(src + f"""
 const LOCAL_HISTORY_MAX = 2;
 const activeFace = {{}};      // 2026-09-11: saveChatState also feeds the conversation form
@@ -510,7 +510,7 @@ class TestStaticDelivery:
 
 
 def test_touched_modules_bumped(index_html, app_js):
-    assert "app.js?v=19.49" in index_html
-    assert "workspace.js?v=9.18" in app_js and "matrix_graph.js?v=19.49" in app_js
+    assert "app.js?v=19.50" in index_html
+    assert "workspace.js?v=9.19" in app_js and "matrix_graph.js?v=19.50" in app_js
     ws = (_STATIC / "workspace.js").read_text(encoding="utf-8")
     assert "sessions.js?v=7.15" in ws

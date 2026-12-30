@@ -947,12 +947,13 @@ def test_an_error_before_any_reply_text_keeps_the_steps(web):
 
 
 def test_three_failed_resumes_end_the_list(web):
-    """S4 — fails in the old world: after the give-up the list pulsed for ever."""
+    """S4 — fails in the old world: after the give-up the list pulsed for ever. (§5BJ: the give-up hands the
+    turn to the recovery from the saved conversation, which here finds nothing.)"""
     pg = web
     _start(pg)
     _p(pg, {"seq": 1, "tools": {"execute": 1}, "label": "Running execute…", "running": True})
     pg.evaluate("window.__resumeFails = true; window.__kill()")
-    pg.wait_for_function("[...document.querySelectorAll('.message.system')].some(m => /could not reattach/.test(m.textContent))",
+    pg.wait_for_function("[...document.querySelectorAll('.message.system')].some(m => /could not be recovered/.test(m.textContent))",
                          timeout=15_000)
     pg.wait_for_timeout(100)
     s = _state(pg)
