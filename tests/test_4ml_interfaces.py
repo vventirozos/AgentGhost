@@ -561,23 +561,32 @@ def _push_cycles(monkeypatch, sent_per_cycle, cycles):
     monkeypatch.setattr(webpush_notify, "subscription_count", lambda: 1)
     monkeypatch.setattr(webpush_notify, "broadcast_async", bcast)
     asyncio.run(server._notify_push_poller())
-    return acks, server._PUSH_MAX_FAILED_CYCLES
+    return acks
 
 
 def test_a_push_that_reached_nobody_is_not_acked(monkeypatch):
     """Fails where a broadcast that reached 0 subscriptions was acked and
     the records were gone from the push consumer."""
-    acks, limit = _push_cycles(monkeypatch, 0, 3)
-    assert acks == [] and limit > 3
+    assert _push_cycles(monkeypatch, 0, 3) == []
 
 
 def test_an_unreachable_subscription_does_not_freeze_the_consumer(monkeypatch):
-    acks, limit = _push_cycles(monkeypatch, 0, 10)
-    assert acks == [42]          # retried, then given up once — not forever
+    """§5BJ, the owner's choice: given up after 12 hours, not after five minutes. The record here carries no
+    time, so its age counts from when it was first seen."""
+    from types import SimpleNamespace
+    from interface import server
+    assert _push_cycles(monkeypatch, 0, 40) == []
+    t = [0.0]
+
+    def clock():
+        t[0] += 3600.0
+        return t[0]
+    monkeypatch.setattr(server, "time", SimpleNamespace(time=clock))
+    assert _push_cycles(monkeypatch, 0, 400) != []
 
 
 def test_a_delivered_push_is_acked(monkeypatch):
-    acks, _ = _push_cycles(monkeypatch, 1, 1)
+    acks = _push_cycles(monkeypatch, 1, 1)
     assert acks == [42]
 
 

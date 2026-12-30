@@ -6,7 +6,6 @@ import asyncio
 import base64
 import json
 import os
-import signal
 import socket
 import subprocess
 import sys
@@ -74,6 +73,7 @@ def service(tmp_path, monkeypatch):
     monkeypatch.setattr(W, "_SUBS_FILE", tmp_path / "subs.json")
     monkeypatch.setattr(W, "_delivery", "unknown", raising=False)
     monkeypatch.setattr(W, "_sub_warned", False, raising=False)
+    monkeypatch.setattr(W, "_last", {}, raising=False)
     return s
 
 
@@ -208,9 +208,9 @@ def _subscribe(ep, **more):
 def test_only_an_asked_test_sends_and_only_to_this_device(service):
     """Fails where every page load sent an alert, or turning alerts on for one device rang the others."""
     W.add_subscription(_real_sub(APPLE + "other"))
-    assert _subscribe(APPLE + "a") == {"ok": True, "count": 2, "test": None}
+    assert _subscribe(APPLE + "a") == {"ok": True, "count": 2, "test": None, "last": "unknown"}
     assert _subscribe(APPLE + "a", test="yes")["test"] is None and not service.posts
-    assert _subscribe(APPLE + "a", test=True) == {"ok": True, "count": 2, "test": {"sent": True}}
+    assert _subscribe(APPLE + "a", test=True) == {"ok": True, "count": 2, "test": {"sent": True}, "last": "ok"}
     assert [p.url for p in service.posts] == [APPLE + "a"] and W.delivery_state() == "ok"
 
 
@@ -236,6 +236,38 @@ def test_one_refused_test_does_not_outweigh_a_device_that_works(service):
     assert W.delivery_state() == "ok"
 
 
+def test_a_refused_test_speaks_for_the_others_only_when_there_are_none(service, monkeypatch):
+    """Fails where, after a start, the refused test of one phone stopped the notices of every other device."""
+    W.add_subscription(_real_sub(CHROME + "b"))
+    service.answers[APPLE + "a"] = BAD_JWT
+    _subscribe(APPLE + "a", test=True)
+    assert W.delivery_state() == "unknown"
+    agent = _Agent("one")
+    assert len(_poll(monkeypatch, agent, 3)) == 1 and agent.acks == [1]
+    W.remove_subscription(CHROME + "b")                 # the only one, and it worked before
+    W._set_delivery("ok")
+    _subscribe(APPLE + "a", test=True)
+    assert W.delivery_state() == "refused"
+
+
+def test_a_page_is_told_what_the_last_alert_to_its_own_device_met(service):
+    """Fails where a refused phone read "ok" because the computer beside it gets its alerts."""
+    a, b = APPLE + "a", CHROME + "b"
+    assert _subscribe(a)["last"] == _subscribe(b)["last"] == "unknown"
+    service.answers[a] = BAD_JWT
+    W.broadcast("t", "b")
+    assert W.delivery_state() == "ok" and (_subscribe(a)["last"], _subscribe(b)["last"]) == ("refused", "ok")
+    service.default = (503, "")                         # an outage is no answer
+    W.broadcast("t", "b")
+    assert _subscribe(b)["last"] == "ok"
+    service.answers[a] = (201, "")
+    assert _subscribe(a, test=True)["last"] == "ok"
+    service.answers[a] = OTHER_KEY                      # dropped: the page starts anew
+    assert _subscribe(a, test=True)["last"] == "unknown"
+    W.remove_subscription(b)
+    assert _subscribe(b)["last"] == "unknown"
+
+
 def test_a_test_without_an_answer_ends(service, monkeypatch):
     """Fails where the page waited as long as the push service liked."""
     monkeypatch.setattr(W, "TEST_TIMEOUT_S", 0.3)
@@ -255,6 +287,13 @@ def test_a_server_without_a_key_says_so(service, monkeypatch, tmp_path):
     monkeypatch.setattr(W, "_VAPID_FILE", tmp_path / "none.json")
     d = _subscribe(APPLE + "a", test=True)["test"]
     assert d["sent"] is False and d["stale"] is False and "no usable key" in d["reason"]
+
+
+def test_a_server_without_the_push_package_does_not_blame_its_key(service, monkeypatch):
+    """Fails where a missing package read "The server has no usable key for alerts", with a good key in place."""
+    monkeypatch.setitem(sys.modules, "pywebpush", None)
+    d = _subscribe(APPLE + "a", test=True)["test"]
+    assert d["sent"] is False and d["stale"] is False and "pywebpush" in d["reason"] and "key" not in d["reason"]
 
 
 # ── the notices of the agent ────────────────────────────────────────────────
@@ -318,7 +357,35 @@ def test_while_every_send_is_refused_the_server_does_not_pose_as_a_client(servic
     assert agent.asked == 1 and got == [] and agent.acks == []           # kept at the agent, not thrown away
 
 
-@pytest.mark.parametrize("wake", ["a send works", "a new device"])
+def test_a_refused_server_tries_once_an_hour(service, monkeypatch):
+    """Fails where one 403 of the only device ended the notices until a restart: 3000 rounds, none delivered."""
+    W.add_subscription(_real_sub(APPLE + "a"))
+    agent, tries = _Agent("one", "two", "three"), []
+
+    def send(text):
+        tries.append(agent.asked)
+        return 403 if len(tries) < 3 else 201
+    got = _poll(monkeypatch, agent, 241, send=send)
+    # rounds 1, 121 and 241; a refusal ends the round, the other notices are not tried on it
+    assert tries == [1, 2, 3, 3, 3] and [p["body"] for p in got] == ["one", "two", "three"] and agent.acks == [3]
+
+
+def test_a_refusal_met_by_another_alert_pauses_the_questions_too(service, monkeypatch):
+    """Fails where the refusal of a reply's alert left the poller asking twice a minute, as a client that delivers."""
+    W.add_subscription(_real_sub(APPLE + "a"))
+    agent = _Agent()
+
+    def each(i):
+        if i == 3:
+            service.default = BAD_JWT
+            W.broadcast("Ghost", "Reply ready")
+    _poll(monkeypatch, agent, 122, each)
+    assert agent.asked == 2
+    _poll(monkeypatch, agent, 240)
+    assert agent.asked <= 5
+
+
+@pytest.mark.parametrize("wake", ["a send works", "a new device", "the page posts its address again"])
 def test_the_notices_go_out_once_sends_work_again(service, monkeypatch, wake):
     """Fails where the server had to be restarted before an alert came again, or what had waited was lost."""
     W.add_subscription(_real_sub(APPLE + "a"))
@@ -331,7 +398,7 @@ def test_the_notices_go_out_once_sends_work_again(service, monkeypatch, wake):
             if wake == "a send works":
                 W.broadcast("Ghost", "Reply ready")
             else:
-                W.add_subscription(_real_sub(APPLE + "b"))
+                W.add_subscription(_real_sub(APPLE + ("b" if wake == "a new device" else "a")))
     got = _poll(monkeypatch, agent, 9, each)
     texts = [p["body"] for p in got if p["tag"] == "ghost-notify"]
     assert sorted(set(texts)) == ["one", "two"] and agent.acks == [2]
@@ -341,16 +408,135 @@ def test_one_notice_that_fails_holds_back_no_other_and_repeats_none(service, mon
     """Fails where the second of three failed: the first went out ten times more, the third never."""
     W.add_subscription(_real_sub(APPLE + "a"))
     agent = _Agent("one", "two", "three")
-    got = _poll(monkeypatch, agent, 12, send=lambda text: 503 if text == "two" else 201)
-    assert [p["body"] for p in got] == ["one", "three"] and agent.acks[0] == 3
+    down = [True]
+
+    def each(i):
+        down[0] = i < 30
+    got = _poll(monkeypatch, agent, 60, each, send=lambda text: 503 if text == "two" and down[0] else 201)
+    assert [p["body"] for p in got] == ["one", "three", "two"] and agent.acks == [3]
 
 
-def test_a_refusal_after_a_long_outage_throws_nothing_away(service, monkeypatch):
-    """Fails where the tenth try in a row was a refusal, and the notices that wait for a working send were given up."""
+def _clock(monkeypatch):
+    """The server's clock, 30 s a round (call it from `each`)."""
+    t = [time.time()]
+    monkeypatch.setattr(server, "time", SimpleNamespace(time=lambda: t[0], monotonic=time.monotonic))
+
+    def tick(_i):
+        t[0] += 30
+    return tick
+
+
+def test_an_outage_is_tried_again_with_growing_pauses_until_the_notice_is_old(service, monkeypatch, caplog):
+    """Fails where a push service that was down for five minutes cost the notice, or was asked every 30 s for
+    hours, or where a notice stayed for ever and arrived a day late."""
     W.add_subscription(_real_sub(APPLE + "a"))
-    agent, tries = _Agent("one"), []
-    _poll(monkeypatch, agent, 12, send=lambda text: tries.append(1) or (503 if len(tries) < 10 else 403))
-    assert len(tries) == 10 and agent.acks == []
+    agent, tries, now, tick = _Agent("one"), [], [0], _clock(monkeypatch)
+
+    def each(i):
+        now[0] = i
+        tick(i)
+    got = _poll(monkeypatch, agent, 1430, each, send=lambda text: tries.append(now[0]) or 503)
+    assert tries[:7] == [1, 2, 4, 8, 16, 32, 52] and {b - a for a, b in zip(tries[6:], tries[7:])} == {20}
+    assert agent.acks == [] and tries[-1] > 1400                        # 11.9 h
+    got = _poll(monkeypatch, agent, 40, each, send=lambda text: 201)    # a new start; the notice is 12 h old soon
+    assert len(got) == 1 and agent.acks == [1]
+
+
+@pytest.mark.parametrize("timed", [True, False])
+def test_a_notice_nobody_could_be_given_ends_after_twelve_hours_and_the_log_says_so(service, monkeypatch, caplog, timed):
+    """Fails where an address that never answers held back the notices for ever, or dropped them without a word."""
+    W.add_subscription(_real_sub(APPLE + "a"))
+    agent, tick = _Agent("one"), _clock(monkeypatch)
+    if not timed:
+        del agent.notes[0]["ts"]
+    rounds = []
+
+    def each(i):
+        tick(i)
+        rounds.append(len(agent.acks))
+        if i == 1500:
+            agent.add("two", age=-1500 * 30)
+    got = _poll(monkeypatch, agent, 1502, each, send=lambda text: 503 if text == "one" else 201)
+    assert rounds.index(1) in range(1440, 1465) and [p["body"] for p in got] == ["two"]
+    assert caplog.text.count("reached no device in 12 hours") == 1
+
+
+def test_after_an_outage_the_next_one_starts_with_short_pauses(service, monkeypatch):
+    """Fails where the second outage of the day was waited for as long as the end of the first."""
+    W.add_subscription(_real_sub(APPLE + "a"))
+    agent, down, tries, now = _Agent("one"), [True], [], [0]
+
+    def each(i):
+        now[0] = i
+        down[0] = i < 20 or i >= 40
+        if i == 41:
+            agent.add("two")
+    _poll(monkeypatch, agent, 50, each, send=lambda text: tries.append(now[0]) or (503 if down[0] else 201))
+    assert tries == [1, 2, 4, 8, 16, 32, 41, 42, 44, 48]
+
+
+def test_of_a_burst_the_newest_come_and_the_rest_are_counted(service, monkeypatch):
+    """Fails where five of eight went out, the oldest, and the newest three were nowhere mentioned."""
+    W.add_subscription(_real_sub(APPLE + "a"))
+    agent, fail = _Agent(*[f"n{i}" for i in range(8)]), ["and 3 more in the bell"]
+
+    def each(i):
+        if i == 2:
+            agent.add("n8")
+        if i == 5:
+            fail.clear()
+    got = _poll(monkeypatch, agent, 12, each, send=lambda text: 503 if text in fail else 201)
+    # the line failed once: the older ones do not come one by one instead, and nothing goes out twice
+    assert [p["body"] for p in got[:5]] == ["n3", "n4", "n5", "n6", "n7"]
+    assert sorted(p["body"] for p in got[5:]) == ["and 3 more in the bell", "n8"] and agent.acks == [9]
+    assert len({p["key"] for p in got}) == 7
+
+
+def test_exactly_five_are_five_alerts_and_no_line(service, monkeypatch):
+    """Fails where "and 0 more" followed, or the fifth was only counted."""
+    W.add_subscription(_real_sub(APPLE + "a"))
+    got = _poll(monkeypatch, _Agent(*"abcde"), 3)
+    assert [p["body"] for p in got] == list("abcde")
+
+
+def test_quiet_hours_in_the_middle_of_a_batch_repeat_nothing(service, monkeypatch):
+    """Fails where the empty answer of the quiet hours made the server forget what had gone out: it went out twice."""
+    W.add_subscription(_real_sub(APPLE + "a"))
+    agent, quiet, real = _Agent("one", "two"), [False], _Agent.get
+
+    async def get(url, params=None, **kw):
+        if quiet[0]:
+            return httpx.Response(200, json={"enabled": True, "records": [], "watermark": agent.at, "quiet_hours": True})
+        return await real(agent, url, params=params, **kw)
+    agent.get = get
+
+    def each(i):
+        quiet[0] = 2 <= i <= 6
+    got = _poll(monkeypatch, agent, 20, each, send=lambda text: 503 if text == "two" and not agent.acks else 201)
+    assert [p["body"] for p in got] == ["one", "two"] and agent.at == 2
+
+
+@pytest.mark.parametrize("kind, said", [("401", "asking the agent failed: HTTP 401"), ("ack", "acknowledgement failed: HTTP 503"),
+                                        ("away", "asking the agent failed: ConnectError")])
+def test_the_log_says_once_that_the_agent_does_not_answer_and_once_that_it_does(service, monkeypatch, caplog, kind, said):
+    """Fails where an agent that answered 401 for days left no line, or one every 30 seconds."""
+    caplog.set_level("INFO")
+    W.add_subscription(_real_sub(APPLE + "a"))
+    agent, bad, real = _Agent("one"), [True], _Agent.get
+
+    async def get(url, params=None, **kw):
+        if bad[0] and kind == "away":
+            raise httpx.ConnectError("")
+        return httpx.Response(401, json={}) if bad[0] and kind == "401" else await real(agent, url, params=params, **kw)
+    agent.get = get
+
+    def each(i):
+        bad[0] = i < 40
+        agent.ack_status = 503 if bad[0] and kind == "ack" else 200
+    got = _poll(monkeypatch, agent, 60, each)
+    assert len(got) == 1 and agent.acks[-1] == 1
+    lines = [r.getMessage() for r in caplog.records if "poller" in r.getMessage()]
+    assert len(lines) == 2 and said in lines[0] and "works again" in lines[1]
 
 
 def test_a_position_the_agent_could_not_save_repeats_no_alert(service, monkeypatch):
@@ -368,6 +554,21 @@ def test_a_position_the_agent_could_not_save_repeats_no_alert(service, monkeypat
     assert [p["body"] for p in got] == ["one", "two", "three"] and agent.at == 3
 
 
+def test_what_was_acknowledged_is_forgotten(service, monkeypatch):
+    """Fails where the names of what went out were kept for ever: a notice without a time, said again a day later,
+    was taken for the first."""
+    W.add_subscription(_real_sub(APPLE + "a"))
+    agent, tick = _Agent("backup done"), _clock(monkeypatch)
+
+    def each(i):
+        tick(i)
+        if i == 2000:
+            agent.add("backup done")
+        for n in agent.notes:
+            n.pop("ts", None)
+    assert len(_poll(monkeypatch, agent, 2002, each)) == 2
+
+
 def test_the_same_words_twice_are_two_notices(service, monkeypatch):
     """Fails where a second notice with the text of the first was taken for the first."""
     W.add_subscription(_real_sub(APPLE + "a"))
@@ -376,7 +577,7 @@ def test_the_same_words_twice_are_two_notices(service, monkeypatch):
     assert len(got) == 2 and got[0]["key"] != got[1]["key"]
 
 
-def test_what_waited_for_days_is_not_pushed_and_a_nights_notices_are(service, monkeypatch):
+def test_what_waited_for_days_is_not_pushed_and_a_nights_notices_are(service, monkeypatch, caplog):
     """Fails where alerts that work again after weeks brought the weeks along; quiet hours still deliver."""
     W.add_subscription(_real_sub(APPLE + "a"))
     agent = _Agent()
@@ -385,6 +586,22 @@ def test_what_waited_for_days_is_not_pushed_and_a_nights_notices_are(service, mo
     agent.add("last night", age=9 * 3600)
     got = _poll(monkeypatch, agent, 2)
     assert [p["body"] for p in got] == ["last night"] and agent.at == 7
+    assert "given up" not in caplog.text                 # nothing was tried
+
+
+def test_the_line_counts_what_is_not_too_old(service, monkeypatch):
+    """Fails where a line that got through late counted notices from the day before."""
+    W.add_subscription(_real_sub(APPLE + "a"))
+    agent, tick, line = _Agent(), _clock(monkeypatch), [503]
+    agent.add("first", age=12 * 3600 - 300)
+    for i in range(6):
+        agent.add(f"n{i}")
+
+    def each(i):
+        tick(i)
+        line[0] = 503 if i < 20 else 201
+    got = _poll(monkeypatch, agent, 40, each, send=lambda text: line[0] if "more" in text else 201)
+    assert got[-1]["body"] == "and 1 more in the bell" and len(got) == 6
 
 
 # ── the worker of the page ──────────────────────────────────────────────────
@@ -430,8 +647,8 @@ def test_the_dashboard_has_the_offline_page_too():
 globalThis.fetch = async () => { throw new TypeError('offline'); };
 const e = evt({ request: { method: 'GET', url: 'https://ghost.test/dash?x=1', mode: 'navigate' } }); h('fetch', e);
 const r = e.response ? await e.response : null, t = r ? await r.text() : '';
-""", "({ status: r && r.status, said: t.includes('Ghost is unreachable') })")
-    assert out == {"status": 503, "said": True}
+""", "({ status: r && r.status, said: t.includes('Ghost is unreachable'), why: t.includes('restarting') })")
+    assert out == {"status": 503, "said": True, "why": True}       # and a restart is not "you are offline"
 
 
 # ── words when the agent is away ────────────────────────────────────────────
@@ -486,6 +703,18 @@ def test_a_speech_host_that_drops_the_line_is_not_called_the_agent(monkeypatch):
     monkeypatch.setattr(server.voice, "transcribe", broken)
     r = TestClient(server.app).post("/api/stt", headers=AUTH, files={"file": ("a.wav", b"1")})
     assert r.status_code == 502 and "agent" not in r.json()["error"]
+    monkeypatch.setattr(server.voice, "synthesize", broken)
+    r = TestClient(server.app).post("/api/tts", headers=AUTH, json={"text": "hello"})
+    assert r.status_code == 502 and "agent" not in r.json()["error"]
+
+
+@pytest.mark.parametrize("exc, words", [(httpx.ConnectError("All connection attempts failed"), "The agent is unreachable"),
+                                        (httpx.ReadError(""), "The connection to the agent was lost")])
+def test_a_stop_that_cannot_reach_the_agent_says_so_in_words(monkeypatch, exc, words):
+    """Fails where Stop said "All connection attempts failed"."""
+    _agent_answers(monkeypatch, _raises(exc))
+    d = asyncio.run(server._cancel_agent_turn("0123456789abcdef"))
+    assert d["error"].startswith(words)
 
 
 # ── a restart in the middle of a reply ──────────────────────────────────────
@@ -507,11 +736,9 @@ app = s.app
 '''
 
 
-def test_a_restart_cuts_a_running_reply_after_the_grace_and_the_page_can_tell(tmp_path):
-    """Fails where the server closed its port and waited for the last reply to end: the page was unreachable as
-    long as the reply ran. With `--timeout-graceful-shutdown` it goes down in that time; the cut stream has no
-    end marker (a half reply is not taken for a whole one) and the next server answers the page's question
-    about the request with "exists: false", from where it reads the stored conversation."""
+def test_after_a_cut_reply_the_next_server_sends_the_page_to_the_stored_conversation(tmp_path):
+    """Fails where a reply cut by a hard stop looked whole, or the next server claimed to still have it: the page
+    reads the stored conversation only when the answer about the request is "exists: false"."""
     (tmp_path / "cutapp.py").write_text(_APP)
     with socket.socket() as q:
         q.bind(("127.0.0.1", 0))
@@ -523,8 +750,8 @@ def test_a_restart_cuts_a_running_reply_after_the_grace_and_the_page_can_tell(tm
     log = open(tmp_path / "out.txt", "w+")
 
     def start():
-        p = subprocess.Popen([sys.executable, "-m", "uvicorn", "cutapp:app", "--port", str(port),
-                              "--timeout-graceful-shutdown", "1"], env=env, stdout=log, stderr=log)
+        p = subprocess.Popen([sys.executable, "-m", "uvicorn", "cutapp:app", "--port", str(port)],
+                             env=env, stdout=log, stderr=log)
         for _ in range(200):
             try:
                 httpx.get(base + "/api/interface/health", headers=head, timeout=2)
@@ -544,18 +771,15 @@ def test_a_restart_cuts_a_running_reply_after_the_grace_and_the_page_can_tell(tm
             try:
                 for part in r.iter_text():
                     if not text:
-                        first.send_signal(signal.SIGTERM)
-                        t = time.monotonic()
+                        first.kill()
                     text += part
             except httpx.TransportError:
                 cut = True
-        assert first.wait(timeout=10) is not None and time.monotonic() - t < 6
+        first.wait(timeout=10)
         assert "w0" in text and "[DONE]" not in text and cut
         second = start()                                            # the port is free
         assert httpx.get(f"{base}/api/chat/task/{tid}/state", headers=head).json() == {"exists": False}
         assert httpx.get(base + "/api/sessions/s1", headers=head).json() == {"path": "/api/sessions/s1"}
-        log.seek(0)
-        assert "Task was destroyed" not in log.read()
     finally:
         for p in (first, second):
             if p is not None and p.poll() is None:

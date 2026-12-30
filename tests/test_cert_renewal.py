@@ -22,16 +22,23 @@ The restart cases run a fake web client (a python TLS listener whose argv
 matches uvicorn's) under a bash respawn loop standing in for launchd
 KeepAlive.
 
+  * a restart waits while the agent runs a turn (§5BJ: the agent cancels a
+    turn whose web client goes away), is made up for by a later run, and
+    does not wait any more once the served certificate is near its end.
+
 The script lives at the ops-script location (~/Data/AI/bin,
 outside this repo), so every test SKIPS when it is not deployed — same
 convention as tests/test_service_autostart.py.
 """
 
+import http.server
+import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -170,6 +177,7 @@ def env(tmp_path):
         "GHOST_CERT_DIR": str(cert_dir),
         "GHOST_TAILSCALE_BIN": str(stub),
         "GHOST_CERT_RESTART": "0",
+        "GHOST_CERT_AGENT_URL": f"http://127.0.0.1:{_free_port()}",      # no agent there: no turn runs
         "STUB_LOG": str(tmp_path / "stub.log"),
     }
     return cert_dir, e
@@ -360,6 +368,105 @@ class TestRestart:
         r = _run(e, GHOST_CERT_RESTART="1", GHOST_CERT_PORT=str(_free_port()))
         assert r.returncode == 0, r.stdout + r.stderr
         assert "no listener" in r.stdout
+
+
+class _FakeAgent:
+    """`GET /api/turns`: `turns` = the list it answers, or a status. `asked` = the keys it was asked with."""
+
+    def __init__(self, turns, each=None):
+        self.turns, self.asked, me = turns, [], self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                me.asked.append(self.headers.get("X-Ghost-Key"))
+                if each:
+                    each(me)
+                ok = not isinstance(me.turns, int) and self.path == "/api/turns"
+                self.send_response(200 if ok else (me.turns if isinstance(me.turns, int) else 404))
+                self.end_headers()
+                if ok:
+                    self.wfile.write(json.dumps({"turns": me.turns, "running": None, "queued": 0},
+                                                separators=(",", ":")).encode())
+
+            def log_message(self, *a):
+                pass
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def stop(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+@pytest.fixture
+def busy(env, tmp_path):
+    """A web client, an agent, and the script told where both are: ``busy(turns, **env)`` runs it."""
+    with open(RENEWER, encoding="utf-8") as f:
+        if "GHOST_CERT_AGENT_URL" not in f.read():
+            pytest.skip("the deployed script does not wait for a turn yet (§5BJ)")
+    cert_dir, e = env
+    port = _free_port()
+    agent = _FakeAgent([])
+    web = _FakeWebClient(tmp_path, cert_dir, port, respawn=True)
+    (tmp_path / "key").write_text("an-invented-key\n")
+
+    def run(turns, **extra):
+        agent.turns = turns
+        return _run(e, **{"GHOST_CERT_RESTART": "1", "GHOST_CERT_PORT": str(port), "GHOST_CERT_AGENT_URL": agent.url,
+                          "GHOST_CERT_KEY_FILE": str(tmp_path / "key"), "GHOST_CERT_IDLE_WAIT": "2",
+                          "GHOST_CERT_IDLE_POLL": "1", "GHOST_CERT_FORCE_DAYS": "5", **extra})
+    run.agent, run.web, run.port, run.crt = agent, web, port, cert_dir / f"{DOMAIN}.crt"
+    yield run
+    web.stop()
+    run.agent.stop()
+
+
+A_TURN = [{"req_id": "ab12", "running": True, "preview": '{"turns":[]}'}]
+
+
+class TestARunningTurn:
+    @pytest.mark.parametrize("turns", [A_TURN, 401, 500])
+    def test_puts_the_restart_off_and_a_later_run_makes_up_for_it(self, busy, turns):
+        """Fails where the renewal cut the page's connection, and the agent cancelled a long piece of work; or
+        where the next day's run saw the new file, said "not due" and the old certificate stayed until it expired."""
+        old = _fp_served(busy.port)
+        r = busy(turns)
+        assert r.returncode == 0 and "restart put off" in r.stdout, r.stdout + r.stderr
+        assert _listener_pid(busy.port) == busy.web.pid and _fp_served(busy.port) == old != _fp_file(busy.crt)
+        installed = busy.crt.read_bytes()
+        r = busy([])
+        assert r.returncode == 0 and "OK: web client" in r.stdout, r.stdout + r.stderr
+        assert _fp_served(busy.port) == _fp_file(busy.crt) and busy.crt.read_bytes() == installed
+        assert set(busy.agent.asked) == {"an-invented-key"}
+        # and the run after that leaves everything alone
+        pid = _listener_pid(busy.port)
+        r = busy([])
+        assert r.returncode == 0 and "not due" in r.stdout and _listener_pid(busy.port) == pid
+
+    def test_that_ends_while_the_script_waits_is_followed_by_the_restart(self, busy):
+        """Fails where one running turn cost a whole day."""
+        n = []
+
+        def each(agent):
+            n.append(1)
+            if len(n) == 3:
+                agent.turns = []
+        busy.agent.stop()
+        agent = _FakeAgent(A_TURN, each)
+        try:
+            r = busy(A_TURN, GHOST_CERT_AGENT_URL=agent.url, GHOST_CERT_IDLE_WAIT="30")
+        finally:
+            agent.stop()
+            busy.agent = _FakeAgent([])
+        assert r.returncode == 0 and "OK: web client" in r.stdout and len(n) == 3, r.stdout + r.stderr
+        assert r.stdout.count("waiting with the restart") == 1
+
+    def test_does_not_hold_back_a_restart_the_certificate_needs(self, busy):
+        """Fails where an agent that is busy at every run let the certificate expire."""
+        r = busy(A_TURN, GHOST_CERT_FORCE_DAYS="11")            # the served one has 10 days left
+        assert r.returncode == 0 and "restarting now" in r.stdout and "OK: web client" in r.stdout, r.stdout + r.stderr
+        assert _fp_served(busy.port) == _fp_file(busy.crt)
 
 
 def _plist_get(path, key):

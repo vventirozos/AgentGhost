@@ -32,7 +32,7 @@ const OFFLINE_HTML = '<!doctype html><html lang="en"><head><meta charset="utf-8"
     + 'background:#000;color:#e6e9ef;font:15px/1.5 -apple-system,Inter,system-ui,sans-serif;text-align:center;padding:24px}'
     + 'code{font-family:JetBrains Mono,monospace;color:#b894ff}</style></head>'
     + '<body><div><p><strong>Ghost is unreachable.</strong></p>'
-    + '<p>You are offline, or the tailnet is not up yet. Nothing was sent.</p>'
+    + '<p>You are offline, the tailnet is not up yet, or Ghost is restarting. Nothing was sent.</p>'
     + '<p><a href="" style="color:#b894ff">Try again</a></p></div></body></html>';
 
 // Which handler owns a same-origin GET path. Pure; executed under node.

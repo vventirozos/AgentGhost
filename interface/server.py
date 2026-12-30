@@ -1803,8 +1803,11 @@ def _last_user_text(payload) -> str:
         pass
     return ""
 
-_PUSH_MAX_FAILED_CYCLES = 10   # × 30 s: five minutes of retries
-_PUSH_PER_CYCLE = 5
+_PUSH_CYCLE_S = 30
+_PUSH_PER_CYCLE = 5                 # notices pushed one by one; the older ones of a burst become one line
+#: the longest pause between two tries, in cycles: while no push service answers, and while all refuse
+_PUSH_OUTAGE_PAUSE = 600 // _PUSH_CYCLE_S
+_PUSH_REFUSED_PAUSE = 3600 // _PUSH_CYCLE_S
 #: A notice older than this is not pushed, only acknowledged: it is in the bell. Longer than a night of quiet
 #: hours, which hold notices back; short enough that weeks of refused sends do not arrive at once.
 _PUSH_MAX_AGE_S = 12 * 3600.0
@@ -1816,87 +1819,133 @@ def _notice_key(rec: dict) -> str:
         [rec.get("ts"), rec.get("phase"), rec.get("summary")], default=str).encode("utf-8")).hexdigest()[:12]
 
 
-def _notice_is_old(rec: dict, now: float) -> bool:
+def _notice_is_old(rec: dict, first_seen: float, now: float) -> bool:
     ts = rec.get("ts")
-    return isinstance(ts, (int, float)) and now - ts > _PUSH_MAX_AGE_S
+    return now - (ts if isinstance(ts, (int, float)) else first_seen) > _PUSH_MAX_AGE_S
 
 
 async def _notify_push_poller():
     """Forward the agent's notify-severity ledger records as web pushes.
     Own consumer name ('web-push') per the watermark contract — never
     steals records from the Slack bot or the in-page bell. Ack AFTER
-    pushing (the bell's crash-re-serve convention); at most 5 pushes per
-    cycle — overflow records are acked unpushed and stay visible in the
-    bell rather than storming the lock screen.
+    pushing (the bell's crash-re-serve convention), and only when nothing
+    waits any more: a notice that reached no device is tried again, with
+    growing pauses, until it is `_PUSH_MAX_AGE_S` old. Of a burst the newest
+    `_PUSH_PER_CYCLE` go out one by one, the others as one line "and N more
+    in the bell".
 
-    While the push services refuse every send, it does not ask at all: the
+    While the push services refuse every send it asks once an hour only: the
     agent takes a client that asks for one that delivers, and told the owner
-    a notice was on its way to a phone that never got one (§5BJ). It asks
-    again once a send works (a reply-ready push, a test) or a new device
-    subscribes; the notices wait at the agent meanwhile."""
+    a notice was on its way to a phone that never got one (§5BJ). Any sign
+    that a send may work (`webpush_notify.wakes`) ends a pause."""
     consumer = "web-push"
-    failed_cycles = 0   # §4ML: undelivered cycles in a row (bounded retry)
-    pushed: set = set()  # notices of the batch not yet acknowledged that did go out: never sent twice
+    wait = 0             # cycles still to sit out
+    refused = False
+    failed = 0           # tries in a row that left a notice undelivered
+    woke = webpush_notify.wakes()
+    # of the notices not yet acknowledged, by key:
+    done: set = set()    # went out, or too old: never sent (again)
+    seen: dict = {}      # first seen here, for one without a time of its own
+    in_bell: set = set()     # the older ones of a burst: named in one line
     last_acked = None  # skip re-acking an unchanged watermark: an idle
     # ledger otherwise gets notify_consumers.json rewritten every 30s
     # around the clock, killing that file's mtime staleness diagnostic
     # (the Slack poller documents removing exactly this churn).
+    trouble = None       # (question, what came back): logged when it changes, not every cycle
+
+    async def ask(what, call):
+        """The agent's 200 answer to ``call``, or None."""
+        nonlocal trouble
+        r = None
+        try:
+            r = await call
+            now = None if r.status_code == 200 else (what, f"HTTP {r.status_code}")
+        except httpx.HTTPError as e:
+            now = (what, type(e).__name__)      # its str() is often ""
+        if now and now != trouble:
+            logger.warning("notify push poller: %s failed: %s. Alerts of the agent's notices wait.", *now)
+            trouble = now
+        elif now is None and trouble and trouble[0] == what:
+            logger.info("notify push poller: %s works again (was: %s)", *trouble)
+            trouble = None
+        return None if now else r
+
+    async def push(title, body, key):
+        return await webpush_notify.broadcast_async(title, body, url=_PUSH_CLICK_URL, tag="ghost-notify", key=key)
+
     while True:
         try:
-            await asyncio.sleep(30)
-            if webpush_notify.subscription_count() == 0 or webpush_notify.delivery_state() == "refused":
+            await asyncio.sleep(_PUSH_CYCLE_S)
+            if webpush_notify.subscription_count() == 0:
+                continue
+            before, refused = refused, webpush_notify.delivery_state() == "refused"
+            if webpush_notify.wakes() != woke:
+                woke, wait = webpush_notify.wakes(), 0
+            elif refused and not before:
+                wait = _PUSH_REFUSED_PAUSE      # a reply-ready push met the refusal
+            if wait > 0:
+                wait -= 1
                 continue
             client = _get_http_client()
-            r = await client.get(
+            r = await ask("asking the agent", client.get(
                 "http://localhost:8000/api/notifications/pending",
-                params={"consumer": consumer, "limit": 20},
-                headers=_agent_headers(None), timeout=10.0)
-            if r.status_code != 200:
+                params={"consumer": consumer, "limit": 200},
+                headers=_agent_headers(None), timeout=10.0))
+            if r is None:
                 continue
+            if refused:
+                wait = _PUSH_REFUSED_PAUSE - 1
             data = r.json()
             if not data.get("enabled"):
                 continue
             records = [] if data.get("baseline") else (data.get("records") or [])
-            # §4ML: ack only what reached a subscription. A broadcast that
-            # reached 0 of N (a push service down, a broken VAPID key) used
-            # to be acked anyway — the records were gone from this consumer
-            # though no lock screen ever showed them. Unacked, they are
-            # retried next cycle (the Slack consumer's contract).
-            batch = [rec for rec in records if not _notice_is_old(rec, time.time())][:_PUSH_PER_CYCLE]
-            for rec in batch:
+            now, fresh, expired = time.time(), {}, 0
+            for rec in records:
                 key = _notice_key(rec)
-                if key in pushed:
+                if key in done:
                     continue
-                if await webpush_notify.broadcast_async(
-                        f"Ghost — {str(rec.get('phase', 'event')).upper()[:40]}",
-                        str(rec.get("summary", ""))[:300],
-                        url=_PUSH_CLICK_URL, tag="ghost-notify", key=key):
-                    pushed.add(key)
+                if _notice_is_old(rec, seen.get(key, now), now):
+                    expired += key in seen
+                    done.add(key)
+                    in_bell.discard(key)
+                else:
+                    seen.setdefault(key, now)
+                    fresh[key] = rec
+            if expired:
+                logger.warning("notify push poller: %d notice(s) reached no device in %d hours: given up "
+                               "(they are in the bell)", expired, _PUSH_MAX_AGE_S // 3600)
+            single = [key for key in fresh if key not in in_bell]
+            in_bell.update(single[:-_PUSH_PER_CYCLE])
+            for key in single[-_PUSH_PER_CYCLE:]:
+                rec = fresh[key]
+                if await push(f"Ghost — {str(rec.get('phase', 'event')).upper()[:40]}",
+                              str(rec.get("summary", ""))[:300], key):
+                    done.add(key)
                 elif webpush_notify.delivery_state() == "refused":
                     break
-            undelivered = [rec for rec in batch if _notice_key(rec) not in pushed]
-            if undelivered and webpush_notify.delivery_state() == "refused":
-                continue        # they wait at the agent until a send can work
+            else:
+                if in_bell and await push("Ghost", f"and {len(in_bell)} more in the bell",
+                                          "more-" + max(in_bell)):
+                    done |= in_bell
+                    in_bell.clear()
+            if any(key not in done for key in fresh):
+                failed += 1
+                refused = webpush_notify.delivery_state() == "refused"
+                wait = (_PUSH_REFUSED_PAUSE if refused else min(2 ** min(failed - 1, 10), _PUSH_OUTAGE_PAUSE)) - 1
+                continue        # §4ML: unacknowledged, they are served again
+            failed = 0
             watermark = data.get("watermark", 0)
-            if undelivered:
-                failed_cycles += 1
-                if failed_cycles < _PUSH_MAX_FAILED_CYCLES:
-                    continue
-                # a push service that stays unreachable must not freeze this
-                # consumer forever: give up on THESE records, say so, move on
-                logger.warning("notify push poller: %d record(s) undelivered after %d cycles — "
-                               "acknowledged without a push (they stay in the bell)",
-                               len(undelivered), failed_cycles)
-            failed_cycles = 0
             if records or data.get("baseline") or watermark != last_acked:
-                resp = await client.post(
+                resp = await ask("the acknowledgement", client.post(
                     "http://localhost:8000/api/notifications/ack",
                     json={"consumer": consumer, "watermark": watermark},
-                    headers=_agent_headers(None), timeout=10.0)
-                if resp.status_code != 200:
+                    headers=_agent_headers(None), timeout=10.0))
+                if resp is None:
                     continue
                 last_acked = watermark
-            pushed.clear()
+                if records:         # an empty answer (quiet hours) acknowledges none of those that wait
+                    done.clear()
+                    seen.clear()
         except asyncio.CancelledError:
             return
         except Exception as e:
@@ -2470,7 +2519,8 @@ async def push_subscribe(request: Request):
         return _err_json(400, "Malformed push subscription.")
     # `"test": true` (the owner has just turned alerts on): one alert to this address, and what became of it
     test = await webpush_notify.send_test_async(sub["endpoint"]) if body.get("test") is True else None
-    return {"ok": True, "count": webpush_notify.subscription_count(), "test": test}
+    return {"ok": True, "count": webpush_notify.subscription_count(), "test": test,
+            "last": webpush_notify.last_outcome(sub["endpoint"])}
 
 @app.post("/api/push/unsubscribe", dependencies=[Depends(verify_interface_key)])
 async def push_unsubscribe(request: Request):

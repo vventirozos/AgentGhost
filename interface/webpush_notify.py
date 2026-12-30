@@ -148,6 +148,31 @@ def _set_delivery(state: str) -> None:
     _delivery = state
 
 
+#: address -> "ok" / "refused": the last answer of its push service since the start. An outage is no answer.
+_last: Dict[str, str] = {}
+_wakes = 0
+
+
+def last_outcome(endpoint: str) -> str:
+    """What the last send to this address met: "ok", "refused" or "unknown"."""
+    return _last.get(endpoint, "unknown")
+
+
+def _note_outcome(endpoint: str, outcome: str) -> None:
+    global _wakes
+    if outcome == "sent":
+        _last[endpoint] = "ok"
+        _wakes += 1
+    elif outcome in ("refused", "mismatch"):
+        _last[endpoint] = "refused"
+
+
+def wakes() -> int:
+    """Grows with every sign that a send may work now: a page posted its address, or a send got through. The
+    notice poller, waiting after a refusal or an outage, tries at once when it has grown."""
+    return _wakes
+
+
 def can_send() -> bool:
     """Can this process ACTUALLY send a push right now?
 
@@ -161,11 +186,7 @@ def can_send() -> bool:
     signal was left on the weaker condition (R2 lens A)."""
     if public_key() is None:
         return False
-    try:
-        from pywebpush import webpush  # noqa: F401
-    except ImportError:
-        return False
-    return _vapid_key_object() is not None
+    return _have_pywebpush() and _vapid_key_object() is not None
 
 
 def _vapid_key_object():
@@ -394,6 +415,8 @@ def add_subscription(subscription: Dict[str, Any], page: Any = None) -> bool:
             subscription["page"] = target
         subs[endpoint] = subscription
         _save_subs(subs)
+        global _wakes
+        _wakes += 1
         if old is None and _delivery == "refused":
             _set_delivery("unknown")      # a device not tried yet: the sends start again
     return True
@@ -408,6 +431,7 @@ def remove_subscription(endpoint: str) -> bool:
         if endpoint in subs:
             subs.pop(endpoint)
             _save_subs(subs)
+            _last.pop(endpoint, None)
             if not subs:
                 _set_delivery("unknown")
             return True
@@ -500,10 +524,19 @@ def _drop(endpoints: List[str]) -> None:
             return                # prune later; never rewrite from a bad read
         for ep in endpoints:
             fresh.pop(ep, None)
+            _last.pop(ep, None)
         try:
             _save_subs(fresh)
         except OSError as e:      # the sends happened: raised, the caller took them for failed and sent again
             logger.warning("webpush: dead subscriptions not removed: %s: %s", type(e).__name__, e)
+
+
+def _have_pywebpush() -> bool:
+    try:
+        from pywebpush import webpush  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 def _ready_signer(subs: Dict[str, Any]):
@@ -514,9 +547,7 @@ def _ready_signer(subs: Dict[str, Any]):
     if vapid_config() is None:
         logger.warning("webpush: %d subscription(s) but NO VAPID config — push is off", len(subs))
         return None
-    try:
-        from pywebpush import webpush  # noqa: F401
-    except ImportError:
+    if not _have_pywebpush():
         logger.warning("webpush: pywebpush not installed — push disabled")
         return None
     signer = _vapid_key_object()
@@ -550,6 +581,7 @@ def broadcast(title: str, body: str, *, url: str = "/", tag: str = "", key: str 
             continue
         outcomes[endpoint] = _send_one(signer, endpoint, sub,
                                        _payload_for(sub, title, body, url, tag, key), _PUSH_TIMEOUT_S)[0]
+        _note_outcome(endpoint, outcomes[endpoint])
     results = list(outcomes.values())
     sent = results.count("sent")
     if sent == 0:
@@ -578,6 +610,7 @@ _TEST_REASONS = {
     "refused": "The push service refuses this server",
     "failed": "The push service did not take the alert",
     "off": "The server has no usable key for alerts.",
+    "nolib": "The server cannot send alerts: its Python package pywebpush is missing.",
     "slow": "The push service did not answer in time.",
 }
 
@@ -595,20 +628,22 @@ def _test_answer(outcome: str, detail: str = "") -> Dict[str, Any]:
 def send_test(endpoint: str) -> Dict[str, Any]:
     """One alert to THIS stored address; the answer says whether the push service took it. BLOCKING."""
     with _lock:
-        sub = _load_subs_or_empty().get(endpoint)
+        subs = _load_subs_or_empty()
+    sub = subs.get(endpoint)
     if not isinstance(sub, dict) or not _push_endpoint_allowed(endpoint):
         return _test_answer("gone")
     signer = _ready_signer({endpoint: sub})
     if signer is None:
-        return _test_answer("off")
+        return _test_answer("off" if _have_pywebpush() else "nolib")
     outcome, detail = _send_one(
         signer, endpoint, sub,
         _payload_for(sub, "Ghost", "Alerts work on this device.", "/", "ghost-test", ""),
         min(_PUSH_TIMEOUT_S, TEST_TIMEOUT_S))
+    _note_outcome(endpoint, outcome)
     if outcome == "sent":
         _set_delivery("ok")
-    elif outcome == "refused" and _delivery != "ok":
-        _set_delivery("refused")              # one device's refusal does not outweigh another that works
+    elif outcome == "refused" and len(subs) == 1:
+        _set_delivery("refused")              # with other devices stored it says nothing about them
     elif outcome in ("gone", "mismatch"):
         _drop([endpoint])                     # the page subscribes anew and posts the new address
     return _test_answer(outcome, detail)
