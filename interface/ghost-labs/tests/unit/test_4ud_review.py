@@ -1265,10 +1265,20 @@ def test_fc_a_folder_put_is_rebuilt_from_checked_entries(env):  # noqa: F811
     c = _member(m, "lab_t")
     got = {}
     c.put_archive = lambda path, data: got.update(path=path, data=data) or True
+    real, moved = c.exec_run, {}
+
+    def run(cmd, **k):                          # §5BJ: files are sent under a name beside their place, then moved
+        if cmd[:3] == ["sh", "-c", L.MOVE_SH]:
+            moved.update(zip(cmd[4::2], cmd[5::2]))
+        return real(cmd, **k)
+    c.exec_run = run
     out = _put(m, [("./a.txt", b"A"), ("sub", None), ("sub/b.bin", b"BB"), ("sub/./c", b"")])
     assert out == {"lab_id": "lab_t", "member": "m1", "path": "/srv/app", "entries": 4, "bytes": 3}
-    assert got["path"] == "/srv/app" and ["mkdir", "-p", "/srv/app"] in c.exec_log
-    names = _names(got["data"])
+    # the archive holds the real paths (links of the member followed), so it is unpacked at the root
+    assert got["path"] == "/" and ["mkdir", "-p", "--", "/srv/app"] in c.exec_log
+    names = {moved.get("/" + n, "/" + n)[len("/srv/app/"):]: v for n, v in _names(got["data"]).items()
+             if n.startswith("srv/app/")}
+    assert len(names) == len(_names(got["data"]))
     assert set(names) == {"a.txt", "sub", "sub/b.bin", "sub/c"}
     assert names["a.txt"][1] == 0o755 and names["a.txt"][2] == 0 and names["a.txt"][3] == b"A"      # no setuid bit, root
     assert names["sub"][0] == _tarfile.DIRTYPE and names["sub/b.bin"][3] == b"BB"
@@ -1381,7 +1391,7 @@ def test_fc_a_kept_lab_s_folders_are_the_owner_s_through_the_app(kept, env, orig
     cl = _api(env)
     r = cl.put("/v1/labs/lab_k/tree", json={"member": "m1", "path": "/srv/x",
                                             "archive_b64": _b64.b64encode(_tar([("a", b"x")])).decode()}, headers=_h(origin))
-    assert r.status_code == put_status and (puts == ["/srv/x"]) is (put_status == 200)
+    assert r.status_code == put_status and (puts == ["/"]) is (put_status == 200)
     g = cl.get("/v1/labs/lab_k/tree", params={"member": "m1", "path": "/root/out"}, headers=_h(origin))
     assert g.status_code == get_status
     if get_status == 200:
@@ -1887,7 +1897,7 @@ def test_r4_the_commands_own_shell_takes_its_stdin_and_deletes_the_file_first(en
         seen["file"] = p
 
     def create(cid, argv, **kw):
-        inner = shlex.split(argv[-1].split("exec setsid -w sh -c ", 1)[1])[0]
+        inner = shlex.split(argv[-1].split("setsid -w sh -c ", 1)[1])[0]
         seen["inner"] = inner.replace("/run/ghost-exec", str(tmp_path))
         raise RuntimeError("stop after create")          # the command is run below, in a real shell
     m._put_bytes = put
@@ -1992,7 +2002,7 @@ def test_r6_the_shell_takes_its_stdin_before_it_writes_its_pid_file(env):  # noq
     c.exec_run = lambda *a, **k: SimpleNamespace(exit_code=0, output=b"")
 
     def create(cid, argv, **kw):
-        seen["inner"] = shlex.split(argv[-1].split("exec setsid -w sh -c ", 1)[1])[0]
+        seen["inner"] = shlex.split(argv[-1].split("setsid -w sh -c ", 1)[1])[0]
         raise RuntimeError("stop")
     m.docker.api.exec_create = create
     with pytest.raises(RuntimeError):

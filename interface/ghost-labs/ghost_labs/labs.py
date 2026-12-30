@@ -34,10 +34,10 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from . import config as C
-from . import net, redact
+from . import cleaning, net, redact
 from . import templates as T
 from .errors import LabError
 from .ports import Ports
@@ -67,7 +67,6 @@ CANCEL_CONFIRM_S = 8.0
 LOCK_WAIT_S = 30.0
 MEM_HEADROOM_MB = 512       # MemAvailable a create leaves to the host
 STATS_DEADLINE_S = 5.0      # one overall budget for the eviction's docker stats calls (docker's own: 300 s)
-POOLS = ("disposable", "kept")
 READY_CHECKS: Dict[str, Callable[[str], bool]] = {}
 
 
@@ -111,11 +110,65 @@ def clamp_idle(body: Dict[str, Any], default: int, cap: int) -> Tuple[int, bool]
     return min(want, int(cap)), want > int(cap)
 
 
-def _tail_keep(chunks: deque, cap: int) -> Tuple[bytes, bool]:
-    data = b"".join(chunks)
-    if len(data) > cap:
-        return data[-cap:], True
-    return data, False
+def is_not_found(e: BaseException) -> bool:
+    """Docker said "no such container / network" — not a slow or failing Docker, which must never read as "gone"."""
+    return getattr(getattr(e, "response", None), "status_code", None) == 404 or type(e).__name__ == "NotFound"
+
+
+#: Docker loses output: a command that ends within a few milliseconds can answer exit 0 with nothing, or without the
+#: end of a long output (about 1 in 100 on a busy host). A program that stays this long after its last word never did
+LINGER_S = 0.05
+
+
+def exec_read(c, argv: List[str], whole: Callable[[bytes], bool] = bool, **kw):
+    """``c.exec_run`` of a command that only LOOKS, asked up to three times while it says exit 0 and ``whole`` says
+    the output is not all there (by default: empty). The last answer is returned as it is: the caller decides."""
+    for i in range(3):
+        r = c.exec_run(argv, **kw)
+        if r.exit_code != 0 or whole(r.output or b""):
+            break
+        time.sleep(0.02 * (i + 1))
+    return r
+
+
+#: the last bytes of a read whose output may be empty by right (a log): without it something was lost
+END_MARK = b"\n--ghost-end--"
+
+
+def exec_read_all(c, script: str) -> bytes:
+    """The output of a sh script that only looks and may rightly print nothing."""
+    out = exec_read(c, ["sh", "-c", f"{script} ; printf '\\n--ghost-end--'"], lambda b: b.endswith(END_MARK)).output or b""
+    return out[:-len(END_MARK)] if out.endswith(END_MARK) else out
+
+
+#: the name a file has while it is being written, beside its place
+PUT_TMP = ".ghost-put-"
+#: moves pairs of names (from, to); a name that is a folder by now is refused, never filled (-T). Then each folder is
+#: cleared of what a put left there that could not clean up itself (the service was killed); ctime, for the mtime of
+#: a sent file is its sender's
+MOVE_SH = ('d=-; while [ $# -gt 1 ]; do mv -fT -- "$1" "$2" || exit 1; if [ "$d" != "${2%/*}" ]; then d="${2%/*}"; '
+           f"find \"${{d:-/}}\" -maxdepth 1 -name '{PUT_TMP}*' -cmin +60 -delete 2>/dev/null; fi; shift 2; done; exit 0")
+
+#: what stands at each path (its links already followed): d folder, f file, x a device/pipe/socket, n nothing.
+#: Shell built-ins only, no program per path: a folder put asks for up to 2000
+KIND_SH = ('for t; do if [ -d "$t" ]; then k=d; elif [ -f "$t" ]; then k=f; '
+           'elif [ -e "$t" ] || [ -L "$t" ]; then k=x; else k=n; fi; printf "%s" "$k"; done')
+#: bytes of paths in one exec (its arguments; the kernel's limit for all of them is 2 MB)
+RESOLVE_CHUNK = 256 * 1024
+
+
+def _chunks(rows: List[Tuple[str, ...]]) -> Iterator[List[Tuple[str, ...]]]:
+    """Rows of paths in groups that fit into the arguments of one exec."""
+    part: List[Tuple[str, ...]] = []
+    size = 0
+    for row in rows:
+        part.append(row)
+        size += sum(len(x.encode("utf-8", "surrogateescape")) + 9 for x in row)
+        if size >= RESOLVE_CHUNK:
+            yield part
+            part, size = [], 0
+    if part:
+        yield part
 
 
 class LabLock:
@@ -329,6 +382,7 @@ class Manager:
         # It may be taken with any other lock held or none; nothing else is acquired while it is held.
         self.gateway_lock = threading.Lock()
         self.firewall_state = "unknown"
+        self._unpublished_ports: set = set()    # ports whose publishing did not get an answer (publish_again)
         self._reap_warned: set = set()          # agent D4 r6: (lab, code) said once, then debug
         self.actions = _NullActions()
         self.kept = None
@@ -400,13 +454,22 @@ class Manager:
                        hint="use one of the listed members", members=[m["name"] for m in self.store.members(lab_id)])
 
     def container(self, lab_id: str, member: str):
-        return self.docker.containers.get(self.container_name(lab_id, member))
+        try:
+            return self.docker.containers.get(self.container_name(lab_id, member))
+        except Exception as e:  # noqa: BLE001
+            if not is_not_found(e):
+                raise
+            row = self.store.lab(lab_id)
+            raise LabError("not_ready", f"member {member} of lab {lab_id} has no container on the labs host",
+                           hint=("start the app (or restart it): that builds the member again on its /data"
+                                 if row and row["lifetime"] == "kept" else "create a new lab"), state="missing") from e
 
     @staticmethod
     def container_name(lab_id: str, member: str) -> str:
         return f"ghost-lab-{lab_id}-{member}"
 
     def touch(self, lab_id: str, origin: str) -> None:
+        """Used now. Origin "visitor" (somebody opened its published page) moves the idle clock only."""
         now = time.time()
         fields: Dict[str, Any] = {"last_used_at": now}
         if origin == "owner":
@@ -416,9 +479,8 @@ class Manager:
     # ----------------------------------------------------------- budget
     @staticmethod
     def pool_of(lab: Dict[str, Any]) -> str:
-        """The RAM pool a lab counts in: kept labs, and the rehearsal twin (lifetime disposable, pool "kept",
-        review 11-05 #4: it was checked against the kept pool and then counted in the disposable one)."""
-        return "kept" if lab["lifetime"] == "kept" or (lab.get("pool") or "") == "kept" else "disposable"
+        """The RAM pool a lab counts in."""
+        return "kept" if lab["lifetime"] == "kept" else "disposable"
 
     def _used(self) -> Dict[str, int]:
         used = {"kept": 0, "disposable": 0}
@@ -433,12 +495,8 @@ class Manager:
         return {"total": total, "kept": kept, "disposable": max(0, total - kept)}
 
     def _disposable_labs(self) -> List[Dict[str, Any]]:
-        """The labs of the disposable pool (max_labs counts these; the twin is not one)."""
+        """The labs of the disposable pool (max_labs counts these)."""
         return [l for l in self.store.labs() if self.pool_of(l) == "disposable"]
-
-    def _mem_in_use_mb(self, lab_id: str) -> int:
-        """What evicting the lab gives back to MemAvailable, in MB (see _mem_in_use_many)."""
-        return self._mem_in_use_many([lab_id])[lab_id]
 
     def _container_mem_bytes(self, lab_id: str, member: str) -> int:
         """One container's cgroup usage less ALL its file page cache (active + inactive; review r13 A:
@@ -594,10 +652,8 @@ class Manager:
                            needed_mb=need_mb, available_mb=max(0, b["disposable"] - used["disposable"]),
                            pool="disposable", live_labs=labs, **({"evicted": evicted} if evicted else {}))
 
-    def check_kept_capacity(self, need_mb: int, new_containers: bool = True) -> List[Dict[str, str]]:
-        """The kept pool must take need_mb. new_containers: they don't exist yet, so the host's MemAvailable
-        must take them too (review 11-05 #4: the twin had no MemAvailable check). /keep passes False: its
-        members already run and are only recreated."""
+    def check_kept_capacity(self, need_mb: int) -> None:
+        """The kept pool must take need_mb (/keep: its members already run and are only recreated)."""
         b, used = self.budgets(), self._used()
         labs = [{"lab_id": l["lab_id"], "template": l["template"],
                  "mem_mb": sum(m["mem_mb"] for m in self.store.members(l["lab_id"]))}
@@ -606,13 +662,6 @@ class Manager:
             raise LabError("budget_exceeded", f"needs {need_mb} MB; kept pool has {b['kept'] - used['kept']} MB free",
                            hint="retire an old version or raise kept_mb", needed_mb=need_mb,
                            available_mb=max(0, b["kept"] - used["kept"]), pool="kept", live_labs=labs)
-        if new_containers:
-            avail = C.meminfo().get("MemAvailable", 0)
-            if avail < need_mb + MEM_HEADROOM_MB:
-                raise LabError("budget_exceeded", f"needs {need_mb} MB; host MemAvailable is {avail} MB",
-                               hint="destroy a lab or retry when the host has more free memory", needed_mb=need_mb,
-                               available_mb=max(0, avail - MEM_HEADROOM_MB), pool="kept", live_labs=labs)
-        return []
 
     def _check_disk(self) -> None:
         free = self.disk_free_mb()
@@ -625,7 +674,14 @@ class Manager:
         return int(shutil.disk_usage(str(C.STATE_DIR if C.STATE_DIR.exists() else "/")).free // (1024 * 1024))
 
     def check_firewall(self) -> List[str]:
-        missing = net.firewall_missing(self.cfg.address_pool, self.cfg.gw_subnet, self.cfg.api_subnet, runner=self.run)
+        """The rules that are not there. A check that could not be made (iptables is busy or failed) is its own
+        state, "unknown": still a refusal for a create, never a reason to rebuild rules that may be fine."""
+        try:
+            missing = net.firewall_missing(self.cfg.address_pool, self.cfg.gw_subnet, self.cfg.api_subnet,
+                                           runner=self.run)
+        except net.FirewallUnreadable as e:
+            self.firewall_state = "unknown"
+            return [str(e)]
         self.firewall_state = "ok" if not missing else "missing"
         return missing
 
@@ -689,7 +745,7 @@ class Manager:
         if c.status != "running":
             return "down"
         try:
-            r = c.exec_run(["sh", "-c", self.TOR_CTL])
+            r = exec_read(c, ["sh", "-c", self.TOR_CTL])
             out = r.output.decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             return "down"
@@ -737,7 +793,7 @@ class Manager:
         out = set()
         for img in self.docker.images.list():
             for t in img.tags:
-                if t.startswith("ghost-lab/") and not t.startswith(INFRA_IMAGES):
+                if t.startswith("ghost-lab/") and not t.startswith(INFRA_IMAGES) and not t.endswith((cleaning.PREV, cleaning.HELD)):
                     out.add(t)
         return out
 
@@ -746,13 +802,9 @@ class Manager:
             return "probe"
         return "project" if owner.startswith("project:") else "adhoc"
 
-    def create(self, body: Dict[str, Any], origin: str, pool: str = "disposable") -> Dict[str, Any]:
-        """pool="kept" is the rehearsal twin (contract v2 §11.18): it is checked
-        against the kept pool and is not counted toward max_labs."""
+    def create(self, body: Dict[str, Any], origin: str) -> Dict[str, Any]:
         if origin not in ORIGINS:
             raise LabError("bad_request", "bad origin", field="X-Labs-Origin")
-        if pool not in POOLS:
-            raise LabError("bad_request", "bad pool", field="pool")
         owner = str(body.get("owner") or "")
         if owner and not owner.startswith(OWNER_RE_PREFIXES):
             raise LabError("bad_request", "owner must be project:<id> or conversation:<key>", field="owner")
@@ -768,6 +820,9 @@ class Manager:
         idle, idle_clamped = clamp_idle(body, ttl["idle_s"], ttl["max_s"])
         need = sum(m["mem_mb"] for m in spec["members"])
         missing = self.check_firewall()
+        if missing and self.firewall_state == "unknown":
+            raise LabError("firewall_missing", f"the labs host firewall could not be checked just now ({missing[0]})",
+                           hint="retry in a minute; nothing was created", missing=[])
         if missing:
             raise LabError("firewall_missing", "the labs host firewall rules are missing",
                            hint="run ghost-labs-fw on the host (systemctl restart ghost-labs-fw)", missing=missing[:5])
@@ -780,7 +835,7 @@ class Manager:
         # uncontended). Never wait on create_lock while this process holds it.
         with self.create_lock:
             self._check_disk()
-            evicted = self._check_capacity(need, origin) if pool == "disposable" else self.check_kept_capacity(need)
+            evicted = self._check_capacity(need, origin)
             lab_id = "lab_" + uuid.uuid4().hex[:8]
             # held over the build (review 11-05 #14): a destroy landing between member() and ports.lease()
             # left a port row and a forwarder on a deleted lab. A fresh id: never contended here
@@ -801,7 +856,7 @@ class Manager:
                     "last_owner_use_at": now if origin == "owner" else 0, "retire_at": None,
                     "spec_json": dumps({**spec, "create": {k: body[k] for k in CREATE_KEYS if k in body}}),
                     "readiness_json": dumps({}), "app_json": None, "agent_api_url": None, "lan": 0,
-                    "pool": "" if pool == "disposable" else pool})
+                    "pool": ""})
                 # member rows (and their mem_mb) are written while the create lock is held,
                 # so the next create's budget check sees them (r1 core #1)
                 used_ips: List[str] = []
@@ -847,6 +902,17 @@ class Manager:
         return lb
 
     def _build(self, lab_id: str, spec: Dict[str, Any], owner: str, origin: str) -> None:
+        gw = self.make_network(lab_id, owner, origin)
+        for m in spec["members"]:
+            self._create_member(lab_id, m, self.member(lab_id, m["name"])["ip"], gw, spec, owner, origin)
+        for m in spec["members"]:
+            for cport in m["ports"]:
+                ip = self.member(lab_id, m["name"])["ip"]
+                port = self.ports.lease(lab_id, m["name"], cport)
+                self.ports.publish(port, ip, cport)
+
+    def make_network(self, lab_id: str, owner: str, origin: str) -> Optional[str]:
+        """The lab's own network, with the Tor gateway on it when the lab goes out; the gateway's address there."""
         from docker.types import IPAMConfig, IPAMPool
         lab = self.store.lab(lab_id)
         subnet = lab["subnet"]
@@ -859,16 +925,10 @@ class Manager:
             options={net.BRIDGE_OPT: net.lab_bridge(lab_id)},
             labels=self._labels(lab_id, owner, origin))
         gw = None
-        if spec["egress"] == "tor":
+        if lab["egress"] == "tor":
             gw = net.gateway_ip(subnet)
             self.docker.networks.get(netname).connect(self.gateway(), ipv4_address=gw)
-        for m in spec["members"]:
-            self._create_member(lab_id, m, self.member(lab_id, m["name"])["ip"], gw, spec, owner, origin)
-        for m in spec["members"]:
-            for cport in m["ports"]:
-                ip = self.member(lab_id, m["name"])["ip"]
-                port = self.ports.lease(lab_id, m["name"], cport)
-                self.ports.publish(port, ip, cport)
+        return gw
 
     def _create_member(self, lab_id: str, m: Dict[str, Any], ip: str, gw: Optional[str], spec: Dict[str, Any],
                        owner: str, origin: str, lifetime: str = "disposable", lineage: str = "",
@@ -1181,7 +1241,7 @@ class Manager:
         out.update({"members": members, "network": net.lab_network_name(lab_id), "egress": row["egress"],
                     "readiness": readiness})
         if row["app_json"]:
-            out["app"] = loads(row["app_json"])
+            out["app"] = self.ports.with_addresses(loads(row["app_json"]))
         return out
 
     # ----------------------------------------------------------- exec
@@ -1220,7 +1280,9 @@ class Manager:
             take_stdin = f'exec 0</run/ghost-exec/{xid}.stdin; rm -f /run/ghost-exec/{xid}.stdin; '
         inner = (f'{take_stdin}echo $$ > /run/ghost-exec/{xid}.pid; c="$GHOST_CMD"; unset GHOST_CMD; '
                  'exec bash -lc "$c"')
-        argv = ["sh", "-c", f"mkdir -p /run/ghost-exec; exec setsid -w sh -c {shlex.quote(inner)}"]
+        # the outer shell stays a moment after the command: see LINGER_S (the command itself is never run twice)
+        argv = ["sh", "-c", f"mkdir -p /run/ghost-exec; setsid -w sh -c {shlex.quote(inner)} ; r=$?; "
+                            f"sleep {LINGER_S}; exit $r"]
         api = self.docker.api
         try:
             ex = api.exec_create(c.id, argv, environment=envs, workdir=workdir or "/root", stdout=True, stderr=True)
@@ -1451,6 +1513,9 @@ class Manager:
         script = job_script(d, body.get("workdir"))
         env = {**{str(k): str(v) for k, v in (body.get("env") or {}).items()}, "GHOST_CMD": cmd}
         r = c.exec_run(["sh", "-c", script], environment=env)
+        if r.exit_code == JOB_NO_WORKDIR:
+            raise LabError("bad_request", f"member {member} has no folder {body.get('workdir')} — nothing was started",
+                           hint="create the folder first, or name one that exists", field="workdir")
         if r.exit_code != 0:
             raise LabError("internal", "could not start the job", hint="check the member's logs")
         self.store.x("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?)", (job_id, lab_id, member, cmd, time.time(), None, "running", None))
@@ -1484,12 +1549,14 @@ class Manager:
         pairs = self._secret_pairs()
         extra = redact.margin(pairs)
         killed = cut = False
+        self._job_readable(lab_id, j["member"])
         try:
             c = self.container(lab_id, j["member"])
             # review §4UD F6: `.rc` (written when the whole job group has ended) is read FIRST and decides; a job
             # of an EARLIER start of the container is never "running" and its pid is never signalled (the pid
             # file outlives a member restart, and the number may be another process's — or a newer run's leader)
-            rc = c.exec_run(["sh", "-c", f"cat {d}.rc 2>/dev/null"]).output.decode().strip()
+            read_rc = ["sh", "-c", f"cat {d}.rc 2>/dev/null"]
+            rc = exec_read(c, read_rc).output.decode().strip()
             was = self.store.q("SELECT container_started FROM job_starts WHERE job_id=?", (job_id,))
             c.reload()
             stale = bool(was and was[0]["container_started"] and was[0]["container_started"] != _started_at(c))
@@ -1500,16 +1567,28 @@ class Manager:
                                               f"for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $p 2>/dev/null || break; sleep 0.3; done; "
                                               f"kill -KILL -- -$p 2>/dev/null; sleep 0.3; true"])
                     killed = True
-                alive = c.exec_run(["sh", "-c", f"kill -0 $(cat {d}.pid) 2>/dev/null && echo yes || echo no"]).output.decode().strip()
+                alive = exec_read(c, ["sh", "-c", f"kill -0 $(cat {d}.pid) 2>/dev/null && echo yes || echo no"]).output.decode().strip()
+                if not alive and not killed:
+                    raise RuntimeError("no answer whether the job runs")       # not_ready below, never "lost"
+                if alive != "yes":             # it may have ended between the two looks
+                    rc = exec_read(c, read_rc).output.decode().strip()
             # fetched with a margin, redacted, THEN cut (review 11-05 #9: `tail -c` halved a secret at the cut)
-            raw = c.exec_run(["sh", "-c", f"tail -c {want + extra} {d}.log 2>/dev/null"]).output or b""
+            raw = exec_read_all(c, f"tail -c {want + extra} {d}.log 2>/dev/null")
             cut = len(raw) >= want + extra
             tail = redact.cut_tail(raw, want, redact.build_bytes(pairs), truncated=cut).decode("utf-8", "replace")
             # contract states only: running | exited | lost (a kill ends as exited, exit_code null, killed: true)
             # (a job this call did not signal — it had ended, or belongs to an earlier start — is not "killed")
             state = "exited" if rc != "" else ("running" if alive == "yes" else ("exited" if killed else "lost"))
         except Exception:  # noqa: BLE001
+            # "lost" ends the job for the caller, for good: only when its member is stopped or gone (looked at
+            # again: it may have been paused, or Docker may have failed, in the middle of the reads above)
+            self._job_readable(lab_id, j["member"])
+            if self._member_status(lab_id, j["member"]) == "running":
+                raise LabError("not_ready", f"job {job_id} could not be read just now; it was not ended",
+                               hint="ask again shortly", state="running")
             state, rc, tail, killed, cut = "lost", "", "", False, False
+            if j["state"] == "exited":          # seen to end before its member stopped: that stands
+                state, rc = "exited", "" if j["exit_code"] is None else str(j["exit_code"])
         code = int(rc) if rc.lstrip("-").isdigit() else None
         if state != "running" and j["state"] == "running":
             self.store.x("UPDATE jobs SET state=?, exit_code=?, ended_at=? WHERE job_id=?", (state, code, time.time(), job_id))
@@ -1520,16 +1599,129 @@ class Manager:
                 "output_truncated": bool(cut), "log_path": f"{d}.log",
                 "started_at": j["started_at"], "ended_at": j["ended_at"] or (time.time() if state != "running" else None)}
 
+    def _member_status(self, lab_id: str, member: str) -> str:
+        """The member's container status, "missing" when Docker says there is none. Raises when Docker fails."""
+        try:
+            return str(self.container(lab_id, member).status)
+        except LabError:
+            return "missing"
+        except Exception as e:  # noqa: BLE001
+            if is_not_found(e):
+                return "missing"
+            raise
+
+    def _job_readable(self, lab_id: str, member: str) -> None:
+        """not_ready while the job can neither be seen running nor called ended: its member is paused or
+        restarting (a pause during a long job is an ordinary fault test), or Docker does not answer."""
+        try:
+            st = self._member_status(lab_id, member)
+        except Exception as e:  # noqa: BLE001
+            raise LabError("not_ready", f"Docker did not answer about member {member} ({type(e).__name__}); the job "
+                           "was not ended", hint="ask again shortly", state="unknown") from e
+        if st in ("paused", "restarting"):
+            raise LabError("not_ready", f"member {member} is {st}: its job is held, not ended",
+                           hint="unpause the member to go on" if st == "paused" else "ask again shortly", state=st)
+
+    def jobs(self, lab_id: str) -> List[Dict[str, Any]]:
+        """The lab's jobs with the state they have NOW: one still written down as running is looked at (it was
+        listed as running for days after its end, until somebody read that one job)."""
+        for r in self.store.q("SELECT job_id FROM jobs WHERE lab_id=? AND state='running'", (lab_id,)):
+            try:
+                self.job(lab_id, r["job_id"], 1)
+            except LabError:
+                pass                            # paused, Docker busy: as written down
+        rules = self.redactor()                 # review 11-05 #17: a job's cmd is echoed redacted
+        return [{**r, "cmd": redact.apply(r["cmd"] or "", rules)} for r in self.store.q(
+            "SELECT job_id, member, cmd, state, exit_code, started_at, ended_at "
+            "FROM jobs WHERE lab_id=? ORDER BY started_at", (lab_id,))]
+
     # ----------------------------------------------------------- files
+    def resolve_paths(self, c, paths: List[str]) -> List[Tuple[str, str]]:
+        """[(kind, real path)] of absolute paths in a running member (KIND_SH). Docker's own copy follows no
+        link at the last step: it REMOVES what stands at the name, a link or a whole folder, and puts the file there."""
+        out: List[Tuple[str, str]] = []
+        for part in _chunks([(p,) for p in paths]):
+            chunk = [p for (p,) in part]
+            r = exec_read(c, ["readlink", "-mz", "--", *chunk], lambda b, n=len(chunk): b.count(b"\0") == n)
+            if r.exit_code != 0:
+                raise LabError("bad_request", f"{chunk[0] if len(chunk) == 1 else 'a path in the folder'} cannot be "
+                               "followed in the member (links that go round in a circle?)", field="path")
+            real = [x.decode("utf-8", "surrogateescape") for x in (r.output or b"").split(b"\0") if x]
+            kinds = ""
+            if len(real) == len(chunk):
+                kinds = (exec_read(c, ["sh", "-c", KIND_SH, "sh", *real], lambda b, n=len(chunk): len(b) == n).output
+                         or b"").decode("utf-8", "replace")
+            if len(kinds) != len(chunk) or set(kinds) - set("dfxn"):
+                raise LabError("not_ready", "Docker did not pass on what stands at the path (asked three times)",
+                               hint="try again shortly; nothing was written", state="running")
+            out += list(zip(kinds, real))
+        return out
+
+    def _writable(self, lab_id: str, member: str):
+        """The member's container, running — or not_ready, as an exec says it (it was a 500 with a journalctl hint)."""
+        c = self.container(lab_id, member)
+        if c.status != "running":
+            raise LabError("not_ready", f"member {member} is {c.status}", state=c.status,
+                           hint="unpause the member first" if c.status == "paused" else "start the member first")
+        return c
+
+    def _make_parent(self, c, path: str) -> None:
+        parent = str(Path(path).parent)
+        r = c.exec_run(["mkdir", "-p", "--", parent])
+        if r.exit_code != 0:
+            raise LabError("bad_request", f"the folder {parent} cannot be made in the member: "
+                           f"{(r.output or b'').decode('utf-8', 'replace').strip()[-200:]}", field="path")
+
+    def _code_folder(self, lab_id: str, c, member: str) -> str:
+        """The code folder of a kept app in this member (links followed), "" when there is none. Asked BEFORE the
+        write: nothing may fail a put that has already happened."""
+        row = self.get(lab_id)
+        app = loads(row["app_json"], {}) if row["lifetime"] == "kept" else None
+        if not app or app.get("member") != member:
+            return ""
+        return self.resolve_paths(c, [str(app.get("workdir") or "/app")])[0][1].rstrip("/")
+
+    @staticmethod
+    def _unpublished(code: str, targets: List[str]) -> Dict[str, Any]:
+        """{"published": False} when a put went into a kept app's code folder: the next deploy replaces that
+        folder. What a link takes to /data is not in it."""
+        return {"published": False} if code and any(t == code or t.startswith(code + "/") for t in targets) else {}
+
     def _put_bytes(self, c, path: str, data: bytes, mode: int) -> None:
-        parent, name = str(Path(path).parent), Path(path).name
-        c.exec_run(["mkdir", "-p", parent])
+        """One file at a real path (_put_whole); its folder is made."""
+        self._make_parent(c, path)
+        ti = tarfile.TarInfo()
+        ti.size, ti.mode, ti.mtime = len(data), mode, int(time.time())
+        self._put_whole(c, [(path, ti, data)])
+
+    def _put_whole(self, c, files: List[Tuple[str, tarfile.TarInfo, bytes]], folders: Sequence[tarfile.TarInfo] = ()) -> None:
+        """Files at real paths of a running member, each whole or not at all: written beside their places under a
+        name of their own (the same volume, so the move is one step), then moved. Cut off in the middle, the old
+        file was gone and half of the new one stood there. ``folders`` are made first."""
+        key = f"{PUT_TMP}{uuid.uuid4().hex[:12]}"
+        tmp = [f"{t.rpartition('/')[0]}/{key}-{i}" for i, (t, _, _) in enumerate(files)]
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tar:
-            info = tarfile.TarInfo(name)
-            info.size, info.mode, info.mtime = len(data), mode, int(time.time())
-            tar.addfile(info, io.BytesIO(data))
-        c.put_archive(parent, buf.getvalue())
+            for ti in folders:
+                tar.addfile(ti)
+            for at, (_, ti, data) in zip(tmp, files):
+                ti.name = at.lstrip("/")
+                tar.addfile(ti, io.BytesIO(data))
+        left = tmp
+        try:
+            c.put_archive("/", buf.getvalue())
+            for chunk in _chunks([(a, t) for a, (t, _, _) in zip(tmp, files)]):
+                r = c.exec_run(["sh", "-c", MOVE_SH, "sh", *(x for pair in chunk for x in pair)], user="0")
+                if r.exit_code != 0:
+                    raise LabError("bad_request", "not written: the member could not put the file in its place: "
+                                   f"{(r.output or b'').decode('utf-8', 'replace').strip()[-200:]}", field="path")
+            left = []
+        finally:
+            try:
+                for chunk in _chunks([(x,) for x in left]):
+                    c.exec_run(["rm", "-f", "--", *(x for (x,) in chunk)], user="0")
+            except Exception as e:  # noqa: BLE001 — the put's own answer stands
+                log.info("clean-up after a put: %s", e)
 
     def put_file(self, lab_id: str, body: Dict[str, Any], origin: str) -> Dict[str, Any]:
         self.guard_kept_mutation(self.get(lab_id), origin, "put")
@@ -1549,14 +1741,38 @@ class Manager:
             assert 0 <= mode <= 0o7777
         except (ValueError, AssertionError):
             raise LabError("bad_request", "mode must be octal like 0644", field="mode")
-        self._put_bytes(self.container(lab_id, member), path, data, mode)
-        return {"lab_id": lab_id, "member": member, "path": path, "bytes": len(data)}
+        name = str(body.get("name") or "")
+        if name and (name in (".", "..") or "/" in name or "\x00" in name or len(name.encode("utf-8", "replace")) > 255):
+            raise LabError("bad_request", "name must be a plain file name", field="name")
+        if "\x00" in path:
+            raise LabError("bad_request", "path must not hold a NUL", field="path")
+        c = self._writable(lab_id, member)
+        kind, target = self.resolve_paths(c, [path])[0]
+        if kind == "d" or path.endswith("/"):
+            # a path that names a folder: the file goes INSIDE it, never in its place (Docker would delete the
+            # folder with everything in it and answer OK)
+            if kind in ("f", "x"):
+                raise LabError("bad_request", f"{path} is a file in {member}, not a folder", field="path")
+            if not name:
+                raise LabError("bad_request", f"{path} is a folder in {member}; nothing was written",
+                               hint=f"name the file too: {path.rstrip('/')}/<file name>", field="path", kind="directory")
+            path = f"{path.rstrip('/')}/{name}"
+            kind, target = self.resolve_paths(c, [path])[0]
+        if kind == "d":
+            raise LabError("bad_request", f"{path} is a folder in {member}; nothing was written",
+                           hint="pick another file name, or remove the folder first", field="path", kind="directory")
+        if kind == "x":
+            raise LabError("bad_request", f"{path} in {member} is not a file (a device, pipe, socket, or links that go round in a circle)", field="path")
+        code = self._code_folder(lab_id, c, member)
+        self._put_bytes(c, target, data, mode)
+        return {"lab_id": lab_id, "member": member, "path": path, "bytes": len(data), **self._unpublished(code, [target])}
 
     def read_raw(self, lab_id: str, member: str, path: str, limit: int, what: str) -> bytes:
-        """One regular file from a member, streamed with a byte bound (no redaction)."""
+        """One regular file from a member, streamed with a byte bound (no redaction). A link is followed inside
+        the member (a seeded file of a kept app IS a link into /data)."""
         c = self.container(lab_id, member)
         try:
-            stream, stat = c.get_archive(path)
+            stream, stat = c.get_archive(self._real_path(c, path))
         except Exception:  # noqa: BLE001
             raise LabError("bad_request", f"no file {path} in {member}", field="path")
         mode = int(stat.get("mode", 0))
@@ -1576,6 +1792,15 @@ class Manager:
             if m is None or not m.isfile():
                 raise LabError("bad_request", f"{path} is not a regular file", field="path")
             return tar.extractfile(m).read()
+
+    def _real_path(self, c, path: str) -> str:
+        """The path with its links followed; as given when the member cannot be asked (stopped) or it fails."""
+        if c.status != "running" or not path.startswith("/") or "\x00" in path:
+            return path
+        try:
+            return self.resolve_paths(c, [path])[0][1]
+        except LabError:
+            return path
 
     def get_file(self, lab_id: str, member: str, path: str, origin: str) -> Dict[str, Any]:
         self.guard_kept_read(self.get(lab_id), origin, "files")
@@ -1611,6 +1836,10 @@ class Manager:
             unpacked over 4 x file_max_bytes, or
               the archive over file_max_bytes     | refused
             a KEPT lab                            | the owner only (the rule of put, exec and deploy)
+            a file where the member has a folder,
+              or a folder where it has a file     | the WHOLE put is refused, nothing written
+            a link of the member on the way       | followed (a seeded path lands in /data); the link stays
+            a folder the member already has       | kept as it is (its owner and mode too)
 
         The archive the member receives is REBUILT here from the checked entries: nothing of the client's own
         tar headers (links, owners, device numbers, pax records) reaches Docker's extractor."""
@@ -1628,12 +1857,13 @@ class Manager:
             raise LabError("bad_request", f"archive is {len(data)} bytes (max {self.cfg.file_max_bytes})",
                            field="archive_b64")
         limit = int(self.cfg.file_max_bytes) * TREE_UNPACKED_FACTOR
-        out, n, total = io.BytesIO(), 0, 0
+        n, total = 0, 0
+        entries: List[Tuple[str, tarfile.TarInfo, bytes]] = []
         try:
             # DECOMPRESSED under a byte bound before tarfile reads anything (part-2 review m8: the per-entry size
             # checks read headers; 300 KB of gzip inflated 300 MB first)
             plain = tar_bytes_bounded(data, limit, slack=2048 * (TREE_MAX_ENTRIES + 2))
-            with tarfile.open(fileobj=io.BytesIO(plain), mode="r:") as src, tarfile.open(fileobj=out, mode="w") as dst:
+            with tarfile.open(fileobj=io.BytesIO(plain), mode="r:") as src:
                 for ti in src:
                     n += 1
                     if n > TREE_MAX_ENTRIES:
@@ -1650,20 +1880,52 @@ class Manager:
                     clean.mtime = int(ti.mtime or time.time())
                     if ti.isdir():
                         clean.type, clean.mode = tarfile.DIRTYPE, 0o755
-                        dst.addfile(clean)
+                        entries.append((name, clean, b""))
                         continue
                     total += int(ti.size)
                     if total > limit:
                         raise LabError("bad_request", f"the folder unpacks to more than {limit} bytes",
                                        field="archive_b64")
                     clean.size, clean.mode = int(ti.size), (int(ti.mode) & 0o755) or 0o644
-                    dst.addfile(clean, src.extractfile(ti))
+                    entries.append((name, clean, src.extractfile(ti).read()))
         except (tarfile.TarError, ValueError) as e:
             raise LabError("bad_request", f"archive_b64 is not a usable tar archive ({e})"[:300], field="archive_b64")
-        c = self.container(lab_id, member)
-        c.exec_run(["mkdir", "-p", path])
-        c.put_archive(path, out.getvalue())
-        return {"lab_id": lab_id, "member": member, "path": path, "entries": n, "bytes": total}
+        c = self._writable(lab_id, member)
+        code = self._code_folder(lab_id, c, member)
+        files = self._put_entries(c, path, entries)
+        return {"lab_id": lab_id, "member": member, "path": path, "entries": n, "bytes": total,
+                **self._unpublished(code, files)}
+
+    def _put_entries(self, c, path: str, entries: List[Tuple[str, tarfile.TarInfo, bytes]]) -> List[str]:
+        """Write checked entries under ``path``: every name is looked up in the member FIRST (links followed), a
+        clash refuses all of it, and the archive sent then holds real paths only. Returns the files' real paths."""
+        base = path.rstrip("/")
+        kind, real = self.resolve_paths(c, [path])[0]
+        if kind in ("f", "x"):
+            raise LabError("bad_request", f"{path} is a file in the member, not a folder; nothing was written", field="path")
+        folders = {name for name, ti, _ in entries if ti.isdir()}
+        for name, _, _ in entries:
+            parts = name.split("/")
+            folders.update("/".join(parts[:i]) for i in range(1, len(parts)))
+        names = sorted(folders | {name for name, _, _ in entries})
+        at = dict(zip(names, self.resolve_paths(c, [f"{base}/{x}" for x in names])))
+        for x in names:
+            k = at[x][0]
+            if (x in folders) != (k == "d") and k != "n":
+                raise LabError("bad_request", f"{base}/{x} is a {'folder' if k == 'd' else 'file'} in the member and a "
+                               f"{'folder' if x in folders else 'file'} in what was sent; nothing was written",
+                               hint="rename it, or remove the one in the member first", field="path")
+        self._make_parent(c, f"{real.rstrip('/')}/x")
+        dirs, files = [], []
+        for name, ti, data in entries:
+            k, target = at[name]
+            if ti.isfile():
+                files.append((target, ti, data))
+            elif k != "d":
+                ti.name = target.lstrip("/")
+                dirs.append(ti)
+        self._put_whole(c, files, dirs)
+        return [t for t, _, _ in files]
 
     def get_tree(self, lab_id: str, member: str, path: str, origin: str) -> Dict[str, Any]:
         """A member's folder as a tar.gz: regular files and directories only, names relative to the folder, file
@@ -1680,10 +1942,11 @@ class Manager:
         path = posixpath.normpath(path)            # `/data/.` and `/data/` are `/data` (Docker names entries by it)
         if path == "/" or path.startswith("//"):
             raise LabError("bad_request", "the root folder is not fetched — name a folder", field="path")
-        base = posixpath.basename(path)
         c = self.container(lab_id, member)
+        real = self._real_path(c, path)
+        base = posixpath.basename(real)
         try:
-            stream, stat = c.get_archive(path)
+            stream, stat = c.get_archive(real)
         except Exception:  # noqa: BLE001
             raise LabError("bad_request", f"no folder {path} in {member}", field="path")
         mode = int(stat.get("mode", 0))
@@ -1825,9 +2088,9 @@ class Manager:
         parts = ["== container stdout/stderr ==", redact.cut_tail(raw, cap, rules_b, truncated=cut1).decode("utf-8", "replace")]
         cut2 = False
         try:
-            r = c.exec_run(["sh", "-c", f"for f in /var/log/lab/*.log; do [ -e \"$f\" ] && echo \"== $f ==\" && "
-                                        f"tail -n {n} \"$f\" | tail -c {want}; done 2>/dev/null | tail -c {want}"])
-            raw2, cut2 = _bounded_tail(r.output or b"", want)
+            raw2, cut2 = _bounded_tail(exec_read_all(
+                c, f"for f in /var/log/lab/*.log; do [ -e \"$f\" ] && echo \"== $f ==\" && "
+                   f"tail -n {n} \"$f\" | tail -c {want}; done 2>/dev/null | tail -c {want}"), want)
             cut2 = cut2 or len(raw2) >= want        # the member's own `tail -c` already cut it to `want`
             parts.append(redact.cut_tail(raw2, cap, rules_b, truncated=cut2).decode("utf-8", "replace"))
         except Exception:  # noqa: BLE001
@@ -1978,16 +2241,9 @@ class Manager:
 
     def gc(self) -> Dict[str, Any]:
         reaped = self.reap_once()
-        pruned = {}
-        try:
-            r = self.docker.images.prune(filters={"dangling": True})
-            pruned["images_reclaimed"] = int(r.get("SpaceReclaimed") or 0)
-            r = self.docker.api.prune_builds()
-            pruned["build_cache_reclaimed"] = int(r.get("SpaceReclaimed") or 0)
-        except Exception as e:  # noqa: BLE001
-            pruned["error"] = f"{type(e).__name__}: {e}"[:200]
-        pruned["anon_volumes_removed"] = self.gc_anon_volumes()
-        return {"reaped": reaped, **pruned}
+        cleaned = cleaning.clean_own(self.docker)
+        cleaned["anon_volumes_removed"] = self.gc_anon_volumes()
+        return {"reaped": reaped, **cleaned}
 
     def gc_anon_volumes(self) -> List[str]:
         """Remove the dangling anonymous volumes that lab containers had (review 11-05 #3). Only names this
@@ -2036,6 +2292,8 @@ class Manager:
     def reap_once(self) -> List[Dict[str, str]]:
         acted: List[Dict[str, str]] = []
         now = time.time()
+        self.count_visits()
+        self.publish_again()
         for lab in self.store.labs():
             lid = lab["lab_id"]
             reason = None
@@ -2084,6 +2342,41 @@ class Manager:
         self.sweep_routes()
         self.check_firewall()
         return acted
+
+    def count_visits(self) -> None:
+        """A lab whose published page is open (or was, in the last minute) is in use: its idle clock starts again.
+        Its maximum lifetime does not move, and it does not become the owner's (nobody knows who looked)."""
+        try:
+            open_ports = self.ports.visited()
+        except Exception:  # noqa: BLE001
+            log.exception("published ports not read; visits are not counted this time")
+            return
+        for p in self.store.q("SELECT port, lab_id FROM ports WHERE lab_id != ''") if open_ports else ():
+            if p["port"] in open_ports:
+                self.touch(p["lab_id"], "visitor")
+
+    def _publish_lease(self, lab: Dict[str, Any], p: Dict[str, Any]) -> None:
+        """Publish one lease. A systemctl or tailscale that does not answer is written down and tried again by the
+        reaper: it stopped the whole service from starting."""
+        try:
+            ip = self.member(lab["lab_id"], p["member"])["ip"]
+            self.ports.publish(p["port"], ip, p["cport"], lan=bool(p["lan"]), tcp=_kept_tcp_lease(lab, p))
+            self._unpublished_ports.discard(p["port"])
+        except LabError:
+            self._unpublished_ports.discard(p["port"])      # no such member: nothing to publish
+        except Exception as e:  # noqa: BLE001
+            self._unpublished_ports.add(p["port"])
+            log.warning("port %s of %s is not published yet (%s: %s); tried again every minute", p["port"],
+                        lab["lab_id"], type(e).__name__, e)
+
+    def publish_again(self) -> None:
+        for port in sorted(self._unpublished_ports):
+            rows = self.store.q("SELECT * FROM ports WHERE port=? AND lab_id != ''", (port,))
+            lab = self.store.lab(rows[0]["lab_id"]) if rows else None
+            if lab:
+                self._publish_lease(lab, rows[0])
+            else:
+                self._unpublished_ports.discard(port)
 
     def sweep_routes(self) -> None:
         for lab in self.store.labs():
@@ -2148,7 +2441,11 @@ class Manager:
                 self._adopt_members(lid)
             else:
                 log.append(f"destroy orphan {lid} (no metadata)")
-                self._teardown(lid)
+                try:
+                    self._teardown(lid)
+                except Exception as e:  # noqa: BLE001 — one stubborn container never keeps the service from starting
+                    log[-1] += f": failed, tried again at the next start: {type(e).__name__}: {e}"[:200]
+                    continue
                 self.store.remember_destroyed(lid, "reconcile", "system", lb.get("ghost.lab.owner", ""))
         for lab in self.store.labs():
             lid = lab["lab_id"]
@@ -2163,11 +2460,6 @@ class Manager:
                 # states of the removed switch/rehearse route (§4XL), still possible in a stored row
                 self.store.update_lab(lid, state="ready")
                 log.append(f"{lid} was {lab['state']} at restart: marked ready")
-            if self.pool_of(lab) == "kept" and lab["lifetime"] != "kept" and lab["state"] != "destroying":
-                # a rehearsal twin: the thread that would destroy it died with the old process (review 11-05 #4)
-                self.store.update_lab(lid, state="destroying")
-                log.append(f"{lid} was a rehearsal twin at restart: handed to the reaper")
-                continue
             if lab["state"] == "creating" or (lab["lifetime"] == "kept" and lab["state"] == "destroying"):
                 # (a kept lab is "destroying" only from the r11 restart path below; nothing ever reaps it: repair)
                 if lab["lifetime"] != "kept" and not self._build_complete(lid, lab, built.get(lid, set())):
@@ -2202,15 +2494,14 @@ class Manager:
             lb = v.attrs.get("Labels") or {}
             lid = lb.get("ghost.lab.id")
             if lid and lid not in live:   # data volumes have no ghost.lab.id and are never touched
-                v.remove(force=True)
-                log.append(f"remove orphan volume {v.name}")
+                try:
+                    v.remove(force=True)
+                    log.append(f"remove orphan volume {v.name}")
+                except Exception as e:  # noqa: BLE001
+                    log.append(f"orphan volume {v.name} not removed: {type(e).__name__}: {e}"[:200])
         for lab in self.store.labs():
             for p in self.ports.leases(lab["lab_id"]):
-                try:
-                    ip = self.member(lab["lab_id"], p["member"])["ip"]
-                    self.ports.publish(p["port"], ip, p["cport"], lan=bool(p["lan"]), tcp=_kept_tcp_lease(lab, p))
-                except LabError:
-                    pass
+                self._publish_lease(lab, p)
         wanted = [p["port"] for p in self.store.q("SELECT port FROM ports WHERE lab_id != ''")]
         try:
             log += self.ports.reconcile_serve(wanted)
@@ -2277,6 +2568,10 @@ def _started_at(c) -> str:
         return ""
 
 
+#: job_script's exit code when its folder does not exist (the command ran in the image's own folder, and said OK)
+JOB_NO_WORKDIR = 9
+
+
 def job_script(d: str, workdir=None) -> str:
     """The detached job launcher (run by `sh -c` in the member, $GHOST_CMD = the command). The setsid'd
     bash is the job's group leader and its pid is ``{d}.pid``; ``{d}.rc`` appears only once the whole
@@ -2284,7 +2579,7 @@ def job_script(d: str, workdir=None) -> str:
     REST of its group, KILLs what is left 2 s later (r2: TERM-deaf children), then publishes ``.rc``:
     liveness reads the leader alone, so a pipeline or a backgrounded child left running read as
     "exited" and no stop ever reached it (§4SX-C live 11-04)."""
-    return (f'mkdir -p {shlex.quote(str(Path(d).parent))}; cd {shlex.quote(str(workdir or "/root"))} 2>/dev/null; '
+    return (f'mkdir -p {shlex.quote(str(Path(d).parent))}; cd {shlex.quote(str(workdir or "/root"))} 2>/dev/null || exit {JOB_NO_WORKDIR}; '
             f'setsid bash -c \'c="$GHOST_CMD"; unset GHOST_CMD; bash -lc "$c" > {d}.log 2>&1; r=$?; '
             f'trap "" TERM; echo $r > {d}.rc.tmp; kill -TERM 0 2>/dev/null; sleep 2; '
             f'mv {d}.rc.tmp {d}.rc; kill -KILL 0\' >/dev/null 2>&1 & '

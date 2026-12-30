@@ -9,12 +9,15 @@ apps with a name, `--service=svc:<name>` on 443.
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import threading
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from . import config as C
+
+log = logging.getLogger("ghost_labs")
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
@@ -67,24 +70,36 @@ class Ports:
     def _systemctl(self, *args: str) -> subprocess.CompletedProcess:
         return self.run(["systemctl", *args], capture_output=True, text=True, timeout=30)
 
-    def _write_env(self, instance: str, bind: str, port: int, target: str) -> None:
+    def _forward(self, instance: str, bind: str, port: int, target: str) -> None:
+        """The forwarder of one port, running with these settings. One that already does is left alone: a restart
+        cuts the open connections of a kept app (every psql, at every start of the service)."""
         self.fwd_dir.mkdir(parents=True, exist_ok=True)
         p = self.fwd_dir / f"{instance}.env"
-        p.write_text(f"BIND={bind}\nPORT={port}\nTARGET={target}\n")
+        want, unit = f"BIND={bind}\nPORT={port}\nTARGET={target}\n", f"ghost-labs-fwd@{instance}.service"
+        if p.exists() and p.read_text() == want \
+                and (self._systemctl("is-active", unit).stdout or "").strip() == "active":
+            return
+        p.write_text(want)
+        done = False
+        try:
+            self._systemctl("enable", "--now", unit)
+            r = self._systemctl("restart", unit)
+            done = r.returncode == 0
+            if not done:            # (no LabError: `_publish_lease` tries again after any other error)
+                raise RuntimeError(f"{unit} did not restart: {(r.stderr or '').strip()[:200]}")
+        finally:
+            if not done:             # the settings on disk mean "runs with these": without them the next publish restarts it
+                p.unlink(missing_ok=True)
 
     def publish(self, port: int, member_ip: str, cport: int, lan: bool = False, tcp: bool = False) -> None:
         """tcp (§4UL: a kept database, any app with no HTTP health path): the tailnet side is a raw TCP forward
         (`tailscale serve --tcp`), reached as host:port — an HTTPS proxy in front of postgres answers nothing."""
         target = f"{member_ip}:{cport}"
-        self._write_env(str(port), "127.0.0.1", port, target)
-        self._systemctl("enable", "--now", f"ghost-labs-fwd@{port}.service")
-        self._systemctl("restart", f"ghost-labs-fwd@{port}.service")
+        self._forward(str(port), "127.0.0.1", port, target)
         if lan:
             ip = C.lan_ipv4()
             if ip:
-                self._write_env(f"{port}-lan", ip, port, target)
-                self._systemctl("enable", "--now", f"ghost-labs-fwd@{port}-lan.service")
-                self._systemctl("restart", f"ghost-labs-fwd@{port}-lan.service")
+                self._forward(f"{port}-lan", ip, port, target)
         if tcp:
             # an HTTPS entry left on the port (the app's health changed) would take the port first
             self.run(["tailscale", "serve", f"--https={port}", "off"], capture_output=True, text=True, timeout=30)
@@ -149,6 +164,37 @@ class Ports:
     def address(self, port: int) -> str:
         """A TCP app's tailnet address (host:port; no scheme — a client such as psql takes it as is)."""
         return f"{self.cfg.resolved_dns_name or self.cfg.resolved_bind_host}:{port}"
+
+    def with_addresses(self, app: Dict) -> Dict:
+        """An app record with its addresses as they are NOW. The record keeps the ones of the day the port was
+        leased: a host that was renamed or got another home-network address showed dead links for good."""
+        port = app.get("host_port")
+        if not port:
+            return app
+        out = dict(app)
+        if app.get("url"):
+            out["url"] = self.url(port)
+        if app.get("address"):
+            out["address"] = self.address(port)
+        if app.get("lan_url"):
+            u = self.lan_url(port)
+            out["lan_url"] = u.replace("http://", "").rstrip("/") if u and app.get("published_tcp") else u
+        if app.get("name_url") and "." in (self.cfg.resolved_dns_name or ""):
+            out["name_url"] = f"https://{app['name']}.{self.cfg.resolved_dns_name.split('.', 1)[1]}/"
+        return out
+
+    def visited(self, proc: Path = Path("/proc/net/tcp")) -> set:
+        """The published ports somebody has a connection to, or had one to in the last minute: read from the
+        kernel's own list. Only people and programs outside come through a published port; the service's own
+        checks go to the member directly."""
+        rng, out = self.cfg.port_range(), set()
+        for line in proc.read_text().splitlines()[1:]:
+            f = line.split()
+            if len(f) < 4 or f[3] == "0A":                   # 0A = the forwarder itself, listening
+                continue
+            ends = [f[1]] + ([f[2]] if f[2].startswith("0100007F:") else [])    # … or tailscaled's end, on loopback
+            out |= {int(x.rsplit(":", 1)[1], 16) for x in ends} & set(rng)
+        return out
 
     def lan_url(self, port: int) -> Optional[str]:
         ip = C.lan_ipv4()

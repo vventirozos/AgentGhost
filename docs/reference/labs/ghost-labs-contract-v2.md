@@ -20,7 +20,7 @@ logging, output caps, file transfer).
 - The service **refuses to start** if the firewall rules are missing or the tailnet IP is absent (fail closed).
 - New config keys (defaults): `address_pool: 10.89.0.0/16`, `kept_mb: 1536`, `disk_floor_mb: 10240`,
   `ttl: {adhoc: {idle_s: 14400, max_s: 86400}, project: {idle_s: 43200, max_s: 259200}, probe: {idle_s: 1800, max_s: 7200}}`,
-  `backup_keep: 7`, `crashloop: {max: 5, window_s: 600}`, `health_interval_s: 60`, `owner_grace_s: 1800`.
+  `backup_keep: 7`, `crashloop: {max: 5, window_s: 600}`, `health_interval_s: 60`.
 
 ## 2. Egress (replaces v1 §6; proven in PLAN §3b)
 - `egress: tor` (**default**) | `none`. There is no other mode.
@@ -45,7 +45,7 @@ logging, output caps, file transfer).
   includes the version-switch overlap. `budget_exceeded` adds `pool: kept|disposable`.
 - **Pre-emption:** an `origin=owner` create that doesn't fit the disposable pool destroys the oldest `origin=autopilot` disposable
   lab(s) and returns `evicted: [{lab_id, owner}]`. Autopilot never pre-empts.
-- **Destroy guard:** `origin=autopilot` may destroy a lab whose `last_owner_use_at` is older than `owner_grace_s`, and never a kept
+- **Destroy guard:** `origin=autopilot` never destroys a lab the owner has used, and never a kept
   lab. `409 owner_active` otherwise.
 - `DELETE /v1/labs?owner=<owner>` destroys all disposable labs of an owner. Kept labs need `?include_kept=1` (project delete only).
 - **Disk:** a create is refused with `disk_low` (507) under `disk_floor_mb`. `gc` also prunes dangling images/build cache.

@@ -1,6 +1,5 @@
 import base64
 import time
-from collections import deque
 from pathlib import Path
 
 import pytest
@@ -9,7 +8,7 @@ from ghost_labs import config as C
 from ghost_labs import net, redact
 from ghost_labs import templates as T
 from ghost_labs.errors import STATUS, LabError
-from ghost_labs.labs import Manager, _patroni_three_streaming, _tail_keep
+from ghost_labs.labs import Manager, _patroni_three_streaming
 from ghost_labs.ports import Ports
 from ghost_labs.store import Store, dumps
 
@@ -22,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(C, "meminfo", lambda: {"MemTotal": 8000, "MemAvailable": 7000})
     monkeypatch.setattr(C, "lan_ipv4", lambda: "192.168.1.50")
+    monkeypatch.setattr(C, "STATE_DIR", tmp_path / "state")
     cfg = C.Config(ram_budget_mb=4000, kept_mb=1500, max_labs=4)
     cfg.resolved_dns_name = "disorder.tail1234.ts.net"
     store = Store(tmp_path / "s.sqlite")
@@ -141,11 +141,6 @@ def test_redaction_forms():
     assert redact.build({"SHORT": "abc"}) == []
 
 
-def test_truncation_keeps_tail():
-    data, tr = _tail_keep(deque([b"a" * 10, b"b" * 10]), 12)
-    assert tr and data == b"a" * 2 + b"b" * 10
-
-
 def test_patroni_check():
     good = '[{"Role":"Leader","State":"running"},{"Role":"Replica","State":"streaming"},{"Role":"Sync Standby","State":"streaming"}]'
     assert _patroni_three_streaming(good)
@@ -202,7 +197,7 @@ def test_owner_cannot_preempt_owner_labs(env):
 def test_kept_pool(env):
     m = env
     add_lab(m, "lab_k", mem=1000, lifetime="kept")
-    assert m.check_kept_capacity(500) == []
+    m.check_kept_capacity(500)
     with pytest.raises(LabError) as e:
         m.check_kept_capacity(501)
     assert e.value.extra["pool"] == "kept"

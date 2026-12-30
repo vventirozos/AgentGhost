@@ -8,7 +8,9 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+from typing import List, Optional
 
+from . import cleaning
 from . import config as C
 
 IMAGES = [  # build order: parents first
@@ -17,6 +19,10 @@ IMAGES = [  # build order: parents first
     ("mysql", "ghost-lab/mysql:8"), ("browser", "ghost-lab/browser:1"), ("agentapi", "ghost-lab/agentapi:1"),
     ("static", "ghost-lab/static:1"), ("node-app", "ghost-lab/node-app:1"),
 ]
+
+
+#: the second tag of the image a build is about to replace
+HELD = cleaning.HELD
 
 
 def _call(method: str, path: str, body=None):
@@ -33,20 +39,81 @@ def _call(method: str, path: str, body=None):
         return json.loads(e.read() or b"{}")
 
 
+def _image_id(tag: str) -> str:
+    r = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", tag], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _cache_ids() -> Optional[set]:
+    """The build cache's entries now; None when Docker does not say (then nothing is written down as ours)."""
+    try:
+        import docker
+        return {str(x.get("ID")) for x in cleaning.cache_entries(docker.from_env(timeout=300).api)}
+    except Exception as e:  # noqa: BLE001
+        print(f"build cache not read ({type(e).__name__}): this build's cache is not cleaned later", file=sys.stderr)
+        return None
+
+
+def _content(ref: str) -> str:
+    """What an image IS: its layers and settings. Its id is not enough: with the containerd image store every build
+    gives a new one, also a build that changed nothing."""
+    r = subprocess.run(["docker", "image", "inspect", "--format", "{{json .RootFS.Layers}} {{json .Config}}", ref],
+                       capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _hold(tag: str) -> bool:
+    """Before a build: a second tag on the image that ``tag`` has now. Without it the containerd image store drops
+    that image the moment the build takes the tag."""
+    return subprocess.run(["docker", "tag", tag, tag + HELD], capture_output=True, text=True).returncode == 0
+
+
+def _keep_previous(tag: str) -> str:
+    """After a build, with the image from before held (_hold): it becomes ``-prev`` when the build changed something
+    (a rollback needs it). Returns the id of the image ``-prev`` had until now: nothing needs it any more."""
+    held, older = tag + HELD, ""
+    was, now = _content(held), _content(tag)
+    if not was or not now:
+        return ""                       # Docker did not say: both stay
+    if was != now:
+        before = _image_id(tag + cleaning.PREV)
+        if subprocess.run(["docker", "tag", held, tag + cleaning.PREV], capture_output=True, text=True).returncode != 0:
+            print(f"{tag}: the image from before stays as {held}", file=sys.stderr)
+            return ""
+        older = before if before != _image_id(held) else ""
+    # takes the second tag off; the image goes with it only when nothing else names it (a build that changed nothing)
+    subprocess.run(["docker", "image", "rm", "--no-prune", held], capture_output=True, text=True)
+    return older
+
+
 def build_images(name: str = "") -> int:
     root = C.OPT_DIR
     todo = [i for i in IMAGES if not name or i[0] == name]
     if not todo:
         print(f"unknown image {name}; one of {[i[0] for i in IMAGES]}", file=sys.stderr)
         return 2
+    cache_before = _cache_ids()
+    replaced: List[str] = []
+    try:
+        return _build_all(root, todo, replaced)
+    finally:
+        after = _cache_ids() if cache_before is not None else None
+        cleaning.note_built(replaced, sorted(after - cache_before) if after is not None else [])
+
+
+def _build_all(root, todo, replaced: List[str]) -> int:
     for d, tag in todo:
         if not (root / "images" / d / "Dockerfile").exists():
             print(f"skip {tag} (no Dockerfile)")
             continue
         print(f"== building {tag}", flush=True)
+        held = _hold(tag)
         r = subprocess.run(["docker", "build", "-t", tag, "-f", f"images/{d}/Dockerfile", "."], cwd=str(root))
         if r.returncode != 0:
             print(f"FAILED {tag}", file=sys.stderr)
+        if held:
+            replaced.append(_keep_previous(tag))
+        if r.returncode != 0:
             return r.returncode
     return 0
 

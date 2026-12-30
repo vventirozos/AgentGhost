@@ -212,45 +212,7 @@ def test_gc_removes_only_the_dangling_anonymous_volumes_lab_containers_had(env, 
     assert anon not in m.docker._volumes and foreign in m.docker._volumes and c2.anon_volumes[0] in m.docker._volumes
 
 
-# ================================================================== MAJOR 4: the rehearsal twin's pool
-def test_the_twin_counts_in_the_kept_pool_not_the_disposable_one(env, monkeypatch):  # noqa: F811
-    m = env
-    for i in range(3):
-        add_lab(m, f"lab_d{i}", mem=800)                     # disposable pool (2500) nearly full, 3 of 4 labs
-    monkeypatch.setattr(m, "_build", lambda *a, **k: None)
-    _no_ready(m, monkeypatch)
-    body = {"members": [{"name": "m1", "image": "ghost-lab/base:1", "mem_mb": 800}], "egress": "none",
-            "owner": "project:p"}
-    out = m.create(body, "owner", pool="kept")
-    used = m._used()
-    assert used == {"kept": 800, "disposable": 2400}
-    assert out["lab_id"] not in [l["lab_id"] for l in m._disposable_labs()]      # not toward max_labs
-    add_lab(m, "lab_d3", mem=64)                             # the 4th disposable lab still fits max_labs=4
-    assert len(m._disposable_labs()) == 4
-
-
-def test_the_twin_needs_host_memory(env, monkeypatch):  # noqa: F811
-    m = env
-    monkeypatch.setattr(C, "meminfo", lambda: {"MemTotal": 8000, "MemAvailable": 600})
-    monkeypatch.setattr(m, "_build", lambda *a, **k: None)
-    _no_ready(m, monkeypatch)
-    with pytest.raises(LabError) as e:
-        m.create({"members": [{"name": "m1", "image": "ghost-lab/base:1", "mem_mb": 800}], "egress": "none",
-                  "owner": "project:p"}, "owner", pool="kept")
-    assert e.value.code == "budget_exceeded" and e.value.extra["pool"] == "kept"
-    assert m.store.labs() == []
-
-
-def test_a_twin_left_by_a_dead_process_goes_to_the_reaper(env):  # noqa: F811
-    m = env
-    add_lab(m, "lab_tw", owner="project:p")
-    m.store.update_lab("lab_tw", pool="kept")
-    m.docker.containers.run("img", name=m.container_name("lab_tw", "m1"), labels={"ghost.labs": "1", "ghost.lab.id": "lab_tw"})
-    m.reconcile()
-    assert m.store.lab("lab_tw")["state"] == "destroying"
-    assert {"lab_id": "lab_tw", "reason": "create_failed"} in m.reap_once()
-
-
+# ================================================================== the pool column of older databases
 def test_an_old_database_gets_the_pool_column(tmp_path):
     import sqlite3
     from ghost_labs.store import Store
@@ -299,6 +261,8 @@ def test_the_fw_script_installs_exactly_the_rules_the_check_expects(tmp_path):
     added = set()
     for line in log.read_text().splitlines():
         a = line.split()
+        assert a[:2] == ["-w", "5"], line                    # waits for the lock another program holds
+        a = a[2:]
         table = "filter"
         if a[:2] == ["-t", "raw"] or a[:2] == ["-t", "mangle"]:
             table, a = a[1], a[2:]
@@ -418,7 +382,8 @@ def test_autopilot_cannot_kill_a_job_in_a_kept_lab_over_the_api(env):  # noqa: F
 
 def test_a_job_kill_without_an_origin_is_refused_on_a_kept_lab(env):  # noqa: F811
     m = env
-    _kept_job(m)
+    c = _kept_job(m)
+    c.exec_run = lambda *a, **k: SimpleNamespace(exit_code=0, output=b"no\n")     # §5BJ: no answer at all is not "lost"
     with pytest.raises(LabError) as e:
         m.job("lab_k", "job_1", kill=True)
     assert e.value.code == "owner_only"
@@ -835,7 +800,7 @@ def test_r13_mem_in_use_subtracts_all_file_cache_v1_and_v2(env, monkeypatch, sta
     mb = 1024 * 1024
     monkeypatch.setattr(c, "stats", lambda **k: {"memory_stats": {"usage": 300 * mb,
                                                                   "stats": {k2: v * mb for k2, v in stats.items()}}})
-    assert m._mem_in_use_mb("lab_a") == want
+    assert m._mem_in_use_many(["lab_a"])["lab_a"] == want
 
 
 # ================================================================== r13 B: memory-only shortfall picks useful victims
@@ -976,7 +941,7 @@ def test_r14_a_hanging_stats_call_counts_zero_within_the_deadline(env, monkeypat
     finally:
         release.set()
     time.sleep(0.05)
-    assert m._mem_in_use_mb("lab_h") == 900           # a late answer never leaks into a later measurement
+    assert m._mem_in_use_many(["lab_h"])["lab_h"] == 900           # a late answer never leaks into a later measurement
 
 
 def test_r14_a_raising_stats_call_counts_zero(env, monkeypatch):  # noqa: F811
@@ -990,7 +955,7 @@ def test_r14_a_raising_stats_call_counts_zero(env, monkeypatch):  # noqa: F811
     _running(m, "lab_ok", usage_mb=200)
     assert m._mem_in_use_many(["lab_r", "lab_ok"]) == {"lab_r": 0, "lab_ok": 200}
     m.docker._containers.pop(m.container_name("lab_ok", "m1"))     # gone: 0 too
-    assert m._mem_in_use_mb("lab_ok") == 0
+    assert m._mem_in_use_many(["lab_ok"])["lab_ok"] == 0
 
 
 def test_r14_a_wedged_stats_call_does_not_block_other_creates(env, monkeypatch):  # noqa: F811

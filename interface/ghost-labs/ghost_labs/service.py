@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from . import cleaning
 from . import config as C
 from . import templates as T
 from .errors import LabError
@@ -20,8 +21,11 @@ log = logging.getLogger("ghost_labs")
 #: review §4UD — behaviours a client may rely on only when the host names them in /v1/health:
 #:   drop_data_guard — DELETE ?drop_data=1 keeps the data volumes while another kept version of the app exists
 #:   exec_free_lock  — destroy and member ops do not wait behind a running foreground exec
+#:   put_into_folder — PUT /files takes `name` and puts the file INSIDE a path that is a folder (an older build
+#:                     replaced the folder by the file); `published: false` says a put went into a kept app's code
 #:   job_env         — a detached exec passes body.env to the job (it always did; named for clients that probe)
-FEATURES = ("drop_data_guard", "exec_free_lock", "job_env", "exec_cancel", "member_ready", "tree", "no_switch")
+FEATURES = ("drop_data_guard", "exec_free_lock", "job_env", "exec_cancel", "member_ready", "tree", "no_switch",
+            "put_into_folder")
 
 
 class ActionLog:
@@ -86,17 +90,20 @@ class Service:
     def start(self) -> None:
         missing = self.mgr.check_firewall()
         if missing:
-            raise RuntimeError("firewall rules missing; refusing to start: " + "; ".join(missing[:3]))
+            raise RuntimeError(("firewall not checked" if self.mgr.firewall_state == "unknown" else
+                                "firewall rules missing") + "; refusing to start: " + "; ".join(missing[:3]))
         self.mgr.ensure_infra()
         self.mgr.gateway(start=True)
         for line in self.mgr.reconcile():
             self.actions.write("", "reconcile", line)
         if self.kept:
+            self.kept.remove_unfinished_files()
             self.kept.start_all(reason="service_start")
         self._spawn("reaper", self._reaper_loop)
         self._spawn("events", self._events_loop)
         if self.kept:
             self._spawn("apps", self._apps_loop)
+        self._spawn("cleaning", self._cleaning_loop)
 
     def _spawn(self, name: str, fn) -> None:
         t = threading.Thread(target=fn, name=f"ghost-labs-{name}", daemon=True)
@@ -112,13 +119,29 @@ class Service:
             try:
                 for a in self.mgr.reap_once():
                     self.actions.write(a["lab_id"], "reap", a["reason"])
-                if self.mgr.firewall_state != "ok":
+                if self.mgr.firewall_state == "unknown":
+                    log.warning("the firewall could not be checked this time; looked at again in the next round")
+                elif self.mgr.firewall_state != "ok":
                     log.error("ghost-labs firewall rules are MISSING; creates are refused; re-applying")
                     self.actions.write("", "firewall_missing", "reapply")
                     self.mgr.run([str(C.OPT_DIR / "bin" / "ghost-labs-fw")], capture_output=True, text=True, timeout=60)
                     self.mgr.check_firewall()
             except Exception:  # noqa: BLE001
                 log.exception("reaper tick failed")
+
+    def _cleaning_loop(self) -> None:
+        """Once a day (the first time an hour after the start): the images and build cache this service left behind.
+        Its own thread: Docker may take minutes to say what its build cache holds."""
+        wait = 3600
+        while not self._stop.wait(wait):
+            wait = 86400
+            try:
+                done = cleaning.clean_own(self.mgr.docker)
+                if done["images_removed"] or done["build_cache_removed"] or done.get("error"):
+                    self.actions.write("", "cleaning", done.get("error") or "ok", images=len(done["images_removed"]),
+                                       build_cache=done["build_cache_removed"], bytes=done["bytes_reclaimed"])
+            except Exception:  # noqa: BLE001
+                log.exception("cleaning failed")
 
     def _events_loop(self) -> None:
         """Re-apply routes on container start and network connect (contract v2 §11.10).
