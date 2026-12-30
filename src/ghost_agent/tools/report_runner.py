@@ -387,18 +387,18 @@ _FIT_TABLES = """([tall, wide]) => {
     t.classList.add('small');
     if (!over(t, room(t, tall))) continue;
     t.classList.remove('small');
-    const box = document.createElement('div'), first = [];
-    for (let p = t.previousElementSibling; p && first.length < 4; p = p.previousElementSibling) {
+    const box = document.createElement('div'), first = [], whole = t.closest('.summary') || t;   // the box is not torn
+    for (let p = whole.previousElementSibling; p && first.length < 4; p = p.previousElementSibling) {
       const head = /^H[1-6]$/.test(p.tagName);
       if (!head && !(p.tagName === 'P' && !first.length && p.textContent.length < 300 && !p.querySelector('img'))) break;
       first.unshift(p);
     }
     while (first.length && !/^H[1-6]$/.test(first[0].tagName) && !/:\\s*$/.test(first[0].textContent)) first.shift();
     const lead = [];                                   // nothing but the title before it: no page for the title alone
-    let p = (first[0] || t).previousElementSibling;
+    let p = (first[0] || whole).previousElementSibling;
     for (; p && p.matches('.head, .summary'); p = p.previousElementSibling) lead.unshift(p);
     if (!p) first.unshift(...lead);
-    t.before(box); box.append(...first, t); box.className = 'wide';
+    whole.before(box); box.append(...first, whole); box.className = 'wide';
     body.style.width = wide + 'px';
     if (over(t, room(t, wide))) t.classList.add('small');
     if (over(t, room(t, wide))) t.classList.add('least');

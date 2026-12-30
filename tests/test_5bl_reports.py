@@ -129,9 +129,10 @@ def test_the_smallest_letters_come_before_a_cut(tmp_path, chromium):
 
 @pytest.mark.parametrize("columns", [10, 11, 12])
 def test_a_table_in_the_summary_stays_in_its_box(tmp_path, chromium, columns):
-    """Fails where a table is measured against the page and not against the box, list or quote it stands in."""
+    """Fails where a table is measured against the page and not against the box it stands in, and where a wide one tears
+    the box: the first page was the word Summary in an empty box."""
     cut, doc = printed(tmp_path, [{"heading": "A", "body": "y"}], summary="All fine.\n\n" + table(columns))
-    assert cut == []
+    assert cut == [] and cells_of(doc[0]) and "All fine." in doc[0].get_text() and doc.page_count <= 2
     for p in doc:
         assert all(w[2] <= p.rect.width - 51 - 12 + 1 for w in cells_of(p))        # 18 mm of page, 12 pt of box
 
