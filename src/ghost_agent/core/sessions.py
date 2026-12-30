@@ -206,18 +206,18 @@ def pause_note(messages, now: Optional[float] = None) -> str:
     if not rows or rows[-1].get("role") != "user":
         return ""
     now = _now() if now is None else now
-    pause, last = None, None                    # last: (index, time) of the newest row with a known time
+    pause_i, pause_at, last_i, last_at = -1, 0.0, -1, 0.0          # last: the newest row with a known time
     for i, m in enumerate(rows):
         at = m.get(AT_KEY) or (now if i == len(rows) - 1 else 0)
         if not at:
             continue
-        if last and m["role"] == "user" and at - last[1] >= PAUSE_S:
-            pause = last
-        last = (i, at)
-    if pause is None:
+        if last_at and m["role"] == "user" and at - last_at >= PAUSE_S:
+            pause_i, pause_at = last_i, last_at
+        last_i, last_at = i, at
+    if not pause_at:
         return ""
-    said = time.strftime("%Y-%m-%d %H:%M", time.localtime(pause[1]))
-    nxt = next(i for i in range(pause[0] + 1, len(rows)) if rows[i]["role"] == "user")
+    said = time.strftime("%Y-%m-%d %H:%M", time.localtime(pause_at))
+    nxt = next(i for i in range(pause_i + 1, len(rows)) if rows[i]["role"] == "user")
     if nxt == len(rows) - 1:
         what = f"The previous message in this conversation is from {said}."
     else:
