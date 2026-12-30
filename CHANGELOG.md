@@ -755,3 +755,28 @@ headset used as the microphone makes everything sound like a phone call: use ano
 
 ## 2026-11-02 — Experiments need evidence
 - A model experiment closes as done only with a kept probe transcript; the projects system audited and redesigned. (§4ST, §4SU)
+
+## 2026-11-01 — Slack maintenance mode; a batch of tasks runs past one that waits for you
+- While maintenance mode is on, the Slack bot answers with a short notice and sends nothing to the agent. The owner switches it in a direct message ("maintenance on", "maintenance off"). (§4SQ)
+- A project task waits for you only when its text really asks for a decision: "confirmation" inside another word no longer stops it. "Do all tasks" skips a waiting task, goes on, and names it at the end. (§4SR)
+- A follow-up after a very long request starts sooner. When Ghost asks you to confirm in a new message, that no longer counts as a broken promise. (§4SO, §4SP)
+
+## 2026-10-31 — Memory clean-up reviewed; better speech recognition
+- "I'm not selling the BMW after all" no longer deletes the BMW from your profile. When the small model that sorts new facts is away, the facts wait for it instead of being lost. (§4SN)
+- Speech is written down by Whisper on a machine of its own, better in Greek. (Replaced again on 2026-12-22.) (§4SL)
+- Starting a service with a new command replaces the old one. A refused address on the web no longer blocks the agent's own local server. (§4SK)
+- The news skill reads 18 sources instead of one. (§4SJ)
+
+## 2026-10-30 — Documents, facts and recall reviewed; sub-agents and dream mode removed
+- Recall rates its matches with limits measured on real questions; before, every hit counted as a strong one. Binary files are refused, and a scanned PDF without text is reported as partly read. (§4SE)
+- Sub-agents, the swarm and dream mode are gone, because they were not needed. (§4SI)
+- A large file written in parts closes when its content ends, and a web page is then checked as a whole. (§4SH)
+- Background builds step back when you send a request. The sandbox has the PostgreSQL 18 client. The face reacts in a more varied way. (§4SD, §4SF, §4SG)
+
+## 2026-10-29 — Send a message while Ghost works; long builds have no time limit
+- A message sent during a request is read at the next step, and "stop" also ends a command that is running. (§4RZ, §4SB)
+- A build that makes progress is no longer cut off after an hour in the web page and the CLI. A file write that finds the file busy is tried again. (§4SD)
+- Restarting the agent no longer makes the model read a long conversation again from the start. (§4SA, §4SC)
+
+## 2026-10-27 — A more reliable browser
+- A long series of steps in the browser gets its whole time budget; before, 21 steps had the time meant for one. When the time does run out, the finished steps are kept and reported. (§4RX)

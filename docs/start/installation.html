@@ -170,6 +170,11 @@ python interface/externals/image_generation/img_gen_server.py
 
   <div class="note warn"><strong>Heads-up:</strong> the agent's lifespan stops the sandbox container with <code>remove=False</code> so subsequent restarts resume in seconds. There is no flag for a clean start: remove the <code>ghost-agent-sandbox-…</code> container yourself (<code>docker rm -f</code>) and the next start creates a fresh one. While background jobs or sandbox services are live, shutdown leaves the container running so they survive the restart.</div>
 
+  <h2 id="sandbox-network">The sandbox's network image (required)</h2>
+  <p>The sandbox reaches the network only through a second small container that runs Tor and holds the firewall rules. Ghost does not build that image itself. Build it once, before the first start, from the repository folder:</p>
+<pre><code>docker build -f sandbox/Dockerfile.net -t ghost-sandbox-net:1 sandbox/</code></pre>
+  <p>Without it the sandbox still starts and runs code, but with <strong>no network</strong>: package installs, downloads and the browser fail, and the log says that the image <code>ghost-sandbox-net:1</code> is missing. This build downloads Debian packages from your own address, not over Tor. Once a network container is running, <code>scripts/build_sandbox_net_image.sh</code> rebuilds the image over Tor. How it works: <a href="../reference/coding/docker.html#network-sidecar">the sandbox page</a>.</p>
+
   <h2>Pre-provisioned sandbox image (optional, recommended)</h2>
   <p>The runtime sandbox wrapper can provision Chromium + apt deps + the full pip stack on first boot, but this takes 2–3 minutes the first time and can silently rot if committed before <code>--with-deps</code> was added. The repeatable path is to build a proper image:</p>
 <pre><code>scripts/build_sandbox_image.sh

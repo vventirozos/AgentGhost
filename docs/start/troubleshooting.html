@@ -138,6 +138,7 @@ docker info --format '{{.ServerVersion}}'</pre>
 
   <h3>Anything involving code or files fails</h3>
   <p>Check Docker is running. Ghost needs the daemon up; without it, <code>execute</code>, <code>browser</code> and the file tools all fail. The very first container start also pulls a base image, so it's slow once and fast afterwards.</p>
+  <p><strong>Code runs, but nothing in the sandbox reaches the network?</strong> The network image is probably missing; the log then says so. Build it from the repository folder, then try again: <code>docker build -f sandbox/Dockerfile.net -t ghost-sandbox-net:1 sandbox/</code> (see <a href="installation.html#sandbox-network">Installation</a>).</p>
 
   <h3>"It can't reach my app on localhost:3000"</h3>
   <p>Correct — and not a bug. The sandbox has its own network namespace, so its <code>127.0.0.1</code> is not yours. Ghost cannot see services you run on your machine, and cannot stop or restart your processes. If you need it to test a local app, have Ghost start that app itself inside the sandbox.</p>

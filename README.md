@@ -32,7 +32,7 @@ Ghost runs a local model (Muse Glimmer 1.5 30B today; the figures here were meas
 | | |
 | --- | --- |
 | **An LLM server** | Anything speaking the OpenAI chat API. Runs on **Muse Glimmer 1.5 30B** today (earlier on Qwen4-35B-A3B, Qwen 3.8 27B and Qwen 3.6 35B-A3); the prompts assume roughly that capability. What Ghost needs to know about a model (sampling, thinking switch, effort levels, tokenizer) comes from a *model profile* picked from the server's model file. A second, small model on another machine (Gemma 4 E4B) takes background work: summaries, research extraction, the one-line live steps. |
-| **Docker** | Daemon running. Every piece of executed code goes into a container. |
+| **Docker** | Daemon running. Every piece of executed code goes into a container. Its network goes through a second small container whose image you build once (below); without it, code in the sandbox has no network. |
 | **Tor** | A local daemon on `9050`. Ghost refuses to start without it. |
 | **Python 3.10+** | 3.13 recommended (what Ghost and its sandbox run on; an older one refuses some newer syntax in code Ghost writes; 3.10 gets no more security fixes). Plus `requirements.txt` (ChromaDB, PyTorch and sentence-transformers make the first install large). |
 
@@ -41,6 +41,10 @@ Ghost runs a local model (Muse Glimmer 1.5 30B today; the figures here were meas
 ```bash
 python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
+
+# once: the sandbox's Tor-only network. Without this image the sandbox has no network.
+# This build downloads Debian packages directly, not over Tor.
+docker build -f sandbox/Dockerfile.net -t ghost-sandbox-net:1 sandbox/
 
 export GHOST_HOME="$HOME/ghost"                # everything Ghost owns lives here
 export GHOST_API_KEY="..."                     # required for a non-loopback bind
