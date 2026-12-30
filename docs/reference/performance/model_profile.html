@@ -225,7 +225,7 @@
 
   <h2 id="splash">A second engine: Splash (§4YP)</h2>
   <p>The main model may be served by <a href="https://github.com/incoai/splash">Splash</a> (an Apple-silicon server with its own speculative decoding) instead of llama-server, on the same port. <code>core/engine.py</code> holds what differs; everything else is the same code path. With llama-server every request is what it was before, byte for byte (the tests compare them).</p>
-  <p>To watch it live: <code>scripts/splash-top</code>, the Splash twin of <code>llama-top</code> (it reads the request lines Splash writes to the same log and polls <code>/status</code> for the request in progress, memory, heat and the prompt cache; <code>--self-test</code> runs headless).</p>
+  <p>To watch it live: <code>scripts/splash-top</code>, the Splash twin of <code>llama-top</code> (it reads the request lines Splash writes to the same log and polls <code>/status</code> for the requests in progress, memory, heat and the prompt cache). It shows the live requests, the current and average rates, and one row and one graph column per turn: cache hit and why the cache ended, prefill and generation speed, MTP tokens per cycle, time to first token, context (key <code>f</code>: only turns with tools; <code>--self-test</code> runs headless).</p>
   <div class="scroll"><table>
     <thead><tr><th></th><th>llama-server</th><th>Splash</th></tr></thead>
     <tbody>
