@@ -347,7 +347,8 @@ def _is_table(text: str) -> bool:
             rows = list(csv.reader(lines, delimiter=sep, strict=True))
         except csv.Error:
             continue
-        if len(rows) > 1 and all(rows) and len({len(r) for r in rows}) == 1 and (len(rows[0]) > 1 or sep == "," and not any(listed)):
+        # a blank line is a row of no fields
+        if len(rows) > 1 and len({len(r) for r in rows}) == 1 and (len(rows[0]) > 1 or sep == "," and not any(listed)):
             return True
     return False
 
