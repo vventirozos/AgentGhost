@@ -10,8 +10,8 @@ enum SelfTest {
     static func run() async -> Int32 {
         var bad = 0
         func check(_ name: String, _ ok: Bool) { if !ok { bad += 1 }; print(ok ? "ok   " : "FAIL ", name) }
-        func shot(_ ago: Double, _ level: UInt8, app: String = "Editor", title: String = "a.py") -> Shot {
-            Shot(at: Date(timeIntervalSince1970: 1000 - ago), app: app, title: title, jpeg: Data([1, 2]), small: [UInt8](repeating: level, count: 100))
+        func shot(_ ago: Double, _ content: UInt8, app: String = "Editor", title: String = "a.py") -> Shot {
+            Shot(at: Date(timeIntervalSince1970: 1000 - ago), app: app, title: title, jpeg: Data([content]))
         }
         let now = Date(timeIntervalSince1970: 1000)
 
@@ -33,8 +33,7 @@ enum SelfTest {
         // the conversation forgets its pictures with the rest
         let w = Watcher(), c = Chat(watcher: w), before = w.epoch
         c.exchanges = [Exchange(question: "q", shots: [(shot(0, 0), "now")], answer: "a", done: true)]
-        w.recent.add(shot(0, 0)); w.forget()
-        check("forgetting empties what is remembered", w.recent.shots.isEmpty)
+        w.forget()
         check("forgetting reaches pictures already sent", c.exchanges[0].shots.isEmpty && c.exchanges[0].answer == "a" && w.epoch == before + 1)
 
         // the preview lives only while the box is open, and goes with everything else
@@ -43,8 +42,8 @@ enum SelfTest {
         pv.show(shot(0, 5)); let shown = pv.preview.count
         pv.watcher.forget()
         check("forgetting empties the preview and closes the large picture", shown == 1 && pv.preview.isEmpty && shut == 1)
-        pv.watcher.recent.add(shot(40, 0)); pv.watcher.recent.add(shot(20, 200)); pv.show(shot(0, 5))
-        check("the preview shows the earlier pictures too", pv.preview.map(\.caption).map { $0.components(separatedBy: " · ")[0] } == ["40 s ago", "20 s ago", "now"])
+        pv.show(shot(0, 5))
+        check("the preview is the picture of now, alone", pv.preview.map(\.caption) == ["now · Editor — a.py"])
         pv.closed(); check("closing the box empties the preview", pv.preview.isEmpty && shut == 2)
         func key(_ code: UInt16, _ s: String, _ m: NSEvent.ModifierFlags = []) -> NSEvent {
             NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: m, timestamp: 0, windowNumber: 0, context: nil, characters: s, charactersIgnoringModifiers: s, isARepeat: false, keyCode: code)!
@@ -76,7 +75,7 @@ enum SelfTest {
             weak var kept: NSImage?
             autoreleasepool {
                 let p = NSImage(size: NSSize(width: 320, height: 180), flipped: false) { r in NSColor.red.setFill(); r.fill(); return true }
-                let s = Shot(at: now, app: "a", title: "t", jpeg: NSBitmapImageRep(data: p.tiffRepresentation!)!.representation(using: .jpeg, properties: [:])!, small: [])
+                let s = Shot(at: now, app: "a", title: "t", jpeg: NSBitmapImageRep(data: p.tiffRepresentation!)!.representation(using: .jpeg, properties: [:])!)
                 kept = s.image
                 gc.exchanges = [Exchange(question: "q", shots: [(s, "now")], answer: "a", done: false)]
             }
@@ -97,27 +96,10 @@ enum SelfTest {
                 NSColor.white.setFill(); r.fill()
                 (amount as NSString).draw(at: NSPoint(x: 300, y: 700), withAttributes: [.font: NSFont.systemFont(ofSize: 22), .foregroundColor: NSColor.black]); return true }
             let g = img.cgImage(forProposedRect: nil, context: nil, hints: nil)!
-            return Shot(at: now, app: "a", title: "t", jpeg: Pixels.jpeg(g)!, small: Pixels.grey(g))
+            return Shot(at: now, app: "a", title: "t", jpeg: Pixels.jpeg(g)!)
         }
         check("one changed number is a new picture", page("1,204.50").jpeg != page("9,871.22").jpeg && page("5").jpeg == page("5").jpeg)
-        check("one changed word is remembered", Pixels.difference(page("").small, page("FAILED").small) > Pixels.changed)
-
-        var r = Recent()
-        for i in 0..<100 { r.add(shot(Double(990 - i * 10), UInt8(i * 2))) }
-        check("old pictures are dropped", r.shots.allSatisfy { r.shots.last!.at.timeIntervalSince($0.at) <= Recent.keepSeconds } && r.shots.count <= Recent.keepCount)
-        var q = Recent()
-        for (a, l) in [(200.0, 0), (150, 0), (100, 90), (60, 180), (30, 250), (1, 10)] { q.add(shot(a, UInt8(l))) }
-        check("picks first, middle and last change", q.pick(3, now: now).map { $0.small[0] } == [0, 180, 250])
-        check("of two alike the later one is kept", q.pick(9, now: now).first!.at == Date(timeIntervalSince1970: 850))
-        check("one picture is the newest", q.pick(1, now: now).map { $0.small[0] } == [250])
-        check("the changes since the last question are picked among themselves",
-              q.pick(3, now: now, since: Date(timeIntervalSince1970: 860)).map { $0.small[0] } == [90, 180, 250])
-        q.expire(Date(timeIntervalSince1970: 1225)); check("old pictures go without a new one", q.shots.map { $0.small[0] } == [180, 250, 10])
-        var many = Recent(); for i in 0..<90 { many.add(shot(Double(90 - i), UInt8(i))) }
-        check("never more than the limit", many.shots.count == Recent.keepCount && many.shots.last!.small[0] == 89)
-        check("none when none are wanted", q.pick(0, now: now).isEmpty)
         check("captions", shot(0, 0).caption(now: now) == "now · Editor — a.py" && shot(45, 0, title: "").caption(now: now) == "45 s ago · Editor" && shot(130, 0).caption(now: now).hasPrefix("2 min ago"))
-        check("sizes shrink, never grow", Pixels.fit(CGSize(width: 5120, height: 2880), limit: 1920) == CGSize(width: 1920, height: 1080) && Pixels.fit(CGSize(width: 800, height: 600), limit: 1920) == CGSize(width: 800, height: 600))
 
         func ex(_ q: String, _ n: Int, _ a: String, done: Bool = true) -> Exchange {
             Exchange(question: q, shots: (0..<n).map { _ in (shot(0, 0), "now") }, answer: a, done: done)
@@ -149,10 +131,9 @@ enum SelfTest {
         check("a failed question is left out", m.count == 5 && m[4]["role"] as? String == "user")
         check("pictures come before the words", (m[0]["content"] as? [[String: Any]])?.map { $0["type"] as! String } == ["image_url", "image_url", "image_url", "image_url", "text"])
         m = Wire.messages([ex("one", 6, "A"), ex("two", 5, "B"), ex("three", 4, "", done: false)])
-        let old = shot(50, 1), page2 = shot(10, 2), same = shot(0, 1)
-        check("the same window again brings only what was seen in between",
-              Chat.toSend(same, recent: [], last: old).isEmpty && Chat.toSend(same, recent: [old, page2], last: old).map(\.at) == [page2.at, same.at]
-              && Chat.toSend(same, recent: [page2], last: nil).count == 2)
+        let old = shot(50, 1), same = shot(0, 1), other = shot(0, 2)
+        check("a picture the agent has is not sent again, a new one goes alone",
+              Chat.toSend(same, last: old).isEmpty && Chat.toSend(other, last: old).map(\.at) == [other.at] && Chat.toSend(same, last: nil).count == 1)
         check("failed questions take no room", Wire.messages([ex("a", 4, "A"), ex("f", 6, ""), ex("g", 6, "")])[0]["content"] is [[String: Any]])
         Settings.hiddenWords = Settings.words("clinic\nincognito, vault ;\r\n bank")
         check("words one per line, or with commas", Settings.hiddenWords == ["clinic", "incognito", "vault", "bank"] && Settings.isHidden(bundle: "x", title: "My Clinic"))
@@ -172,13 +153,13 @@ enum SelfTest {
         check("a line with a bar is not a table", Reply.blocks("a | b\nc").map(\.kind) == [.text] && Reply.blocks("a | b\n---").map(\.kind) == [.text, .rule])
         let big = Data(repeating: 1, count: 2_000_000)
         func heavy(_ n: Int, done: Bool = true) -> Exchange {
-            Exchange(question: "q", shots: (0..<n).map { _ in (Shot(at: now, app: "a", title: "", jpeg: big, small: []), "now") }, answer: done ? "a" : "", done: done)
+            Exchange(question: "q", shots: (0..<n).map { _ in (Shot(at: now, app: "a", title: "", jpeg: big), "now") }, answer: done ? "a" : "", done: done)
         }
         let chatBig = [heavy(2), heavy(2), heavy(4, done: false)]
         check("pictures are limited by size too, the newest always go", Wire.withPictures(chatBig) == [chatBig[2].id])
-        let whole = Shot(at: now, app: "Editor", title: "a.py", jpeg: Data(), small: [], whole: true)
+        let whole = Shot(at: now, app: "Editor", title: "a.py", jpeg: Data(), whole: true)
         check("a picture of the whole screen says so", whole.caption(now: now) == "now · whole screen, Editor — a.py in front"
-              && Shot(at: now, app: "Screen", title: "", jpeg: Data(), small: [], whole: true).caption(now: now) == "now · whole screen")
+              && Shot(at: now, app: "Screen", title: "", jpeg: Data(), whole: true).caption(now: now) == "now · whole screen")
         check("why a window is left out", ScreenError.hiding(win(1, 1, "My Bank")).errorDescription?.contains("title contains “bank”") == true
               && ScreenError.hiding(win(1, 1, "x", "com.apple.Passwords")).errorDescription?.contains("never-capture list") == true)
         let rc = Chat(watcher: Watcher())
@@ -195,38 +176,22 @@ enum SelfTest {
               fitted.width * fitted.height <= Pixels.budget && fitted.width > 2300 && abs(fitted.width / fitted.height - 16 / 9) < 0.01
               && Pixels.fit(CGSize(width: 800, height: 600)) == CGSize(width: 800, height: 600))
         check("an area's corners, from the bottom left to the top left", AreaPicker.topLeft(NSRect(x: 10, y: 100, width: 50, height: 20), mainHeight: 1000) == CGRect(x: 10, y: 880, width: 50, height: 20))
-        let area = Shot(at: now, app: "Screen", title: "", jpeg: Data([9]), small: [], area: true)
-        let areaNow = Shot(at: Date(), app: "Screen", title: "", jpeg: Data([9]), small: [UInt8](repeating: 3, count: 100), area: true)
+        let area = Shot(at: now, app: "Screen", title: "", jpeg: Data([9]), area: true)
+        let areaNow = Shot(at: Date(), app: "Screen", title: "", jpeg: Data([9]), area: true)
         check("a marked area says so, a display by name", area.caption(now: now) == "now · an area of the screen"
-              && Shot(at: now, app: "Screen", title: "LG UltraFine", jpeg: Data(), small: [], whole: true).caption(now: now) == "now · whole screen (LG UltraFine)")
+              && Shot(at: now, app: "Screen", title: "LG UltraFine", jpeg: Data(), whole: true).caption(now: now) == "now · whole screen (LG UltraFine)")
         let ec = Chat(watcher: Watcher())
-        for (a, l) in [(200.0, 0), (100, 90), (30, 250)] {      // (browsing looks at the real clock)
-            ec.watcher.recent.add(Shot(at: Date().addingTimeInterval(-a), app: "Editor", title: "a.py", jpeg: Data([1, 2]), small: [UInt8](repeating: UInt8(l), count: 100)))
-        }
         ec.show(areaNow)
-        check("a marked area goes alone", ec.preview.count == 1 && ec.preview[0].shot.area)
-        ec.browse(); let two = ec.earlier.count
-        ec.toggle(ec.earlier[0].id); ec.show(shot(0, 7))
-        guard two == 3 else { check("the kept pictures can be browsed", false); return 1 }
-        check("chosen earlier pictures go as chosen, with now", two == 3 && ec.preview.map(\.shot.small[0]) == [0, 7])
-        ec.toggle(ec.earlier[0].id); ec.show(Shot(at: Date(), app: "Editor", title: "a.py", jpeg: Data([8]), small: [UInt8](repeating: 8, count: 100)))
-        check("browsing with nothing ticked sends only the picture of now", ec.preview.map(\.shot.small[0]) == [8])
+        check("a marked area goes, also when the agent has it", ec.preview.count == 1 && ec.preview[0].shot.area && Chat.toSend(area, last: area).count == 1)
         ec.queued = "later"; ec.pinned = areaNow
         ec.target = .window(42); ec.closed()
-        check("closing the box forgets the choices", ec.target == .front && ec.attached.isEmpty && !ec.browsing && ec.earlier.isEmpty && ec.pinned == nil && ec.queued == nil)
-        var many2 = Recent(); for i in 0..<20 { many2.add(Shot(at: Date().addingTimeInterval(Double(-200 + i * 9)), app: "a", title: "", jpeg: Data([1]), small: [UInt8](repeating: UInt8(i * 12), count: 100))) }
-        ec.watcher.recent = many2; ec.browse(); ec.earlier.forEach { ec.toggle($0.id) }
-        check("only so many earlier pictures can be chosen", ec.earlier.count > Chat.mostChosen && ec.attached.count == Chat.mostChosen)
+        check("closing the box forgets the choices", ec.target == .front && ec.pinned == nil && ec.queued == nil)
         ec.queued = "x"; ec.watcher.forget()
         check("forgetting drops a question waiting its turn", ec.queued == nil)
-        ec.watcher.recent = Recent()
-        for (a, l) in [(200.0, 0), (100, 90), (30, 250)] {
-            ec.watcher.recent.add(Shot(at: Date().addingTimeInterval(-a), app: "Editor", title: "a.py", jpeg: Data([1, 2]), small: [UInt8](repeating: UInt8(l), count: 100)))
-        }
-        ec.browse(); if ec.earlier.count > 1 { ec.toggle(ec.earlier[1].id) }; ec.pinned = area; ec.watcher.forget()
-        check("forgetting drops the area and the chosen ones", ec.pinned == nil && ec.attached.isEmpty && ec.earlier.isEmpty)
+        ec.pinned = area; ec.watcher.forget()
+        check("forgetting drops the area", ec.pinned == nil)
         check("the keys to open the box are all different", Set(Settings.hotKeys.map { "\($0.code)/\($0.mods)" }).count == Settings.hotKeys.count)
-        let plainIcon = Look.menuBar(paused: false).tiffRepresentation, dotIcon = Look.menuBar(paused: false, dot: true).tiffRepresentation
+        let plainIcon = Look.menuBar().tiffRepresentation, dotIcon = Look.menuBar(dot: true).tiffRepresentation
         check("a waiting answer shows on the ghost", plainIcon != dotIcon)
 
         // ----- voice -----
@@ -442,7 +407,7 @@ enum SelfTest {
         var chat: [Exchange] = [], ok = true
         let session = UUID().uuidString
         for (n, q) in questions.enumerated() {
-            let s = Shot(at: Date(), app: "Editor", title: "report.py", jpeg: d, small: [])
+            let s = Shot(at: Date(), app: "Editor", title: "report.py", jpeg: d)
             chat.append(Exchange(question: q, shots: n == 0 ? [(s, s.caption(now: Date()))] : []))
             let t = Date(); var first: TimeInterval?
             guard let r = try? Wire.request(url: url, key: key, session: session, chat: chat) else { return false }
@@ -467,14 +432,14 @@ enum SelfTest {
         chat.looking = "Sees: Editor"
         let pic = NSImage(size: NSSize(width: 320, height: 180), flipped: false) { r in NSColor.darkGray.setFill(); r.fill(); NSColor.systemTeal.setFill(); NSRect(x: 20, y: 110, width: 170, height: 12).fill(); return true }
         let j = NSBitmapImageRep(data: pic.tiffRepresentation!)!.representation(using: .jpeg, properties: [:])!
-        func s(_ ago: Double) -> (Shot, String) { let x = Shot(at: Date().addingTimeInterval(-ago), app: "Editor", title: "report.py", jpeg: j, small: []); return (x, x.caption(now: Date())) }
+        func s(_ ago: Double) -> (Shot, String) { let x = Shot(at: Date().addingTimeInterval(-ago), app: "Editor", title: "report.py", jpeg: j); return (x, x.caption(now: Date())) }
         chat.show(s(0).0)
         if args("--queued") { chat.working = true; chat.queued = "And the one below it?" }
-        if args("--marked") { chat.pinned = Shot(at: Date(), app: "Screen", title: "", jpeg: j, small: [], area: true); chat.looking = "Sees: the area you marked"; chat.show(chat.pinned!) }
+        if args("--marked") { chat.pinned = Shot(at: Date(), app: "Screen", title: "", jpeg: j, area: true); chat.looking = "Sees: the area you marked"; chat.show(chat.pinned!) }
         let first = args("--with-chat")
         if first {
             chat.exchanges = [
-                Exchange(question: "Why does this fail?", shots: [s(140), s(40), s(0)], answer: "The script looks for a column called `amount`, but the file calls it **Amount_EUR**. Change line 8:\n\n```python\ndef total(rows, column=\"Amount_EUR\"):\n```\n\nColumn names are case sensitive.", done: true),
+                Exchange(question: "Why does this fail?", shots: [s(140)], answer: "The script looks for a column called `amount`, but the file calls it **Amount_EUR**. Change line 8:\n\n```python\ndef total(rows, column=\"Amount_EUR\"):\n```\n\nColumn names are case sensitive.", done: true),
                 Exchange(question: "Which query is slowest?", shots: [], answer: "From the plan on screen:\n\n| query | time | rows |\n|---|--:|--:|\n| orders_by_day | 4.2 s | 1.2 M |\n| top_clients | 0.3 s | 50 |\n\n1. Add an index on `orders(created_at)`.\n2. Run `ANALYZE orders;`\n   - then check the plan again\n\n> The sequential scan is the cost.", done: true),
                 Exchange(question: "And when is the invoice due?", shots: [], error: "Can't reach the agent: The network connection was lost.", done: true)]
         }
@@ -514,8 +479,8 @@ enum SelfTest {
         voice.open = false
         voice.pose(.off); voice.note = "Ghost AI may not use the microphone. Switch it on in System Settings → Privacy & Security → Microphone."
         picture(VoiceBarView(voice: voice), "bar-note")
-        for (i, paused) in [false, true].enumerated() {              // the menu bar's two pictures, enlarged
-            let m = Look.menuBar(paused: paused), big = NSImage(size: NSSize(width: 180, height: 180), flipped: false) { r in NSColor.white.setFill(); r.fill(); m.draw(in: r.insetBy(dx: 9, dy: 9)); return true }
+        for (i, dot) in [false, true].enumerated() {              // the menu bar's two pictures, enlarged
+            let m = Look.menuBar(dot: dot), big = NSImage(size: NSSize(width: 180, height: 180), flipped: false) { r in NSColor.white.setFill(); r.fill(); m.draw(in: r.insetBy(dx: 9, dy: 9)); return true }
             try? NSBitmapImageRep(data: big.tiffRepresentation!)?.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path + ".menu\(i).png"))
         }
         print("rendered", Int(v.frame.width), "x", Int(v.frame.height))

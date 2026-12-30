@@ -65502,3 +65502,11 @@ areas + lint pass. A normal two-page report printed the same picture, byte for b
 Lessons: the pages have to be looked at (every table fault said SUCCESS); a measured size beats a count of letters;
 a recogniser is tested first with what must NOT be recognised.
 Open: formulas stay raw; the text after a landscape page starts a new page.
+
+## §5BM — Ghost AI: the pictures of the last five minutes are removed (operator 12-30: "remove this altogether, if i want to ask something i'll ask")
+
+- **Was:** every 3 s the app compared the screen with the last look and kept changed pictures of the whole display (60 at most, 5 minutes, in memory); up to three went with a question. Tile "Pause looking", switch "Last 5 minutes" (⌘2), chooser (⌘5), a crossed-out ghost while paused.
+- **Now:** no timer. `Watcher` takes a picture only for a question, a marked area, or the preview of the open box (every 3 s, dropped when it closes). `Recent`, `Shot.small`, `Pixels.grey/difference`, `Settings.sendRecent/paused` are gone. A question sends one picture, or none when the agent has the very same one. A marked area always goes.
+- **Kept:** locking the Mac, hiding an app, saving the settings and New still drop the pictures of the conversation. A permission taken back is noticed while the box is open (the timer used to notice it).
+- `Watcher.display` is used by the whole-screen question and by `--check-capture` alike, at full size. The agent's side is unchanged.
+- **Do not build it again** without the operator.

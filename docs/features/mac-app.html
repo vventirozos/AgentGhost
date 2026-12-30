@@ -52,13 +52,12 @@
   </section>
 
   <h2 id="what">What it does</h2>
-  <p>Click the ghost in the menu bar and one panel opens with four buttons and the voice settings.</p>
+  <p>Click the ghost in the menu bar and one panel opens with three buttons and the voice settings.</p>
   <div class="scroll"><table>
     <tr><th>Button</th><th>What happens</th><th>Key</th></tr>
     <tr><td>Talk</td><td>Ghost listens at once. A pause sends what you said. The reply is read aloud and shown in a slim bar at the top of the screen.</td><td>⌃⌥Space</td></tr>
     <tr><td>Ask about screen</td><td>A question box opens over your work. The window that was in front goes with your question as a picture.</td><td>⌃⌥S</td></tr>
     <tr><td>Dashboard</td><td>The dashboard opens in a window of the app, already signed in.</td><td></td></tr>
-    <tr><td>Pause looking</td><td>The app stops keeping pictures of the screen until you resume.</td><td></td></tr>
   </table></div>
   <p>Below the buttons: <em>Listen for “Hey Ghost”</em>, <em>Read replies aloud</em>, and a choice of microphone and speaker. The microphone line shows a live level, so you can see that the right one is picked.</p>
   <p>Two kinds of conversation live in the app, and they are kept apart on purpose:</p>
@@ -112,7 +111,7 @@
     <li>If your words cannot be written down, Ghost keeps them, tries again and sends them when it works, for two minutes. After that they are given up, with a note. Esc, Stop and a new conversation drop them. Three quiet falling notes mean that a spoken request failed.</li>
     <li>After a reply Ghost listens for your next words without the phrase: 10 seconds after a reply it read aloud, 20 after one it only showed.</li>
   </ol>
-  <p>For a screen question the app takes a picture of the front window when you ask, adds up to three earlier pictures of the last five minutes, and sends them with your question. Pictures live in the app's memory only and are never written to disk. Password managers are never captured, and a window whose title holds a word like “bank” or “incognito” is left out.</p>
+  <p>For a screen question the app takes a picture of the front window when you ask and sends it with your question. While the question box is open it shows a preview, renewed every 3 seconds; with the box closed it takes no pictures at all. Pictures live in the app's memory only and are never written to disk. Password managers are never captured, and a window whose title holds a word like “bank” or “incognito” is left out.</p>
 
   <h2 id="where">Where it runs</h2>
   <p>The app runs on your Mac. Everything it needs is on your own network: the agent, the dashboard server, and the speech services behind it. See <a href="voice.html">Voice</a> for those services. Nothing goes to a cloud service.</p>
@@ -124,7 +123,7 @@
     <li>The voice bar leaves by itself when nothing is going on: after 12 seconds when small, after 45 with the written reply open, and not while the pointer is on it.</li>
     <li>The dashboard window stores nothing on disk, so the page's own settings start as new each time it opens. The page's own microphone button does not work there: talk through the app.</li>
     <li>The app talks to the agent over plain HTTP on port 8000, so use it on a private network or a VPN. The dashboard and voice go over HTTPS.</li>
-    <li>Safari's private windows do not say so in their title, so they are not left out by themselves: pause looking, or add Safari to the never-capture list from the panel's … menu.</li>
+    <li>Safari's private windows do not say so in their title, so they are not left out by themselves: add Safari to the never-capture list from the panel's … menu.</li>
     <li>A screen question needs a main model that can read pictures.</li>
     <li>Tried with recordings against the real services, and by the owner with a real microphone on one Mac. Other microphones, rooms and several displays are less tested.</li>
   </ul>

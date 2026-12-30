@@ -6,7 +6,6 @@ final class Chat: ObservableObject {
     @Published var exchanges: [Exchange] = []
     @Published var draft = ""
     @Published var working = false
-    @Published var sendRecent = Settings.sendRecent { didSet { Settings.sendRecent = sendRecent; if !sendRecent { watcher.forget() } } }
     @Published var wholeScreen = Settings.wholeScreen { didSet { Settings.wholeScreen = wholeScreen } }
     @Published var looking = ""                     // what the next question would show
     @Published var focusTick = 0
@@ -18,9 +17,6 @@ final class Chat: ObservableObject {
     @Published var target: Target = .front          // what the next question is about
     @Published private(set) var choices: [Win] = []
     @Published var pinned: Shot?                    // an area the owner marked: it goes instead of a new picture
-    @Published var browsing = false                 // the kept pictures are shown to choose from
-    @Published private(set) var earlier: [Shot] = []
-    @Published var attached: [UUID] = []            // the ones chosen
     @Published var queued: String?                  // asked while an answer was coming: asked next
     @Published var notice = ""                      // something the owner should know until the next step
     var voice: Voice?                               // for the question box's microphone and "Read aloud"
@@ -39,8 +35,6 @@ final class Chat: ObservableObject {
     private var session = UUID().uuidString
     private var job: Task<Void, Never>?
     private var last: Shot?                         // the newest picture the agent already has
-    static let earlier = 3
-    static let mostChosen = 6                       // with the picture of now, well inside what the agent takes
     private var waiting = ""                        // text of the reply not shown yet
     private var showing: Task<Void, Never>?
 
@@ -49,11 +43,11 @@ final class Chat: ObservableObject {
         watcher.onForget = { [weak self] in self?.dropPictures() }
     }
 
-    /// Pausing, locking, hiding an app, new words: the pictures go from the conversation too, the words stay.
+    /// Locking, hiding an app, new words: the pictures go from the conversation too, the words stay.
     private func dropPictures() {
         last = nil
         for i in exchanges.indices { exchanges[i].shots = [] }       // a question under way has its own copy in the request
-        preview = []; previewNote = ""; pinned = nil; earlier = []; attached = []; browsing = false; unqueue()
+        preview = []; previewNote = ""; pinned = nil; unqueue()
         closeEnlarged(); forgotten()
         if previewing != nil { opened() }
     }
@@ -62,15 +56,15 @@ final class Chat: ObservableObject {
 
     /// A choice changed what would be sent: the old picture must not stand there as "goes with your question".
     func choiceChanged() { preview = []; previewNote = ""; refreshTarget(); if previewing != nil { opened() } }
-    /// The picture being taken is thrown away.
+    /// A new picture every 3 seconds for as long as the box is open. The one being taken is thrown away.
     func opened() {
         previewing?.cancel()
-        previewing = Task { while !Task.isCancelled { await look(); try? await Task.sleep(for: .seconds(Watcher.everySeconds)) } }
+        previewing = Task { while !Task.isCancelled { await look(); try? await Task.sleep(for: .seconds(3)) } }
     }
     func closed() {
         previewing?.cancel(); previewing = nil
         preview = []; previewNote = ""; closeEnlarged()
-        target = .front; pinned = nil; earlier = []; attached = []; browsing = false; unqueue(); notice = ""
+        target = .front; pinned = nil; unqueue(); notice = ""
         forgotten()
     }
     /// The question that waited is not asked after all: it goes back to the field, behind what is typed there.
@@ -80,27 +74,12 @@ final class Chat: ObservableObject {
         draft = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? q : draft + "\n" + q
     }
     /// An area just marked: it replaces every other choice.
-    func pin(_ s: Shot) { browsing = false; attached = []; earlier = []; notice = ""; pinned = s; target = .front }
-    /// Shown only on request, and only while the box is open.
-    func browse() {
-        browsing.toggle()
-        earlier = browsing ? watcher.recent.pick(Recent.keepCount, now: Date()) : []
-        if !browsing { attached = [] }
-        refreshPreview()
-    }
-    func toggle(_ id: UUID) {
-        if let i = attached.firstIndex(of: id) { attached.remove(at: i) }
-        else if attached.count < Chat.mostChosen { attached.append(id) }
-        refreshPreview()
-    }
-    private var chosen: [Shot] { earlier.filter { attached.contains($0.id) } }
-    private func refreshPreview() { if let p = pinned { show(p) } else if let n = preview.last?.shot { show(n) } }
+    func pin(_ s: Shot) { notice = ""; pinned = s; target = .front }
     private func look() async {
         guard !working, !watcher.locked else { return }
         if !preview.isEmpty, Watcher.nobodyThere { return }
         refreshTarget()
         if let p = pinned { show(p); return }
-        if browsing { earlier = watcher.recent.pick(Recent.keepCount, now: Date()); attached.removeAll { id in !earlier.contains { $0.id == id } } }
         let begun = watcher.epoch, aim = target
         do {
             let now = try await watcher.now(target: aim)
@@ -114,22 +93,18 @@ final class Chat: ObservableObject {
         }
     }
     func show(_ now: Shot) {
-        let send = pictures(now)
+        let send = Chat.toSend(now, last: last)
         preview = (send.isEmpty ? [now] : send).map { ($0, $0.caption(now: now.at)) }
         previewNote = send.isEmpty ? "The agent already has this picture." : ""
     }
-    /// What goes with a question asked now: the preview and the question use the same rule. Earlier pictures the owner
-    /// chose go as chosen; a marked area goes alone.
-    private func pictures(_ now: Shot, chosen: [Shot]? = nil, browsed: Bool? = nil) -> [Shot] {
-        let picked = chosen ?? self.chosen
-        if !picked.isEmpty || (browsed ?? browsing) { return picked + (last?.jpeg == now.jpeg ? [] : [now]) }
-        if now.area { return [now] }
-        let recent = Settings.sendRecent && !Settings.paused ? watcher.recent.pick(Chat.earlier, now: now.at, since: last?.at) : []
-        return Chat.toSend(now, recent: recent, last: last)
-    }
+    /// What goes with a question asked now, for the preview and the question alike: the picture of now, unless it is the very
+    /// same as last time (one changed digit is a new picture). A marked area always goes.
+    nonisolated static func toSend(_ now: Shot, last: Shot?) -> [Shot] { !now.area && last?.jpeg == now.jpeg ? [] : [now] }
 
     func refreshTarget() {
+        let had = allowed
         allowed = CGPreflightScreenCaptureAccess()
+        if had, !allowed { watcher.forget() }                   // taken back while running
         guard allowed else { looking = "No permission to see the screen yet"; return }
         let all = Watcher.windows()
         choices = Watcher.choices(all)
@@ -148,7 +123,7 @@ final class Chat: ObservableObject {
         guard let f = Watcher.front(all) else { looking = "No window in front"; return }
         looking = Hidden.window(f, among: Watcher.windows()) ? "\(f.app) is hidden: no picture will be sent"
             : wholeScreen ? "Sees: the whole screen, \(f.app) in front"
-            : Settings.sendRecent && !Settings.paused ? "Sees: \(f.app), and the whole screen in earlier pictures" : "Sees: \(f.app)"
+            : "Sees: \(f.app)"
     }
     var ready: Bool { Settings.endpoint(Settings.address) != nil && !Settings.key.isEmpty }
 
@@ -197,24 +172,17 @@ final class Chat: ObservableObject {
         let begun = watcher.epoch
         working = true
         following = true
-        let words = textOnly, pin = pinned, picked = chosen, aim = target, browsed = browsing
-        textOnly = false; pinned = nil; attached = []; browsing = false; earlier = []
+        let words = textOnly, pin = pinned, aim = target
+        textOnly = false; pinned = nil
         preview = []; previewNote = ""
         let sent = Wire.withPictures(exchanges)                 // pictures too old to be sent again are not kept
         for i in exchanges.indices where !sent.contains(exchanges[i].id) { exchanges[i].shots = [] }
         let e = Exchange(question: q, shots: [], status: "Looking…")
         exchanges.append(e)
         job = Task {
-            await run(e.id, words: words, pin: pin, chosen: picked, browsed: browsed, target: aim, begun: begun); working = false; focusTick += 1
+            await run(e.id, words: words, pin: pin, target: aim, begun: begun); working = false; focusTick += 1
             if let q = queued { queued = nil; ask(q) } else if previewing != nil { opened() }
         }
-    }
-
-    /// What the agent does not have yet: the changes since the last question, and the picture of now unless it is the
-    /// very same as last time (one changed digit is a new picture).
-    nonisolated static func toSend(_ now: Shot, recent: [Shot], last: Shot?) -> [Shot] {
-        let newer = recent.filter { s in last.map { s.at > $0.at } ?? true }
-        return last?.jpeg == now.jpeg && newer.isEmpty ? [] : newer + [now]
     }
 
     private func edit(_ id: UUID, _ change: (inout Exchange) -> Void) {
@@ -237,7 +205,7 @@ final class Chat: ObservableObject {
         edit(id) { $0.answer += t; $0.status = "" }
     }
 
-    private func run(_ id: UUID, words: Bool = false, pin: Shot? = nil, chosen: [Shot] = [], browsed: Bool = false, target aim: Target = .front, begun: Int) async {
+    private func run(_ id: UUID, words: Bool = false, pin: Shot? = nil, target aim: Target = .front, begun: Int) async {
         guard let url = Settings.endpoint(Settings.address), !Settings.key.isEmpty else {
             edit(id) { $0.error = "Set the agent's address and key first (menu bar → Settings)."; $0.done = true; $0.status = "" }
             return
@@ -249,7 +217,7 @@ final class Chat: ObservableObject {
         if !words { do {
             let now: Shot
             if let pin { now = pin } else { now = try await watcher.now(target: aim) }
-            let shots = pictures(now, chosen: chosen, browsed: browsed), t = Date()
+            let shots = Chat.toSend(now, last: last), t = Date()
             edit(id) { $0.shots = shots.map { ($0, $0.caption(now: t)) } }
             last = now
         } catch {
@@ -512,8 +480,6 @@ struct PanelView: View {
             HStack(spacing: 8) {
                 Toggle("Whole screen", isOn: $chat.wholeScreen).toggleStyle(Chip(symbol: "display")).keyboardShortcut("1", modifiers: .command)
                     .help("Send the whole screen instead of the window in front (⌘1)")
-                Toggle("Last 5 minutes", isOn: $chat.sendRecent).toggleStyle(Chip(symbol: "clock.arrow.circlepath")).keyboardShortcut("2", modifiers: .command)
-                    .help("Keep pictures of the whole screen from the last 5 minutes in memory and send up to three changes with a question (⌘2)")
                 Spacer()
                 Text("esc to close").font(.system(size: 11)).foregroundStyle(.secondary)
             }
@@ -524,7 +490,6 @@ struct PanelView: View {
         .onAppear { typing = true }
         .onChange(of: chat.focusTick) { typing = true }
         .onChange(of: chat.wholeScreen) { chat.choiceChanged() }
-        .onChange(of: chat.sendRecent) { chat.choiceChanged() }
         .onChange(of: chat.target) { chat.choiceChanged() }
     }
 
@@ -589,9 +554,6 @@ struct PanelView: View {
     private var note: String {
         !chat.notice.isEmpty ? chat.notice
             : chat.textOnly ? "This question goes without pictures."
-            : chat.browsing ? (chat.earlier.isEmpty ? (chat.sendRecent ? "Nothing changed on the screen in the last 5 minutes." : "Nothing is kept: “Last 5 minutes” is off.")
-                               : chat.attached.isEmpty ? "Only the picture of now goes. Click earlier ones to add them (up to \(Chat.mostChosen))."
-                               : "\(chat.attached.count) earlier, and the picture of now.")
             : chat.pinned != nil ? "The area you marked goes with your question, alone."
             : !chat.previewNote.isEmpty ? chat.previewNote
             : chat.working ? "The next question will show what is on the screen then."
@@ -603,11 +565,7 @@ struct PanelView: View {
     private var preview: some View {
         let small = !chat.exchanges.isEmpty
         return HStack(spacing: 12) {
-            if chat.browsing && !chat.textOnly {
-                earlierStrip
-                Pictures(shots: Array(chat.preview.suffix(1)), height: 34, enlarge: chat.enlarge)     // the picture of now goes too
-            }
-            else if !chat.textOnly { Pictures(shots: chat.preview, height: small ? 34 : 72, enlarge: chat.enlarge) }
+            if !chat.textOnly { Pictures(shots: chat.preview, height: small ? 34 : 72, enlarge: chat.enlarge) }
             Text(note).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(small ? 2 : 4).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             if !chat.allowed {
@@ -624,9 +582,6 @@ struct PanelView: View {
                     Button { chat.selectArea() } label: { Image(systemName: "viewfinder") }.buttonStyle(RoundButton())
                         .keyboardShortcut("4", modifiers: .command).help("Mark an area of the screen and ask about it alone, sharp (⌘4)").accessibilityLabel("Mark an area")
                 }
-                Button { chat.browse() } label: { Image(systemName: "clock.arrow.circlepath") }.buttonStyle(RoundButton(filled: chat.browsing))
-                    .keyboardShortcut("5", modifiers: .command).disabled(chat.pinned != nil)
-                    .help("Choose from the pictures of the last 5 minutes (⌘5)").accessibilityLabel("Earlier pictures")
                 Button { chat.textOnly.toggle() } label: { Image(systemName: chat.textOnly ? "photo" : "eye.slash") }
                     .buttonStyle(RoundButton()).keyboardShortcut("3", modifiers: .command)
                     .help(chat.textOnly ? "Send pictures again (⌘3)" : "Ask the next question without pictures (⌘3)")
@@ -635,25 +590,6 @@ struct PanelView: View {
         }
         .frame(height: small ? 40 : 90).padding(10)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.primary.opacity(0.05)))
-    }
-
-    /// The kept pictures, to choose from: shown only on request.
-    private var earlierStrip: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 6) {
-                ForEach(chat.earlier) { s in
-                    let on = chat.attached.contains(s.id)
-                    if let img = s.image {
-                        Button { chat.toggle(s.id) } label: {
-                            Image(nsImage: img).resizable().aspectRatio(contentMode: .fit).frame(height: 44)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(on ? Look.accent : Color.primary.opacity(0.15), lineWidth: on ? 2.5 : 1))
-                                .overlay(alignment: .topTrailing) { if on { Image(systemName: "checkmark.circle.fill").foregroundStyle(.white, Look.accent).padding(3) } }
-                        }.buttonStyle(.plain).help(s.caption(now: Date())).accessibilityLabel((on ? "Chosen: " : "") + s.caption(now: Date()))
-                    }
-                }
-            }
-        }.frame(maxWidth: 400)
     }
 
     private var question: some View {
@@ -743,7 +679,6 @@ struct SettingsView: View {
             Picker("Ghost is heard through", selection: $f.output) { ForEach(Settings.outputs, id: \.id) { Text($0.name).tag($0.id) } }
             Text("Speakers: the microphone hears Ghost's own voice, so nothing is listened to while it reads. Esc or the bar's button stops the reading, and Ghost listens. Headphones: talk over it to stop it. Automatic goes by the output in use. In every mode Esc also stops the listening (nothing is sent) and a request Ghost is working on; for that time other apps do not get the key.").font(.caption).foregroundStyle(.secondary)
             Toggle("Open at login", isOn: $f.atLogin)
-            Text("At login it starts remembering the last 5 minutes too, unless that is switched off in the box.").font(.caption).foregroundStyle(.secondary)
             if !f.problem.isEmpty { Label(f.problem, systemImage: "exclamationmark.triangle.fill").font(.caption) }
             HStack { Spacer(); Button("Cancel", action: close).keyboardShortcut(.cancelAction); Button("Save") {
                 guard Settings.setKey(f.key) else { f.problem = "The key could not be saved in the Keychain."; return }

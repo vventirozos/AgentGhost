@@ -23,7 +23,7 @@ enum CaptureCheck {
         func look(_ name: String, seen: Bool) async {
             let t = Date()
             do {
-                let p = try await Watcher.display(holding: front, limit: 1280), m = magenta(p.image)
+                let p = try await Watcher.display(holding: front), m = magenta(p.image)
                 note(name, seen ? m > 0.005 : m == 0, String(format: "%.4f of %d x %d in %.2f s", m, p.image.width, p.image.height, Date().timeIntervalSince(t)))
             } catch { note(name, false, error.localizedDescription) }
         }
@@ -80,9 +80,6 @@ enum CaptureCheck {
                 note(whole ? "a question about the whole screen" : "a question about the window", (s.image?.size.width ?? 0) > 100, String(format: "%d KB in %.2f s", s.jpeg.count / 1024, Date().timeIntervalSince(t)))
             } catch ScreenError.hidden { note("the window in front is hidden, as set", true) } catch { note("a question's picture", false, error.localizedDescription) }
         }
-        let t = Date(); var n = 0
-        for _ in 0..<5 { if (try? await Watcher.display(holding: front, limit: CGFloat(Pixels.w * 2))) != nil { n += 1 } }
-        note("the look every 3 seconds", n == 5, String(format: "%d of 5, %.0f ms each", n, Date().timeIntervalSince(t) * 200))
     }
 
     /// A copy of this program as an app with another identity; it only draws the marker window.

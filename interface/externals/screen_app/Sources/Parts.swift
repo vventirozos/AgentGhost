@@ -141,7 +141,6 @@ struct DevicePick: View {
 /// What the menu-bar panel shows besides the voice: set by the app each time it opens.
 @MainActor
 final class Shell: ObservableObject {
-    @Published var paused = Settings.paused
     @Published var askKey = ""
     @Published var talkKey = ""
     @Published var front: (app: String, bundle: String, hidden: Bool)?
@@ -149,7 +148,7 @@ final class Shell: ObservableObject {
     @Published var allowed = true
     @Published var link = ""                           // "Connected to your agent", or what is wrong
     @Published var linked = false
-    var ask: () -> Void = {}, area: () -> Void = {}, dashboard: () -> Void = {}, pause: () -> Void = {}, settings: () -> Void = {}
+    var ask: () -> Void = {}, area: () -> Void = {}, dashboard: () -> Void = {}, settings: () -> Void = {}
     var quit: () -> Void = {}, hide: (String, Bool) -> Void = { _, _ in }, screenshots: () -> Void = {}, permission: () -> Void = {}, close: () -> Void = {}
 
     func check() {
@@ -205,10 +204,7 @@ struct PopoverView: View {
                 Tile(icon: talking ? "stop.fill" : "mic.fill", title: talking ? "Stop listening" : "Talk", sub: shell.talkKey.isEmpty ? "Say it out loud" : shell.talkKey, on: talking) { voice.talk() }
                 Tile(icon: "viewfinder", title: "Ask about screen", sub: shell.askKey.isEmpty ? "Opens the question box" : shell.askKey) { shell.close(); shell.ask() }
             }
-            HStack(spacing: 8) {
-                Tile(icon: "square.grid.2x2", title: "Dashboard", sub: "Opens in its own window") { shell.close(); shell.dashboard() }
-                Tile(icon: shell.paused ? "eye" : "eye.slash", title: shell.paused ? "Resume looking" : "Pause looking", sub: shell.paused ? "No pictures are kept now" : "Keeps no pictures", on: shell.paused) { shell.pause() }
-            }
+            Tile(icon: "square.grid.2x2", title: "Dashboard", sub: "Opens in its own window") { shell.close(); shell.dashboard() }
             VStack(spacing: 0) {
                 Line(icon: "waveform", title: "Listen for “Hey Ghost”") { Toggle("Listen for “Hey Ghost”", isOn: $voice.wake).labelsHidden().toggleStyle(.switch).controlSize(.small) }
                 Divider()

@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-30 — Ghost AI looks at the screen only when you ask
+
+- The Mac app no longer keeps pictures of the last five minutes. It takes one when you ask about the screen, and shows a preview while the question box is open. With the box closed it takes none.
+- "Pause looking" and "Last 5 minutes" are gone, because there is nothing left to pause. (§5BM)
+
 ## 2026-12-30 — Search, research and reports, reviewed
 
 - **Official pages are found.** The filter no longer hides a page because it says "rates" and you asked for "rate". A question with "today" also finds pages that rarely change, such as a museum's own opening hours.

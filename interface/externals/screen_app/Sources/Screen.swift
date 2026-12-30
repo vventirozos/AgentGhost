@@ -8,14 +8,13 @@ struct Shot: Identifiable {
     let app: String
     let title: String
     let jpeg: Data
-    let small: [UInt8]          // 160×90 grey, to tell whether anything changed
     var whole = false           // the whole display, with that window in front
     var area = false            // a part of the screen the owner marked
 
     let image: NSImage?        // decoded once, for the thumbnails
 
-    init(at: Date, app: String, title: String, jpeg: Data, small: [UInt8], whole: Bool = false, area: Bool = false) {
-        (self.at, self.app, self.title, self.jpeg, self.small, self.whole, self.area) = (at, app, title, jpeg, small, whole, area)
+    init(at: Date, app: String, title: String, jpeg: Data, whole: Bool = false, area: Bool = false) {
+        (self.at, self.app, self.title, self.jpeg, self.whole, self.area) = (at, app, title, jpeg, whole, area)
         image = NSImage(data: jpeg)
     }
     var dataURL: String { "data:image/jpeg;base64," + jpeg.base64EncodedString() }
@@ -29,68 +28,15 @@ struct Shot: Identifiable {
 }
 
 enum Pixels {
-    static let w = 160, h = 90
-
-    static func grey(_ image: CGImage) -> [UInt8] {
-        var px = [UInt8](repeating: 0, count: w * h)
-        px.withUnsafeMutableBytes { p in
-            let c = CGContext(data: p.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
-                              space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
-            c?.interpolationQuality = .medium
-            c?.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        }
-        return px
-    }
-
-    /// The share of the picture that differs.
-    static func difference(_ a: [UInt8], _ b: [UInt8]) -> Double {
-        guard a.count == b.count, !a.isEmpty else { return 1 }
-        var n = 0
-        for i in a.indices where abs(Int(a[i]) - Int(b[i])) > 10 { n += 1 }
-        return Double(n) / Double(a.count)
-    }
-    static let changed = 0.00015       // three of the 14,400 cells: one new word is a change, a blinking cursor is not
-
     static func jpeg(_ image: CGImage, quality: Double = 0.75) -> Data? {
         NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: quality])
     }
 
-    /// Never larger than `limit` on its long side, never enlarged.
     /// The picture a question is about: as many pixels as the model reads (4,096 tokens of 28 × 28), never enlarged.
     static let budget: CGFloat = 3_100_000
     static func fit(_ size: CGSize, pixels: CGFloat = budget) -> CGSize {
         let k = min(1, (pixels / max(size.width * size.height, 1)).squareRoot())
         return CGSize(width: max(2, (size.width * k).rounded(.down)), height: max(2, (size.height * k).rounded(.down)))
-    }
-    static func fit(_ size: CGSize, limit: CGFloat) -> CGSize {
-        let k = min(1, limit / max(size.width, size.height, 1))
-        return CGSize(width: max(2, (size.width * k).rounded()), height: max(2, (size.height * k).rounded()))
-    }
-}
-
-/// The last minutes of the screen: kept while something changes, oldest dropped, gone when the app quits.
-struct Recent {
-    static let keepSeconds: TimeInterval = 300
-    static let keepCount = 60
-    private(set) var shots: [Shot] = []
-
-    mutating func add(_ s: Shot) {
-        shots.append(s)
-        expire(s.at)
-        if shots.count > Recent.keepCount { shots.removeFirst(shots.count - Recent.keepCount) }
-    }
-    mutating func expire(_ now: Date) { shots.removeAll { now.timeIntervalSince($0.at) > Recent.keepSeconds } }
-    mutating func clear() { shots.removeAll() }
-
-    /// Up to `n` earlier pictures that differ from each other, spread over the time kept, oldest first.
-    func pick(_ n: Int, now: Date, since: Date? = nil) -> [Shot] {
-        var seen: [Shot] = []
-        for s in shots where (since.map { s.at > $0 } ?? true) && now.timeIntervalSince(s.at) <= Recent.keepSeconds && now.timeIntervalSince(s.at) >= 2 {
-            if let l = seen.last, Pixels.difference(l.small, s.small) < 0.02 { seen[seen.count - 1] = s } else { seen.append(s) }
-        }
-        guard n > 0, seen.count > n else { return n > 0 ? seen : [] }
-        if n == 1 { return [seen[seen.count - 1]] }
-        return (0..<n).map { seen[Int((Double($0) * Double(seen.count - 1) / Double(n - 1)).rounded())] }
     }
 }
 
@@ -137,24 +83,16 @@ enum Hidden {
     }
 }
 
+/// Takes a picture when it is asked for one, never by itself.
 @MainActor
 final class Watcher {
-    var recent = Recent()
     /// Goes up whenever what was seen must be forgotten: a picture begun before that is thrown away.
     private(set) var epoch = 0
     var onForget: () -> Void = {}
-    private var timer: Timer?
-    private var busy = false
-    private var allowed = false
-    private var lastSmall: [UInt8] = []
     private(set) var locked = false
-    static let everySeconds: TimeInterval = 3
     nonisolated static let mine = ProcessInfo.processInfo.processIdentifier
 
     func start() {
-        timer = Timer.scheduledTimer(withTimeInterval: Watcher.everySeconds, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
-        }
         let c = DistributedNotificationCenter.default()
         c.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.locked = true; self?.forget() }
@@ -166,30 +104,7 @@ final class Watcher {
 
     static var nobodyThere: Bool { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!) >= 60 }
 
-    func forget() { epoch += 1; recent.clear(); lastSmall = []; onForget() }
-
-    private func tick() {
-        recent.expire(Date())
-        let may = CGPreflightScreenCaptureAccess()
-        if allowed && !may { forget() }                  // taken back while running
-        allowed = may
-        guard !Settings.paused, !locked, Settings.sendRecent, !busy, CGPreflightScreenCaptureAccess() else { return }
-        // nobody at the keyboard: nothing to remember
-        guard !Watcher.nobodyThere else { return }
-        busy = true
-        let begun = epoch
-        Task {
-            defer { busy = false }
-            guard let front = Watcher.front(), let probe = try? await Watcher.display(holding: front, limit: CGFloat(Pixels.w * 2)) else { return }
-            let small = Pixels.grey(probe.image)
-            guard Pixels.difference(small, lastSmall) > Pixels.changed else { return }
-            guard let full = try? await Watcher.display(holding: front, limit: 1280), let j = Pixels.jpeg(full.image) else { return }
-            guard epoch == begun else { return }
-            lastSmall = small
-            let hidden = full.without.contains(front.pid) || Hidden.window(front, among: Watcher.windows())
-            recent.add(Shot(at: Date(), app: hidden ? "Screen" : front.app, title: hidden ? "" : front.title, jpeg: j, small: small, whole: true))
-        }
-    }
+    func forget() { epoch += 1; onForget() }
 
     // MARK: what is on the screen
 
@@ -214,12 +129,11 @@ final class Watcher {
 
     /// The display the window is on, without the hidden apps and ourselves.
     /// `without` are the apps left out: a caption must not name one of them.
-    static func display(holding f: Win, limit: CGFloat) async throws -> (image: CGImage, without: Set<pid_t>) {
-        let p = try await picture(of: { c in
+    static func display(holding f: Win) async throws -> (image: CGImage, without: Set<pid_t>) {
+        try await picture(of: { c in
             func shared(_ d: SCDisplay) -> CGFloat { let r = d.frame.intersection(f.frame); return r.isNull ? 0 : r.width * r.height }
             return c.displays.max(by: { shared($0) < shared($1) })
-        }, fit: { Pixels.fit($0, limit: limit) })
-        return (p.image, p.without)
+        }, fit: { Pixels.fit($0) })
     }
 
     /// A display, or an area of one (in its own points, from the top left), without the hidden apps and ourselves.
@@ -300,7 +214,7 @@ final class Watcher {
             guard epoch == begun else { throw ScreenError.unsettled }
             guard let j = Pixels.jpeg(p.image, quality: 0.8) else { throw ScreenError.nothing }
             let name = Watcher.displays().count > 1 ? Watcher.displays().first { $0.id == id }?.name ?? "" : ""
-            return Shot(at: Date(), app: "Screen", title: name, jpeg: j, small: Pixels.grey(p.image), whole: true)
+            return Shot(at: Date(), app: "Screen", title: name, jpeg: j, whole: true)
         }
         let whole = wholeScreen && target == .front, chosenOne = target != .front
         for attempt in 0..<3 {
@@ -312,10 +226,7 @@ final class Watcher {
             if Hidden.window(f, among: before) { throw target == .front ? ScreenError.hiding(f) : ScreenError.gone }
             let image: CGImage, kids = !Hidden.pids(before).contains(f.pid)
             if whole {
-                let d = try await Watcher.picture(of: { c in
-                    func shared(_ d: SCDisplay) -> CGFloat { let r = d.frame.intersection(f.frame); return r.isNull ? 0 : r.width * r.height }
-                    return c.displays.max(by: { shared($0) < shared($1) })
-                }, fit: { Pixels.fit($0) })
+                let d = try await Watcher.display(holding: f)
                 if d.without.contains(f.pid) { throw ScreenError.hidden(f.app, "another of its windows must not be captured") }      // it would be a picture without it
                 image = d.image
             } else {
@@ -337,7 +248,7 @@ final class Watcher {
             if !whole, kids, Hidden.pids(after).contains(f.pid) { continue }      // one opened while we looked
             if Hidden.window(g, among: after) { throw target == .front ? ScreenError.hiding(g) : ScreenError.gone }
             guard let j = Pixels.jpeg(image, quality: 0.8) else { throw ScreenError.nothing }
-            return Shot(at: Date(), app: f.app, title: settled ? f.title : "", jpeg: j, small: Pixels.grey(image), whole: whole)
+            return Shot(at: Date(), app: f.app, title: settled ? f.title : "", jpeg: j, whole: whole)
         }
         throw ScreenError.unsettled
     }
@@ -351,6 +262,6 @@ final class Watcher {
         let q = try await Watcher.picture(of: { $0.displays.first { $0.displayID == id } }, area: part, fit: { Pixels.fit($0) })
         guard epoch == begun else { throw ScreenError.unsettled }
         guard let j = Pixels.jpeg(q.image, quality: 0.85) else { throw ScreenError.nothing }
-        return Shot(at: Date(), app: "Screen", title: "", jpeg: j, small: Pixels.grey(q.image), area: true)
+        return Shot(at: Date(), app: "Screen", title: "", jpeg: j, area: true)
     }
 }

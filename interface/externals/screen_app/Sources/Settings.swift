@@ -13,10 +13,6 @@ enum Settings {
         get { defaults.string(forKey: "address") ?? "" }
         set { defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "address") }
     }
-    static var sendRecent: Bool {
-        get { defaults.object(forKey: "sendRecent") as? Bool ?? true }
-        set { defaults.set(newValue, forKey: "sendRecent") }
-    }
     static var wholeScreen: Bool {
         get { defaults.bool(forKey: "wholeScreen") }
         set { defaults.set(newValue, forKey: "wholeScreen") }
@@ -83,11 +79,6 @@ enum Settings {
     static var talkKey: Int {
         get { min(max(defaults.integer(forKey: "talkKey"), 0), talkKeys.count - 1) }
         set { defaults.set(newValue, forKey: "talkKey") }
-    }
-
-    static var paused: Bool {
-        get { defaults.bool(forKey: "paused") }
-        set { defaults.set(newValue, forKey: "paused") }
     }
 
     /// Never captured, whatever is asked. The user adds to it from the menu.

@@ -47,8 +47,8 @@ struct Ghost: Shape {
 enum Look {
     static let accent = Color(red: 0.45, green: 0.35, blue: 0.80)          // the web page's violet, a little stronger
 
-    /// The menu bar's picture: black and clear only, the system colours it. Paused: crossed out.
-    static func menuBar(paused: Bool, dot: Bool = false) -> NSImage {
+    /// The menu bar's picture: black and clear only, the system colours it.
+    static func menuBar(dot: Bool = false) -> NSImage {
         let i = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { r in
             guard let c = NSGraphicsContext.current?.cgContext else { return false }
             c.addPath(Ghost(small: true).path(in: r).cgPath); c.fillPath()
@@ -58,17 +58,10 @@ enum Look {
                 c.setBlendMode(.clear); c.fillEllipse(in: CGRect(x: 10.5, y: -0.5, width: 8, height: 8))
                 c.setBlendMode(.normal); c.fillEllipse(in: CGRect(x: 12, y: 1, width: 5, height: 5))
             }
-            if paused {
-                c.setLineCap(.round)
-                for (mode, width) in [(CGBlendMode.clear, 4.5), (.normal, 1.6)] {
-                    c.setBlendMode(mode); c.setLineWidth(width)
-                    c.move(to: CGPoint(x: 2, y: 2)); c.addLine(to: CGPoint(x: 16, y: 16)); c.strokePath()
-                }
-            }
             return true
         }
         i.isTemplate = true
-        i.accessibilityDescription = paused ? "Ghost AI, not looking at the screen" : "Ghost AI"
+        i.accessibilityDescription = "Ghost AI"
         return i
     }
 

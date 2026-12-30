@@ -122,7 +122,6 @@ final class App: NSObject, NSApplicationDelegate {
         shell.ask = { [weak self] in self?.toggle() }
         shell.area = { [weak self] in self?.selectArea() }
         shell.dashboard = { [weak self] in self?.openDashboard() }
-        shell.pause = { [weak self] in self?.pause() }
         shell.settings = { [weak self] in self?.openSettings() }
         shell.quit = { NSApp.terminate(nil) }
         shell.close = { [weak self] in self?.popover.close() }
@@ -138,7 +137,6 @@ final class App: NSObject, NSApplicationDelegate {
         }
     }
     private func fillShell() {
-        shell.paused = Settings.paused
         shell.askKey = hotkeyWorks ? Settings.hotKeys[Settings.hotKey].name : ""
         shell.talkKey = talkKeyWorks ? Settings.talkKeys[Settings.talkKey].name : ""
         shell.inScreenshots = panel.inScreenshots
@@ -222,7 +220,7 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func icon() {
         let live = voice.state == .listening || voice.state == .hearing
-        item.button?.image = Look.menuBar(paused: Settings.paused, dot: unread || live)
+        item.button?.image = Look.menuBar(dot: unread || live)
         item.button?.contentTintColor = live ? .systemRed : nil
     }
 
@@ -283,7 +281,6 @@ final class App: NSObject, NSApplicationDelegate {
         w.setFrameOrigin(NSPoint(x: v.midX - w.frame.width / 2, y: v.midY - w.frame.height / 2))
         w.makeKeyAndOrderFront(nil)
     }
-    @objc func pause() { Settings.paused.toggle(); if Settings.paused { watcher.forget() }; icon(); fillShell() }
     @objc func screenshots() { panel.inScreenshots.toggle(); enlarged?.inScreenshots = panel.inScreenshots; fillShell() }
     @objc func permission() {
         CGRequestScreenCaptureAccess()
