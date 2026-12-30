@@ -8,6 +8,21 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-30 — The dashboard and the labs, reviewed
+
+- **Alerts on the iPhone.** Apple refused every one of them, because Ghost named no valid sender. That is corrected. When you turn alerts on, one test alert comes at once, and the page says so when alerts do not get through. Several alerts no longer replace each other, and one that fails is tried again for up to 12 hours.
+- **The page stays where you read.** It no longer jumps to the end when a reply finishes. At the end it still follows.
+- **All conversations.** Sessions shows up to 200 instead of the newest 50, and the search finds them.
+- **While a reply is written** links can be clicked and text can be selected.
+- **Unsent text** survives a reload.
+- **A lost connection** is noticed after 45 seconds and picked up again. On the older page a reload in Chrome no longer loses the reply, and "Retry" does not ask twice.
+- **Files for a lab.** A file sent to the path of a folder goes into the folder. Before, it deleted the folder and still said OK.
+- **"Live" is true.** A small change to a running app is published as a full deploy, so the new version really runs and the next deploy does not undo it.
+- **Your apps are found** from every conversation, and Ghost sees the beginning of a page when it checks one.
+- **Keeping an app** that fails halfway can be finished by asking again.
+- **"What changed in your code?"** Many deploys in a few days no longer cut the answer off: older entries are listed by title, and Ghost says what is missing.
+- **Secrets stay home.** Files like `prod.env` are no longer put online with an app. (§5BJ, §5BK)
+
 ## 2026-12-30 — The connection to the model, reviewed
 
 - **Less waiting in long conversations.** Ghost no longer has the model read parts of the conversation again at every step. In twelve test tasks a round took about a fifth less time, with equally good answers.
