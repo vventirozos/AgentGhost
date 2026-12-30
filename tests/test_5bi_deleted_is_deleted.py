@@ -624,6 +624,18 @@ def test_two_values_in_one_message_that_contain_each_other(w):
     assert O.without_deleted(w.pm, "d", ask) == "Keep speed chess."
 
 
+def test_a_sentence_noted_for_both_values_stays_for_the_longer_one(w):
+    """Fails where the origin of "chess" also names "Speed chess is fun." (no clause known), and that sentence went with it."""
+    said = "Speed chess is fun. Chess as well."
+    vals = O.value_parts("chess")
+    longer = [[*vals[0], [O.value_fp("speed chess")]]]
+    both = O.message_marks(said, ["chess"])["sents"]
+    assert len(both) == 2
+    assert O.without_sentences(said, both, longer) == "Speed chess is fun." and O.without_sentences(said, both) == ""
+    assert O.without_numbers(said, [0, 1], longer) == "Speed chess is fun."
+    assert O.message_marks(said, ["chess"], parts=longer)["sents"] == both[1:]
+
+
 def test_both_flags_on_a_list_erase_nothing(w):
     """Fails where "only chess from now on" (replace and forget) erased the chess."""
     _hobbies(w, ["sailing", "chess"])
@@ -1041,6 +1053,40 @@ def test_the_reply_that_repeats_what_was_forgotten_in_its_conversation(w):
     assert _in_talk(w, "i", again, "Saved: Vesper, berth 41.", "c1")[0] == "Saved: Vesper, berth 41."
     got = stores(w)["talks"]
     assert "Saved: Vesper, berth 41." in got and not [t for t in got if "matched" in t], got
+
+
+def test_a_streamed_reply_knows_its_conversation():
+    """Fails where the streamed reply is stored outside the request's context: its conversation is then unknown."""
+    from ghost_agent.utils.logging import active_session_context
+    from tests.test_4ko_stream_orphan_think import AsyncMock, MagicMock, _state, make_stream_agent, sse
+    a, seen = make_stream_agent(), []
+    a.context.args.no_verifier = True
+    a.context.metacog, a.context.journal = MagicMock(enabled=False), MagicMock()
+    a._journal_append_safe = a._record_episode_safe = a._write_project_work_log_safe = AsyncMock()
+    a._judge_hydration_safe = a._attach_late_verdict_handler = MagicMock()
+    a._record_turn_trajectory = lambda **k: seen.append(active_session_context.get())
+    a._record_aborted_turn = lambda **k: seen.append(active_session_context.get())
+    a._compute_verifier_verdict = AsyncMock(return_value=None)
+
+    async def final_stream(p, use_coding=False):
+        yield sse({"content": "Forgotten."})
+        yield b"data: [DONE]\n\n"
+    a.context.llm_client.stream_chat_completion = final_stream
+    a.context.llm_client.chat_completion = AsyncMock(return_value={"choices": [{"message": {"content": "R"}}]})
+
+    async def go(whole):
+        reg = MagicMock()
+        reg.is_cancelled.return_value = False
+        tok = active_session_context.set("c1")
+        gen, _, _ = a._stream_final_generation(_state(reg, []))
+        active_session_context.reset(tok)
+        async for _chunk in gen:
+            if not whole:
+                break
+        await gen.aclose()
+    asyncio.run(go(True))
+    asyncio.run(go(False))
+    assert seen == ["c1", "c1"]
 
 
 def test_a_forgotten_number_or_a_longer_value_does_not_empty_the_replies(w):
