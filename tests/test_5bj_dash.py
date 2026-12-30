@@ -299,6 +299,28 @@ def test_one_small_step_up_is_enough(web, opened):
     assert pg.get_attribute("#go", "title") == "Stop" and pg.evaluate(REST) < 60, "back at the end it follows"
 
 
+def test_coming_back_near_the_end_is_enough(web, opened):
+    """Fails where one must hit the very last pixel before the page follows again."""
+    def chat(body):
+        yield from words(240, .001)
+        yield 2.5
+        yield from words(120, .001)
+        yield DONE
+    web.chat = chat
+    pg = opened()
+    ask(pg)
+    pg.wait_for_function("document.querySelector('.say')?.textContent.includes('word239')")
+    pg.wait_for_timeout(200)
+    _wheel(pg, -300)
+    pg.wait_for_timeout(150)
+    _wheel(pg, 270)
+    pg.wait_for_timeout(150)
+    assert 2 < pg.evaluate(REST) < 60
+    idle(pg)
+    pg.wait_for_timeout(150)
+    assert pg.evaluate(REST) < 2
+
+
 def _history(n=16):
     return [m for i in range(n) for m in ({"role": "user", "content": f"Question {i}"}, {"role": "assistant", "content": "An answer of some length. " * 60})]
 
@@ -372,12 +394,17 @@ def test_a_conversation_put_away_stays_away_and_comes_back_where_it_was(web, ope
     pg.click("#more")
     pg.wait_for_timeout(900)
     assert pg.evaluate("document.body.classList.contains('reading')") and pg.evaluate(AT) == here
-    web.over["POST /api/chat"] = lambda h: h.js({"detail": "Too many."}, 413)           # what failed without an answer is shown
-    pg.click("#more")
-    pg.fill("#ask", "Again")
-    pg.keyboard.press("Enter")
-    pg.wait_for_selector(".again")
-    assert pg.evaluate("document.body.classList.contains('reading')")
+
+    def refuse(h):
+        time.sleep(1.2)
+        h.js({"detail": "Too many."}, 413)
+    web.over["POST /api/chat"] = refuse
+    ask(pg, "Again")
+    if pg.evaluate("document.body.classList.contains('reading')"):
+        pg.click("#more")
+    assert not pg.evaluate("document.body.classList.contains('reading')") and pg.locator(".again").count() == 0
+    pg.wait_for_selector(".again", state="attached")
+    pg.wait_for_function("document.body.classList.contains('reading')")                 # what failed without an answer is shown
 
 
 # ---------- 3: a reply being written can be used ----------
@@ -461,6 +488,23 @@ def test_a_reply_in_pieces_ends_as_the_same_page_as_one_drawn_at_once(web, opene
     pg.wait_for_selector(".msg.bot .say")
     pg.wait_for_timeout(300)
     assert pieces == pg.evaluate(look)
+
+
+def test_an_address_that_became_one_of_ours_is_not_opened_in_a_new_tab(web, opened):
+    """Fails where what an earlier state of the text set stays: half of the address of a file here is a link to somewhere else."""
+    link = web.url.replace("/dash", "/api/download/a.png")
+
+    def chat(body):
+        for c in link + " is it":
+            yield text(c)
+            yield .02
+        yield DONE
+    web.chat = chat
+    pg = opened()
+    ask(pg)
+    pg.wait_for_selector(".say a[target]", state="attached")
+    idle(pg)
+    assert pg.get_attribute(".say a", "href") == link and pg.get_attribute(".say a", "target") is None
 
 
 def test_a_reply_cannot_restyle_the_page(web, opened):
