@@ -644,7 +644,7 @@ PostgreSQL 19.0 …</pre>
     <li><strong>A paused or stopped member</strong> is said in plain words with the call that wakes it. A job on a paused member is "unknown, NOT lost".</li>
     <li><strong>static-site</strong>: a path with no file and no extension answers <code>index.html</code>; a missing file with an extension stays 404. Pages carry <code>Cache-Control: no-cache</code>. A machine has this only after its <code>static</code> image is rebuilt.</li>
   </ul>
-  <p>Tests: <code>tests/test_5bk_labs_tool.py</code>; the client in <code>interface/ghost-labs/tests/unit/test_client.py</code>.</p>
+  <p>Tests: <code>tests/test_5bk_labs_tool.py</code>; the client and the static image in <code>interface/ghost-labs/tests/unit/</code> (<code>test_client.py</code>, <code>test_static_image.py</code>, which needs nginx).</p>
 
   <h2 id="tests">Tests</h2>
   <p><code>tests/test_4sx_b_lab_tool.py</code> runs every action against a scripted fake at the <code>_call</code> seam. It checks <code>_call</code> itself against an httpx MockTransport (headers, no proxy for a tailnet host, unreachable mapping), plus the registry walls and the wiring.</p>

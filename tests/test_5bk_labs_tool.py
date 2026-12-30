@@ -5,7 +5,6 @@ that was last DEPLOYED, and can be told to fail. Names and addresses are invente
 from __future__ import annotations
 
 import base64
-import gzip
 import hashlib
 import io
 import json
@@ -481,11 +480,14 @@ async def test_a_repeated_keep_names_what_it_did_not_change(ctx, host):
 
 def test_the_next_step_of_a_new_lab_is_true_for_every_template():
     """Fails where a new lab is told a keep the host refuses: a template that cannot be kept, or one that needs a cmd."""
-    yaml = pytest.importorskip("yaml")
-    from_files = {}
-    for f in (ROOT / "interface/ghost-labs/templates").glob("*.yaml"):
-        t = yaml.safe_load(f.read_text())
-        from_files[t["name"]] = t.get("app") or {}
+    pytest.importorskip("yaml")
+    labs = ROOT / "interface/ghost-labs"
+    # (the service's own loader, in a process of its own: its package stays out of this one)
+    r = subprocess.run([sys.executable, "-c", "import json,sys,pathlib; from ghost_labs.templates import load_dir; "
+                        "print(json.dumps({k: t.get('app') or {} for k, t in load_dir(pathlib.Path(sys.argv[1])).items()}))",
+                        str(labs / "templates")], cwd=labs, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    from_files = json.loads(r.stdout)
     assert set(from_files) == set(L.LAB_TEMPLATES)
     for name, app in from_files.items():
         hint = L._keep_hint(name)
@@ -647,48 +649,3 @@ async def test_a_put_to_a_paused_machine_says_so_plainly(ctx, host):
     host.override[("PUT", f"{URL}/files")] = (409, {"error": "not_ready", "message": "member app is paused", "state": "paused"})
     out = await _put(ctx, "site/app.py", "/srv/app.py")
     assert out.status is S.FAILED and "is paused: nothing was done" in out and "op=unpause" in out
-
-
-# ------------------------------------------------------------------ the static image
-
-@pytest.mark.skipif(not shutil.which("nginx"), reason="needs nginx (not on the development Mac)")
-def test_the_static_image_serves_an_app_with_its_own_routes(tmp_path):
-    """Fails where /orders/7 of a single-page app answers 404, a missing script answers a page, or a browser may keep an
-    old script after a deploy."""
-    import socket
-    import time
-    import urllib.error
-    import urllib.request
-    www = tmp_path / "www"
-    (www / "js").mkdir(parents=True)
-    (www / "index.html").write_text("SPA")
-    (www / "js" / "app.js").write_text("code")
-    (www / ".env").write_text("x")
-    with socket.socket() as k:
-        k.bind(("127.0.0.1", 0))
-        port = k.getsockname()[1]
-    conf = (ROOT / "interface/ghost-labs/images/static/default.conf").read_text().replace("8080", f"127.0.0.1:{port}") \
-        .replace("root /app", f"root {www}")
-    (tmp_path / "n.conf").write_text(f"error_log {tmp_path}/e.log; pid {tmp_path}/p; events {{}} http {{ access_log off;\n{conf}\n}}")
-    p = subprocess.Popen(["nginx", "-c", str(tmp_path / "n.conf"), "-g", "daemon off;"])
-
-    def get(path):
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as r:
-                return r.status, r.read().decode(), r.headers.get("Cache-Control")
-        except urllib.error.HTTPError as e:
-            return e.code, "", None
-    try:
-        for _ in range(50):
-            try:
-                get("/")
-                break
-            except OSError:
-                time.sleep(0.1)
-        assert get("/orders/7") == (200, "SPA", "no-cache") and get("/js/app.js") == (200, "code", "no-cache")
-        assert [get(x)[0] for x in ("/js/old.js", "/orders/x.css", "/.env", "/.git/config")] == [404] * 4
-        (www / "index.html").unlink()
-        assert get("/orders/7")[0] == 404
-    finally:
-        p.terminate()
-        p.wait()
