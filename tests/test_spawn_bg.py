@@ -100,6 +100,7 @@ def test_no_bare_create_task_in_hot_modules():
         ("main.py", "biological_task"),          # lifespan owns + cancels it
         ("core/agent.py", "_pending_background_tasks"),  # context strong-ref set
         ("utils/logging.py", "spawn_task"),      # docstring mention, not a call
+        ("tools/search.py", "_early"),           # deep_research: held in `_early`/`_tasks`, cancelled when the call ends
     }
     # 12-08: the swarm (§4SI) and self-play (§4NM) entries outlived their code — an entry must name
     # a file that exists and an anchor it still holds, or the allow-list goes stale silently

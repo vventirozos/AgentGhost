@@ -396,7 +396,7 @@ def test_a_phrase_and_a_plain_search_have_their_own_cache_entry(web):
 # ── a report after the context was folded ──────────────────────────────
 
 RKEY = ("deep_research", "kos ferries", "", "")
-REPORT = "\n".join(f"### SOURCE: https://s{i}.example.com/\nfact {i} about the ferries of Kos: {'word ' * 40}" for i in range(20))
+REPORT = "\n".join(f"### SOURCE: https://s{i}.example.com/\nfact {i} about the ferries of Kos: {'word ' * 160}end {i}." for i in range(20))
 
 
 def _asked_again(messages, report=REPORT):
@@ -414,7 +414,7 @@ def test_a_folded_report_is_given_whole_again():
     """Fails where a repeat gets the first 2,000 characters although the folding took the report out of the context."""
     from ghost_agent.core.context_manager import ContextManager
     folded = ContextManager()._summarize_tool_output(_tool(REPORT))
-    assert folded["content"] != REPORT
+    assert "end 10." not in folded["content"]
     for messages in ([folded], [], [_tool(REPORT[:5000] + "\n[... 9 chars dropped by context budget enforcement ...]\n" + REPORT[-900:])],
                      [{"role": "user", "content": REPORT}]):
         assert REPORT in _asked_again(messages)[1]
@@ -542,7 +542,7 @@ async def test_the_request_loop_gives_a_folded_report_back(loop, monkeypatch, fo
     assert await r.ask([u("Research the ferries of Kos.")]) == "They leave at nine."
     assert research.call_count == 1
     before, mark, last = text_of(r.sent[-1]).rpartition("ALREADY READ")
-    assert mark and ("fact 19 about" in last) is fold and ("fact 10 about" in before) is not fold
+    assert mark and ("end 19." in last) is fold and ("end 10." in before) is not fold
 
 
 # ── the second reader's points ─────────────────────────────────────────

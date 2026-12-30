@@ -128,6 +128,7 @@ from interface.server import chat_proxy
 from fastapi import Request
 
 @pytest.mark.asyncio
+@patch("interface.server.SHARED_HTTP_CLIENT", None)      # another test's pooled client would be used instead
 @patch("interface.server.httpx.AsyncClient")
 async def test_chat_proxy_no_chunk_size_streaming(mock_client_class):
     mock_request = MagicMock(spec=Request)
