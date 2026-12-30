@@ -3216,7 +3216,7 @@ async def turns_proxy(request: Request):
 
 @app.post("/api/turn/cancel", dependencies=[Depends(verify_interface_key)])
 async def turn_cancel_proxy(request: Request):
-    """The agent's turn cancel by request id, passed through (the turn panel, and the page's fallback
+    """The agent's turn cancel by request id, passed through (the Stop button, and the page's fallback
     after /api/chat/cancel was refused)."""
     resp = await _proxy_agent_api(request, "POST", "/api/turn/cancel")
     await _note_turn_cancelled(request, resp)
