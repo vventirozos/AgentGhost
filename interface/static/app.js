@@ -5181,7 +5181,6 @@ async function sendMessage(isResume = false, queuedText = null) {
                         const _lh = readInflightHandle();
                         if (_lh && _lh.taskId === currentTaskId) clearInflightHandle(_lh);
                         currentTaskId = null;
-                        _netResumeTries = 0;
                         _settleLostTurns();
                         return;
                     }
