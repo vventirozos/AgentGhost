@@ -58,8 +58,8 @@ def _in(rid, make, message=""):
         current_request.reset(b)
 
 
-def _put(w, entry, value, forget=None):
-    kw = {} if forget is None else {"forget": forget}
+def _put(w, entry, value, forget=None, replace=None):
+    kw = {k: v for k, v in (("forget", forget), ("replace", replace)) if v is not None}
     return M.tool_update_profile(*entry, value, profile_memory=w.pm, memory_system=w.vm, graph_memory=w.gm, owner_context=w.ctx, **kw)
 
 
@@ -173,6 +173,99 @@ def test_the_five_steps_of_the_boat(w, way):
     for text in (_diary(w, query="sister boat"), _diary(w, action="recent"),
                  str(_in("req-9", lambda: M.tool_expand_evidence("session:conv1", w.ep, w.ss, w.pm)))):
         assert not re.search(r"Vesper|berth 41", text, re.I), text
+
+
+def _named_in(text):
+    return re.findall(r"(?i)vesper|berth 41", text)
+
+
+def test_the_boat_twice_on_one_store(w):
+    """Fails where the second round, told under another key, was answered from the first: the note beside an old line said
+    "since removed (relationships.sister_boat_name "Vesper")", and a value of two parts was looked for as one."""
+    boat = ("family", "sister_boat")
+    for n, calls in enumerate(([(NAME, "Vesper"), (BERTH, "41")], [(boat, "Vesper, berth 41")], [(NAME, "Vesper"), (boat, "Vesper, berth 41")])):
+        r = lambda x: f"r{n}-{x}"                 # noqa: E731
+        request(w, r(1), SAID, *calls)
+        turn_rows(w, r(1), SAID, "Got it — Vesper, berth 41. Filed away.", r("c"))
+        if n != 1:                                # entries from before origins were noted, and newer ones
+            _older(w)
+        turn_rows(w, r(2), ASKED, "Berth 41 — Vesper's spot.", r("c"))
+        assert _named_in(_recall(w, "my sister's boat"))
+        out = request(w, r(3), FORGET, *[(e, "", True) for e, _v in calls])
+        assert not _named_in(out.split("STILL STORED")[0]), out
+        _take_the_offer(w, out, r(3))
+        turn_rows(w, r(3), FORGET, "Forgotten — no boat, no name, no berth.", r("c"))
+        assert _with(w, "Vesper", "41") == {}, n
+        for step, q in ((4, "what is my sister's boat called, and where does it lie"), (5, "what do I know about my sister's boat"),
+                        (5, "Vesper berth 41")):
+            for text in (_recall(w, q), _diary(w, query="sister boat"), _diary(w, action="recent")):
+                assert not _named_in(text), (n, step, text)
+        turn_rows(w, r(4), f"Search your memory: my sister's boat? ({n})", "Nothing, it was forgotten.", r("d"))
+
+
+def test_no_note_names_a_forgotten_value(w):
+    """Fails where the PAST note beside a line that stays prints what the owner had forgotten."""
+    request(w, "req-1", "I work at Orbitdata.", (("work", "employer"), "Orbitdata"))
+    turn_rows(w, "req-2", "Orbitdata has a new canteen.", "Good.", "c1")
+    request(w, "req-3", "Forget where I work.", (("work", "employer"), "", True))
+    out = _recall(w, "the new canteen")
+    assert "new canteen" in out and "deleted: PAST" in out and "work.employer" not in out, out
+    request(w, "req-4", "I work at Orbitdata again.", (("work", "company"), "Orbitdata"))
+    assert "deleted: PAST" not in _recall(w, "the new canteen")          # it is true again, under another key
+
+
+def test_a_value_in_two_parts(w):
+    """Fails where "Vesper, berth 41" is looked for as one string: the message that says it in two sentences stayed."""
+    said = "My sister's boat is Vesper. Danae likes jazz. It lies in berth 41."
+    request(w, "req-1", said, (("family", "sister_boat"), "Vesper, berth 41"))
+    turn_rows(w, "req-1", said, "Vesper it is. Nice.", "c1")
+    request(w, "req-3", FORGET, (("family", "sister_boat"), "", True))
+    assert stores(w)["talks"] == ["Danae likes jazz.", "Nice."] and _with(w, "Vesper", "41") == {}
+
+
+def test_a_waiting_message_of_another_request_is_named(w):
+    """Fails where a message still to be learned was neither named nor removed, and taught the boat's name again."""
+    request(w, "req-1", SAID, (NAME, "Vesper"))
+    later = "My sister's boat Vesper needs paint. Danae likes jazz."
+    w.journal.append("smart_memory", {"text": f"USER: {later}", "user": later, "model": "m", "req_id": "q"})
+    out = request(w, "req-3", FORGET, (NAME, "", True))
+    assert "needs paint" in out and "queue" in _with(w, "Vesper"), out
+    _take_the_offer(w, out)
+    assert _with(w, "Vesper") == {} and "Danae likes jazz." in stores(w)["queue"][0]
+
+
+def test_a_broken_origin_file_is_set_aside(w):
+    """Fails where a damaged file stayed in place: nothing was noted any more and every backup failed its check."""
+    request(w, "req-1", "I live in Paris.", (("root", "city"), "Paris"))
+    turn_rows(w, "req-1", "I live in Paris.", "Noted.", "c1")
+    (w.root / O.FILENAME).write_bytes(b"garbage" * 500)
+    request(w, "req-2", "I work at Acme.", (("work", "employer"), "Acme"))
+    assert list(w.root.glob(O.FILENAME + ".broken-*")) and O.requests_of(w.pm, [("work", "employer")]) == {"req-2"}
+    request(w, "req-3", "Forget the city.", (("root", "city"), "", True))
+    assert _with(w, "Paris") == {}
+
+
+def test_a_reworded_value_does_not_claim_the_sentence(w):
+    """Fails where the result said the sentence goes, and two lines on that it was kept."""
+    said = "One metre eighty-two from head to toe."
+    request(w, "req-1", said, (("health", "height"), "1.82 m"))
+    turn_rows(w, "req-1", said, "Noted.", "c1")
+    out = request(w, "req-3", "Forget how tall I am.", (("health", "height"), "", True))
+    assert "was not found" in out and "and the sentence it was told in" not in out, out
+
+
+@pytest.mark.parametrize("by", ["tool", "store"])
+def test_a_restatement_is_an_origin(w, by):
+    """Fails where only the first message with a value is known: said again it is "already there" or "restated"."""
+    request(w, "req-1", "I live in Paris.", (("root", "city"), "Paris"))
+    again = "Home for me is Paris."
+    if by == "tool":
+        request(w, "req-2", again, (("root", "city"), "Paris"))
+    else:
+        async def go():
+            w.pm.update("root", "city", "Paris")
+        _in("req-2", go, again)
+    assert O.requests_of(w.pm, [("root", "city")]) == {"req-1", "req-2"}
 
 
 def test_forget_with_nothing_picked_does_not_say_done(w):
@@ -379,10 +472,10 @@ def test_no_longer_true_is_a_change_not_a_deletion(w):
 
 
 @pytest.mark.parametrize("message, forget, gone", [
-    ("Forget where I work.", None, True), ("Don't forget the milk. I left Acme.", None, False),
-    ("I left Acme.", None, False), ("Forget where I work.", False, False), ("Βγάλ' το.", True, True)])
-def test_who_decides_that_it_is_forgotten(w, message, forget, gone):
-    """Fails where a missing ``forget`` flag means the same for both, or the flag is not obeyed."""
+    ("I left Acme. Please remove the reminder for the tyres.", None, False), ("Forget where I work.", None, False),
+    ("Forget where I work.", False, False), ("Βγάλ' το.", True, True), ("Take it out.", "true", True)])
+def test_only_the_flag_decides_that_it_is_forgotten(w, message, forget, gone):
+    """Fails where a word in the message decides: "remove the reminder" erased where the owner worked."""
     request(w, "req-1", "I work at Acme.", (("work", "employer"), "Acme"))
     request(w, "req-3", message, (("work", "employer"), "", forget))
     assert ("Acme" not in " ".join(stores(w)["history"])) is gone
@@ -390,23 +483,92 @@ def test_who_decides_that_it_is_forgotten(w, message, forget, gone):
 
 @pytest.mark.parametrize("order", ["new first", "old first"])
 def test_a_rename_is_a_move(w, order):
-    """Fails where the value under a better key was cleaned out of every store as deleted."""
+    """Fails where the value under a better key lost where it was told, so that forgetting it later left that message."""
     request(w, "req-1", "The boat is called Vesper.", (("assets", "boat"), "Vesper"))
     turn_rows(w, "req-1", "The boat is called Vesper.", "Noted.", "c1")
-    calls = [(NAME, "Vesper"), (("assets", "boat"), "", True)]
-    request(w, "req-3", "Forget 'boat', file Vesper as my sister's boat name.", *(calls if order == "new first" else calls[::-1]))
+    calls = [(NAME, "Vesper"), (("assets", "boat"), "")]
+    request(w, "req-3", "Not 'boat': file Vesper as my sister's boat name.", *(calls if order == "new first" else calls[::-1]))
     assert "The boat is called Vesper." in stores(w)["talks"] and w.pm.load()["relationships"]["sister_boat_name"] == "Vesper"
     # its origin moved with it: deleting the new key later finds the first message
     request(w, "req-4", "Forget the boat's name.", (NAME, "", True))
     assert "The boat is called Vesper." not in stores(w)["talks"] and "Vesper" not in " ".join(stores(w)["episodes"])
+    assert "Vesper" not in " ".join(stores(w)["history"])
+
+
+def test_the_same_value_under_another_key_is_no_move(w):
+    """Fails where "forget my shoe size, my bus line is 41" kept the shoe size, because 41 was saved elsewhere."""
+    request(w, "req-1", "My shoe size is 41.", (("root", "shoe_size"), "41"))
+    turn_rows(w, "req-1", "My shoe size is 41.", "Noted.", "c1")
+    request(w, "req-3", "Forget my shoe size. My bus line is 41.", (("work", "bus_line"), "41"), (("root", "shoe_size"), "", True))
+    assert not [t for s in ("history", "talks", "episodes", "diary", "graph") for t in stores(w)[s] if "shoe" in t]
+    assert w.pm.load()["work"]["bus_line"] == "41"
 
 
 def test_the_same_key_written_again_is_a_replacement(w):
     """Fails where delete-then-write, one way to correct a value, wiped the past value."""
     request(w, "req-1", "Berth 41.", (BERTH, "41"))
-    request(w, "req-3", "Forget 41, it is berth 43.", (BERTH, "", True), (BERTH, "43"))
+    request(w, "req-3", "It is berth 43.", (BERTH, ""), (BERTH, "43"))
     assert w.pm.load()["relationships"]["sister_boat_berth"] == "43" and "41" in " ".join(stores(w)["history"])
     assert O.deletions(w.pm) == []
+
+
+@pytest.mark.parametrize("calls", [[(BERTH, "", True), (BERTH, "12")], [(BERTH, "12", True)]])
+def test_forget_the_old_one_the_new_one_is(w, calls):
+    """Fails where a new value under the same key turned "forget berth 41 completely" into a change: 41 stayed everywhere."""
+    _tell(w)
+    out = request(w, "req-3", "Forget berth 41 completely. The new berth is 12.", *calls)
+    _take_the_offer(w, out)
+    assert _with(w, "41") == {} and w.pm.load()["relationships"]["sister_boat_berth"] == "12"
+    assert {"history", "graph", "notes"} <= set(_with(w, "12")) and "41" not in out.split("STILL STORED")[0]
+
+
+def test_forgotten_and_told_again_in_one_request_stays(w):
+    """Fails where "forget it — no, keep it" lost the entry the request had saved again."""
+    request(w, "req-1", "Berth 41.", (BERTH, "41"))
+    request(w, "req-3", "Forget the berth. No, keep it.", (BERTH, "", True), (BERTH, "41"))
+    assert w.pm.load()["relationships"]["sister_boat_berth"] == "41" and O.deletions(w.pm) == []
+    assert "history" in _with(w, "41")
+
+
+DENTIST = ("medical", "dentist")
+
+
+@pytest.mark.parametrize("bus", [False, True])
+def test_a_correction_replaces_and_without_the_flag_both_are_said(w, bus):
+    """Fails where "my dentist is Dr. Markos now" was filed beside Dr. Kosmas and reported as updated: a new conversation
+    named the old one first."""
+    from ghost_agent.core.bus import MemoryBus
+    b = MemoryBus(vector_memory=w.vm, graph_memory=w.gm, profile_memory=w.pm, episodic_memory=w.ep, fact_ledger=w.led) if bus else None
+
+    def put(rid, message, value, **kw):
+        return str(_in(rid, lambda: M.tool_update_profile(*DENTIST, value, profile_memory=w.pm, memory_system=w.vm, graph_memory=w.gm,
+                                                          memory_bus=b, owner_context=w.ctx, **kw), message))
+    put("req-1", "My dentist is Dr. Kosmas.", "Dr. Kosmas")
+    out = put("req-2", "Correction: my dentist is Dr. Markos now.", "Dr. Markos")
+    assert w.pm.load()["medical"]["dentist"] == ["Dr. Kosmas", "Dr. Markos"]
+    assert "BOTH values are stored" in out and "Dr. Kosmas" in out and "replace=true" in out, out
+    out = put("req-2", "Correction: my dentist is Dr. Markos now.", "Dr. Markos", replace=True)
+    assert w.pm.load()["medical"]["dentist"] == "Dr. Markos" and "was: 'Dr. Kosmas'" in out and "BOTH" not in out, out
+    assert [t for t in stores(w)["graph"]] == ["user HAS_MEDICAL_DENTIST dr. markos"]
+    put("req-3", "My dentist is Dr. Danae now.", "Dr. Danae", replace=True)
+    assert w.pm.load()["medical"]["dentist"] == "Dr. Danae"
+    assert "PAST" in _recall(w, "who was my dentist") or "Kosmas" in " ".join(stores(w)["history"])
+    # …and all of them can be forgotten
+    put("req-4", "Forget my dentist.", "", forget=True)
+    for _ in range(200):
+        if "req-4" not in FE._WAITING:
+            break
+        time.sleep(0.02)
+
+
+def test_replace_takes_the_place_of_a_whole_list(w):
+    """Fails where the new value replaced one item and left the other old one standing."""
+    for v in ("Dr. Kosmas", "Dr. Rose"):
+        request(w, f"req-{v}", f"My dentist is {v}.", (DENTIST, v))
+    out = request(w, "req-3", "I have one dentist now, Dr. Markos.", (DENTIST, "Dr. Markos", None, True))
+    assert w.pm.load()["medical"]["dentist"] == "Dr. Markos" and "Dr. Kosmas, Dr. Rose" in out, out
+    request(w, "req-4", "Forget my dentists.", (DENTIST, "", True))
+    assert _with(w, "Kosmas", "Rose", "Markos") == {}
 
 
 def test_one_item_of_a_list(w):
@@ -429,6 +591,100 @@ def test_the_value_it_had_before_goes_too(w):
     assert not [t for s in ("history", "graph", "talks", "episodes", "diary") for t in stores(w)[s] if re.search(r"\b(12|41)\b", t)]
 
 
+def _older(w):
+    """As every entry was stored before origins were noted."""
+    (w.root / O.FILENAME).unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("found_by", ["past request", "conversation"])
+def test_an_older_entrys_message_is_found_by_its_history(w, found_by):
+    """Fails where the message of an entry stored earlier was only counted: "I live in Paris." stayed and recall quoted it."""
+    said, other = "I live in Paris. The dentist is on Monday.", "We are moving the meeting to Paris."
+    request(w, "req-1", said, (("root", "city"), "Paris"))
+    turn_rows(w, "req-1", said, "Paris, noted.", "c1")
+    turn_rows(w, "req-2", other, "Noted.", "c1")
+    _older(w)
+    if found_by == "conversation":
+        w.ep.delete_episodes([r["id"] for r in w.ep.every_row() if "I live" in r["trigger"]], w.vm)
+    out = request(w, "req-3", "Forget the city.", (("root", "city"), "", True))
+    left = {t for texts in _with(w, "Paris").values() for t in texts}
+    assert left and all("meeting" in t for t in left), left
+    assert stores(w)["talks"][0] == "The dentist is on Monday." and "the sentence it was told in" in out, out
+
+
+def test_an_older_sentence_that_backs_another_entry_stays(w):
+    """Fails where the history rows of a second entry from the same message are not looked at."""
+    said = "My daughter is called Paris and we live in Paris."
+    request(w, "req-1", said, (("relationships", "daughter_name"), "Paris"), (("root", "city"), "Paris"))
+    turn_rows(w, "req-1", said, "Noted.", "c1")
+    _older(w)
+    request(w, "req-3", "Forget the city.", (("root", "city"), "", True))
+    assert stores(w)["talks"][0] == said
+
+
+def test_an_older_entry_whose_message_is_unknown_names_every_text(w):
+    """Fails where the result counted "I live in Paris." among texts that "do not name this entry"."""
+    w.pm.update("root", "city", "Paris")
+    turn_rows(w, "req-1", "I live in Paris.", "Noted.", "c1")
+    _older(w)
+    out = request(w, "req-3", "Forget the city.", (("root", "city"), "", True))
+    assert "I live in Paris." in out and "was not found" in out and "do not name" not in out, out
+    _take_the_offer(w, out)
+    assert _with(w, "Paris") == {}
+
+
+def test_an_older_short_clause_does_not_match_inside_a_sentence(w):
+    """Fails where the clause "yes" of an old entry took "yes, send the letter" out of the same conversation, or where a
+    conversation of another month is searched."""
+    request(w, "req-1", "yes", (("assets", "has_garage"), "yes"))
+    for n, text in enumerate(("yes, send the letter", "yes")):
+        w.ss._write(Session(id=f"c{n}", title="x", messages=[{"role": "user", "content": text}]))
+    meta = w.ss.list(limit=9)[0]
+    said = {"session_store": w.ss, "self_model": w.sm}
+    turn_rows(w, "req-2", "In the garden.", "Noted.")
+    assert set(FE._said_that_day(meta["updated_at"], said)) == {"yes, send the letter", "yes", "In the garden."}
+    assert FE._said_that_day(meta["updated_at"] + 40 * 86400, said) == [] == FE._said_that_day(meta["created_at"] - 40 * 86400, said)
+    with sqlite3.connect(w.led.path) as c:
+        c.execute("UPDATE ledger SET said = 'yes'")
+    _older(w)
+    found = FE._from_history(w.pm.canonicalize("assets", "has_garage"), ["yes"], FE.stores_of(w.ctx)[0], said, set())
+    assert {m["msg"] for m in found} == {O.message_fp("yes")}
+
+
+def test_the_same_message_filed_in_two_requests(w):
+    """Fails where the note of the first request with that very message stayed, because its key was another one."""
+    request(w, "req-1", SAID, (NAME, "Vesper"))
+    note = "The sister sails the Vesper."
+    w.vm.add(note, {"type": "auto", "timestamp": "2026-12-01T10:00:00Z", "req_id": "req-1"})
+    request(w, "req-2", SAID, (("family", "sister_boat"), "Vesper, berth 41"))
+    request(w, "req-3", FORGET, (("family", "sister_boat"), "", True))
+    assert note in stores(w)["notes"]                           # the name is still an entry of its own, said in that sentence
+    request(w, "req-4", "The boat was sold.", (NAME, ""))
+    request(w, "req-5", SAID, (("family", "sister_boat"), "Vesper, berth 41"))
+    request(w, "req-6", FORGET, (("family", "sister_boat"), "", True))
+    assert note not in stores(w)["notes"]
+
+
+def test_what_the_new_value_repeats_stays(w):
+    """Fails where "Vesper, berth 41" → "Vesper, berth 12" also took the new note, because the name is part of the old value."""
+    boat = ("family", "sister_boat")
+    request(w, "req-1", "Vesper, berth 41.", (boat, "Vesper, berth 41"))
+    w.vm.add("The boat Vesper is blue.", {"type": "auto", "timestamp": "2026-12-01T10:00:00Z", "field": ".".join(boat)})
+    request(w, "req-3", "Forget the berth, it is 12 now.", (boat, "Vesper, berth 12", True))
+    assert "The boat Vesper is blue." in stores(w)["notes"] and _with(w, "41") == {}
+
+
+def test_the_row_of_the_new_value_does_not_keep_the_one_before(w):
+    """Fails where the history of berth 12 still said "was 41"."""
+    request(w, "req-1", "Berth 41.", (BERTH, "41"))
+    request(w, "req-2", "Berth 12 now.", (BERTH, "12", None, True))
+    assert [r["prev_value"] for r in w.led.history(*BERTH) if r["value"] == "12"] == ["41"]
+    w.pm.drop_previous(*BERTH)
+    d = _in("req-3", lambda: FE.forget_now([(*BERTH, ["41"], False, False)], *FE.stores_of(w.ctx), "req-3"), "Forget 41.")
+    rows = w.led.history(*BERTH)
+    assert [(r["value"], r["prev_value"]) for r in rows] == [("12", "")], d
+
+
 def test_an_old_entry_without_an_origin(w):
     """Fails where an entry from before this was recorded either kept its certain copies or lost more than those."""
     w.pm.update("relationships", "sister_boat_name", "Vesper")
@@ -439,7 +695,7 @@ def test_an_old_entry_without_an_origin(w):
     out = request(w, "req-3", FORGET, (NAME, "", True))
     got = _with(w, "Vesper")
     assert set(got) == {"twins", "episodes", "diary", "talks"}, got
-    assert "not recorded" in out and "The boat is Vesper." in out, out
+    assert "was not found" in out and "The boat is Vesper." in out, out
 
 
 # ── later, and at the same time ──────────────────────────────────────────────

@@ -6,8 +6,9 @@ that said it, in the past request, the diary, the tone log, the waiting messages
 conversation. Rows are copied to an undo file first. Any other text that holds the value is NAMED in the result, with the
 call that removes it: whether it belongs to the same thing only a reader can tell.
 
-`update_profile` with an empty value does it when the request ends, because by then the same key may hold a new value (a
-change) or the value may stand under another key (a move). A deletion a crash cut short is finished at the next start."""
+`update_profile` with ``forget=true`` does it when the request ends: only then is the request's own row known, and whether the
+same value was saved again. Without it an empty value means "no longer true": the old value stays known as a past one. A
+deletion a crash cut short is finished at the next start."""
 from __future__ import annotations
 
 import asyncio
@@ -23,15 +24,13 @@ logger = logging.getLogger("GhostAgent")
 
 _SHOWN, _QUOTE = 3, 90
 _NOT_NOTES = ["document", "document_summary", "skill", "acquired_skill", "episode"]
-_ASKED = re.compile(r"\b(?:forget|delete|erase|remove|wipe|purge|get rid of)\b", re.IGNORECASE)
-_NOT_ASKED = re.compile(r"\b(?:don'?t|do not|never)\s+(?:forget|delete|erase|remove)\b", re.IGNORECASE)
+_DAY = 86400.0
 SAID_STORES = ("self_model", "journal", "session_store", "experience_memory")
 OWN_TEXT = "This conversation keeps its own text until it is cleared or deleted."
 
 
-def asked_to_forget(message) -> bool:
-    """The owner's message asks to forget something. "I no longer work at Acme" does not: that is a change."""
-    return bool(_ASKED.search(_NOT_ASKED.sub(" ", str(message or ""))))
+def yes(flag) -> bool:
+    return str(flag if flag is not None else "").strip().lower() in ("true", "1", "yes")
 
 
 def values_of(profile_memory, category, key) -> List[str]:
@@ -56,27 +55,39 @@ class _Trace:
     """What was written for one deletion. Every question is one of identity."""
 
     def __init__(self, d: dict, profile_memory):
-        self.d, self.vals, self.entry = d, d["vals"], (d["category"], d["key"])
-        self.fps = {fp for fp, _n in self.vals}
+        self.d, self.vals, self.entry = d, d["parts"], (d["category"], d["key"])
+        self.entries = {self.entry, *map(tuple, d["also"])}
+        self.fps = {fp for fp, _n in d["vals"]}
         live = _live(profile_memory)
-        self.msgs = [m for m in d["msgs"] if m.get("asks") or not any(        # the same sentence still backs another entry
-            (e["category"], e["key"]) != self.entry and m["value"] in live.get((e["category"], e["key"]), ())
-            and set(e["sents"]) & set(m["sents"]) for e in O.entries_from(profile_memory, m["rid"], m["value"]))]
-        self.rids = {m["rid"] for m in self.msgs if not m.get("asks")}
+        self.whole = bool(d["whole"]) and self.entry not in live         # a new value was saved here since: it stays
+        led = getattr(profile_memory, "ledger", None)
+        old = {m["rid"] for m in d["msgs"] if m.get("old") and m["rid"]} if hasattr(led, "rows_of_request") else ()
+        backed = {(rid, O.value_fp(r["value"])[0]) for rid in old for r in led.rows_of_request(rid)       # …before origins were noted
+                  if (r["category"], r["key"]) not in self.entries and O.value_fp(r["value"])[0] in live.get((r["category"], r["key"]), ())}
+
+        def backs_another(m) -> bool:        # the same sentence is still what another entry was made from
+            fps = {m["value"], *(fp for fp, _n in d["parts"])}
+            return bool(m.get("old") and {(m["rid"], fp) for fp in fps} & backed) or any(
+                (e["category"], e["key"]) not in self.entries and fp in live.get((e["category"], e["key"]), ())
+                and set(e["sents"]) & set(m["sents"]) for fp in fps for e in O.entries_from(profile_memory, m["rid"], fp))
+        self.msgs = [m for m in d["msgs"] if m.get("asks") or not backs_another(m)]
+        self.rids = {m["rid"] for m in self.msgs if m["rid"] and not m.get("asks")}
+        self.known = any(m["sents"] for m in self.msgs if not m.get("asks"))
         self.sents: dict = {}
         self.heads: dict = {}
         self.by_msg: dict = {}
         for m in self.msgs:
-            self.sents.setdefault(m["rid"], set()).update(m["sents"])
+            if m["rid"]:
+                self.sents.setdefault(m["rid"], set()).update(m["sents"])
             self.by_msg.setdefault(m["msg"], set()).update(m["sents"])
             self.heads.setdefault(m["head"], set()).update(m["flat"])
 
     def of_entry(self, text) -> bool:
-        return bool(self.d["whole"]) or O.value_fp(text)[0] in self.fps
+        return self.whole or O.value_fp(text)[0] in self.fps
 
     # each returns the row as it stays; the same object when nothing of it goes
     def note(self, text: str, meta: dict) -> str:
-        mine = str(meta.get("field") or "").lower() == ".".join(self.entry) or (
+        mine = str(meta.get("field") or "").lower() in {".".join(e) for e in self.entries} or (
             meta.get("req_id") and str(meta["req_id"]) in self.rids)
         return O.without_values(text, self.vals) if mine else text
 
@@ -132,13 +143,13 @@ async def _remove(d: dict, stores: dict, said: dict) -> list:
     cat, key = t.entry
     await asyncio.to_thread(O.decided, pm, d, t.msgs)
     from ..memory.profile import mirror_name
-    predicate = "HAS_" + mirror_name(cat, key).upper().replace(" ", "_")
+    predicates = {"has_" + mirror_name(*e).lower().replace(" ", "_") for e in t.entries}
 
     def keep(store):
         return lambda rows: O.archive(pm, d, store, rows)
 
     def _graph():
-        edges = [e for e in gm.edges_of_entry(cat, key) if t.of_entry(e[2])]
+        edges = [e for entry in t.entries for e in gm.edges_of_entry(*entry) if t.of_entry(e[2])]
         if hasattr(led, "history"):          # relations the reader took from the same message
             edges += [("user", r["key"].upper(), r["value"]) for r in led.history("graph", limit=5000)
                       if r["req_id"] in t.rids and O.value_fp(r["value"])[0] in t.fps]
@@ -146,10 +157,11 @@ async def _remove(d: dict, stores: dict, said: dict) -> list:
 
     def _history():
         return led.forget_entry(
-            lambda r: ((r["category"], r["key"]) == (cat, key) and t.of_entry(r["value"]))
-            or (r["store"] == "graph" and r["key"] == predicate.lower() and t.of_entry(r["value"]))
+            lambda r: ((r["category"], r["key"]) in t.entries and t.of_entry(r["value"]))
+            or (r["store"] == "graph" and r["key"] in predicates and t.of_entry(r["value"]))
             or (r["store"] == "graph" and r["req_id"] in t.rids and O.value_fp(r["value"])[0] in t.fps),
-            lambda r: r["req_id"] in t.rids and O.holds(r["said"], t.vals), keep("history")), "history"
+            lambda r: ((r["category"], r["key"]) in t.entries or r["req_id"] in t.sents) and O.holds(r["said"], t.vals),
+            lambda r: (r["category"], r["key"]) in t.entries and O.value_fp(r["prev_value"])[0] in t.fps, keep("history")), "history"
 
     def _notes():
         n = 0
@@ -234,13 +246,13 @@ def _cut_note(ms, rid, text, meta, left, archive) -> int:
 # ── what else holds the value ────────────────────────────────────────────────
 def _elsewhere(d: dict, values, stores: dict, said: dict) -> tuple:
     """``(items, others)``: the texts that will still hold the value and name something of the entry, for the forget tool's
-    numbered list; and how many more only hold the value."""
+    numbered list; and how many more only hold the value. When it is not known where the value was told, all of them are items."""
     from ..core.agent import _holds_hidden_value
     pm = stores["profile_memory"]
     t = _Trace(d, pm)
     from ..memory.profile import _fold
-    first = {_fold(O._words(v)[0]) for v in values if O._words(v)}
-    about = {w for w in O._words(d["key"].replace("_", " ")) if len(w) > 2 and w not in ("name", "the")}
+    first = {_fold(O._words(p)[0]) for v in values for p in [v, *re.split(r"[,;/()|]+|\s+(?:and|&|–|—)\s+", str(v))] if O._words(p)}
+    about = {w for _c, k in t.entries for w in O._words(k.replace("_", " ")) if len(w) > 2 and w not in ("name", "the")}
 
     def has(text) -> bool:
         low = _fold(str(text or ""))
@@ -250,7 +262,7 @@ def _elsewhere(d: dict, values, stores: dict, said: dict) -> tuple:
 
     def turn(asked, reply, where, ref, at=""):
         if has(asked) or has(reply):
-            x = turns.setdefault(O.head_fp(asked), {"asked": "", "reply": "", "at": "", "ref": {"diary": [], "episodes": [], "talks": []}})
+            x = turns.setdefault(O.head_fp(asked), {"asked": "", "reply": "", "at": "", "ref": {"diary": [], "episodes": [], "talks": [], "queue": []}})
             x["asked"] = max(x["asked"], str(asked or ""), key=len)
             x["reply"] = x["reply"] or str(reply or "")
             x["at"] = x["at"] or str(at or "")[:10]
@@ -271,6 +283,13 @@ def _elsewhere(d: dict, values, stores: dict, said: dict) -> tuple:
             row = t.episode(r)
             if row is not None:
                 turn(row["trigger"], row["outcome"], "episodes", r["id"], time.strftime("%Y-%m-%d", time.localtime(r["timestamp"] or 0)))
+    if hasattr(said.get("journal"), "edit_pending"):
+        waiting: list = []
+        said["journal"].edit_pending(lambda item: (waiting.append(item) or item, False))          # read only
+        for item in waiting:
+            item = O.strip_item(pm.file_path.parent, item)
+            if item and isinstance(item.get("data"), dict):
+                turn(item["data"].get("user"), "", "queue", str(item["data"].get("req_id") or ""))
     talks = said.get("session_store")
     if hasattr(talks, "_cached_messages"):
         view = O.session_view(pm)
@@ -289,14 +308,14 @@ def _elsewhere(d: dict, values, stores: dict, said: dict) -> tuple:
         found.append((f"{x['asked']} {x['reply']}", {"kind": "said", "ref": {**x["ref"], "vals": t.vals},
                                                      "label": f"request{' of ' + x['at'] if x['at'] else ''}: {words}"}))
     if hasattr(gm, "every_edge"):
-        own = set(gm.edges_of_entry(*t.entry))
+        own = {e for entry in t.entries for e in gm.edges_of_entry(*entry)}
         for s, p, o in gm.every_edge():
             if (s, p, o) not in own and str(s).lower() != "user" and has(f"{s} {o}"):
                 found.append((f"{s} {p} {o}".replace("_", " "), {"kind": "graph_edge", "ref": {"s": s, "p": p, "o": o},
                                                                  "label": f"graph {s} {p} {o}"}))
     found = [(text, it) for text, it in found if not _holds_hidden_value(pm, text)]
     rank = [(len(about & {w.lower() for w in O._words(text)}), it) for text, it in found]
-    near = [it for n, it in sorted((x for x in rank if x[0]), key=lambda x: -x[0])]
+    near = [it for n, it in sorted((x for x in rank if x[0] or not t.known), key=lambda x: -x[0])]
     return near, len(found) - len(near)
 
 
@@ -342,7 +361,7 @@ def _still_stored(gone, stores, said, rid) -> List[str]:
     if near:
         out.append(offer(near, rid))
     if others:
-        out.append(f"{others} other text(s) hold the same word and nothing else of this entry: kept.")
+        out.append(f"{others} other text(s) hold the same words but do not name this entry: kept.")
     return out
 
 
@@ -379,6 +398,18 @@ async def remove_said(ref: dict, stores: dict, said: dict) -> tuple:
         await _leg(out, "past requests", lambda: (stores["episodic_memory"].rewrite_episodes(
             edit, stores.get("memory_system"), reason="forget"), "past requests"))
 
+    def _queue():
+        def edit(item):
+            data = item.get("data") if isinstance(item, dict) else None
+            if not isinstance(data, dict) or str(data.get("req_id") or "") not in ref["queue"] or cut(data.get("user")) == data.get("user"):
+                return item, False
+            O.archive(pm, d, "waiting messages", [item])
+            left = cut(data["user"])
+            return ({**item, "data": {**data, "user": left, "text": f"USER: {left}"}} if left else None), True
+        return said["journal"].edit_pending(edit), "waiting messages"
+    if ref.get("queue") and said.get("journal") is not None:
+        await _leg(out, "waiting messages", _queue)
+
     def _talks():
         talks = said["session_store"]
         for sid, fp in ref["talks"]:
@@ -398,27 +429,26 @@ _WAITING: dict = {}
 
 
 async def _finish(d: dict, stores: dict, said: dict) -> tuple:
-    """``("gone" | "changed" | "moved", lines)``."""
+    """``("gone" | "kept", lines)``; kept: the same value was saved again."""
     pm = stores["profile_memory"]
     entry = (d["category"], d["key"])
     live = await asyncio.to_thread(_live, pm)
-    if entry in live and (d["whole"] or any(fp in live[entry] for fp, _n in d["vals"])):
+    back = live.get(entry, set()) & {fp for fp, _n in d["vals"]}
+    if back:
         old = {m["rid"] for m in d["msgs"] if not m.get("asks") and m["rid"] != d["rid"]}
         by = set(await asyncio.to_thread(O.written_after, pm, d))
         if not by or by - old:
-            await asyncio.to_thread(O.finish, pm, d, None, True)
-            return "changed", []
+            await asyncio.to_thread(O.finish, pm, d, True)
+            return "kept", []
         # only the reader of an old message put it back, while the request ran
         from .memory import _profile_field_value, sync_owner_mirrors
         held = await asyncio.to_thread(_profile_field_value, pm, *entry)
-        await asyncio.to_thread(pm.delete, *entry, exact=True)
+        for text in [x for x in O.texts_of(held) if O.value_fp(x)[0] in back]:
+            await asyncio.to_thread(pm.remove_item, *entry, text)
         await sync_owner_mirrors(*entry, pm, stores.get("graph_memory"), stores.get("memory_system"), previous=held)
-    for fp, _n in d["vals"]:
-        for e in await asyncio.to_thread(O.entries_from, pm, d["rid"], fp) if d["rid"] else ():
-            to = (e["category"], e["key"])
-            if to != entry and fp in live.get(to, ()):          # written under the other key by this very request
-                await asyncio.to_thread(O.finish, pm, d, to)
-                return "moved", []
+    # a new value under this key stays, and with it every part of the old one that it repeats
+    new = await asyncio.to_thread(lambda: O.texts_of(((pm.load_raw() or {}).get(entry[0]) or {}).get(entry[1])))
+    d["parts"] = [p for p in d["parts"] if not any(O.holds(x, [p]) for x in new)]
     out = await _remove(d, stores, said)
     if all(ok for ok, _t in out):
         await asyncio.to_thread(O.finish, pm, d)                 # else it stays open: the next start tries again
@@ -448,13 +478,10 @@ def entry_of(it: dict, profile_memory) -> Optional[tuple]:
 
 async def forget_now(entries, stores: dict, said: dict, rid: str) -> List[str]:
     """The forget tool removed ``entries`` (`entry_of`) from the profile: the rest, at once."""
-    from ..memory.request_text import current_request
-    from ..utils.logging import active_session_context
     lines, gone, done = [], [], {}
     for cat, key, values, whole, private in entries:
         try:
-            d = await asyncio.to_thread(O.begin, stores["profile_memory"], cat, key, values, whole, rid,
-                                        str(current_request.get() or ""), str(active_session_context.get() or ""))
+            d = await asyncio.to_thread(_begin, (cat, key), values, whole, rid, stores, said)
             if d is not None:
                 gone.append((d, values, private))
                 for ok, text in (await _finish(d, stores, said))[1]:
@@ -467,17 +494,66 @@ async def forget_now(entries, stores: dict, said: dict, rid: str) -> List[str]:
     return lines + [f"ℹ️ {ln}" for ln in await asyncio.to_thread(_still_stored, gone, stores, said, rid) + [OWN_TEXT] if gone]
 
 
-async def after_delete(msg, entry, values, held: bool, private: bool, prof, memory_system, graph_memory, bus, kw) -> str:
-    """`update_profile` was called with an empty value for ``entry``: the result, and the rest of the deletion when the owner
-    asked to forget it. Otherwise the fact only changed, and the old value stays known as a past one."""
+def _from_history(entry, values, stores, said, rids) -> List[dict]:
+    """The messages of an entry stored before origins were noted (or whose origin was lost): its history rows know the request and
+    the owner's clause; the message itself is looked up in the past requests, else in the conversation or the diary of that day."""
+    led, em = getattr(stores["profile_memory"], "ledger", None), stores.get("episodic_memory")
+    if not hasattr(led, "history"):
+        return []
+    fps, out = {O.value_fp(v)[0] for v in values}, []
+    rows = [r for r in led.history(*entry, limit=1000) if r["store"] == "profile" and r["event"] != "removed"
+            and O.value_fp(r["value"])[0] in fps and not (r["req_id"] and r["req_id"] in rids)]
+    asked = {str(r.get("req_id") or ""): r["trigger"] for r in em.every_row()} if rows and hasattr(em, "every_row") else {}
+    for r in rows:
+        clause = [O.value_fp(str(r["said"] or "").rstrip("…"))]
+        text = asked.get(r["req_id"]) if r["req_id"] else None
+        texts = [text] if text else [t for t in _said_that_day(r["at"], said) if clause[0][1] and any(
+            O.holds(p[0], clause) and (clause[0][1] >= 3 or len(O._words(p[0])) == clause[0][1]) for p in O._parts(t))]
+        for text in dict.fromkeys(texts):
+            m = O.message_marks(text, [r["value"]], r["said"])
+            if m["sents"]:
+                out.append({"rid": r["req_id"], "value": O.value_fp(r["value"])[0], "old": True, **m})
+    return out
+
+
+def _said_that_day(at: float, said: dict) -> List[str]:
+    """The owner's messages of the conversations that were open then, and of the diary's day."""
+    from ..memory.fact_ledger import _epoch
+    out: list = []
+    talks, autobio = said.get("session_store"), getattr(said.get("self_model"), "autobio", None)
+    if hasattr(talks, "list"):
+        for meta in talks.list(limit=100_000):
+            if meta["created_at"] - _DAY <= at <= meta["updated_at"] + _DAY:
+                out += [m["content"] for m in getattr(talks.get(meta["id"]), "messages", None) or ()
+                        if m.get("role") == "user" and isinstance(m.get("content"), str)]
+    for e in autobio.iter_experiences() if autobio is not None else ():
+        when = _epoch(e.timestamp)
+        if when is not None and abs(when - at) <= _DAY and e.user_first_words:
+            out.append(e.user_first_words)
+    return out
+
+
+def _begin(entry, values, whole: bool, rid: str, stores: dict, said: dict) -> Optional[dict]:
     from ..memory.request_text import current_request
+    from ..utils.logging import active_session_context
+    pm = stores["profile_memory"]
+    also = O.moved_from(pm, *entry, values)
+    known = O.requests_of(pm, [entry, *also])
+    found = [m for e in [entry, *also] for m in _from_history(e, values, stores, said, known)]
+    return O.begin(pm, *entry, values, whole, rid, str(current_request.get() or ""), str(active_session_context.get() or ""),
+                   also=also, found=found)
+
+
+async def after_delete(msg, entry, values, held: bool, private: bool, prof, memory_system, graph_memory, bus, kw) -> str:
+    """`update_profile` was called with an empty value for ``entry``: the result, and the rest of the deletion with
+    ``forget=true``. Otherwise the fact only changed, and the old value stays known as a past one."""
     from .memory import _confirm_allowed, _current_rid
-    rid, asked = _current_rid(), kw.get("forget")
+    rid = _current_rid()
     if not (held or values) or _confirm_allowed({"rid": rid}):
         return msg
-    if asked is None:
-        asked = asked_to_forget(current_request.get())
-    if str(asked).strip().lower() in ("false", "0", "no", "none", ""):
+    if not yes(kw.get("forget")):
+        if held:
+            await asyncio.to_thread(O.note_dropped, prof, *entry, values, rid)
         return (f"{msg}. It stays known as a past value. If the owner wants it forgotten, call this again with forget=true."
                 if held else msg)
     ctx = kw.get("owner_context")
@@ -489,11 +565,9 @@ async def after_delete(msg, entry, values, held: bool, private: bool, prof, memo
 
 async def entry_deleted(agent, entry, values, stores: dict, said: dict, rid: str, private: bool = False) -> str:
     """`update_profile` emptied ``entry`` because the owner asked to forget it. The words for the result."""
-    from ..memory.request_text import current_request
-    from ..utils.logging import active_session_context, spawn_bg
+    from ..utils.logging import spawn_bg
     try:
-        d = await asyncio.to_thread(O.begin, stores["profile_memory"], *entry, values, True, rid, str(current_request.get() or ""),
-                                    str(active_session_context.get() or ""))
+        d = await asyncio.to_thread(_begin, entry, values, True, rid, stores, said)
     except Exception as exc:  # noqa: BLE001
         logger.warning("forget: %s not noted (%s: %s)", ".".join(entry), type(exc).__name__, exc)
         d = None
@@ -502,15 +576,15 @@ async def entry_deleted(agent, entry, values, stores: dict, said: dict, rid: str
     still = await asyncio.to_thread(_still_stored, [(d, values, private)], stores, said, rid)
     if agent is None:                        # no request to wait for
         return "\n".join(_lines((await _finish(d, stores, said))[1]) + still + [OWN_TEXT])
-    known = any(not m.get("asks") for m in d["msgs"])
+    known = any(m["sents"] for m in d["msgs"] if not m.get("asks"))
     waiting = _WAITING.setdefault(rid, [])
     waiting.append(d)
     if len(waiting) == 1:
         spawn_bg(_when_over(agent, rid, stores, said), name="forget-entry", service=True)
-    return "\n".join([
-        "When this request ends, what was written for it goes too: earlier values, note, graph entry, history"
-        + (", and the sentence it was told in (past request, diary, recall)." if known else
-           ". Which message it came from is not recorded.") + f" Undo copy: {O.KEEP_DAYS} days."] + still + [OWN_TEXT])
+    return "\n".join(still + [
+        "When this request ends, what was written for it goes too, unless the same value is saved here again: earlier values, "
+        "note, graph entry, history" + (", and the sentence it was told in (past request, diary, recall)." if known else
+                                        ". The sentence it was told in was not found.") + f" Undo copy: {O.KEEP_DAYS} days.", OWN_TEXT])
 
 
 async def _when_over(agent, rid: str, stores: dict, said: dict) -> None:

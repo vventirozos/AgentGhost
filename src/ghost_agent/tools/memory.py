@@ -7096,6 +7096,17 @@ async def _reset_traces(kw) -> str:
                    "(forget removes one subject from them).")
 
 
+def _all_kept(prof, category, key, before) -> str:
+    """§5BI: "my dentist is Dr. Markos now" was filed BESIDE Dr. Kosmas and reported as updated; a new conversation named the old
+    one first. The words that say several values stand there now, "" when they do not."""
+    now = _profile_field_value(prof, category, key)
+    if before in (None, "", []) or not isinstance(now, list) or len(now) < 2:
+        return ""
+    values = "" if _hidden_unopened(prof, category, key) else f" ({'; '.join(str(x) for x in now)[:300]})"
+    return (f" {'BOTH' if len(now) == 2 else f'ALL {len(now)}'} values are stored under {key} now{values}. If the new one takes the "
+            "place of the old, call this again with replace=true.")
+
+
 def _said_again(prof, category, key, value) -> None:
     """§5BI: nothing is written, but this message says the value too: a later deletion must know it."""
     from ..memory.origins import note
@@ -7222,7 +7233,7 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
         pretty_log("Profile Update", f"delete {category}.{key}",
                    icon=Icons.USER_ID)
         msg = await asyncio.to_thread(prof.delete, category, key)
-        if old_val is not None and isinstance(msg, str) and not msg.lower().startswith("error"):
+        if old_val is not None and isinstance(msg, str) and not msg.lower().startswith("error") and not _FE.yes(kwargs.get("forget")):
             msg = f"{msg} (was: {str(old_val)[:200]!r})"
         # the mirrors follow the profile (§4KZ: one sync, every value)
         if isinstance(msg, str) and not msg.lower().startswith("error"):
@@ -7238,6 +7249,14 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
             msg = await _FE.after_delete(msg, (_cat_c, _key_c), _values, old_val is not None, _private, prof, memory_system,
                                          graph_memory, memory_bus, kwargs)
         return msg
+
+    # §5BI: the old value is to be forgotten and a new one takes its place, in one call
+    from .forget_entry import yes as _yes
+    _replace, _gone_note = _yes(kwargs.get("replace")), ""
+    if _yes(kwargs.get("forget")) and _profile_field_value(_prof0, category, key) not in (None, "", []):
+        _gone_note = "\n" + str(await tool_update_profile(category, key, "", profile_memory, memory_system, graph_memory, memory_bus,
+                                                          **{**kwargs, "forget": True}))
+    _before = _profile_field_value(_prof0, category, key)
 
     pretty_log("Profile Update", f"{category}.{key}={value}", icon=Icons.USER_ID)
 
@@ -7280,9 +7299,10 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
                 # date was kept beside the old one, both shown as current, and the reply was a bare
                 # "SUCCESS: Profile updated." Any other key keeps both values (a list).
                 from ..memory.profile import is_single_valued as _single
-                if (existing is not None and not isinstance(existing, list) and str(existing).strip()
-                        and _single(key_lc, cat_lc)):
-                    _was_note = f" (was: {str(existing)[:200]!r})"
+                _old = [str(x) for x in (existing if isinstance(existing, list) else [existing])
+                        if x is not None and str(x).strip() and str(x).strip() != str(value).strip()]
+                if _old and (_replace or (not isinstance(existing, list) and _single(key_lc, cat_lc))):
+                    _was_note = f" (was: {', '.join(_old)[:200]!r})"
         except Exception:
             pass
 
@@ -7297,7 +7317,7 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
         _cat_c, _key_c = _PM.canonicalize(category, key)
         _report = await memory_bus.publish_fact("update_profile", {
             # the profile only; its mirrors are SYNCED below (§4KZ)
-            "profile_update": {"category": _cat_c, "key": _key_c, "value": value},
+            "profile_update": {"category": _cat_c, "key": _key_c, "value": value, **({"replace": True} if _replace else {})},
         })
         _fails = _bus_write_failures(_report)
         _pleg0 = str((_report or {}).get("profile") or "") if isinstance(_report, dict) else ""
@@ -7326,11 +7346,11 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
         if _lag:
             return ToolOutcome.partial(f"PARTIAL: Profile updated, but the {', '.join(_lag)} mirror lagged.",
                                        reason_code="profile_graph_lag")
-        return f"SUCCESS: Profile updated.{_was_note}"
+        return f"SUCCESS: Profile updated.{_was_note}{_all_kept(_prof0, category, key, _before)}{_gone_note}"
 
     # --- LEGACY DIRECT PATH ---
     if not profile_memory: return "Error: Profile memory not loaded."
-    msg = await asyncio.to_thread(profile_memory.update, category, key, value)
+    msg = await asyncio.to_thread(profile_memory.update, category, key, value, **({"replace": True} if _replace else {}))
     if isinstance(msg, str) and msg.startswith("Error: CONFLICT"):
         return ToolOutcome.rejected(msg[len("Error: "):], reason_code="profile_age_conflict")   # §4VS-5
     if isinstance(msg, str) and msg.lower().startswith("error"):
@@ -7353,7 +7373,7 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
             f"{', '.join(partial_failures)} index(es) lagged. "
             f"Semantic / graph retrieval may not yet reflect this change.", reason_code="profile_graph_lag")
         )
-    return f"SUCCESS: Profile updated.{_was_note}"
+    return f"SUCCESS: Profile updated.{_was_note}{_all_kept(_prof0, category, key, _before)}{_gone_note}"
 
 #: Every kwarg name the `knowledge_base` dispatcher accepts as the SUBJECT of
 #: an action — the fact to store, the file to ingest, the topic to forget.

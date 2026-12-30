@@ -4,6 +4,8 @@ staleness test). SITES: not a by-path operation on a sandbox entry, with why. OP
 ON sandbox paths that round 2 did not convert — listed, not excused (reported to the coordinator)."""
 
 SITES = {
+    ('memory/origins.py', '_conn', '.replace'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/origins.py', 'archive', 'os.open'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/audio_ingest.py', '_wav_seconds', '.open'):
