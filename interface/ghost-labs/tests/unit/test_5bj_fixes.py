@@ -54,6 +54,16 @@ def lab(env):  # noqa: F811
             c.sent += [(str(Path(path) / x.name), t.extractfile(x).read() if x.isfile() else None) for x in t]
         return True
     c.put_archive = put
+    real = c.exec_run
+
+    def run(cmd, **k):
+        if list(cmd[:3]) == ["sh", "-c", L.MOVE_SH]:
+            at = dict(zip(cmd[4::2], cmd[5::2]))
+            assert k["user"] == "0" and all(a.rpartition("/")[0] == b.rpartition("/")[0] != "" or b.count("/") == 1
+                                            for a, b in at.items())
+            c.sent = [(at.get(p, p), v) for p, v in c.sent]
+        return real(cmd, **k)
+    c.exec_run = run
     c.fs = {"/app": "d", "/app/sub": "d", "/app/a.txt": "f", "/data": "d", "/data/app.db": "f",
             "/app/app.db": ("link", "/data/app.db"), "/srv/way": ("link", "/app"), "/srv/up": ("link", "../../../etc/x")}
     return c
@@ -113,7 +123,7 @@ def test_a_put_follows_links_inside_the_member_and_the_link_stays(env, lab):  # 
     keeps the old content, and the next deploy brings it back."""
     out = put(env, "/app/app.db")
     assert lab.sent == [("/data/app.db", b"NEW")] and out["path"] == "/app/app.db"
-    lab.sent.clear()
+    lab.sent = []
     put(env, "/srv/up")                              # as many ".." as it likes: it ends inside the member
     assert lab.sent == [("/etc/x", b"NEW")]
 
@@ -754,19 +764,30 @@ def test_a_docker_that_prunes_more_than_asked_is_not_asked_again(env, tmp_path):
 
 def test_a_rebuild_keeps_one_version_back_and_records_the_one_before(env, tmp_path, monkeypatch):  # noqa: F811
     """Fails where a rebuild leaves the replaced image without a tag (no way back), or where the image two builds
-    back is never handed to the clean-up; and where a build that changed nothing loses the previous one."""
-    tags, new = {"ghost-lab/base:1": "i1"}, ["i2"]
+    back is never handed to the clean-up; and where a build that changed nothing loses the previous one. The Docker here
+    is one with the containerd image store: an image nobody names is gone at once, and every build has a new id."""
+    tags, new, is_, n = {"ghost-lab/base:1": "i1"}, ["two"], {"i1": "one"}, [1]
     (tmp_path / "images" / "base").mkdir(parents=True)
     (tmp_path / "images" / "base" / "Dockerfile").write_text("FROM x\n")
 
     def run(cmd, **k):
         out = ""
+        have = lambda ref: tags.get(ref) or (ref if ref in tags.values() else "")      # noqa: E731
         if cmd[1:3] == ["image", "inspect"]:
-            return subprocess.CompletedProcess(cmd, 0 if cmd[-1] in tags else 1, tags.get(cmd[-1], "") + "\n", "")
+            i = have(cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0 if i else 1, (is_.get(i, "") if "RootFS" in cmd[4] else i) + "\n", "")
         if cmd[1] == "build":
-            tags[cmd[3]] = new[0]
+            if not new[0]:
+                return subprocess.CompletedProcess(cmd, 1, "", "no space left")
+            n[0] += 1
+            tags[cmd[3]] = f"i{n[0]}"
+            is_[f"i{n[0]}"] = new[0]
         if cmd[1] == "tag":
-            tags[cmd[3]] = cmd[2]
+            if not have(cmd[2]):
+                return subprocess.CompletedProcess(cmd, 1, "", "No such image")
+            tags[cmd[3]] = have(cmd[2])
+        if cmd[1:3] == ["image", "rm"]:
+            tags.pop(cmd[-1])
         return subprocess.CompletedProcess(cmd, 0, out, "")
     monkeypatch.setattr(cli.subprocess, "run", run)
     noted = []
@@ -780,10 +801,13 @@ def test_a_rebuild_keeps_one_version_back_and_records_the_one_before(env, tmp_pa
     assert cli.build_images() == 0
     assert tags == {"ghost-lab/base:1": "i2", "ghost-lab/base:1-prev": "i1"} and noted == [[]]
     assert cli.build_images() == 0                              # nothing changed
-    assert tags["ghost-lab/base:1-prev"] == "i1" and noted[-1] == []
-    new[0] = "i3"
+    assert tags == {"ghost-lab/base:1": "i3", "ghost-lab/base:1-prev": "i1"} and noted[-1] == []
+    new[0] = ""
+    assert cli.build_images() == 1                              # a build that fails
+    assert tags == {"ghost-lab/base:1": "i3", "ghost-lab/base:1-prev": "i1"} and noted[-1] == []
+    new[0] = "three"
     assert cli.build_images() == 0
-    assert tags == {"ghost-lab/base:1": "i3", "ghost-lab/base:1-prev": "i2"} and noted[-1] == ["i1"]
+    assert tags == {"ghost-lab/base:1": "i4", "ghost-lab/base:1-prev": "i3"} and noted[-1] == ["i1"]
 
 
 def test_an_old_config_key_does_not_keep_the_service_from_starting(tmp_path):
@@ -805,3 +829,422 @@ def test_the_health_answer_names_the_folder_put_and_a_firewall_it_could_not_read
     assert s.health()["firewall"] == "unknown"
     with pytest.raises(RuntimeError, match="not checked"):
         s.start()
+
+
+# ================================================================ after the second reader
+def lossy(c, times, when=lambda cmd: True, keep=0):
+    """Docker's answer exit 0 with the output lost (all, or all but ``keep`` bytes), ``times`` times."""
+    real, left = c.exec_run, [times]
+
+    def run(cmd, **k):
+        r = real(cmd, **k)
+        if left[0] and r.output and when(cmd):
+            left[0] -= 1
+            return SimpleNamespace(exit_code=r.exit_code, output=r.output[:keep])
+        return r
+    c.exec_run = run
+
+
+@pytest.mark.parametrize("keep", [0, 3])
+@pytest.mark.parametrize("which", ["readlink", "sh"])
+def test_a_lost_answer_is_asked_again_and_the_put_succeeds(env, lab, which, keep):  # noqa: F811
+    """Fails where Docker says exit 0 and loses the output (about 1 in 100 on a busy host), and an ordinary put is
+    told that its path cannot be followed."""
+    lossy(lab, 2, lambda cmd: cmd[0] == which, keep if which == "readlink" else 0)
+    put(env, "/app/n.txt")
+    assert lab.sent == [("/app/n.txt", b"NEW")]
+
+
+def test_a_put_that_docker_does_not_answer_is_not_called_a_bad_path(env, lab):  # noqa: F811
+    """Fails where three lost answers read as a wrong path (the agent then looks for another one)."""
+    lossy(lab, 99)
+    with pytest.raises(LabError) as e:
+        put(env, "/app/n.txt")
+    assert e.value.code == "not_ready" and "nothing was written" in e.value.hint and lab.sent == []
+
+
+@pytest.mark.parametrize("how", [put, lambda m, p: tree(m, [("n.txt", b"NEW")], "/app")])
+def test_nothing_fails_a_put_that_has_been_written(env, kept, how):  # noqa: F811
+    """Fails where the question whether the file is in the app's code folder is asked after the write, and a lost
+    answer then makes an error of a put that is on the disk."""
+    make_kept(env, "lab_1")
+    c = env.docker._containers[env.container_name("lab_1", "m1")]
+    c.fs = {"/app": "d"}
+    real, sent = c.exec_run, []
+
+    def send(path, data):
+        sent.append(1)
+        return True
+
+    def run(cmd, **k):
+        if sent and list(cmd[:3]) != ["sh", "-c", L.MOVE_SH]:
+            raise RuntimeError("docker is busy")
+        return real(cmd, **k)
+    c.put_archive, c.exec_run = send, run
+    assert how(env, "/app/n.txt")["published"] is False and sent == [1]
+
+
+def test_a_file_is_written_beside_its_place_and_then_moved(env, lab):  # noqa: F811
+    """Fails where a put that is cut off leaves half a file and the old one gone: the archive may only ever hold
+    another name, and the move is one step (same folder, same volume)."""
+    got, real = [], lab.put_archive
+    lab.put_archive = lambda p, d: got.extend(tarfile.open(fileobj=io.BytesIO(d)).getmembers()) or real(p, d)
+    put(env, "/app/app.db", mode="0640")
+    assert re.fullmatch(r"data/\.ghost-put-[0-9a-f]{12}-0", got[0].name) and got[0].mode == 0o640 and got[0].uid == 0
+    assert lab.sent == [("/data/app.db", b"NEW")]
+    got.clear()
+    tree(env, [("a.txt", b"1"), ("app.db", b"2")])
+    assert [Path("/", x.name).parent for x in got] == [Path("/app"), Path("/data")] and len({x.name for x in got}) == 2
+    assert all(L.PUT_TMP in x.name for x in got)
+
+
+@pytest.mark.parametrize("where", ["send", "move"])
+@pytest.mark.parametrize("how", [put, lambda m, p: tree(m, [("n.txt", b"NEW"), ("m.txt", b"M")], "/app")])
+def test_a_put_that_fails_says_so_and_leaves_no_half_file(env, lab, where, how):  # noqa: F811
+    """Fails where the file under its temporary name stays in the member's folder after a full disk or a cut."""
+    real, seen, removed = lab.exec_run, [], []
+
+    def send(path, data):
+        seen.extend("/" + x.name for x in tarfile.open(fileobj=io.BytesIO(data)))
+        if where == "send":
+            raise RuntimeError("no space left on device")
+        return True
+
+    def run(cmd, **k):
+        if list(cmd[:3]) == ["sh", "-c", L.MOVE_SH]:
+            return SimpleNamespace(exit_code=1, output=b"mv: Device or resource busy")
+        if cmd[0] == "rm":
+            assert k["user"] == "0"
+            removed.extend(cmd[3:])
+        return real(cmd, **k)
+    lab.put_archive, lab.exec_run = send, run
+    with pytest.raises((LabError, RuntimeError)) as e:
+        how(env, "/app/n.txt")
+    assert seen and removed == seen
+    assert where == "send" or (e.value.code == "bad_request" and "resource busy" in e.value.message)
+
+
+def test_a_job_docker_says_nothing_about_goes_on(env, lab):  # noqa: F811
+    """Fails where an empty answer to "does it run?" ends a running job as lost, for good."""
+    job(env, lab)
+    real = lab.exec_run
+
+    def run(cmd, **k):
+        if ".rc" in cmd[-1]:
+            return SimpleNamespace(exit_code=1, output=b"")
+        return SimpleNamespace(exit_code=0, output=b"yes\n") if "kill -0" in cmd[-1] else real(cmd, **k)
+    lab.exec_run = run
+    lossy(lab, 2, lambda cmd: "kill -0" in cmd[-1])
+    assert env.job("lab_1", "job_1", reader="owner")["state"] == "running"
+    lossy(lab, 99, lambda cmd: "kill -0" in cmd[-1])
+    with pytest.raises(LabError) as e:
+        env.job("lab_1", "job_1", reader="owner")
+    assert e.value.code == "not_ready"
+    assert env.store.q("SELECT state FROM jobs") == [{"state": "running"}]
+
+
+def test_a_job_that_ends_between_two_looks_has_its_exit_code(env, lab):  # noqa: F811
+    """Fails where a job that ended after its exit code was looked for, and before its process was, is lost."""
+    job(env, lab)
+    ended = []
+
+    def run(cmd, **k):
+        if "kill -0" in cmd[-1]:
+            ended.append(1)
+            return SimpleNamespace(exit_code=0, output=b"no\n")
+        if ".rc" in cmd[-1]:
+            return SimpleNamespace(exit_code=0 if ended else 1, output=b"0\n" if ended else b"")
+        return SimpleNamespace(exit_code=0, output=b"")
+    lab.exec_run = run
+    r = env.job("lab_1", "job_1", reader="owner")
+    assert (r["state"], r["exit_code"]) == ("exited", 0)
+
+
+def test_a_log_whose_end_was_lost_is_read_again_and_an_empty_one_is_empty(env, lab):  # noqa: F811
+    """Fails where a lost answer reads as "the job printed nothing", or where the mark that shows a whole answer is
+    in the log the agent reads."""
+    job(env, lab)
+    text, asked = [b"line\n"], []
+
+    def run(cmd, **k):
+        if "tail -c" in cmd[-1]:
+            asked.append(1)
+            whole = subprocess.run(["sh", "-c", "printf %s \"$T\"" + cmd[-1][cmd[-1].index(" ; printf"):]],
+                                   env={"T": text[0].decode(), "PATH": "/usr/bin:/bin"}, capture_output=True).stdout
+            return SimpleNamespace(exit_code=0, output=whole if len(asked) > 1 else whole[:4])
+        return SimpleNamespace(exit_code=0, output=b"0\n")
+    lab.exec_run = run
+    assert env.job("lab_1", "job_1", reader="owner")["output_tail"] == "line\n" and len(asked) == 2
+    text[0] = b""
+    assert env.job("lab_1", "job_1", reader="owner")["output_tail"] == "" and len(asked) == 3
+
+
+def test_a_restarting_member_holds_its_job(env, lab):  # noqa: F811
+    """Fails where only a paused member counts as held, and a member restart ends the job as lost."""
+    job(env, lab)
+    lab.status = "restarting"
+    with pytest.raises(LabError) as e:
+        env.job("lab_1", "job_1", reader="owner")
+    assert e.value.code == "not_ready" and e.value.extra["state"] == "restarting"
+
+
+def test_a_lost_answer_is_not_a_crash_of_the_app(env, kept):  # noqa: F811
+    """Fails where Docker loses the "yes" of a running app, and the supervisor counts a crash and restarts it."""
+    app = make_kept(env, "lab_1")
+    c = env.docker._containers[env.container_name("lab_1", "m1")]
+    c.exec_run = lambda cmd, **k: SimpleNamespace(exit_code=0, output=b"yes\n")
+    lossy(c, 2)
+    assert kept._alive("lab_1", app) is True
+    c.exec_run = lambda cmd, **k: SimpleNamespace(exit_code=1, output=b"")
+    assert kept._alive("lab_1", app) is False
+
+
+def test_a_command_s_shell_stays_for_a_moment_and_passes_the_exit_code_on(env, lab, tmp_path):  # noqa: F811
+    """Fails where the exec ends in the same moment as the command (Docker then loses the end of the output), or
+    where waiting changes the command's exit code."""
+    (tmp_path / "setsid").write_text("#!/bin/sh\nshift 3\necho out\nexit 7\n")
+    (tmp_path / "sleep").write_text(f"#!/bin/sh\necho $1 > {tmp_path}/slept\n")
+    (tmp_path / "mkdir").write_text("#!/bin/sh\n")
+    for n in ("setsid", "sleep", "mkdir"):
+        (tmp_path / n).chmod(0o755)
+    seen = []
+
+    def create(cid, argv, **k):
+        seen.append(argv)
+        raise RuntimeError("stop")
+    env.docker.api.exec_create = create
+    with pytest.raises(RuntimeError):
+        env._exec("lab_1", "m1", "x", 30)
+    r = subprocess.run(seen[0], env={"PATH": f"{tmp_path}:/usr/bin:/bin"}, capture_output=True, text=True)
+    assert (r.returncode, r.stdout) == (7, "out\n") and float((tmp_path / "slept").read_text()) > 0
+
+
+# ---------------------------------------------------------------- a rebuild that stops halfway
+TWO = {**SPEC, "members": [*SPEC["members"], {**SPEC["members"][0], "name": "db", "image": "img"}]}
+
+
+def two(m, **extra):
+    make_kept(m, "lab_1", port=0, **extra)
+    m.store.update_lab("lab_1", spec_json=dumps(TWO))
+    row = m.store.q("SELECT * FROM members WHERE lab_id='lab_1'")[0]
+    row.update(name="db")
+    m.store.x(f"INSERT INTO members ({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
+    box(m, "lab_1", "db")
+
+
+def gone(m, *members):
+    for n in members:
+        m.docker._containers[m.container_name("lab_1", n)].remove()
+
+
+def test_a_member_made_but_not_started_is_built_again(env, kept, monkeypatch):  # noqa: F811
+    """Fails where the start of a rebuilt database times out: its container exists, so every later restart of the
+    app says OK beside a database that never ran."""
+    two(env)
+    monkeypatch.setattr(kept, "_start_app", lambda *a, **k: None)
+    monkeypatch.setattr(kept, "_stop_proc", lambda *a, **k: None)
+    monkeypatch.setattr(kept, "wait_up", lambda *a: {"ok": True})
+    monkeypatch.setattr(kept, "_has_code", lambda *a: True)
+    gone(env, "db")
+    app_box = env.docker._containers[env.container_name("lab_1", "m1")]
+    real, left = env.docker.api.start, [2]
+
+    def start(cid, *a, **k):
+        if left[0]:
+            left[0] -= 1
+            raise TimeoutError("start timed out")
+        return real(cid, *a, **k)
+    env.docker.api.start = start
+    for _ in range(2):
+        with pytest.raises(LabError) as e:
+            kept.app_action("lab_1", "restart")
+        assert "goes on where it stopped" in e.value.hint and "start timed out" in e.value.message
+        a = app_of(env, "lab_1")
+        assert a["rebuild_left"] == ["db"] and "did not finish" in a["last_error"]
+        assert a["state"] == "up" and kept._startable(a, "m1")            # the app itself is whole
+    made = env.docker._containers.get(env.container_name("lab_1", "db"))
+    kept.app_action("lab_1", "restart")
+    a = app_of(env, "lab_1")
+    assert "rebuild_left" not in a and "rebuild_code" not in a and a["last_error"] is None
+    assert env.docker._containers[env.container_name("lab_1", "db")] is not made
+    assert env.docker._containers[env.container_name("lab_1", "m1")] is app_box
+
+
+def rebuilt_app(m, kept, monkeypatch, fail):
+    """An app whose member is gone; ``fail`` times its code cannot be put back. Returns what was started/deployed."""
+    two(m)
+    did, left = [], [fail]
+
+    def deploy(lab_id, app, data, req, seed, start=True, built=None):
+        did.append((data, start, built))
+        if left[0]:
+            left[0] -= 1
+            raise LabError("internal", "pip install failed (exit 1)")
+        return {"ok": True}
+    monkeypatch.setattr(kept, "_deploy_into", deploy)
+    monkeypatch.setattr(kept, "_archive_for", lambda lab_id: (b"v1", {"pip": ["flask"]}, [], "BUILT"))
+    monkeypatch.setattr("ghost_labs.kept._built_of", lambda prev: prev[3])
+    monkeypatch.setattr(kept, "_install_cron", lambda *a: None)
+    monkeypatch.setattr(kept, "_has_code", lambda *a: True)
+    monkeypatch.setattr(kept, "_start_app", lambda *a, **k: did.append("start"))
+    monkeypatch.setattr(kept, "_stop_proc", lambda *a, **k: None)
+    monkeypatch.setattr(kept, "wait_up", lambda *a: {"ok": True})
+    monkeypatch.setattr(m, "apply_route", lambda *a: None)
+    gone(m, "m1")
+    return did
+
+
+def test_code_that_could_not_be_put_back_is_put_back_at_the_next_start(env, kept, monkeypatch):  # noqa: F811
+    """Fails where the packages of a rebuilt app cannot be installed once: /app stays empty for good, although the
+    app's archive is there, and the next start says OK. And where the saved build is not used."""
+    did = rebuilt_app(env, kept, monkeypatch, 1)
+    with pytest.raises(LabError) as e:
+        kept.app_action("lab_1", "start")
+    assert "pip install failed" in e.value.message
+    a = app_of(env, "lab_1")
+    assert a["rebuild_left"] == [] and a["rebuild_code"] is True and a["state"] == "stopped"
+    kept.on_member_start("lab_1", "m1")                    # the new container's start event: no code yet
+    monkeypatch.setattr(kept, "_spawn_daily_backup", lambda *a: pytest.fail("a backup of an unfinished app"))
+    env.store.update_lab("lab_1", app_json=dumps({**a, "last_backup_at": 1}))
+    kept.tick()
+    made = env.docker._containers[env.container_name("lab_1", "m1")]
+    assert did == [(b"v1", False, "BUILT")]
+    kept.app_action("lab_1", "start")
+    a = app_of(env, "lab_1")
+    assert did == [(b"v1", False, "BUILT")] * 2 + ["start"] and "rebuild_code" not in a and a["last_error"] is None
+    assert env.docker._containers[env.container_name("lab_1", "m1")] is made        # what was built stays
+
+
+def test_a_deploy_goes_on_without_the_old_code(env, kept, monkeypatch):  # noqa: F811
+    """Fails where an app whose old packages cannot be installed any more can not be deployed either; and where the
+    old code comes back over the new one later."""
+    did = rebuilt_app(env, kept, monkeypatch, 1)
+    monkeypatch.setattr(kept, "_backup_locked", lambda *a, **k: {"backup_id": "b"})
+    monkeypatch.setattr(kept, "_keep_archive", lambda *a, **k: 5)
+    kept.deploy("lab_1", {"archive_b64": base64.b64encode(b"v2").decode()})
+    a = app_of(env, "lab_1")
+    assert [d[0] for d in did] == [b"v1", b"v2"] and "rebuild_code" not in a and "rebuild_left" not in a
+
+
+def test_a_rebuild_asks_for_the_address_the_app_does_not_have(env, kept, monkeypatch):  # noqa: F811
+    """Fails where an app that never got its address (its keep stopped before that) is rebuilt and stays without."""
+    rebuilt_app(env, kept, monkeypatch, 0)
+    env.store.update_lab("lab_1", app_json=dumps({**app_of(env, "lab_1"), "port": 8080}))
+    kept.app_action("lab_1", "start")
+    assert app_of(env, "lab_1")["lease_pending"] is True
+
+
+def test_a_delete_does_not_copy_a_member_that_never_ran(env, kept, monkeypatch):  # noqa: F811
+    """Fails where a delete takes a member that was made but never started for one it can back up: "nothing was
+    deleted", at every try."""
+    two(env, rebuild_left=["db"])
+    monkeypatch.setattr(env.docker.api, "start", lambda *a, **k: (_ for _ in ()).throw(TimeoutError("slow")))
+    assert kept._copyable("lab_1", app_of(env, "lab_1")) is False
+    assert kept.destroy_with_data("lab_1", "owner")["destroyed"]
+
+
+# ---------------------------------------------------------------- keeps
+def test_a_keep_of_several_members_builds_each_once(env, kept, monkeypatch):  # noqa: F811
+    """Fails where the list of members still to build is walked while members are taken off it (every second one is
+    passed over), or is not saved after each (a finished member is thrown away and built again)."""
+    add_lab(env, "lab_1", lifetime="kept", owner="project:kos")
+    env.store.update_lab("lab_1", app_json=dumps({"name": "chess", "port": 0, "keep_left": ["a", "b", "c", "d"]}))
+    built, stop = [], ["c"]
+
+    def make(lab_id, m, mount):
+        if m in stop:
+            raise TimeoutError("docker is slow")
+        built.append(m)
+    monkeypatch.setattr(kept, "_recreate", make)
+    monkeypatch.setattr(kept, "_install_cron", lambda *a: None)
+    monkeypatch.setattr(kept, "_lease", lambda *a, **k: None)
+    saved, real = [], kept._save
+    monkeypatch.setattr(kept, "_save", lambda lab_id, app: saved.append(list(app.get("keep_left") or [])) or real(lab_id, app))
+    with pytest.raises(LabError):
+        kept._finish_keep("lab_1", app_of(env, "lab_1"))
+    assert built == ["a", "b"] and saved[:2] == [["b", "c", "d"], ["c", "d"]]
+    stop.clear()
+    kept._finish_keep("lab_1", app_of(env, "lab_1"))
+    assert built == ["a", "b", "c", "d"] and "keep_left" not in app_of(env, "lab_1")
+
+
+def test_deleting_an_unfinished_keep_does_not_finish_it_first(env, kept, monkeypatch):  # noqa: F811
+    """Fails where the delete builds the members the keep did not get to, to copy data nothing ever wrote."""
+    make_kept(env, "lab_1", keep_left=["m1"])                      # its container is there: the old, disposable one
+    for n in ("_recreate", "_backup_locked"):
+        monkeypatch.setattr(kept, n, lambda *a, _n=n, **k: pytest.fail(_n))
+    assert kept.destroy_with_data("lab_1", "owner")["final_backup"] is None
+
+
+@pytest.mark.parametrize("mode", ["fresh", "shared"])
+def test_the_note_of_a_delete_says_what_a_new_keep_really_does(env, kept, monkeypatch, mode):  # noqa: F811
+    """Fails where the owner of a lab kept with data: fresh is promised that a new keep starts on its data."""
+    make_kept(env, "lab_1", keep_left=["m1"], data=mode)
+    v = data_volume_name("p", "chess", "m1", "lab_1" if mode == "fresh" else "")
+    env.docker.volumes.create(v)
+    note = kept.destroy_with_data("lab_1", "owner")["note"]
+    assert v in env.docker._volumes
+    assert (v in note and "does not use" in note) if mode == "fresh" else "starts on that data" in note
+
+
+def test_the_secrets_are_there_before_the_lab_is_kept(env, kept, monkeypatch):  # noqa: F811
+    """Fails where the service ends between the flip to kept and the secrets: the app has none, and the repeated
+    keep does not store them either."""
+    to_keep(env, kept, monkeypatch, fail=0)
+    body = {"app": {"name": "chess", "member": "m1", "port": 8080, "cmd": "python3 app.py"},
+            "secrets": ["TOK", "MADE"], "secret_values": {"TOK": "abc123def"}}
+    real = env.store.update_lab
+
+    def flip(lab_id, **k):
+        if k.get("lifetime") == "kept":
+            have = env.store.secrets("kos", "chess")
+            assert have["TOK"] == "abc123def" and have["MADE"]
+            real(lab_id, **k)
+            raise SystemExit("killed")
+        return real(lab_id, **k)
+    monkeypatch.setattr(env.store, "update_lab", flip)
+    with pytest.raises(SystemExit):
+        kept.keep("lab_1", body)
+    monkeypatch.setattr(env.store, "update_lab", real)
+    made = env.store.secrets("kos", "chess")
+    assert "finished" in kept.keep("lab_1", body)["note"] and env.store.secrets("kos", "chess") == made
+
+
+def test_a_refused_keep_stores_no_secret(env, kept, monkeypatch):  # noqa: F811
+    """Fails where a keep that has no room has already replaced the secrets of the app's name."""
+    to_keep(env, kept, monkeypatch, fail=0)
+
+    def full(need):
+        raise LabError("over_budget", "no room")
+    monkeypatch.setattr(env, "check_kept_capacity", full)
+    with pytest.raises(LabError):
+        kept.keep("lab_1", {"app": {"name": "chess", "member": "m1", "port": 8080}, "secrets": ["TOK"],
+                            "secret_values": {"TOK": "abc123def"}})
+    assert env.store.secrets("kos", "chess") == {}
+
+
+@pytest.mark.parametrize("how", ["hangs", "fails"])
+def test_a_forwarder_that_did_not_restart_is_restarted_next_time(env, how):  # noqa: F811
+    """Fails where the new target is on disk although the forwarder still runs with the old one: every later publish
+    finds its settings in place and leaves it alone, for good."""
+    bad, calls = [True], []
+
+    def run(cmd, **k):
+        calls.append(cmd)
+        if cmd[1] == "restart" and bad[0]:
+            if how == "hangs":
+                raise subprocess.TimeoutExpired(cmd, 30)
+            return subprocess.CompletedProcess(cmd, 1, "", "start request repeated too quickly")
+        return subprocess.CompletedProcess(cmd, 0, "active", "")
+    env.ports.run = run
+    try:
+        env.ports._forward("20000", "127.0.0.1", 20000, "10.89.9.11:80")
+    except subprocess.TimeoutExpired:
+        assert how == "hangs"
+    bad[0] = False
+    calls.clear()
+    env.ports._forward("20000", "127.0.0.1", 20000, "10.89.9.11:80")
+    assert any(c[1] == "restart" for c in calls)
+    calls.clear()
+    env.ports._forward("20000", "127.0.0.1", 20000, "10.89.9.11:80")
+    assert not any(c[1] == "restart" for c in calls)

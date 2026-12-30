@@ -9,12 +9,15 @@ apps with a name, `--service=svc:<name>` on 443.
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import threading
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from . import config as C
+
+log = logging.getLogger("ghost_labs")
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
@@ -77,8 +80,16 @@ class Ports:
                 and (self._systemctl("is-active", unit).stdout or "").strip() == "active":
             return
         p.write_text(want)
-        self._systemctl("enable", "--now", unit)
-        self._systemctl("restart", unit)
+        done = False
+        try:
+            self._systemctl("enable", "--now", unit)
+            r = self._systemctl("restart", unit)
+            done = r.returncode == 0
+            if not done:
+                log.warning("%s did not restart: %s", unit, (r.stderr or "").strip()[:200])
+        finally:
+            if not done:             # the settings on disk mean "runs with these": without them the next publish restarts it
+                p.unlink(missing_ok=True)
 
     def publish(self, port: int, member_ip: str, cport: int, lan: bool = False, tcp: bool = False) -> None:
         """tcp (§4UL: a kept database, any app with no HTTP health path): the tailnet side is a raw TCP forward

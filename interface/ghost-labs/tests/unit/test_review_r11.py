@@ -382,7 +382,8 @@ def test_autopilot_cannot_kill_a_job_in_a_kept_lab_over_the_api(env):  # noqa: F
 
 def test_a_job_kill_without_an_origin_is_refused_on_a_kept_lab(env):  # noqa: F811
     m = env
-    _kept_job(m)
+    c = _kept_job(m)
+    c.exec_run = lambda *a, **k: SimpleNamespace(exit_code=0, output=b"no\n")     # §5BJ: no answer at all is not "lost"
     with pytest.raises(LabError) as e:
         m.job("lab_k", "job_1", kill=True)
     assert e.value.code == "owner_only"

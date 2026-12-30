@@ -21,6 +21,10 @@ IMAGES = [  # build order: parents first
 ]
 
 
+#: the second tag of the image a build is about to replace
+HELD = "-held"
+
+
 def _call(method: str, path: str, body=None):
     cfg = C.load()
     C.resolve_bind(cfg)
@@ -50,14 +54,36 @@ def _cache_ids() -> Optional[set]:
         return None
 
 
-def _keep_previous(tag: str, old: str) -> str:
-    """After a build: the image the tag had before gets the ``-prev`` tag (a rollback needs it). Returns the image
-    that tag had until now — nothing needs it any more."""
-    if not old or old == _image_id(tag):
-        return ""
-    older = _image_id(tag + cleaning.PREV)
-    r = subprocess.run(["docker", "tag", old, tag + cleaning.PREV], capture_output=True, text=True)
-    return older if r.returncode == 0 and older != old else ""
+def _content(ref: str) -> str:
+    """What an image IS: its layers and settings. Its id is not enough: with the containerd image store every build
+    gives a new one, also a build that changed nothing."""
+    r = subprocess.run(["docker", "image", "inspect", "--format", "{{json .RootFS.Layers}} {{json .Config}}", ref],
+                       capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _hold(tag: str) -> bool:
+    """Before a build: a second tag on the image that ``tag`` has now. Without it the containerd image store drops
+    that image the moment the build takes the tag."""
+    return subprocess.run(["docker", "tag", tag, tag + HELD], capture_output=True, text=True).returncode == 0
+
+
+def _keep_previous(tag: str) -> str:
+    """After a build, with the image from before held (_hold): it becomes ``-prev`` when the build changed something
+    (a rollback needs it). Returns the id of the image ``-prev`` had until now: nothing needs it any more."""
+    held, older = tag + HELD, ""
+    was, now = _content(held), _content(tag)
+    if not was or not now:
+        return ""                       # Docker did not say: both stay
+    if was != now:
+        before = _image_id(tag + cleaning.PREV)
+        if subprocess.run(["docker", "tag", held, tag + cleaning.PREV], capture_output=True, text=True).returncode != 0:
+            print(f"{tag}: the image from before stays as {held}", file=sys.stderr)
+            return ""
+        older = before if before != _image_id(held) else ""
+    # takes the second tag off; the image goes with it only when nothing else names it (a build that changed nothing)
+    subprocess.run(["docker", "image", "rm", "--no-prune", held], capture_output=True, text=True)
+    return older
 
 
 def build_images(name: str = "") -> int:
@@ -81,12 +107,14 @@ def _build_all(root, todo, replaced: List[str]) -> int:
             print(f"skip {tag} (no Dockerfile)")
             continue
         print(f"== building {tag}", flush=True)
-        old = _image_id(tag)
+        held = _hold(tag)
         r = subprocess.run(["docker", "build", "-t", tag, "-f", f"images/{d}/Dockerfile", "."], cwd=str(root))
         if r.returncode != 0:
             print(f"FAILED {tag}", file=sys.stderr)
+        if held:
+            replaced.append(_keep_previous(tag))
+        if r.returncode != 0:
             return r.returncode
-        replaced.append(_keep_previous(tag, old))
     return 0
 
 

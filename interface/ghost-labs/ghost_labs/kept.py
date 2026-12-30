@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import config as C
 from . import net
 from .errors import LabError
-from .labs import is_not_found
+from .labs import exec_read, is_not_found
 from .store import dumps, loads
 
 log = logging.getLogger("ghost_labs")
@@ -56,6 +56,8 @@ BACKUP_MARGIN_MB = 512
 NO_ROOM = "no room on the labs host's disk"
 #: last_error of a keep that stopped halfway (app["keep_left"]: the members it has not built yet)
 KEEP_UNFINISHED = "the keep did not finish"
+#: last_error of a rebuild that stopped halfway (app["rebuild_left"]: members; app["rebuild_code"]: the code)
+REBUILD_UNFINISHED = "the rebuild of a missing member did not finish"
 MEMBER_DOWN = "the app member's container is not running"
 WORKDIR_RE = re.compile(r"^(/[A-Za-z0-9_.-]+)+$")
 # workdir is rm -rf'd and replaced on every deploy: never a system tree, /data, or an ancestor of manager paths
@@ -450,6 +452,20 @@ class Kept:
                 raise LabError("busy", "a create or keep holds the budget lock", hint="retry shortly", retry_after_s=10)
             try:
                 self.mgr.check_kept_capacity(need)
+                # everything the app is made of is written BEFORE the flip: a process that ended in between left a
+                # kept app without its secrets, which a repeated keep did not store either
+                if probe_tier:
+                    # what this probe makes in the namespace is its own: its retirement removes exactly that
+                    self._claim("app", f"{lineage}/{name}", lab_id)
+                    self._claim("svc", name, lab_id)
+                else:
+                    # a non-probe keep owns the namespace from now on: no probe retirement may delete it (CRIT 2)
+                    self._drop_claims(lineage, name)
+                for n in names:
+                    if n not in values and n not in self.store.secrets(lineage, name):
+                        values[n] = base64.b64encode(_secrets.token_bytes(32)).decode()
+                for n, v in values.items():
+                    self.store.set_secret(lineage, name, n, v)
                 self.store.update_lab(lab_id, lifetime="kept", lineage=lineage, ttl_idle_s=0, ttl_max_s=0, lan=int(lan),
                                       agent_api_url=agent_api_url or None, app_json=dumps(app),
                                       # a probe's kept lab is a test fixture: the reaper retires it (§4SX D3 r1 H2)
@@ -457,18 +473,6 @@ class Kept:
                                          else {}))
             finally:
                 self.mgr.create_lock.release()
-            if probe_tier:
-                # what this probe makes in the namespace is its own: its retirement removes exactly that
-                self._claim("app", f"{lineage}/{name}", lab_id)
-                self._claim("svc", name, lab_id)
-            else:
-                # a non-probe keep owns the namespace from now on: no probe retirement may delete it (CRIT 2)
-                self._drop_claims(lineage, name)
-            for n in names:
-                if n not in values and n not in self.store.secrets(lineage, name):
-                    values[n] = base64.b64encode(_secrets.token_bytes(32)).decode()
-            for n, v in values.items():
-                self.store.set_secret(lineage, name, n, v)
             self._finish_keep(lab_id, app)
             if app["cmd"] and self._has_code(lab_id, app):
                 self._start_app(lab_id, app, count=False)
@@ -529,42 +533,79 @@ class Kept:
                 gone.append(m["name"])
         return gone
 
-    def _ensure_members(self, lab_id: str, app: Dict[str, Any]) -> bool:
+    def _ensure_members(self, lab_id: str, app: Dict[str, Any], code_optional: bool = False) -> bool:
         """Before an action that needs the kept lab whole (start, deploy, config, restore, a repeated keep): finish a
         keep that stopped halfway, and build a member whose container is gone again, on its own /data; the app's code
-        comes back from its last deploy. A member that has a container is never touched. True: something was built."""
+        comes back from its last deploy. A rebuild that stopped is gone on with. A member that has a container and is
+        not in such a rebuild is never touched. ``code_optional`` (a deploy): the old code may fail to come back.
+        True: something was built."""
         if "keep_left" in app:
             self._finish_keep(lab_id, app)
             return True
         gone = self._missing_members(lab_id)
-        if not gone or not (loads(self.store.lab(lab_id)["spec_json"], {}) or {}).get("members"):
+        todo = sorted(set(gone) | set(app.get("rebuild_left") or []))
+        if not todo and not app.get("rebuild_code") \
+                or not (loads(self.store.lab(lab_id)["spec_json"], {}) or {}).get("members"):
             return False
+        # written down first, and taken off one by one: a container that was made but never started, or an empty code
+        # folder, looks like a member that is there
+        app["rebuild_left"] = todo
+        if app["member"] in todo:
+            app["rebuild_code"] = True
+        self._save(lab_id, app)
+        try:
+            self._rebuild(lab_id, app)
+        except Exception as e:  # noqa: BLE001
+            if app["member"] in app["rebuild_left"] or app.get("rebuild_code"):
+                app["state"] = "stopped"
+            app["last_error"] = f"{REBUILD_UNFINISHED}: {self._log_text(_msg(e), 300)}"
+            self._save(lab_id, app)
+            if code_optional and not app["rebuild_left"]:
+                return True            # a deploy brings its own code; the old one stays wanted until one is in place
+            raise LabError("internal", f"{REBUILD_UNFINISHED} of lab {lab_id}: {_msg(e)[:400]}",
+                           hint="start the app again: it goes on where it stopped. A deploy brings new code") from e
+        return True
+
+    def _rebuild(self, lab_id: str, app: Dict[str, Any]) -> None:
+        """What app["rebuild_left"] and app["rebuild_code"] say (_ensure_members)."""
         row = self.store.lab(lab_id)
+        todo = list(app["rebuild_left"])
         try:
             self.docker.networks.get(net.lab_network_name(lab_id))
         except Exception as e:  # noqa: BLE001
             if not is_not_found(e):
                 raise
-            self.mgr.make_network(lab_id, row["owner"], row["origin"])
+            try:
+                self.mgr.make_network(lab_id, row["owner"], row["origin"])
+            except Exception:
+                try:                                    # made, but without the way out: made again next time
+                    self.docker.networks.get(net.lab_network_name(lab_id)).remove()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
         if row["agent_api_url"]:
             self._ensure_sidecar(lab_id)
-        for m in gone:
+        for m in todo:
             self._recreate(lab_id, m, mount=bool(app.get("mounted")))
-        for m in self._pg_members(lab_id, gone):
+            app["rebuild_left"].remove(m)
+            self._save(lab_id, app)
+        for m in self._pg_members(lab_id, todo):
             # its entrypoint starts postgres: what follows (a copy, the app) must not meet it half-started
             self._sh(lab_id, m, "for i in $(seq 1 90); do pg_isready -q -h localhost && exit 0; sleep 1; done; exit 1", 100)
-        self.mgr.actions.write(lab_id, "members_rebuilt", ", ".join(gone))
-        if app.get("last_error") in ("containers_missing", MEMBER_DOWN):
-            app["last_error"] = None
+        if todo:
+            self.mgr.actions.write(lab_id, "members_rebuilt", ", ".join(todo))
         if app.get("port") and not app.get("host_port"):
             app.update(lease_pending=True, lease_retry_at=0)     # a keep that stopped here before: ensure_leases does it
-        if app["member"] in gone:
+        if app.get("rebuild_code"):
             self._install_cron(lab_id, app)
             prev = self._archive_for(lab_id)
             if prev:
                 self._deploy_into(lab_id, app, prev[0], prev[1], [], start=False, built=_built_of(prev))
+        app.pop("rebuild_code", None)
+        app.pop("rebuild_left", None)
+        if str(app.get("last_error") or "").startswith(("containers_missing", MEMBER_DOWN, REBUILD_UNFINISHED)):
+            app["last_error"] = None
         self._save(lab_id, app)
-        return True
 
     def _refuse_unkeepable(self, lab_id: str, members: Dict[str, Any]) -> None:
         """§4XL K3: a lab with a MySQL or Patroni member is never kept. The backup of a member is a file copy and a
@@ -960,7 +1001,8 @@ class Kept:
     def _alive(self, lab_id: str, app: Dict[str, Any]) -> bool:
         try:
             c = self.mgr.container(lab_id, app["member"])
-            r = c.exec_run(["bash", "-c", f"kill -0 $(cat {RUN}/app.pid 2>/dev/null) 2>/dev/null && echo yes"])
+            # exit 0 always says "yes": an answer without it was lost on the way (it read as a crash)
+            r = exec_read(c, ["bash", "-c", f"kill -0 $(cat {RUN}/app.pid 2>/dev/null) 2>/dev/null && echo yes"])
             return r.output.decode().strip() == "yes"
         except Exception:  # noqa: BLE001
             return False
@@ -1105,6 +1147,7 @@ class Kept:
                             self._record_crash(lab_id, app, res.get("why") or res.get("error") or f"health probe failed {FAILS_TO_RESTART}×")
                 # round-4 M3: no daily backup of a held app — its rotation would push the good copies out
                 if app.get("mounted") and not app.get("held") and not app.get("watch_held") and "keep_left" not in app \
+                        and not app.get("rebuild_left") and not app.get("rebuild_code") \
                         and now - float(app.get("last_backup_at") or 0) > 86400 \
                         and now - float(app.get("last_backup_attempt_at") or 0) > BACKUP_RETRY_S \
                         and not self._settling(app, now):
@@ -1221,7 +1264,8 @@ class Kept:
     def _startable(app: Dict[str, Any], member: str) -> bool:
         return app.get("member") == member and bool(app.get("mounted")) \
             and app.get("state") not in ("staged", "crashloop") and not app.get("stopped_by_owner") \
-            and app.get("last_error") != "secrets_lost" and "keep_left" not in app
+            and app.get("last_error") != "secrets_lost" and "keep_left" not in app \
+            and not app.get("rebuild_code")
 
     def on_member_start(self, lab_id: str, member: str) -> None:
         """A kept member started (reboot, Docker restart): start its app without counting a crash. A member the app
@@ -1452,7 +1496,7 @@ class Kept:
         with self.mgr.locked(lab_id, timeout=60):
             app = self._app(lab_id)
             row = self.store.lab(lab_id)
-            if self._ensure_members(lab_id, app):
+            if self._ensure_members(lab_id, app, code_optional=True):
                 app = self._app(lab_id)
             if body.get("archive_b64"):
                 try:
@@ -1544,6 +1588,8 @@ class Kept:
                         out["rollback_error"] = "the previous version did not come up either: " + str(res.get("why") or "")
             else:
                 app["archive_ts"] = new_ts
+                app.pop("rebuild_code", None)        # this deploy's code is in place: the older one is not wanted
+                app.pop("rebuild_left", None)
                 if res.get("ok") is False and res.get("alive"):
                     out["still_starting"] = True     # the host's tick keeps probing; its crash rules apply
             self._save(lab_id, app)
@@ -2601,8 +2647,10 @@ class Kept:
             elif app.get("mounted") and not self._copyable(lab_id, app):
                 # no final backup is possible: the lab goes, the data stays (it answered "nothing was deleted" for
                 # ever, and this lab could be neither used nor deleted)
-                note = ("data volumes kept: no final backup could be taken (the lab's containers are missing); a new "
-                        "keep of this app starts on that data")
+                note = ("data volumes kept: no final backup could be taken (the lab's containers are missing); "
+                        + ("a new keep does not use them (this lab was kept with data: fresh). They are: "
+                           + (", ".join(self._own_volumes(lab_id, row["lineage"], app["name"])) or "none was made yet")
+                           if app["data"] == "fresh" else "a new keep of this app starts on that data"))
             elif app.get("mounted"):
                 # the app stays stopped after this backup and the lab goes in the same lock: nothing writes after it
                 try:
@@ -2650,17 +2698,30 @@ class Kept:
             out["data_shared_with"] = shared_with
         return out
 
+    def _own_volumes(self, lab_id: str, lineage: str, app_name: str) -> List[str]:
+        """The data volumes of a lab kept with data: fresh that Docker has (or could not be asked about)."""
+        out = []
+        for m in self.store.members(lab_id):
+            v = data_volume_name(lineage, app_name, m["name"], lab_id)
+            try:
+                self.docker.volumes.get(v)
+            except Exception as e:  # noqa: BLE001
+                if is_not_found(e):
+                    continue
+            out.append(v)
+        return out
+
     def _copyable(self, lab_id: str, app: Dict[str, Any]) -> bool:
         """Whether a delete can take its final backup: every member has a container, or could be given one again."""
         if "keep_left" in app:
             return False                                   # the keep never finished: nothing of this lab ran on /data
-        if not self._missing_members(lab_id):
+        if not self._missing_members(lab_id) and not app.get("rebuild_left"):
             return True
         try:
             self._ensure_members(lab_id, app)
         except Exception as e:  # noqa: BLE001
             log.warning("delete of %s: its missing members were not built again: %s", lab_id, _msg(e))
-        return not self._missing_members(lab_id)
+        return not self._missing_members(lab_id) and not app.get("rebuild_left")
 
     def _other_versions(self, lab_id: str, lineage: str, app_name: str) -> List[str]:
         """The OTHER kept labs that hold a version of this (lineage, app) — read under the app lock."""

@@ -34,7 +34,7 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from . import config as C
 from . import cleaning, net, redact
@@ -115,12 +115,60 @@ def is_not_found(e: BaseException) -> bool:
     return getattr(getattr(e, "response", None), "status_code", None) == 404 or type(e).__name__ == "NotFound"
 
 
+#: Docker loses output: a command that ends within a few milliseconds can answer exit 0 with nothing, or without the
+#: end of a long output (about 1 in 100 on a busy host). A program that stays this long after its last word never did
+LINGER_S = 0.05
+
+
+def exec_read(c, argv: List[str], whole: Callable[[bytes], bool] = bool, **kw):
+    """``c.exec_run`` of a command that only LOOKS, asked up to three times while it says exit 0 and ``whole`` says
+    the output is not all there (by default: empty). The last answer is returned as it is: the caller decides."""
+    for i in range(3):
+        r = c.exec_run(argv, **kw)
+        if r.exit_code != 0 or whole(r.output or b""):
+            break
+        time.sleep(0.02 * (i + 1))
+    return r
+
+
+#: the last bytes of a read whose output may be empty by right (a log): without it something was lost
+END_MARK = b"\n--ghost-end--"
+
+
+def exec_read_all(c, script: str) -> bytes:
+    """The output of a sh script that only looks and may rightly print nothing."""
+    out = exec_read(c, ["sh", "-c", f"{script} ; printf '\\n--ghost-end--'"], lambda b: b.endswith(END_MARK)).output or b""
+    return out[:-len(END_MARK)] if out.endswith(END_MARK) else out
+
+
+#: the name a file has while it is being written, beside its place
+PUT_TMP = ".ghost-put-"
+#: moves pairs of names (from, to); a name that is a folder by now is refused, never filled (-T). Then each folder is
+#: cleared of what a put left there that could not clean up itself (the service was killed); ctime, for the mtime of
+#: a sent file is its sender's
+MOVE_SH = ('d=-; while [ $# -gt 1 ]; do mv -fT -- "$1" "$2" || exit 1; if [ "$d" != "${2%/*}" ]; then d="${2%/*}"; '
+           f"find \"${{d:-/}}\" -maxdepth 1 -name '{PUT_TMP}*' -cmin +60 -delete 2>/dev/null; fi; shift 2; done; exit 0")
+
 #: what stands at each path (its links already followed): d folder, f file, x a device/pipe/socket, n nothing.
 #: Shell built-ins only, no program per path: a folder put asks for up to 2000
 KIND_SH = ('for t; do if [ -d "$t" ]; then k=d; elif [ -f "$t" ]; then k=f; '
            'elif [ -e "$t" ] || [ -L "$t" ]; then k=x; else k=n; fi; printf "%s" "$k"; done')
 #: bytes of paths in one exec (its arguments; the kernel's limit for all of them is 2 MB)
 RESOLVE_CHUNK = 256 * 1024
+
+
+def _chunks(rows: List[Tuple[str, ...]]) -> Iterator[List[Tuple[str, ...]]]:
+    """Rows of paths in groups that fit into the arguments of one exec."""
+    part: List[Tuple[str, ...]] = []
+    size = 0
+    for row in rows:
+        part.append(row)
+        size += sum(len(x.encode("utf-8", "surrogateescape")) + 9 for x in row)
+        if size >= RESOLVE_CHUNK:
+            yield part
+            part, size = [], 0
+    if part:
+        yield part
 
 
 class LabLock:
@@ -697,7 +745,7 @@ class Manager:
         if c.status != "running":
             return "down"
         try:
-            r = c.exec_run(["sh", "-c", self.TOR_CTL])
+            r = exec_read(c, ["sh", "-c", self.TOR_CTL])
             out = r.output.decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             return "down"
@@ -1232,7 +1280,9 @@ class Manager:
             take_stdin = f'exec 0</run/ghost-exec/{xid}.stdin; rm -f /run/ghost-exec/{xid}.stdin; '
         inner = (f'{take_stdin}echo $$ > /run/ghost-exec/{xid}.pid; c="$GHOST_CMD"; unset GHOST_CMD; '
                  'exec bash -lc "$c"')
-        argv = ["sh", "-c", f"mkdir -p /run/ghost-exec; exec setsid -w sh -c {shlex.quote(inner)}"]
+        # the outer shell stays a moment after the command: see LINGER_S (the command itself is never run twice)
+        argv = ["sh", "-c", f"mkdir -p /run/ghost-exec; setsid -w sh -c {shlex.quote(inner)} ; r=$?; "
+                            f"sleep {LINGER_S}; exit $r"]
         api = self.docker.api
         try:
             ex = api.exec_create(c.id, argv, environment=envs, workdir=workdir or "/root", stdout=True, stderr=True)
@@ -1505,7 +1555,8 @@ class Manager:
             # review §4UD F6: `.rc` (written when the whole job group has ended) is read FIRST and decides; a job
             # of an EARLIER start of the container is never "running" and its pid is never signalled (the pid
             # file outlives a member restart, and the number may be another process's — or a newer run's leader)
-            rc = c.exec_run(["sh", "-c", f"cat {d}.rc 2>/dev/null"]).output.decode().strip()
+            read_rc = ["sh", "-c", f"cat {d}.rc 2>/dev/null"]
+            rc = exec_read(c, read_rc).output.decode().strip()
             was = self.store.q("SELECT container_started FROM job_starts WHERE job_id=?", (job_id,))
             c.reload()
             stale = bool(was and was[0]["container_started"] and was[0]["container_started"] != _started_at(c))
@@ -1516,9 +1567,13 @@ class Manager:
                                               f"for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $p 2>/dev/null || break; sleep 0.3; done; "
                                               f"kill -KILL -- -$p 2>/dev/null; sleep 0.3; true"])
                     killed = True
-                alive = c.exec_run(["sh", "-c", f"kill -0 $(cat {d}.pid) 2>/dev/null && echo yes || echo no"]).output.decode().strip()
+                alive = exec_read(c, ["sh", "-c", f"kill -0 $(cat {d}.pid) 2>/dev/null && echo yes || echo no"]).output.decode().strip()
+                if not alive and not killed:
+                    raise RuntimeError("no answer whether the job runs")       # not_ready below, never "lost"
+                if alive != "yes":             # it may have ended between the two looks
+                    rc = exec_read(c, read_rc).output.decode().strip()
             # fetched with a margin, redacted, THEN cut (review 11-05 #9: `tail -c` halved a secret at the cut)
-            raw = c.exec_run(["sh", "-c", f"tail -c {want + extra} {d}.log 2>/dev/null"]).output or b""
+            raw = exec_read_all(c, f"tail -c {want + extra} {d}.log 2>/dev/null")
             cut = len(raw) >= want + extra
             tail = redact.cut_tail(raw, want, redact.build_bytes(pairs), truncated=cut).decode("utf-8", "replace")
             # contract states only: running | exited | lost (a kill ends as exited, exit_code null, killed: true)
@@ -1585,23 +1640,21 @@ class Manager:
         """[(kind, real path)] of absolute paths in a running member (KIND_SH). Docker's own copy follows no
         link at the last step: it REMOVES what stands at the name, a link or a whole folder, and puts the file there."""
         out: List[Tuple[str, str]] = []
-        chunk: List[str] = []
-        size = 0
-        for i, p in enumerate(paths):
-            chunk.append(p)
-            size += len(p.encode("utf-8", "surrogateescape")) + 9
-            if size < RESOLVE_CHUNK and i < len(paths) - 1:
-                continue
-            r = c.exec_run(["readlink", "-mz", "--", *chunk])
-            real = [x.decode("utf-8", "surrogateescape") for x in (r.output or b"").split(b"\0") if x]
-            kinds = ""
-            if r.exit_code == 0 and len(real) == len(chunk):
-                kinds = (c.exec_run(["sh", "-c", KIND_SH, "sh", *real]).output or b"").decode("utf-8", "replace")
-            if len(kinds) != len(chunk) or set(kinds) - set("dfxn"):
+        for part in _chunks([(p,) for p in paths]):
+            chunk = [p for (p,) in part]
+            r = exec_read(c, ["readlink", "-mz", "--", *chunk], lambda b, n=len(chunk): b.count(b"\0") == n)
+            if r.exit_code != 0:
                 raise LabError("bad_request", f"{chunk[0] if len(chunk) == 1 else 'a path in the folder'} cannot be "
                                "followed in the member (links that go round in a circle?)", field="path")
+            real = [x.decode("utf-8", "surrogateescape") for x in (r.output or b"").split(b"\0") if x]
+            kinds = ""
+            if len(real) == len(chunk):
+                kinds = (exec_read(c, ["sh", "-c", KIND_SH, "sh", *real], lambda b, n=len(chunk): len(b) == n).output
+                         or b"").decode("utf-8", "replace")
+            if len(kinds) != len(chunk) or set(kinds) - set("dfxn"):
+                raise LabError("not_ready", "Docker did not pass on what stands at the path (asked three times)",
+                               hint="try again shortly; nothing was written", state="running")
             out += list(zip(kinds, real))
-            chunk, size = [], 0
         return out
 
     def _writable(self, lab_id: str, member: str):
@@ -1619,24 +1672,56 @@ class Manager:
             raise LabError("bad_request", f"the folder {parent} cannot be made in the member: "
                            f"{(r.output or b'').decode('utf-8', 'replace').strip()[-200:]}", field="path")
 
-    def _unpublished(self, row: Dict[str, Any], c, member: str, targets: List[str]) -> Dict[str, Any]:
-        """{"published": False} when a put went into a kept app's code folder: the next deploy replaces that
-        folder. What a link takes to /data is not in it."""
+    def _code_folder(self, lab_id: str, c, member: str) -> str:
+        """The code folder of a kept app in this member (links followed), "" when there is none. Asked BEFORE the
+        write: nothing may fail a put that has already happened."""
+        row = self.get(lab_id)
         app = loads(row["app_json"], {}) if row["lifetime"] == "kept" else None
         if not app or app.get("member") != member:
-            return {}
-        wd = self.resolve_paths(c, [str(app.get("workdir") or "/app")])[0][1].rstrip("/")
-        return {"published": False} if any(t == wd or t.startswith(wd + "/") for t in targets) else {}
+            return ""
+        return self.resolve_paths(c, [str(app.get("workdir") or "/app")])[0][1].rstrip("/")
+
+    @staticmethod
+    def _unpublished(code: str, targets: List[str]) -> Dict[str, Any]:
+        """{"published": False} when a put went into a kept app's code folder: the next deploy replaces that
+        folder. What a link takes to /data is not in it."""
+        return {"published": False} if code and any(t == code or t.startswith(code + "/") for t in targets) else {}
 
     def _put_bytes(self, c, path: str, data: bytes, mode: int) -> None:
-        parent, name = str(Path(path).parent), Path(path).name
-        c.exec_run(["mkdir", "-p", parent])
+        """One file at a real path (_put_whole); its folder is made."""
+        self._make_parent(c, path)
+        ti = tarfile.TarInfo()
+        ti.size, ti.mode, ti.mtime = len(data), mode, int(time.time())
+        self._put_whole(c, [(path, ti, data)])
+
+    def _put_whole(self, c, files: List[Tuple[str, tarfile.TarInfo, bytes]], folders: Sequence[tarfile.TarInfo] = ()) -> None:
+        """Files at real paths of a running member, each whole or not at all: written beside their places under a
+        name of their own (the same volume, so the move is one step), then moved. Cut off in the middle, the old
+        file was gone and half of the new one stood there. ``folders`` are made first."""
+        key = f"{PUT_TMP}{uuid.uuid4().hex[:12]}"
+        tmp = [f"{t.rpartition('/')[0]}/{key}-{i}" for i, (t, _, _) in enumerate(files)]
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tar:
-            info = tarfile.TarInfo(name)
-            info.size, info.mode, info.mtime = len(data), mode, int(time.time())
-            tar.addfile(info, io.BytesIO(data))
-        c.put_archive(parent, buf.getvalue())
+            for ti in folders:
+                tar.addfile(ti)
+            for at, (_, ti, data) in zip(tmp, files):
+                ti.name = at.lstrip("/")
+                tar.addfile(ti, io.BytesIO(data))
+        left = tmp
+        try:
+            c.put_archive("/", buf.getvalue())
+            for chunk in _chunks([(a, t) for a, (t, _, _) in zip(tmp, files)]):
+                r = c.exec_run(["sh", "-c", MOVE_SH, "sh", *(x for pair in chunk for x in pair)], user="0")
+                if r.exit_code != 0:
+                    raise LabError("bad_request", "not written: the member could not put the file in its place: "
+                                   f"{(r.output or b'').decode('utf-8', 'replace').strip()[-200:]}", field="path")
+            left = []
+        finally:
+            try:
+                for chunk in _chunks([(x,) for x in left]):
+                    c.exec_run(["rm", "-f", "--", *(x for (x,) in chunk)], user="0")
+            except Exception as e:  # noqa: BLE001 — the put's own answer stands
+                log.info("clean-up after a put: %s", e)
 
     def put_file(self, lab_id: str, body: Dict[str, Any], origin: str) -> Dict[str, Any]:
         self.guard_kept_mutation(self.get(lab_id), origin, "put")
@@ -1678,10 +1763,9 @@ class Manager:
                            hint="pick another file name, or remove the folder first", field="path", kind="directory")
         if kind == "x":
             raise LabError("bad_request", f"{path} in {member} is not a file (a device, pipe, socket, or links that go round in a circle)", field="path")
-        self._make_parent(c, target)
+        code = self._code_folder(lab_id, c, member)
         self._put_bytes(c, target, data, mode)
-        return {"lab_id": lab_id, "member": member, "path": path, "bytes": len(data),
-                **self._unpublished(self.get(lab_id), c, member, [target])}
+        return {"lab_id": lab_id, "member": member, "path": path, "bytes": len(data), **self._unpublished(code, [target])}
 
     def read_raw(self, lab_id: str, member: str, path: str, limit: int, what: str) -> bytes:
         """One regular file from a member, streamed with a byte bound (no redaction). A link is followed inside
@@ -1807,9 +1891,10 @@ class Manager:
         except (tarfile.TarError, ValueError) as e:
             raise LabError("bad_request", f"archive_b64 is not a usable tar archive ({e})"[:300], field="archive_b64")
         c = self._writable(lab_id, member)
+        code = self._code_folder(lab_id, c, member)
         files = self._put_entries(c, path, entries)
         return {"lab_id": lab_id, "member": member, "path": path, "entries": n, "bytes": total,
-                **self._unpublished(self.get(lab_id), c, member, files)}
+                **self._unpublished(code, files)}
 
     def _put_entries(self, c, path: str, entries: List[Tuple[str, tarfile.TarInfo, bytes]]) -> List[str]:
         """Write checked entries under ``path``: every name is looked up in the member FIRST (links followed), a
@@ -1831,18 +1916,16 @@ class Manager:
                                f"{'folder' if x in folders else 'file'} in what was sent; nothing was written",
                                hint="rename it, or remove the one in the member first", field="path")
         self._make_parent(c, f"{real.rstrip('/')}/x")
-        out, files = io.BytesIO(), []
-        with tarfile.open(fileobj=out, mode="w") as dst:
-            for name, ti, data in entries:
-                k, target = at[name]
-                if ti.isdir() and k == "d":
-                    continue
+        dirs, files = [], []
+        for name, ti, data in entries:
+            k, target = at[name]
+            if ti.isfile():
+                files.append((target, ti, data))
+            elif k != "d":
                 ti.name = target.lstrip("/")
-                dst.addfile(ti, io.BytesIO(data) if ti.isfile() else None)
-                if ti.isfile():
-                    files.append(target)
-        c.put_archive("/", out.getvalue())
-        return files
+                dirs.append(ti)
+        self._put_whole(c, files, dirs)
+        return [t for t, _, _ in files]
 
     def get_tree(self, lab_id: str, member: str, path: str, origin: str) -> Dict[str, Any]:
         """A member's folder as a tar.gz: regular files and directories only, names relative to the folder, file
@@ -2005,9 +2088,9 @@ class Manager:
         parts = ["== container stdout/stderr ==", redact.cut_tail(raw, cap, rules_b, truncated=cut1).decode("utf-8", "replace")]
         cut2 = False
         try:
-            r = c.exec_run(["sh", "-c", f"for f in /var/log/lab/*.log; do [ -e \"$f\" ] && echo \"== $f ==\" && "
-                                        f"tail -n {n} \"$f\" | tail -c {want}; done 2>/dev/null | tail -c {want}"])
-            raw2, cut2 = _bounded_tail(r.output or b"", want)
+            raw2, cut2 = _bounded_tail(exec_read_all(
+                c, f"for f in /var/log/lab/*.log; do [ -e \"$f\" ] && echo \"== $f ==\" && "
+                   f"tail -n {n} \"$f\" | tail -c {want}; done 2>/dev/null | tail -c {want}"), want)
             cut2 = cut2 or len(raw2) >= want        # the member's own `tail -c` already cut it to `want`
             parts.append(redact.cut_tail(raw2, cap, rules_b, truncated=cut2).decode("utf-8", "replace"))
         except Exception:  # noqa: BLE001
