@@ -862,3 +862,20 @@ async def test_a_put_to_a_paused_machine_says_so_plainly(ctx, host):
     host.override[("PUT", f"{URL}/files")] = (409, {"error": "not_ready", "message": "member app is paused", "state": "paused"})
     out = await _put(ctx, "site/app.py", "/srv/app.py")
     assert out.status is S.FAILED and "is paused: nothing was done" in out and "op=unpause" in out
+
+
+async def test_a_deploy_folder_swapped_for_a_link_out_of_the_workspace_is_not_followed(ctx, host, tmp_path):
+    """Fails where dist/ has become a link to a folder outside the workspace: the change is written there, or that folder is
+    shipped, or the answer does not say why nothing was sent."""
+    (ctx.site / "dist").mkdir()
+    (ctx.site / "dist" / "index.html").write_text("one")
+    await _deployed(ctx, host, subdir="dist", build="none")
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "index.html").write_text("not ours")
+    shutil.rmtree(ctx.site / "dist")
+    (ctx.site / "dist").symlink_to(outside)
+    (ctx.site.parent / "new.html").write_text("two")
+    out = await _put(ctx, "new.html", "/app/new.html")
+    assert out.reason_code == "lab_not_published" and "a link that leads out of the workspace" in out, str(out)
+    assert not host.sent("/deploy") and sorted(p.name for p in outside.iterdir()) == ["index.html"]

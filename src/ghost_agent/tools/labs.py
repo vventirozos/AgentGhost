@@ -2766,6 +2766,9 @@ async def _publish_put(context, origin: str, owner: str, lab_id: str, a: Dict[st
                       "Switch to its project (`manage_projects action=switch`), make the change there, then `lab deploy`.")
     subdir = str(params.get("subdir", app.get("subdir")) or "").strip().strip("/")
     root = (base / subdir).resolve() if subdir not in ("", ".") else base
+    if any(d != ws and ws not in d.parents for d in (base, root)):       # §4XC C1: a folder swapped for a link is not followed
+        return refuse("the folder it is deployed from is a link that leads out of the workspace",
+                      "Make it a real folder that holds the whole app, then `lab deploy` (params.folder).")
     if not root.is_dir():
         return refuse(f"the folder it is deployed from, {shown_path(context, root)}, is gone",
                       "Deploy the folder that holds the whole app: `lab deploy` (params.folder).")
