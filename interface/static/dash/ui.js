@@ -23,7 +23,7 @@ export function initUI(stage){
   const log=$('#log'), more=$('#more'), form=$('#composer'), input=$('#ask'), mic=$('#mic'), go=$('#go'), snd=$('#snd'), bars=$('#bars'), caption=$('#caption'), note=$('#note'), tiles=$('#tiles'), fresh=$('#new'), who=$('#who'), tab=$('#tab'), drawer=$('#drawer'), slist=$('#slist'), snote=$('#snote'), wipe=$('#wipe'), tray=$('#queue');
   // What stands in the message box and is not sent outlives a reload (a phone drops a page in the background). It belongs to its conversation,
   // so a member's text never stands in one of the owner's. {text, edit: what an earlier message was being changed to}
-  const DRAFT='ghost_dash_draft:', drafts={ get:id=>{ try{ const d=JSON.parse(sessionStorage.getItem(DRAFT+id)); return d&&typeof d==='object'?d:null; }catch{ return null; } }, set:(id,d)=>{ try{ d?sessionStorage.setItem(DRAFT+id,JSON.stringify(d)):sessionStorage.removeItem(DRAFT+id); }catch{} } }; let drafted=null;
+  const DRAFT='ghost_dash_draft:', SENT='sent:', drafts={ get:id=>{ try{ const d=JSON.parse(sessionStorage.getItem(DRAFT+id)); return d&&typeof d==='object'?d:null; }catch{ return null; } }, set:(id,d)=>{ try{ d?sessionStorage.setItem(DRAFT+id,JSON.stringify(d)):sessionStorage.removeItem(DRAFT+id); }catch{} } }; let drafted=null;
   const keepDraft=()=>{ if(!box) return; const text=editing?editing.draft:input.value, edit=changed(), now=text.trim()||edit?JSON.stringify({text,edit}):''; if(now===drafted) return; drafted=now; drafts.set(sid,now?{text,edit}:null); };
   let box=false;      // the box holds this conversation's text: not before the page has put it there
   const unbox=first=>{ const d=drafts.get(sid); drafted=null; box=true; if(!first||d) input.value=typeof d?.text==='string'?d.text:''; if(typeof d?.edit==='string'&&d.edit) putBack(d.edit,'Your edit, not sent'); };
@@ -327,7 +327,7 @@ export function initUI(stage){
     if(T.byVoice&&!T.stopped&&(!clean||T.failed||!text)) fails();
     if((!clean||T.failed||T.stopped||!text)&&!T.kept&&T.ask&&history.includes(T.ask)){ const r=h('div','again'), b=h('button','','Try again'); b.type='button'; b.onclick=()=>{ const read=history.slice(history.indexOf(T.ask)+1).filter(m=>m.role==='user').map(m=>plain(m.content)); if(redo(T.ask)) for(const t of read) putBack(t,'Ghost read this in the try before'); }; r.append(b); log.append(r); }
     if(clean&&!T.failed&&text) arrived(T);
-    for(const s of T.steps) if(!s.done){ s.done=true; s.cut=true; } foldLine(T); sync(T); mind(null); if(!T.kept&&(T.task||clean)) flight.drop(l=>l.task===T.task); stage.think(0); if(turn===T) turn=null; if(!T.answering) show(true); else bottom(); T.cv.hidden=!talking(); spoken=T; buttons(); if(!drawer.hidden) readSessions(); if(T.typed.length||Q.some(q=>q.state==='later')) settle(T,T.sure&&_isCleanReply(T.acc)); }
+    for(const s of T.steps) if(!s.done){ s.done=true; s.cut=true; } foldLine(T); sync(T); mind(null); if(!T.kept) flight.drop(l=>l.task===T.task); stage.think(0); if(turn===T) turn=null; if(!T.answering) show(true); else bottom(); T.cv.hidden=!talking(); spoken=T; buttons(); if(!drawer.hidden) readSessions(); if(T.typed.length||Q.some(q=>q.state==='later')) settle(T,T.sure&&_isCleanReply(T.acc)); }
   // the web server sends an alert to the owner's devices unless the page says the reply arrived: that is so when it is in view, or when this browser told of it itself
   const unseen=new Set(), arrived=async T=>{ if(!T.task) return; if(!document.hidden||await X.replied()||!document.hidden) api.ack(T.task); else unseen.add(T.task); };
   document.addEventListener('visibilitychange',()=>{ if(document.hidden) return; for(const t of unseen) api.ack(t); unseen.clear(); });
@@ -337,9 +337,9 @@ export function initUI(stage){
     const ask={role:'user',content:text}; userMsg(text,ask); const bubble=log.lastElementChild; history.push(ask); const T=begin(text,byVoice,false); T.ask=ask; T.byVoice=byVoice||!!q&&!q.typed;
     // the web server takes a request before the agent has it: a waiting message is let go only at the agent's first sign of work
     if(q){ T.took=()=>{ T.took=T.undo=null; dropQ(q); }; T.undo=()=>{ T.took=T.undo=null; if(T.stopped){ setQ(q,'back','You stopped this one'); return; } history=history.filter(m=>m!==ask); bubble.remove(); setQ(q,'back','The request failed before Ghost started on it'); }; }
-    // Written down before the web server has answered: until it names the request, a reload finds the question here (pickUp). A waiting message is still in its list
-    const n=times(text), id=sid, fly=task=>{ if(turn===T||!turn) flight.set({task,sid:id,text,at:T.began,n}); }; if(!q) fly(null);
-    run(T,async()=>{ const r=await api.chat(lastOnes(history),id,X.effort(),guest()); T.task=r.headers.get('X-Task-ID'); if(T.task) fly(T.task); if(T.stopped&&T.task) T.stopping=cancel(T); return r; }); return true; }
+    // Kept until the web server names the request, for this tab only: a reload before that finds the question (pickUp). A waiting message is still in its list
+    const n=times(text), id=sid; if(!q) drafts.set(SENT+id,{text,n});
+    run(T,async()=>{ const r=await api.chat(lastOnes(history),id,X.effort(),guest()); T.task=r.headers.get('X-Task-ID'); if(T.task){ drafts.set(SENT+id,null); if(!turn||turn===T) flight.set({task:T.task,sid:id,text,at:T.began,n}); } if(T.stopped&&T.task) T.stopping=cancel(T); return r; }); return true; }
   async function cancel(T){ try{ const r=await api.stop(T.task); if(Array.isArray(r.agent?.undelivered)) T.unread.push(...r.agent.undelivered); if(r.agent?.cancelled===false){ T.unsure=!T.ended||T.unsure; return; }
       flight.drop(l=>l.task===T.task); if(T.unsure&&T.line) T.line.textContent='Stopped.'; T.unsure=false; }catch(e){ T.unsure=true; if(T.m.isConnected) sysMsg('Stop did not reach the agent: '+e.message); } }
   // the owner gives up what they said and is not sent yet, wherever it waits
@@ -353,7 +353,7 @@ export function initUI(stage){
   const QUEUE='ghost_dash_queue', TAB='ghost_dash_tab'; let Q=[], settling=null, qid=0, loaded=null, tab_=null;
   const queues=()=>{ try{ const m=JSON.parse(store.get(QUEUE)); return m&&typeof m==='object'?m:{}; }catch{ return {}; } };
   const saveQ=()=>{ if(loaded!==sid) return; const m=queues(), own={...m[sid]}; if(Q.length) own[tab_]=Q.map(q=>({text:q.text,state:q.state,note:q.note})); else delete own[tab_]; if(Object.keys(own).length) m[sid]=own; else delete m[sid]; store.set(QUEUE,JSON.stringify(m)); };
-  const forgetQ=id=>{ const m=queues(); delete m[id]; store.set(QUEUE,JSON.stringify(m)); drafts.set(id,null); if(id===sid) drafted=null; };
+  const forgetQ=id=>{ const m=queues(); delete m[id]; store.set(QUEUE,JSON.stringify(m)); drafts.set(id,null); drafts.set(SENT+id,null); if(id===sid) drafted=null; };
   // a lock held for the life of the page says which tabs are open; a duplicated tab finds its name taken and gets a new one
   const tabName=(async()=>{ let name=null; try{ name=sessionStorage.getItem(TAB); }catch{} const L=navigator.locks, hold=n=>new Promise(r=>L.request('ghost-dash-'+n,{ifAvailable:true},l=>{ r(!!l); return l?new Promise(()=>{}):null; }).catch(()=>r(false)));
     if(L&&name){ let mine=false; for(let i=0;i<6&&!mine;i++){ mine=await hold(name); if(!mine) await nap(60); } if(!mine) name=null; }
@@ -517,10 +517,11 @@ export function initUI(stage){
   async function load(mine){ try{ const s=await api.session(mine); if(s&&!turn&&sid===mine&&!history.length){ fill(s.messages); if(history.length) show(true); } return null; }catch(e){ return e; } }
   const times=t=>history.filter(m=>m.role==='user'&&plain(m.content).trim()===t.trim()).length;
   // a request of this conversation that was still running when the page was left
-  async function pickUp(mine){ const f=flight.get(); if(!f||f.sid!==mine||turn||sid!==mine) return;
-    try{ const st=f.task?await api.state(f.task):{exists:false}; if(turn||sid!==mine) return; if(!st.exists||st.cancelled){ flight.drop(l=>l.task===f.task);
+  const unanswered=f=>{ if(times(f.text)<(f.n||1)&&!Q.some(q=>q.text===f.text)) putBack(f.text,'There is no answer to this. Ghost may have read it'); };
+  async function pickUp(mine){ if(turn||sid!==mine) return; const s=drafts.get(SENT+mine), f=flight.get(); if(typeof s?.text==='string'){ drafts.set(SENT+mine,null); unanswered(s); } if(!f||f.sid!==mine||turn||sid!==mine) return;
+    try{ const st=await api.state(f.task); if(turn||sid!==mine) return; if(!st.exists||st.cancelled){ flight.drop(l=>l.task===f.task);
         // nobody has the request any more, and the conversation does not have its question: it is not lost, it waits for a click
-        if(!st.exists&&times(f.text)<(f.n||1)&&!Q.some(q=>q.text===f.text)) putBack(f.text,'There is no answer to this. Ghost may have read it');
+        if(!st.exists) unanswered(f);
         return; }
       for(const q of [...Q]) if(!q.turn&&(q.state==='lost'||q.state==='out')&&q.text===f.text) dropQ(q);
       const n=history.length, last=history[n-1]; let k=n-2; while(k>=0&&history[k].role==='user'&&plain(history[k].content)!==f.text) k--;   // messages read on the way stand between

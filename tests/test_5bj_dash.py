@@ -911,6 +911,26 @@ def test_a_question_that_was_refused_outlives_a_reload_until_it_is_sent(web, ope
     assert pg.is_hidden("#queue") and pg.locator(".msg.user").count() == 1
 
 
+def test_a_waiting_message_that_was_removed_stays_away(web, opened):
+    """Fails where a waiting message that could not be sent is kept in a second place, and comes back after it was removed."""
+    web.over["POST /api/chat"] = lambda h: h.js({"detail": "away"}, 503)
+    pg = opened()
+    pg.fill("#ask", "x")
+    pg.reload()
+    ready(pg)
+    sid = pg.evaluate("sessionStorage.ghost_dash_session || localStorage.ghost_dash_session")
+    pg.evaluate("s => localStorage.setItem('ghost_dash_queue', JSON.stringify({[s]: {gone: [{text: 'Waits', state: 'back', note: ''}]}}))", sid)
+    pg.reload()
+    ready(pg)
+    pg.click("#queue button:has-text('Send')")
+    pg.wait_for_selector("#queue .q:has-text('failed before')")
+    pg.click("#queue button:has-text('Remove')")
+    pg.reload()
+    ready(pg)
+    pg.wait_for_timeout(300)
+    assert pg.is_hidden("#queue")
+
+
 def test_unsent_text_survives_a_reload_and_is_gone_once_sent(web, opened):
     """Fails where a phone drops the page in the background and the half-written message with it."""
     pg = opened()
