@@ -3,6 +3,7 @@ finished, a paused job is not lost, and what fails is said. Docker is faked (tes
 import base64
 import io
 import json
+import re
 import sqlite3
 import subprocess
 import tarfile
@@ -20,7 +21,7 @@ from ghost_labs import config as C  # noqa: E402
 from ghost_labs import labs as L  # noqa: E402
 from ghost_labs.api import create_app, create_apps_page  # noqa: E402
 from ghost_labs.errors import LabError  # noqa: E402
-from ghost_labs.kept import Kept  # noqa: E402
+from ghost_labs.kept import Kept, data_volume_name  # noqa: E402
 from ghost_labs.service import ActionLog, Service  # noqa: E402
 from ghost_labs.store import Store, dumps  # noqa: E402
 
@@ -1070,6 +1071,24 @@ def test_a_member_made_but_not_started_is_built_again(env, kept, monkeypatch):  
     assert env.docker._containers[env.container_name("lab_1", "m1")] is app_box
 
 
+def test_a_rebuild_the_service_did_not_survive_keeps_what_was_built(env, kept, monkeypatch):  # noqa: F811
+    """Fails where the members already built are written down at the end only: the service is killed in between, and
+    the next start throws a running database away."""
+    two(env)
+    gone(env, "m1", "db")
+    built, die = [], [True]
+
+    def make(lab_id, m, mount):
+        if m == "m1" and die[0]:
+            raise SystemExit("killed")
+        built.append(m)
+    monkeypatch.setattr(kept, "_recreate", make)
+    with pytest.raises(SystemExit):
+        kept._ensure_members("lab_1", app_of(env, "lab_1"))
+    a = app_of(env, "lab_1")
+    assert built == ["db"] and a["rebuild_left"] == ["m1"] and a["rebuild_code"] is True
+
+
 def rebuilt_app(m, kept, monkeypatch, fail):
     """An app whose member is gone; ``fail`` times its code cannot be put back. Returns what was started/deployed."""
     two(m)
@@ -1215,7 +1234,7 @@ def test_a_refused_keep_stores_no_secret(env, kept, monkeypatch):  # noqa: F811
     to_keep(env, kept, monkeypatch, fail=0)
 
     def full(need):
-        raise LabError("over_budget", "no room")
+        raise LabError("busy", "no room")
     monkeypatch.setattr(env, "check_kept_capacity", full)
     with pytest.raises(LabError):
         kept.keep("lab_1", {"app": {"name": "chess", "member": "m1", "port": 8080}, "secrets": ["TOK"],

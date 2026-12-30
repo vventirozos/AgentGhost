@@ -562,7 +562,7 @@ class Kept:
             self._save(lab_id, app)
             if code_optional and not app["rebuild_left"]:
                 return True            # a deploy brings its own code; the old one stays wanted until one is in place
-            raise LabError("internal", f"{REBUILD_UNFINISHED} of lab {lab_id}: {_msg(e)[:400]}",
+            raise LabError("internal", f"lab {lab_id}: {REBUILD_UNFINISHED}: {_msg(e)[:400]}",
                            hint="start the app again: it goes on where it stopped. A deploy brings new code") from e
         return True
 

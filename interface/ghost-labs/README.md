@@ -336,6 +336,10 @@ An older client ignores both fields. `/v1/health` `features` names `exec_cancel`
 
 ## Files: what a put does (2026-12-30)
 
+The file is written whole beside its place under a name of its own (`.ghost-put-…`) and then moved, so a put that is cut
+off leaves the old file as it was. Docker loses the output of about one very short command in a hundred on a busy host
+(exit 0, nothing printed): such a question is asked up to three times, then 409 `not_ready`, and nothing was written.
+
 Links are followed inside the member (never onto the host: Docker resolves them in the container), and the link stays:
 `/app/app.db -> /data/app.db` is written on `/data`. `GET` follows them too.
 
@@ -490,7 +494,10 @@ contents are redacted as in `GET /files`. `GET /files` of a directory now adds `
 - **A keep that stops halfway** (Docker error, restart) writes down the members still to build (`app.keep_left`). The same
   keep, or an app start, deploy, config change or restore, goes on from there. A member whose container is gone is built
   again by the same actions, on its own `/data`, with the code of the last deploy. A member that has a container is never
-  touched. A delete with `drop_data` that can take no final backup removes the lab and leaves the data volumes.
+  touched. A rebuild that stops halfway is written down too (`app.rebuild_left`: members, `app.rebuild_code`: the code): the
+  action answers with an error, and the next one goes on. A deploy does not need the old code to come back first.
+  A delete with `drop_data` that can take no final backup removes the lab and leaves the data volumes; for `data: fresh`
+  the answer names them, because no new keep uses them.
 - **Jobs.** `lost` only when the member is stopped or gone. Paused, restarting, or Docker not answering: 409 `not_ready`, and
   the job goes on. `GET .../jobs` looks at the ones written down as running. A detached command whose `workdir` does not
   exist is refused (400).
@@ -504,7 +511,9 @@ contents are redacted as in `GET /files`. `GET /files` of a directory now adds `
 - **Backups.** Written as `*.part` and renamed when whole; `*.part` files are removed at the start. One the disk cannot hold is
   not started and the app is not stopped (`disk_low`); the daily one leaves 512 MB free.
 - **Cleaning**, once a day and by `gc`: only image ids and build cache entries that `build-images` wrote down in
-  `/var/lib/ghost-labs/built.json`. After a rebuild the replaced image is `<tag>-prev`; the one before it goes. Never with
+  `/var/lib/ghost-labs/built.json`. After a rebuild that changed something the replaced image is `<tag>-prev`; the one
+  before it goes. (While a build runs the image has a second tag, `<tag>-held`: without one the containerd image store
+  drops it at once.) Never with
   force, never one a container uses, never a volume, never a prune of everything dangling. Cache: 30 days unused. What was
   built before this version is not in the record and stays.
 - Go back to the image before: `docker tag ghost-lab/pg:19-prev ghost-lab/pg:19`.
