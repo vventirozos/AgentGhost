@@ -123,7 +123,8 @@ def test_a_link_beside_the_quoted_page_does_not_hide_it():
     both = LG.sources_note(ANSWER, [ws(LISTED), DEEP], "", ["stable release is 9.3"])
     assert LG.PAGES_READ_HEAD in both and LG.SOURCES_HEAD not in both       # opened, and nothing copied from them
     opened = {"name": "browser", "content": f"--- BROWSER RESULT ---\nSTATUS: OK\nURL: {WIKI}\n"}
-    assert LG.SOURCES_SNIPPET_HEAD not in LG.sources_note(ANSWER, [ws(LISTED), opened], "", ["stable release is 9.3"])
+    note = LG.sources_note(ANSWER, [ws(LISTED), DEEP, opened], "", ["stable release is 9.3"])
+    assert urls(note) == [WIKI] and LG.SOURCES_HEAD in note                 # quoted in the listing, and opened
     own = "It is described on my page https://elena.example.org/lard in full."
     assert len(urls(LG.sources_note(own, [ws(LISTED), DEEP]))) == 2           # not an address of this research
 

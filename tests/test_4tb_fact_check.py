@@ -514,7 +514,11 @@ async def test_a_check_that_did_not_complete_lists_nothing_as_fetched(status):
     else:
         out = await tool_fact_check(query="c", llm_client=_llm(content=None), deep_research_callable=_research())
     assert not str(out).startswith("FACT CHECK COMPLETE")
-    assert S.factcheck_listed_urls(out) == [] and LG.fetched_urls([_row(out)]) == []
+    assert S.factcheck_listed_urls(out) == []
+    # §5BL: a partial check hands its research back, and the answer rests on those pages: they are read, as
+    # `deep_research`'s are (its text counted for grounding already, below); a page that failed is not
+    read = LG.fetched_urls([_row(out)])
+    assert read == [] if status == "failed" else A_URL in read
 
 
 async def test_a_page_title_cannot_put_another_address_among_the_sources():
