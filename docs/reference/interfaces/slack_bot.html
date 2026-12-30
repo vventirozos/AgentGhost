@@ -320,7 +320,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/com.local.ghost-slackbot.
     <code>/api/notifications/pending</code> now heals a shrunk ledger itself: a consumer offset
     past EOF returns the re-baselined EOF watermark instead of echoing the stale offset forever.
     Server-side, <code>save_consumer_offset</code> independently skips identical-value writes for
-    every consumer (web-ui included). The poller also reuses one persistent
+    every consumer (the web pages included). The poller also reuses one persistent
     <code>httpx.AsyncClient</code> (rebuilt on error) instead of a new client per poll.</li>
     <li><b>Thread re-upload clobber.</b> <code>build_thread_context</code> rebuilds the whole
     thread on every message, and re-uploaded every earlier attachment each time — re-POSTing the

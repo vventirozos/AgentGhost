@@ -228,7 +228,7 @@ _FUNCS = ["_msgKey", "_lcsPairs", "_reconcileWithLocal", "_adoptionChanges", "to
           "_sendWhileBusy", "_settleQueuedTurn", "_settleQueuedTurnNow", "_drainSendAfterTurn",
           "interruptRunningTool",
           # §4SB
-          "_foldText", "_holdWordIn", "_isHoldWord", "_holdNote", "_typedList", "_saveTyped", "_rememberTyped",
+          "_foldText", "_holdWordIn", "_holdNote", "_typedList", "_saveTyped", "_rememberTyped",
           "_forgetTyped", "_navigationType", "_recoverTypedAfterReload", "_shortText", "_trayStatus",
           "_turnHoldWord", "_unholdTurn", "_leftoverSeqs",   # §4SB r3
           "_rememberHeld", "_forgetHeld"]                   # §4SB r5
@@ -1239,7 +1239,7 @@ def test_the_web_hold_words_are_the_agents_own():
     hold_js = _re.search(r"^const _HOLD_WORD_RE = /\(\?<!\[\\p\{L\}\\p\{N\}_\]\)\(\?:([^)]*)\)", APP, _re.M).group(1)
     assert stop_js == stop_py
     assert set(hold_js.split("|")) == set(deny_py.split("|"))
-    out = eval_js(_harness(""), "['stop', 'Stop!', 'wait, no', 'σταμάτησε', 'Όχι', 'nope.', 'hold  on', 'nothing', 'stopwatch', 'and the weather', 'nonstop'].map(_isHoldWord)")
+    out = eval_js(_harness(""), "['stop', 'Stop!', 'wait, no', 'σταμάτησε', 'Όχι', 'nope.', 'hold  on', 'nothing', 'stopwatch', 'and the weather', 'nonstop'].map(t => _holdWordIn(t) !== null)")
     assert out == [True, True, True, True, True, True, True, False, False, False, False]
 
 

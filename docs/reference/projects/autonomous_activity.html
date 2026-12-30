@@ -284,7 +284,7 @@
 
   <h2>No-op consumer acks skip the write (2026-08-01)</h2>
   <p><code>save_consumer_offset</code> returns early when the stored watermark already equals the
-  new value. Idle pollers (slack, web-ui) re-ack an unchanged watermark every ~30s; each ack
+  new value. Idle pollers (slack, the web pages) re-ack an unchanged watermark every ~30s; each ack
   rewrote <code>notify_consumers.json</code> — pointless fsync churn around the clock, and it
   kept the file's mtime permanently fresh, which destroyed the documented wedge diagnostic
   ("stale <code>notify_consumers.json</code> mtime = wedged consumer", 2026-07-13 postmortem).
