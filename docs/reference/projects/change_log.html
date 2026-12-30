@@ -114,8 +114,7 @@ or an owner-run project task turn (<code>sub-ptask-…</code>, whose <code>sub-j
   <p><code>tools/labs.py</code> calls <code>_note_project_push</code> after a successful push into a <strong>kept</strong> lab whose owner is <code>project:&lt;id&gt;</code> (looked up once per lab with <code>GET /v1/labs/{id}</code>), from owner or autopilot turns (not probes, not simulated turns &mdash; except, since &sect;4WF, a task turn of the owner's own request, whose push belongs to the owner's change entry):</p>
   <div class="scroll"><table>
     <tr><th>action</th><th>marks live</th></tr>
-    <tr><td><code>lab put</code> of a file</td><td>its project-relative path, only when it goes into the app's member and under its workdir; a put anywhere else marks nothing</td></tr>
-    <tr><td><code>lab put</code> of a folder</td><td><code>"dir/"</code> (every file under it), same member/workdir rule</td></tr>
+    <tr><td><code>lab put</code></td><td>nothing by itself (&sect;5BK): into the code of the kept app it ends as a <code>lab deploy</code>, which is recorded as one; anywhere else nothing goes live</td></tr>
     <tr><td><code>lab deploy</code> serving (ok or still starting)</td><td>the whole project &mdash; the project folder or any folder inside it &mdash; marks every change made before it live, including changes that only removed files</td></tr>
     <tr><td><code>lab deploy</code> into a second, staged version left from before 12-11</td><td>nothing: it never serves (<code>lab switch</code> was removed on 12-11, &sect;4XL, and nothing writes <code>metadata.staged_deploys</code> any more)</td></tr>
     <tr><td>a push from a folder outside the project</td><td>nothing is marked; the deploy entry and the live URL are still recorded</td></tr>

@@ -20,6 +20,9 @@ CONFIG_DIR = Path(os.environ.get("GHOST_LABS_CONFIG_DIR", "/etc/ghost-labs"))
 STATE_DIR = Path(os.environ.get("GHOST_LABS_STATE_DIR", "/var/lib/ghost-labs"))
 OPT_DIR = Path(os.environ.get("GHOST_LABS_OPT_DIR", "/opt/ghost-labs"))
 
+#: keys a config file may still carry from before they were removed: accepted, and without effect
+RETIRED_KEYS = ("owner_grace_s",)
+
 DEFAULT_TTL = {
     "adhoc": {"idle_s": 14400, "max_s": 86400},
     "project": {"idle_s": 43200, "max_s": 259200},
@@ -48,7 +51,6 @@ class Config:
     backup_keep: int = 7
     crashloop: Dict[str, int] = field(default_factory=lambda: {"max": 5, "window_s": 600})
     health_interval_s: int = 60
-    owner_grace_s: int = 1800
     ts_services: bool = True
     stuck_creating_s: int = 900
     destroyed_memory_s: int = 86400
@@ -71,6 +73,8 @@ def load(path: Optional[Path] = None) -> Config:
         data = yaml.safe_load(path.read_text()) or {}
     cfg = Config()
     for k, v in data.items():
+        if k in RETIRED_KEYS:
+            continue
         if not hasattr(cfg, k) or k.startswith("resolved_"):
             raise ValueError(f"unknown config key: {k}")
         if k == "ttl":

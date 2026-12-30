@@ -89,6 +89,9 @@ CHANGES_MAX_HOURS = 24.0 * 366
 #: changes_text's whole answer, and one entry's body in it (review r2: 40 huge bodies gave 19.7 M characters)
 CHANGES_MAX_CHARS = 16000
 CHANGES_BODY_MAX_CHARS = 2000
+#: of that, what the titles of the entries that do not fit in full may take (§5BJ), and one title
+CHANGES_TITLES_MAX_CHARS = 5000
+CHANGES_TITLE_MAX_CHARS = 120
 #: an argument echoed back to the model (a path, a section, a query, an hours value)
 ECHO_MAX_CHARS = 200
 
@@ -1256,14 +1259,14 @@ def changes_text(system_dir, query=None, limit=None, hours=None, now=None) -> st
         order_at[id(r)] = _run = _at
 
     # one timeline: (sort key, rank, text, search text, time for the hours filter) — a deploy's line
-    # (rank 1) comes before the notes that arrived with it (rank 0, same time). The sort key is the
+    # (rank 1) comes before the notes that arrived with it (rank 0, same time). Last: a note's title. The sort key is the
     # clamped file-order time; the hours filter reads the deploy's OWN time (review r3)
     _now_iso = (now or _now()).isoformat(timespec="seconds")
     _top = _parse_iso(_run) if _run else None
     _np = _parse_iso(_now_iso)
     _pending_key = ((_top + datetime.timedelta(seconds=1)).isoformat(timespec="seconds")
                     if _top is not None and _np is not None and _top >= _np else _now_iso)
-    items: List[Tuple[str, int, str, str, str]] = []
+    items: List[Tuple[str, int, str, str, str, str]] = []
     for e in entries:
         r = arrived.get(e["id"])
         when = order_at.get(id(r), r.get("at")) if r else e["date"]
@@ -1290,15 +1293,16 @@ def changes_text(system_dir, query=None, limit=None, hours=None, now=None) -> st
             body = body[:CHANGES_BODY_MAX_CHARS].rstrip() + " … (cut)"
         text = f"{e['date']} — {e['title']} [{where}]" + (f"\n{body}" if body else "")
         # the query reads the entry itself, never the [where] label (review r2: "deploy" matched every entry)
-        items.append((str(when), 0, text, f"{e['date']} {e['title']}\n{e['body']}", own))
+        items.append((str(when), 0, text, f"{e['date']} {e['title']}\n{e['body']}", own,
+                      _clip(f"{e['date']} — {e['title']}", CHANGES_TITLE_MAX_CHARS)))
     for r in rows:
         line = _deploy_line(r)
         items.append((order_at.get(id(r), str(r.get("at"))), 1, line,
                       line + " " + " ".join((r.get("modified") or []) + (r.get("added") or [])
-                                            + (r.get("removed") or []) + (r.get("pages") or [])), str(r.get("at"))))
+                                            + (r.get("removed") or []) + (r.get("pages") or [])), str(r.get("at")), ""))
     if web:
         line = _pages_line(web_at, web)
-        items.append((web_at, 1, line, line + " " + " ".join(web), web_at))
+        items.append((web_at, 1, line, line + " " + " ".join(web), web_at, ""))
 
     tz = (now or _now()).tzinfo
 
@@ -1335,15 +1339,33 @@ def changes_text(system_dir, query=None, limit=None, hours=None, now=None) -> st
     out = [head]
     used = len(head)
     n_shown = 0
-    budget = CHANGES_MAX_CHARS - 120          # the "(N older not shown …)" trailer fits inside the cap (r3)
+    # §5BJ: what does not fit in full is named by its title. Four days of deploys were cut at the size cap,
+    # and the answer advised a higher limit, which could not help: the model asked three times.
+    budget = CHANGES_MAX_CHARS - 400          # the words around the titles fit inside the cap
     for it in items[:lim]:
-        if n_shown and used + 2 + len(it[2]) > budget:
+        titles = min(CHANGES_TITLES_MAX_CHARS, sum(len(x[5]) + 3 for x in items[n_shown + 1:] if x[5]))
+        room = budget - titles - used - 2
+        if n_shown and len(it[2]) > room:
             break
-        room = max(0, budget - used - 2)
+        room = max(0, room)
         out.append(it[2] if len(it[2]) <= room else it[2][:max(0, room - 8)].rstrip() + " … (cut)")
         used += 2 + len(out[-1])
         n_shown += 1
-    if len(items) > n_shown:
-        out.append(f"({len(items) - n_shown} older not shown; limit up to {CHANGES_MAX_LIMIT}, "
-                   "or narrow with query/hours.)")
+    rest = items[n_shown:]
+    if rest:
+        named, size = [], 0
+        for it in rest:
+            if it[5] and size + len(it[5]) + 3 <= CHANGES_TITLES_MAX_CHARS:
+                named.append("- " + it[5])
+                size += len(it[5]) + 3
+        notes = sum(1 for it in rest if it[5])
+        more = "" if n_shown < lim or lim >= CHANGES_MAX_LIMIT else f"; limit up to {CHANGES_MAX_LIMIT} gives more in full"
+        text = f"({len(rest)} older not shown in full{more}; query=<words copied from a title> gives that one.)"
+        if named:
+            text = "Older, by title only:\n" + "\n".join(named) + "\n" + text
+        left = [f"{notes - len(named)} older titles" if notes > len(named) else "",
+                f"{len(rest) - notes} deploy records (which files changed)" if len(rest) > notes else ""]
+        if any(left):
+            text += "\n(Left out entirely: " + " and ".join(x for x in left if x) + ".)"
+        out.append(text)
     return "\n\n".join(out)

@@ -1,7 +1,6 @@
 [Unit]
 Description=ghost-labs port forwarder %i
 After=network-online.target tailscaled.service
-PartOf=ghost-labs-forwarders.target
 
 [Service]
 EnvironmentFile=/etc/ghost-labs/fwd/%i.env

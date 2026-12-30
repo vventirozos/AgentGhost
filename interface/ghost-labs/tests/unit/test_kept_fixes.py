@@ -172,7 +172,7 @@ class _Stream:
 
 def test_failed_backup_leaves_no_partial_file_or_row(kept, env, monkeypatch):  # noqa: F811
     make_kept(env, "lab_a", state="stopped")
-    c = SimpleNamespace(get_archive=lambda p: (_Stream([b"a" * 10, b"b" * 10], fail_after=1), {}))
+    c = SimpleNamespace(status="exited", get_archive=lambda p: (_Stream([b"a" * 10, b"b" * 10], fail_after=1), {}))
     monkeypatch.setattr(env, "container", lambda lab, m: c)
     with pytest.raises(OSError):
         kept._backup_locked("lab_a", "manual")
@@ -212,13 +212,13 @@ def test_final_backup_covers_every_member(kept, env, monkeypatch):  # noqa: F811
 
     def cont(lab, m):
         asked.append(m)
-        return SimpleNamespace(get_archive=lambda p: (_Stream([m.encode()]), {}))
+        return SimpleNamespace(status="exited", get_archive=lambda p: (_Stream([m.encode()]), {}))
     monkeypatch.setattr(env, "container", cont)
     sh = []
     monkeypatch.setattr(kept, "_sh", lambda lab, m, cmd, *a, **k: sh.append((m, cmd)) or
                         {"exit_code": 0, "stdout": "was-running", "stderr": ""})
     out = kept._backup_locked("lab_a", "final", all_members=True, restart=False)
-    assert asked == ["m1", "db"] and [x["member"] for x in out["members"]] == ["m1", "db"]
+    assert asked == ["m1", "db"] * 2 and [x["member"] for x in out["members"]] == ["m1", "db"]
     assert {r["member"] for r in env.store.q("SELECT member FROM backups WHERE kind='final'")} == {"m1", "db"}
     # the final backup: postgres is stopped for the copy and NOT started again (nothing may write after it)
     assert [m for m, c in sh if "pg_ctl" in c] == ["db"] and not [c for m, c in sh if "10-postgres.sh" in c]
@@ -226,7 +226,8 @@ def test_final_backup_covers_every_member(kept, env, monkeypatch):  # noqa: F811
     sh.clear()
     # §4UL: every backup covers every member (python-pg's database is in db), postgres started again after
     kept._backup_locked("lab_a", "manual")
-    assert asked == ["m1", "db"]
+    assert asked == ["m1", "db"] * 2                        # looked for (and measured) first, then copied
+    sh[:] = [x for x in sh if not x[1].startswith("du ")]
     assert [c for m, c in sh if m == "db"][0].count("pg_ctl") and "10-postgres.sh" in [c for m, c in sh if m == "db"][-1]
 
 
@@ -280,16 +281,16 @@ def _tar_of(name, data):
 def test_read_raw_bounds(env, monkeypatch):  # noqa: F811
     add_lab(env, "lab_a")
     raw = _tar_of("x.tgz", b"z" * 100)
-    c = SimpleNamespace(get_archive=lambda p: ([raw], {"mode": 0o644, "size": 100}))
+    c = SimpleNamespace(status="exited", get_archive=lambda p: ([raw], {"mode": 0o644, "size": 100}))
     monkeypatch.setattr(env, "container", lambda lab, m: c)
     assert env.read_raw("lab_a", "m1", "/x.tgz", 1000, "cap") == b"z" * 100
     with pytest.raises(LabError):
         env.read_raw("lab_a", "m1", "/x.tgz", 50, "cap")
-    c2 = SimpleNamespace(get_archive=lambda p: ([b"x" * 4096] * 100, {"mode": 0o644, "size": 1}))   # lying size
+    c2 = SimpleNamespace(status="exited", get_archive=lambda p: ([b"x" * 4096] * 100, {"mode": 0o644, "size": 1}))   # lying size
     monkeypatch.setattr(env, "container", lambda lab, m: c2)
     with pytest.raises(LabError):
         env.read_raw("lab_a", "m1", "/x.tgz", 1000, "cap")
-    c3 = SimpleNamespace(get_archive=lambda p: ([raw], {"mode": 1 << 31, "size": 0}))
+    c3 = SimpleNamespace(status="exited", get_archive=lambda p: ([raw], {"mode": 1 << 31, "size": 0}))
     monkeypatch.setattr(env, "container", lambda lab, m: c3)
     with pytest.raises(LabError):
         env.read_raw("lab_a", "m1", "/dir", 1000, "cap")
@@ -337,7 +338,7 @@ def test_sidecar_rule_dropped_only_when_unused(kept, env):  # noqa: F811
     assert len(env.run.calls) == n0                           # lab_b still uses it
     env.store.update_lab("lab_b", agent_api_url=None)
     kept.drop_sidecar_rule("lab_a")
-    assert any(c[:4] == ["iptables", "-t", "raw", "-C"] for c in env.run.calls[n0:])
+    assert any(c[:6] == ["iptables", "-w", "5", "-t", "raw", "-C"] for c in env.run.calls[n0:])
 
 
 # ================================================================ review r2 pins
@@ -526,7 +527,7 @@ def test_tick_leaves_containers_missing_alone(kept, env):  # noqa: F811
 
 def test_backup_without_restart_leaves_app_stopped(kept, env, monkeypatch):  # noqa: F811
     make_kept(env, "lab_a", state="up")
-    monkeypatch.setattr(env, "container", lambda lab, m: SimpleNamespace(get_archive=lambda p: (_Stream([b"x"]), {})))
+    monkeypatch.setattr(env, "container", lambda lab, m: SimpleNamespace(status="exited", get_archive=lambda p: (_Stream([b"x"]), {})))
     monkeypatch.setattr(kept, "_stop_proc", lambda *a: None)
     started = []
     monkeypatch.setattr(kept, "_start_app", lambda *a, **k: started.append(1))
@@ -569,7 +570,7 @@ def test_restore_without_start_marks_stopped(kept, env, monkeypatch, tmp_path): 
 
 def test_final_backup_with_hook_stops_the_app(kept, env, monkeypatch):  # noqa: F811
     make_kept(env, "lab_a", state="up", backup={"cmd": "dump", "restore_cmd": None})
-    monkeypatch.setattr(env, "container", lambda lab, m: SimpleNamespace(get_archive=lambda p: (_Stream([b"x"]), {})))
+    monkeypatch.setattr(env, "container", lambda lab, m: SimpleNamespace(status="exited", get_archive=lambda p: (_Stream([b"x"]), {})))
     monkeypatch.setattr(kept, "_must", lambda *a, **k: {"exit_code": 0})
     stops = []
     monkeypatch.setattr(kept, "_stop_proc", lambda *a: stops.append(1))

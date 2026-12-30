@@ -65160,3 +65160,181 @@ Lessons:
 
 ### Left out: two conversations answered at once (branch `mc-d2`)
 Built, limit 1 by default, 0 crossings owner to member in about 590 runs; but a download that overlaps the other turn's command loses its outside label, and a page's sentence got into the profile. Operator, 12-30: near impossible case with this traffic, a lesser fix will do. What there is instead: background work stands back for the owner's question (b).
+
+## §5BJ — The dashboard, the older page and the web server, reviewed (operator 12-30: "continue with the dashboard and then labs (see if you can save time with parallelism)" → "yes to all, push and deploy when ready")
+
+Five readers at once over both systems (this and §5BK), five authors at once in five worktrees, then a fresh reader for each. Owner's decisions: fix all; the older page at `/` stays, real faults only, dead code goes; a test alert goes out by itself when alerts are turned on, no button. The state of alerts travels between server and pages by one written agreement (`delivery`, `test`, `stale`, `last`), fixed before the authors began.
+
+### (a) The web server
+Was wrong:
+- Alerts never reached an Apple device: 164 of 164 sends refused, `BadJwtToken`. The key file has no `sub`, the fallback was
+  `mailto:ghost@localhost`. Apple's page: the subject must be a URL or `mailto:`; reports by others (same keys, only `sub` changed): localhost,
+  `.local`, `.internal`, `.invalid` = 403, `mailto:push@example.com` = 201. Not tried from here against Apple.
+- Two places called dead push live: the page ("Alerts are on") and the agent, which named 'web-push' as a client that will show a notice.
+- Apple's refusal plus one accepted send at Chrome's service dropped the iPhone as "stale".
+- Several notices had one tag: the later one took the place of the earlier. One failed notice sent the one before it 11 times, the next never.
+- three.js and every other file loaded without `?v=` came from the worker's old cache for ever.
+- The chat said "upstream chat failed: All connection attempts failed" at every agent restart.
+- 96 % of `ghost-client.err` was one httpx line per question to the agent.
+
+Now:
+- `vapid_sub()`: GHOST_VAPID_SUB, the file's `sub`, else `mailto:push@example.com`. Public key computed from the private one.
+- `delivery` ok / refused / unknown on `/api/push/vapid`; `test: true` on subscribe = one alert to that address, answer within 10 s.
+- While refused the poller asks the agent once an hour; a page that posts its address, or a send that works, ends the pause.
+  Outage: tried again with growing pauses (10 min at most) until the notice is 12 h old. Burst: the 5 newest and "and N more in the bell".
+- `last` per address on subscribe. One warning when the agent stops answering the poller, one line when it answers again.
+- Pruning: 404/410; another key, when any device took ours; any other refusal, when a device of the SAME push service got through.
+- Each notice has its own `key`; the page still gets `ghost-notify` on a click.
+- The worker's stamp covers every file under /static except dash/. `/dash` has the offline page.
+- Agent away: a sentence, in the chat and on every proxied route; the speech routes are not called "the agent".
+
+Lessons:
+- The reason for the 403 stood in the log on the line after the warning, for weeks. Read the line after.
+- "Another endpoint accepted" proves the key, not the request: each push service has its own rules.
+- A client that polls is not a client that delivers: the agent's list of channels is only as true as each poller.
+- `--timeout-graceful-shutdown` is wrong here: a dropped connection cancels the agent's turn. A restart waits for a moment without one.
+- A job that puts a step off must find it again: after the install the renewal's own "not due" would have hidden the missing restart.
+
+Open:
+- Renewal script (outside the repo): the diff `da/renew-ghost-cert.diff` is to be applied on each host; its tests skip until then.
+- `ghost-client.err` and `ghost-client.log` are held open by launchd and not rotated (about 4 MB in two weeks).
+- While refused, the agent names 'web-push' as live for 5 minutes of each hour (the hourly try).
+- No Range on downloads: the agent streams from a pinned file (`_pinned_file_response`) and has no Range; not free.
+- A JWT is signed per send; Apple asks for at most one new one an hour. Never seen as the cause, not ruled out.
+
+### (b) The page /dash
+Was wrong (tried in Chromium against a made-up server that really streams):
+- Reading further up, the page jumped to the end when the answer began and again when it ended (0 -> 6616 px, phone 0 -> 4572). A
+  conversation put away to see the cloud came back by itself.
+- While a reply was written every few words replaced all of it: 0 of 12 clicks on a link worked, a selection and the sideways place
+  of a code block were lost.
+- Sessions listed 50 of up to 200; a search said there was none, Clear all left the rest and did not say so.
+- A connection that died without being closed was waited for for ever. A load that failed at boot left an empty page.
+- The speaker switched on while Ghost thinks did not read that reply. After a call or a lock an iPhone's sound is `interrupted`, not
+  `suspended`: never resumed, the reading never ended.
+- A page out of sight told the server "arrived" though nobody saw it, so the phone got no alert.
+- "Alerts are on" was the browser's permission alone. A changed key read "Agent offline". A `<style>` in a reply restyled the page
+  and fetched its url(). Unsent text was lost at a reload; so was a question that neither the web server nor the agent had any more.
+
+Now:
+- Follow only at the end (`pinned`): a step up of any size lets go; within 60 px of the end on the way down takes hold again.
+- `patch()` changes only the nodes that differ. No drawing is held back, so nothing can stay frozen. A chart that appears above the
+  place being read does not move it (`steady()`). An error in one reply or one frame no longer ends the page's work.
+- Stop without a confirmation says so; a late answer of the web server is stopped then. A question is kept until the web server names it.
+- 45 s without a byte = lost line. Failed load: again every 4 s. `?limit=200`; Clear all names what was stored meanwhile.
+- Drafts per conversation in sessionStorage; New chat takes the text along; a member's text never stands in an owner conversation.
+- Alerts: one test alert when the owner turns them on; a stale address is renewed once.
+- Dead CSS (1849 characters) and `stepLine` are gone. 12 screenshots before / after (4 sizes, seed 7): not one pixel differs.
+
+Lessons:
+- The first idea for the reply being written was to wait while the pointer is down or text is selected. Each such hold has a way never
+  to end (a lost pointerup, a selection left standing). Changing less needs no hold.
+- The old page tests hand a reply over in one piece: none of this could fail there. test_5bj_dash.py has a server that streams.
+- Waiting for "the button says Stop" misses a short answer on a busy computer; wait for something that stays.
+
+- A reader found what my 54 tests did not: two pictures in a list stopped the page for good (6 of 6). I had tested five texts of my own;
+  1,600 made-up ones cut at random places now compare every step with the same text drawn at once.
+- A second use of an existing entry (the running request) broke it for the first use: two old tests said so.
+
+Open:
+- Stop before the web server answered, then a reload: the page has no id to stop it with. The question waits with "Ghost may have read it".
+- Not tried on a real iPhone: the `interrupted` sound, the finger scroll (Chromium's touch emulation passes), real alerts.
+
+### (c) The older page at /
+- **A cut connection lost the reply.** The page recognised it by three phrases; Chromium says "network error". A reload in the middle of a reply lost the turn 3 of 3 times, and Retry asked the question again. Now it is known by the place that failed (reading the reply, or asking for it again: `_connectionLost`). A break after `[DONE]` lost nothing. After three failed tries the saved conversation takes over (`reconcileFromSession`).
+- **The reader's MAJOR:** in the second between two attempts the page counts as idle; a conversation opened then got the old reply streamed into it and sent it on. The attempts now carry the conversation of the send (`_sid` in `sendMessage`) and stop when another is open.
+- **"Recovered the reply"** stood under cut replies and unanswered questions. It now says which, with a Retry.
+- **Retry asks first** (`_retryMaySend`): a running request of the same conversation, or (after a connection error) a reply already saved, is shown and not sent again. A turn whose stop was accepted does not count as running. When nobody answers, it sends.
+- **Alerts.** The bell said "on" from the browser's permission alone. Now from the test alert and `last`, the result for this address (`delivery` only with an older server); "allowed, not tried yet" when it got none. A service worker that never starts is said after 10 s. The test goes out only right after the permission is given. A dead address is replaced and tried once more; a refused address is replaced at most once a day.
+- **A hidden tab** said "Response complete." for failed and stopped requests too.
+- **The offer of a new version** stood 39 ms: drawing the open conversation wiped it. It is kept and put back.
+- **Save** stayed grey after opening a saved conversation; it follows the history now.
+- **Bell:** a confirmed record lived only in the page's memory and was gone after a reload; all browsers read under one name (`web-ui`). Now one name per browser (`web-ui-<8 hex>`), and the list, unread marks and seen records are in localStorage. A new name reads once what waits under `web-ui` (last 7 days, so a browser new next month does not get that month), then takes its baseline.
+- **Silent buttons** (upload, download, load, save, the upload sheet) say "Wait for the current turn to finish first". A workspace picked while a request had started was loaded under it; not any more.
+- **`<style>` in a reply** is removed (`_PURIFY_CONFIG`; same text as `db` in dash/shared.js).
+- Removed: "turn panel" texts (the panel went on 2026-09-05), the `hard` stop nobody could reach, `currentThinkingInterval`, `_isHoldWord`, nine unused bridge entries, `cyber_face.png`, `icon-512.png` (in no manifest, page or client).
+- Tests: `tests/test_5bj_classic_page.py`, 76 in Chromium. First round 49: 36 fail on the old code, the others guard against doing too much; after the reader 20 of the 76 fail on the first round. 28 mutants and an unchanged control: 26 caught at first, all 28 after two more checks (full storage behind an older list, two tabs). After the reader 21 more: 20 caught, one showed a line without effect, removed. "The give-up keeps the task id" has no visible effect (the recovery clears it by the handle, every send sets its own), so it has no test.
+- **Lessons:** what a page does while it is being reloaded shows only with a real server, a fetch double cannot make it. A `pkill` by script name can hit another helper's script of the same name: stop by process id. A copy of the web server outside the tests has the live agent's address (`localhost:8000`) in it: two of my runs of the reader's scripts asked the live agent with an invented key (all 403, nothing changed). Rewrite the address before the first start.
+- **Open:** Safari was not run (no WebKit here); the wordings of Safari and Firefox are covered with a double. A `<style>` inside a raw inline SVG in a reply is removed too, so such a drawing loses its colours (accepted; an ```svg block keeps them).
+
+### (d) Request 0f22af02: "show me what changed in your code the last 4 days"
+`introspect(action=changes)` stopped at 16,000 characters with 17 entries of the period missing and advised `limit up to 40`, which was already set, and `hours`, which only counts back from now. The model asked three times, the no-progress breaker ended it (rightly), and its steer was the one for code fixes. Now: entries that do not fit are named by title inside the same cap, the advice appears only where it helps, `introspect` counts as a lookup for the breaker's words. 5 tests, 8 wrong versions caught.
+
+## §5BK — The labs, reviewed (operator 12-30, with §5BJ)
+
+Owner's decision: a change to a KEPT app always goes through a full deploy, so that nothing is lost at the next one and "live" is true.
+
+### (a) The service on the labs host
+Contract for `PUT /v1/labs/{id}/files` (feature `put_into_folder` in /v1/health):
+- request: new optional field `name` = the base name of the file sent. Path ends in `/` or is an existing folder: with `name` the file goes INSIDE it; without it 400 `bad_request` naming the right path. An older host ignores `name` and DELETES the folder: when the feature is absent, refuse a path ending in `/` on the agent's side.
+- answer `path` = where the file was put (the full path, with the name). A folder is never replaced by a file, nor a file by a folder (`/tree` too: whole put refused, nothing written).
+- answer `"published": false` when it went into a KEPT app's code folder (member and workdir of the app, links resolved); also on `/tree`. Below /data: no field.
+- put to a stopped or paused member: 409 `not_ready` (was 500). Job on a paused member, or Docker not answering: 409 `not_ready` (was state `lost`).
+
+#### Journal lines (labs service, review of 12-30, fixes on fx-la)
+- **Put.** Docker's `put_archive` removes what stands at the name: a file put onto `/app` left the file only, onto `/data` it emptied the volume and then failed. Now every path is looked up in the member first (`readlink -mz`, then shell tests), links followed inside the container, a clash refuses all of it. Checked on a real container: 15 kinds of path, 1,900 files in 0.18 s.
+- **Seeded links.** `/app/app.db -> /data/app.db`: a put replaced the link, the data stayed old. Now it writes on `/data`; `get` follows links too.
+- **Keep.** One Docker timeout left a kept lab with no container that nothing could start, deploy or delete. `app.keep_left` + `_ensure_members`: the same keep, a start, deploy, config change or restore finishes it. A member that has a container is never touched.
+- **Jobs.** Paused member or silent Docker: `not_ready` instead of `lost` (which is final for the agent). A job that had ended stays `exited` when its member stops. A missing workdir is refused (it ran elsewhere and said 0).
+- **iptables.** `-w 5` everywhere; a check that failed is `unknown`, not `missing`.
+- **Start.** One hanging tailscale, or one orphan Docker cannot remove, kept the whole service down. Now retried every minute (ports) or said. Forwarders with the right settings are not restarted: database connections survive an update.
+- **Addresses** are made when shown. **Crash loop + new secret** starts the app. **`GET /jobs`** is live. **actions.log** gets unexpected errors. **Apps page** survives an app without a name.
+- **Backups:** `.part` until whole, swept at the start; refused before the app stops when the disk cannot hold them. Only the daily one keeps 512 MB free: a final copy on a full disk must not block the delete that frees it.
+- **Visits:** `/proc/net/tcp` once a minute. Moves the idle clock only.
+- **Cleaning:** `gc` used to prune every dangling image and the whole build cache of the machine. Now only ids that `build-images` recorded.
+- Removed: `_tail_keep`, `_mem_in_use_mb`, `create(pool=)` and the twin branches, `remove_sidecar`, two store readers, `owner_grace_s` (old files that set it still load), `PartOf=ghost-labs-forwarders.target`.
+- Numbers: 683 unit tests (3.13 and 3.10), 71 new; 67 of them fail on the old code. 32 mutants, 2 survived at first (one had hit the wrong line, one got a test), none now. 981 agent and docs tests, lint gate 33.
+- Lesson: a fake Docker whose `put_archive` returns True for everything hid the worst fault for months; the fake now has a small file system.
+- Lesson: my own first room check refused the final backup below 512 MB free. A new limit has to be read against the act that ends the shortage.
+- **Open.** Old images from before the record stay (nothing proves they are ours). In a multi-member backup, a kill between two members leaves one whole file without a row. The cache prune by id was never run on a real Docker (a guard stops it if more goes than asked).
+- **Second round (a fresh reader with real containers).** Docker answers exit 0 with NO output for about 1 in 100 very short execs, only under load (12 in parallel; none in 4,800 calls alone). It called 31 of 1,532 ordinary puts a bad path, some of them already written. Looks are asked three times (`exec_read`), then `not_ready`; commands of the user are never repeated: their shell stays 50 ms longer, which lost nothing in 2,400 runs.
+- Same fault elsewhere: an empty answer was a crash of the app, a lost job, an empty log, tor down.
+- **Put** writes `.ghost-put-…` beside the place, then `mv -T` as uid 0: a cut connection had left half a file and no old one.
+- **`-prev`** never existed on the containerd image store: the old image is gone when the build takes its tag. Now held by a second tag before the build; layers and settings are compared, because every build has a new id.
+- **Rebuild** is written down like a keep (`rebuild_left`, `rebuild_code`). **Secrets** are stored before the flip to kept. **Forwarder:** settings of a failed restart are removed.
+- Lesson: every fake answered at once and in full. Loss, cuts and an image store that forgets had to come from the real Docker.
+- Numbers of round two: 32 new cases and one changed; 27 of these 33 fail on bbf8099a, the rest pin what the reader's mutants survived. 37 mutants, 1 survived at first (saving after each rebuilt member), pinned. 12 puts in parallel on a real container for 40 s: old code 29 of 4,826 refused, new code 0 of 3,330 (each put is about 40 percent slower: one more exec).
+
+### (b) The agent's side
+Wrong → now
+- `lab put` into a kept app's code said OK and "live"; the process served the old file, the next deploy removed the new one → the put ends as a deploy of the folder of the last deploy (recorded in lab_inventory, table `deploys`), with the change in it; file checked by checksum on the app; not sure = nothing sent, the one call named (`lab_not_published`). Second put of a batch: "ALREADY LIVE".
+- `lab deploy folder="dist"` shipped the whole project; `keep` dropped lan and app.env silently → inputs moved to their place, the unread ones named after "IGNORED".
+- No answer on the app's subfolder → deploy went on with the source folder; now nothing is sent.
+- prod.env / secrets.yml shipped → never; dumps and database files ship and are named.
+- New lab promised a keep that the host refuses (mysql, patroni, web; python without cmd) → text per template, checked against the template files.
+- "The operator sets the secret" named no way → `lab secret APP NAME` in the labs client (value typed, never an argument).
+- `http` showed the END of a page → the start. `spec` cut its beginning → whole (14,000) or refused.
+- "10m" became 120 s, 1800 became 900 silently; port "web" asked port 80 → read, said, or refused.
+- Texts sent servers to `lab exec` (killed at the deadline) → the whole `run start` call.
+- "Is my app up?" in a new conversation: "no runs, no labs" → one line on the owner's apps elsewhere, status/url by name; scheduled work reads the state only. Never member, probe, build.
+- Temporary static site: a redeploy left removed pages online → removed after the new files are there.
+- static-site image: routes of a single-page app, 404 for a missing script, no-cache.
+- `lab psql -- -c "..."` (documented) took `-c` for a lab → fixed in the client.
+- Put: always sends `name`, reports the host's `path`; path ending in `/` refused when the host lacks `put_into_folder` (it deletes the folder); paused/stopped member in plain words.
+Numbers
+- lab description 2067 characters (was 2165), definition 4471 (was 4543); run definition 3163 (was 3166).
+- 105 test cases in tests/test_5bk_labs_tool.py, client +12; 56 mutants, all killed, control passes.
+Second reader (real service): 3 MAJOR + 6 small, all fixed
+- After a deploy from a NEW folder with a lost answer, or to a held app, the old folder stayed on record and the next put shipped the OLD version with OK → record removed before sending, put back on refusal/rollback, new folder recorded once installed. `params.app.subdir` was not recorded → sources published. "NOT live" after a lost answer → "NOT KNOWN" + how to find out.
+- Seeded file → plain put to /data; port 0 = not given; `deploy path="site"` = the folder; over 8 MB names the deploy; a put drops the cached listing; `absolute_redirect off` in static and web.
+Lessons
+- A record of "what runs there" is a claim about the other side: take it away before the request, put it back only on an answer that proves nothing changed.
+- A surviving mutant was a real bug: the "already live" record was cleared after the host's answer, so a deploy WITHOUT an answer left the old one standing. Clear such a record before sending.
+- Another survived because the fake host did not serve the forbidden route: a refusal test needs a host that would have answered.
+Open
+- nginx config: ran in the real image on the labs host (coordinator), before `absolute_redirect off` was added; check `/docs` after the rebuild.
+- An app last deployed before this version needs one `lab deploy` before a put can publish.
+- A missing page without extension on a multi-page static site now answers the start page with 200.
+- `lab deploy path="nofolder"` (a misspelled folder outside `params`) ships the whole project and only names the ignored input.
+
+### (c) What the fresh readers found in the fixes (both systems)
+Each of the five parts was "not ready" at its first reading; all were ready at the second.
+- Web server: one refusal stopped the poller for good; the planned graceful-shutdown flag would have cancelled running work; the renewal script could hang on a silent server (now `alarm 10`).
+- /dash: a list of pictures threw in the new partial redraw and stopped the page until a reload.
+- Page at /: a reply could land in the conversation opened during the second between two attempts.
+- Labs service: Docker answers exit 0 with empty output under load; a put that had worked was reported as failed.
+- Labs, agent's side: after a deploy whose answer was lost, the next put shipped the OLD folder.
+
+Open after the second reading: on the page at `/`, a conversation left in the second after a cut and opened again while its request still runs shows neither the question nor any sign of work until the request ends (ask `/api/turns` when a conversation is opened). On /dash the row "There is no answer to this" stays until the conversation is read again.
+
+Deployed 12-30: labs host first (backup `/opt/ghost-labs-backups/pre-5bj.tgz`, images `static` and `web` rebuilt, the first `-prev` images ever made there; integration tests 40 of 40 on the machine), then the agent, the page and the Slack bot.

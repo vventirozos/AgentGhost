@@ -13,9 +13,9 @@
 //  modal.
 // ═══════════════════════════════════════════════════════════════
 import { initSessions } from './sessions.js?v=7.15';
-import { initNotifications } from './notifications.js?v=7.2';
+import { initNotifications } from './notifications.js?v=7.4';
 import { initStatus } from './status.js?v=8.4';
-import { initPalette } from './palette.js?v=7.10';
+import { initPalette } from './palette.js?v=7.11';
 
 const Core = window.GhostCore;
 

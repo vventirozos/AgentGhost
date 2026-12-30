@@ -17,6 +17,9 @@ CONF=/etc/ghost-labs/fw.env
 source "$CONF"     # POOL, GW_SUBNET, API_SUBNET
 PRIV="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16"
 CH=GHOST-LABS-IN
+# wait for the lock Docker and tailscaled hold while they change rules (without -w legacy iptables gives up at once,
+# and this script stopped half-way, after the flush)
+iptables() { command iptables -w 5 "$@"; }
 iptables -N "$CH" 2>/dev/null || true
 iptables -F "$CH"
 for src in "$POOL" "$GW_SUBNET" "$API_SUBNET"; do

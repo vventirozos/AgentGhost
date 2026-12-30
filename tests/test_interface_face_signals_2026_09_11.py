@@ -272,7 +272,7 @@ let _turnVerdict = null, _lastRecallAt = 0;
         assert app_nc.count("_faceError(") >= 3      # definition + two call sites
         # rindex: §4PR added a no-session fallback in the resume hand-off
         # above; the face signal follows the whole branch
-        i = app_nc.rindex("addRetryableSystemMessage(`Network Error: ${_m}`);")
+        i = app_nc.rindex("addRetryableSystemMessage(`Network Error: ${_m}`, true);")
         assert "_faceError(_m, 'network');" in app_nc[i:i + 200]
         i = app_nc.index("addRetryableSystemMessage(`Error${_type}: ${_msg}${_eid}`);")
         assert "_faceError(_msg, _type);" in app_nc[i:i + 200]
@@ -440,9 +440,9 @@ def test_touched_modules_bumped():
     index = (_STATIC / "index.html").read_text()
     app = (_STATIC / "app.js").read_text()
     ws = (_STATIC / "workspace.js").read_text()
-    assert "app.js?v=19.49" in index and "style.css?v=9.5" in index   # 9.4: §4UY step list
-    assert "matrix_graph.js?v=19.49" in app and "workspace.js?v=9.18" in app
-    assert "status.js?v=8.4" in ws and "palette.js?v=7.10" in ws
+    assert "app.js?v=19.51" in index and "style.css?v=9.5" in index   # 9.4: §4UY step list
+    assert "matrix_graph.js?v=19.51" in app and "workspace.js?v=9.20" in app
+    assert "status.js?v=8.4" in ws and "palette.js?v=7.11" in ws
 
 
 def test_the_chip_tooltip_names_the_mood_its_cause_and_the_manner(status_js):

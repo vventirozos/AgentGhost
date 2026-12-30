@@ -85,7 +85,7 @@ class TestWiring:
         assert "workspaceUploadInput.click();" in load
         save = js[js.index("workspaceSaveBtn.addEventListener('click'"):]
         save = save[:save.index("fetch('/api/workspace/save'")]
-        assert "if (isProcessingRequest || chatHistory.length === 0) return;" in save
+        assert "if (chatHistory.length === 0) return;" in save      # (a busy page says so: test_5bj_classic_page.py)
         # The change handler (the actual load) survived the split intact.
         assert "workspaceUploadInput.addEventListener('change'" in js
         assert "fetch('/api/workspace/load'" in js

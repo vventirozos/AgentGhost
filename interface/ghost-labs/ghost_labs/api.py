@@ -10,7 +10,6 @@ from typing import Any, Callable, Dict, Optional
 from fastapi import Body, FastAPI, Header, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from . import redact
 from .errors import LabError
 from .labs import ORIGINS
 from .service import Service
@@ -60,6 +59,10 @@ def create_app(svc: Service, api_key: str) -> FastAPI:
             out = fn()
         except LabError as e:
             svc.actions.write(lab_id, action, e.code, int((time.time() - t0) * 1000), member, origin, **extra)
+            raise
+        except Exception as e:  # noqa: BLE001 — a failing Docker left no line at all: the action never happened, in the log
+            svc.actions.write(lab_id, action, f"internal: {type(e).__name__}: {e}"[:300], int((time.time() - t0) * 1000),
+                              member, origin, **extra)
             raise
         lid = lab_id or (out.get("lab_id", "") if isinstance(out, dict) else "")
         svc.actions.write(lid, action, "ok", int((time.time() - t0) * 1000), member, origin, **extra)
@@ -142,10 +145,7 @@ def create_app(svc: Service, api_key: str) -> FastAPI:
     def jobs(lab_id: str, x_origin: Optional[str] = O):
         mgr.get(lab_id)
         mgr.touch(lab_id, _origin(x_origin))
-        rows = svc.store.q("SELECT job_id, member, cmd, state, exit_code, started_at, ended_at "
-                           "FROM jobs WHERE lab_id=? ORDER BY started_at", (lab_id,))
-        rules = mgr.redactor()      # review 11-05 #17: a job's cmd is echoed redacted
-        return {"lab_id": lab_id, "jobs": [{**r, "cmd": redact.apply(r["cmd"] or "", rules)} for r in rows]}
+        return {"lab_id": lab_id, "jobs": mgr.jobs(lab_id)}
 
     @app.get("/v1/labs/{lab_id}/jobs/{job_id}")
     def job(lab_id: str, job_id: str, tail_bytes: int = 65536, x_origin: Optional[str] = O):
@@ -306,8 +306,9 @@ def create_apps_page(svc: Service) -> FastAPI:
         def link(u: Optional[str]) -> str:
             return f'<a href="{html.escape(u)}">{html.escape(u)}</a>' if u else ""
         app_rows = "".join(
-            f"<tr><td>{html.escape(a.get('app', ''))}</td><td class='s-{html.escape(a.get('state', ''))}'>"
-            f"{html.escape(a.get('state', ''))}</td><td>{link(a.get('name_url'))}<br>{link(a.get('url'))}"
+            # (an app whose record was lost has no name: None here answered 500 for the whole page)
+            f"<tr><td>{html.escape(a.get('app') or '(name lost)')}</td><td class='s-{html.escape(a.get('state') or '')}'>"
+            f"{html.escape(a.get('state') or '')}</td><td>{link(a.get('name_url'))}<br>{link(a.get('url'))}"
             # §4UL: a TCP app (a database) has a host:port, not a link
             + (f"<code>{html.escape(a['address'])}</code> <small>TCP</small>" if a.get('address') else "")
             + (f"<br>{link(a.get('lan_url')) if str(a['lan_url']).startswith('http') else html.escape(a['lan_url'])}"

@@ -1,6 +1,6 @@
 // The dashboard's line to the agent: which cube a tool belongs to, the steps of a turn, and the reply stream.
 // No page code here; tests/test_interface_dash.py runs this file under node.
-import { _httpError } from './shared.js?v=4';
+import { _httpError } from './shared.js?v=5';
 
 /** Every registered tool -> its cube (a test walks the agent's tool list). */
 export const CUBE = {
@@ -54,7 +54,6 @@ export function mergeStep(steps, f) {
 }
 /** The task a step worked on, as its project's latest list names it: its title, or ''. */
 export const taskTitle = (steps, s) => (s.task && steps.find((x) => x.seq === s.inside)?.names[s.task]) || '';
-export const stepLine = (s) => s.text || s.summary || s.detail || s.label || 'Working';
 /** What a step did, without its sentence: the fixed summary, or while it runs its detail or label. */
 export const stepHead = (s) => s.summary || s.detail || s.label || 'Working';
 /** `saidStep`: the step whose sentence arrived last, or null. `lastSaid`: that sentence that arrived last (a late one for an earlier step counts as the newest), or ''.
@@ -103,8 +102,10 @@ export const thoughtMs = (T, now = 0) => T.steps.reduce((n, s) => n + (s.thought
 
 /** Reads one SSE body. `on` = {progress, retract, unparsed, text(chunk, isPrefix), error}. Resolves true when the
  *  stream said [DONE]; false when it just ended (a connection that was lost) or the server said the request was
- *  stopped (a `ghost.stopped` frame, then [DONE]: what was read is not a whole reply). */
-export async function readStream(response, on) {
+ *  stopped (a `ghost.stopped` frame, then [DONE]: what was read is not a whole reply). The server sends a ping every 15 s:
+ *  a connection without a byte for `QUIET_MS` is dead though nobody closed it, and it throws an error with `quiet`. */
+export const QUIET_MS = 45000;
+export async function readStream(response, on, quietMs = QUIET_MS) {
   const reader = response.body.getReader(), dec = new TextDecoder('utf-8');
   let buf = '', done = false, failed = false, stopped = false;
   const line = (raw) => {
@@ -127,8 +128,13 @@ export async function readStream(response, on) {
     }
     if (t && !failed) on.text(t, g.stream_prefix === true);   // after an error the agent repeats it as text: not a reply
   };
+  // after a sleep the clock has run out before the waiting bytes are handed over: a last moment for them
+  const next = async () => {
+    let t; const silence = new Promise((_, no) => { t = setTimeout(() => { t = setTimeout(() => no(Object.assign(new Error('The connection went silent.'), { quiet: quietMs })), quietMs / 15); }, quietMs * 14 / 15); });
+    try { return await Promise.race([reader.read(), silence]); } catch (e) { if (e.quiet) reader.cancel().catch(() => {}); throw e; } finally { clearTimeout(t); }
+  };
   for (;;) {
-    const r = await reader.read(); if (r.done) break;
+    const r = await next(); if (r.done) break;
     if (on.over?.()) { reader.cancel().catch(() => {}); return false; }   // the page gave this request up
     buf += dec.decode(r.value, { stream: true });
     const ls = buf.split('\n'); buf = ls.pop(); ls.forEach(line);
@@ -146,8 +152,8 @@ const ok = async (r) => { if (!r.ok) throw await _httpError(r); return r; };
 export const MEMBER = { 'X-Ghost-Requester': 'member', 'X-Ghost-Member': 'dash' };
 export const api = {
   chat: async (messages, session_id, effort, member) => ok(await call('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(member ? MEMBER : {}) }, body: JSON.stringify({ messages, session_id, stream: true, step_results: true, ...(effort ? { reasoning_effort: effort } : {}) }) })),
-  resume: async (task) => ok(await call(`/api/chat/resume/${encodeURIComponent(task)}?offset=0`)),
-  state: async (task) => (await ok(await call(`/api/chat/task/${encodeURIComponent(task)}/state`))).json(),
+  resume: async (task) => { const c = new AbortController(), t = setTimeout(() => c.abort(), 20000); try { return await ok(await call(`/api/chat/resume/${encodeURIComponent(task)}?offset=0`, { signal: c.signal })); } finally { clearTimeout(t); } },      // the time is for the answer to begin
+  state: async (task) => (await ok(await call(`/api/chat/task/${encodeURIComponent(task)}/state`, { signal: AbortSignal.timeout(15000) }))).json(),
   // 404: the web server no longer has the request, so it has finished ({finished: true})
   stop: async (task) => { const r = await post(`/api/chat/cancel/${encodeURIComponent(task)}`); return r.status === 404 ? { finished: true } : (await ok(r)).json(); },
   ack: (task) => post(`/api/chat/ack/${encodeURIComponent(task)}`).catch(() => {}),
@@ -156,7 +162,7 @@ export const api = {
   inbox: async (session_id, text) => (await ok(await call('/api/turn/inbox', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session_id, text }), signal: AbortSignal.timeout(35000) }))).json(),
   // what a finished request accepted and never read; the agent hands it out once
   leftovers: async (session_id) => { const d = await (await ok(await call('/api/turn/inbox/leftovers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session_id }), signal: AbortSignal.timeout(8000) }))).json(); if (!Array.isArray(d.messages)) throw new Error('no list'); return d.messages.filter((t) => typeof t === 'string' && t.trim()); },
-  sessions: async () => (await ok(await call('/api/sessions'))).json(),
+  sessions: async () => (await ok(await call('/api/sessions?limit=200'))).json(),      // all the agent keeps; without a number it gives 50
   forget: async (id) => { const r = await call(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }); if (r.status !== 404) await ok(r); },
   say: async (text) => (await ok(await post('/api/tts', { text }))).arrayBuffer(),
   // `turn`: a pause in a conversation; the answer then also says whether the speaker seems to have finished ({text, ended})
@@ -173,7 +179,8 @@ export const api = {
   notices: async (who) => (await ok(await call(`/api/notifications/pending?consumer=${encodeURIComponent(who)}&limit=50`))).json(),
   noticed: async (who, watermark) => ok(await post('/api/notifications/ack', { consumer: who, watermark })),
   pushKey: async () => (await ok(await call('/api/push/vapid'))).json(),
-  subscribe: async (subscription) => ok(await post('/api/push/subscribe', { subscription, page: 'dash' })),
+  // `test`: one alert goes to this address at once, and the answer says whether it was taken ({sent, reason, stale})
+  subscribe: async (subscription, test) => (await ok(await post('/api/push/subscribe', { subscription, page: 'dash', ...(test ? { test: true } : {}) }))).json().catch(() => ({})),
 };
 
 /** Is this click a plain click, not the end of a text selection? `down`: where the button went down and whether text

@@ -1,7 +1,8 @@
 // The dashboard beside the conversation: files, the buttons of a message, notifications, reasoning effort.
-import { api } from './live.js?v=22';
-import { uploadNameFor, _b64urlToUint8 } from './shared.js?v=4';
-import { $, h, icon, I, store, uuid } from './dom.js?v=2';
+import { api } from './live.js?v=23';
+import { uploadNameFor, _b64urlToUint8 } from './shared.js?v=5';
+import { $, h, icon, I, store, uuid } from './dom.js?v=3';
+import { keyNeededText, showKeyNeeded } from '../key.js?v=1.0';
 import { applyEffortSelector, effortForPayload, pickEffort, effortBars } from '../effort.js?v=1.5';
 
 const size = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`;
@@ -124,8 +125,9 @@ export function initExtras(c) {
   const secs = (ts) => typeof ts === 'number' ? ts : Date.parse(ts) / 1000;
   function pushRow() {
     const r = h('div', 'push'), p = typeof Notification === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window) ? 'none' : Notification.permission;
-    r.append(p === 'none' ? 'This browser cannot show alerts while the page is closed.' : p === 'granted' ? 'Alerts are on: this computer tells you when a reply or a notification arrives while you are away from the page.' : p === 'denied' ? 'Alerts are blocked for this site in the browser settings.' : 'Get an alert on this computer when a reply or a notification arrives while you are away from the page.');
-    if (p === 'default') { const b = h('button', '', 'Turn on alerts'); b.type = 'button'; b.onclick = async () => { b.disabled = true; if (await Notification.requestPermission() === 'granted') try { await push(); } catch (e) { say('Alerts could not be turned on: ' + e.message, 8); } drawBell(); }; r.append(b); }
+    const lost = p === 'granted' && alerts.why, waits = p === 'granted' && !alerts.on && !lost;      // allowed in the browser is not yet on: the server must have this browser's address, and what it sends must arrive
+    r.append(lost ? 'Alerts do not get through: ' + alerts.why.replace(/\.$/, '') + '.' : waits ? 'Checking the alerts.' : p === 'none' ? 'This browser cannot show alerts while the page is closed.' : p === 'granted' ? 'Alerts are on: this computer tells you when a reply or a notification arrives while you are away from the page.' : p === 'denied' ? 'Alerts are blocked for this site in the browser settings.' : 'Get an alert on this computer when a reply or a notification arrives while you are away from the page.');
+    if (p === 'default' || lost) { const b = h('button', '', 'Turn on alerts'); b.type = 'button'; b.onclick = async () => { b.disabled = true; if (await Notification.requestPermission() === 'granted') await turnOn(true); if (alerts.why) say('Alerts do not get through: ' + alerts.why, 8); drawBell(); }; r.append(b); }
     return r;
   }
   function drawBell() {
@@ -134,7 +136,7 @@ export function initExtras(c) {
     const clear = h('button', 'clear', 'Clear'); clear.type = 'button'; clear.onclick = () => write({ ...notes(), list: [] });
     panel.replaceChildren(pushRow(), ...(n.list.length ? [...n.list.map((x) => { const e = h('div', 'n'); e.append(h('b', '', x.summary), h('span', '', [x.phase, when(x.ts)].filter(Boolean).join(' · '))); return e; }), clear] : [h('p', '', off ? 'Notifications are turned off on the agent.' : 'Nothing yet. What Ghost reports by itself shows here.')]));
   }
-  function list(v) { if (panel.hidden === !v) return; panel.hidden = !v; bell.setAttribute('aria-expanded', v); const n = notes(); if (v && n.list.some((x) => x.fresh)) write({ ...n, list: n.list.map((x) => ({ ...x, fresh: false })) }); else drawBell(); }
+  function list(v) { if (panel.hidden === !v) return; panel.hidden = !v; bell.setAttribute('aria-expanded', v); const n = notes(); if (v && n.list.some((x) => x.fresh)) write({ ...n, list: n.list.map((x) => ({ ...x, fresh: false })) }); else drawBell(); if (v && granted()) turnOn(); }
   bell.onclick = () => list(panel.hidden);
   async function poll() {
     if (polling) return; polling = true;
@@ -146,19 +148,25 @@ export function initExtras(c) {
     } catch { /* the agent is away; the next round asks again */ } finally { polling = false; }
   }
   addEventListener('storage', (e) => { if (e.key === NOTES) drawBell(); });
-  async function push() {                              // classic's service worker: one for the site
-    const reg = await navigator.serviceWorker.register('/sw.js') && await navigator.serviceWorker.ready, { enabled, key } = await api.pushKey(); if (!enabled || !key) throw new Error('The server has no key for them.');
+  // what is known about the alerts of this browser. on: the server has its address and nothing says that alerts fail; why: the reason they do
+  let alerts = { on: false, why: '' }, turning = null;
+  /** `asked`: the owner has just turned alerts on, so one is sent to this browser as a test. Never at a page's load. */
+  function turnOn(asked) { const go = async () => { try { await push(asked); alerts = { on: true, why: '' }; } catch (e) { alerts = { on: false, why: e.message || String(e) }; } drawBell(); }; return turning = (turning || Promise.resolve()).then(go); }
+  async function push(asked, again) {                  // classic's service worker: one for the site
+    const reg = await navigator.serviceWorker.register('/sw.js') && await navigator.serviceWorker.ready, { enabled, key, delivery } = await api.pushKey(); if (!enabled || !key) throw new Error('The server has no key for them.');
     const want = _b64urlToUint8(key); let s = await reg.pushManager.getSubscription(); const cur = s?.options?.applicationServerKey && new Uint8Array(s.options.applicationServerKey);
     if (cur && !(cur.length === want.length && cur.every((v, i) => v === want[i]))) { await s.unsubscribe().catch(() => {}); s = null; }      // made for an older server key: it would never deliver
-    s ||= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: want }); await api.subscribe(s.toJSON());
+    s ||= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: want }); const { test, last } = await api.subscribe(s.toJSON(), asked);
+    if (test?.sent === false) { if (test.stale && !again) { await s.unsubscribe().catch(() => {}); return push(true, true); } throw new Error(test.reason || 'the test alert was refused'); }
+    if (!test && (last === 'refused' || last !== 'ok' && delivery === 'refused')) throw new Error('the last one was refused');      // `last` is about this browser, `delivery` about all devices; a server that says neither (an older one) is not doubted
   }
   const granted = () => typeof Notification !== 'undefined' && Notification.permission === 'granted' && 'serviceWorker' in navigator && 'PushManager' in window;
-  if (granted()) push().catch(() => {});
+  if (granted()) turnOn();
   /* a new service worker waits until every page of the old one is closed, and this page has no "new version" line: it says it started, and the worker takes over when no other page is open */
   navigator.serviceWorker?.getRegistration().then((r) => { const tell = (w) => w?.postMessage({ type: 'DASH_START' }); tell(r?.waiting); r?.addEventListener('updatefound', () => { const w = r.installing; w?.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) tell(w); }); }); }).catch(() => {});
-  navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.type === 'push-resubscribed') push().catch(() => {}); else if (e.data?.type === 'push-click' && e.data.tag === 'ghost-notify') poll().then(() => list(true)); });
+  navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.type === 'push-resubscribed') turnOn(); else if (e.data?.type === 'push-click' && e.data.tag === 'ghost-notify') poll().then(() => list(true)); });
   /** A reply arrived: this page took it, so the server sends no push. With the page out of sight, say so here. */
-  async function replied() { if (!document.hidden || !granted()) return; try { (await navigator.serviceWorker.ready).showNotification('Ghost', { body: 'The reply is ready.', tag: 'ghost-reply', icon: '/static/icons/icon-192.png?v=2', data: { url: location.pathname + location.search } }); } catch { /* no alert */ } }
+  async function replied() { if (!document.hidden || !granted()) return false; try { await (await navigator.serviceWorker.ready).showNotification('Ghost', { body: 'The reply is ready.', tag: 'ghost-reply', icon: '/static/icons/icon-192.png?v=2', data: { url: location.pathname + location.search } }); return true; } catch { return false; } }      // true: it was told
 
   // ----- reasoning effort: shown when the agent offers it, as signal bars; the list behind them has the model's own words -----
   const effort = $('#effort'), bars = () => { $('#signal').dataset.level = effortBars(effort); effort.title = 'Reasoning effort: ' + (effort.selectedOptions[0]?.textContent || ''); };
@@ -168,10 +176,12 @@ export function initExtras(c) {
   const paint = (cls, text, title) => { state.className = cls; state.replaceChildren(h('i'), h('span', '', text)); state.title = title; state.hidden = false; };
   const health = async () => {
     let d; try { d = await api.health(); } catch (e) {
+      if (e.status === 401) { misses = 1; state.hidden = true; showKeyNeeded(); return; }      // the web server answers: it is this browser's key that is wrong
       // one missed answer is a busy moment; two in a row is an agent that is away
       if (++misses >= 2) { paint('off', 'Agent offline', 'The agent does not answer: ' + e.message); if (!told) { told = true; say('The agent does not answer. Messages cannot be sent until it is back.', 10); } }
       return;
     }
+    { const k = document.getElementById('key-needed'); if (k?.textContent === keyNeededText()) k.remove(); }
     if (told) say('The agent is back.', 6); misses = 0; told = false;
     const m = d.model_profile || {}, name = String(m.server_model || m.name || '').replace(/\.gguf$/i, ''), work = Number(d.foreground_requests) > 0, up = Number(d.uptime_s);
     paint(work ? 'work' : 'ok', name ? (name.length > 34 ? name.slice(0, 33) + '…' : name) : 'Agent online', [name && 'Model: ' + name, work ? 'Working on a request' : 'Idle', up > 0 && 'Up ' + (up < 5400 ? Math.round(up / 60) + ' min' : up < 172800 ? Math.round(up / 3600) + ' h' : Math.round(up / 86400) + ' days')].filter(Boolean).join(' · '));

@@ -122,6 +122,7 @@ def _pg_single(env, **extra):  # noqa: F811
     if not env.store.q("SELECT * FROM members WHERE lab_id='lab_a' AND name='db'"):
         env.store.put_member({"lab_id": "lab_a", "name": "db", "ip": "10.89.9.11", "image": "ghost-lab/pg:19",
                               "mem_mb": 512, "cpus": 1.0, "cap_add": "[]", "ports_json": "[]", "isolated": 0})
+        env.docker.containers.run("img", name=env.container_name("lab_a", "db"))
 
 
 def _bk(env, tmp_path, bid="bk_db", member="db"):  # noqa: F811
@@ -170,6 +171,7 @@ def test_set_restore_skips_the_hook_once_a_db_member_was_restored(kept, env, mon
     env.store.x("UPDATE members SET name='app' WHERE lab_id='lab_a'")
     env.store.put_member({"lab_id": "lab_a", "name": "db", "ip": "10.89.9.11", "image": "ghost-lab/pg:19",
                           "mem_mb": 512, "cpus": 1.0, "cap_add": "[]", "ports_json": "[]", "isolated": 0})
+    env.docker.containers.run("img", name=env.container_name("lab_a", "db"))
     for bid, mem in (("bk_app", "app"), ("bk_db", "db")):
         (tmp_path / f"{bid}.tar").write_bytes(TAR)
         env.store.x("INSERT INTO backups VALUES (?,?,?,?,?,?,?)", (bid, "p", "chess", mem, 5.0,
@@ -431,6 +433,7 @@ def test_set_restore_failing_with_a_docker_error_names_the_member(kept, env, mon
     env.store.x("UPDATE members SET name='app' WHERE lab_id='lab_a'")
     env.store.put_member({"lab_id": "lab_a", "name": "db", "ip": "10.89.9.11", "image": "ghost-lab/pg:19",
                           "mem_mb": 512, "cpus": 1.0, "cap_add": "[]", "ports_json": "[]", "isolated": 0})
+    env.docker.containers.run("img", name=env.container_name("lab_a", "db"))
     for bid, mem in (("bk_app", "app"), ("bk_db", "db")):
         (tmp_path / f"{bid}.tar").write_bytes(TAR)
         env.store.x("INSERT INTO backups VALUES (?,?,?,?,?,?,?)", (bid, "p", "chess", mem, 5.0,
@@ -505,6 +508,7 @@ def test_failed_backup_saves_what_its_cleanup_set(kept, env, monkeypatch, tmp_pa
     env.store.x("UPDATE members SET name='app' WHERE lab_id='lab_a'")
     env.store.put_member({"lab_id": "lab_a", "name": "db", "ip": "10.89.9.11", "image": "ghost-lab/pg:19",
                           "mem_mb": 512, "cpus": 1.0, "cap_add": "[]", "ports_json": "[]", "isolated": 0})
+    env.docker.containers.run("img", name=env.container_name("lab_a", "db"))
     monkeypatch.setattr(kept, "_stop_proc", lambda *a: None)
     monkeypatch.setattr(kept, "_stop_watch", lambda *a, **k: None)
     monkeypatch.setattr(kept, "_start_watch", lambda *a, **k: None)
@@ -527,6 +531,7 @@ def _app_and_db(env, lab="lab_a"):  # noqa: F811
     env.store.x("UPDATE members SET name='app' WHERE lab_id=?", (lab,))
     env.store.put_member({"lab_id": lab, "name": "db", "ip": "10.89.9.11", "image": "ghost-lab/pg:19",
                           "mem_mb": 512, "cpus": 1.0, "cap_add": "[]", "ports_json": "[]", "isolated": 0})
+    env.docker.containers.run("img", name=env.container_name(lab, "db"))
 
 
 def test_undo_of_an_app_member_snapshot_never_runs_the_hook(kept, env, monkeypatch, tmp_path):  # noqa: F811
@@ -873,6 +878,7 @@ def test_set_restore_checks_every_file_before_touching_anything(kept, env, monke
     env.store.x("UPDATE members SET name='app' WHERE lab_id='lab_a'")
     env.store.put_member({"lab_id": "lab_a", "name": "db", "ip": "10.89.9.11", "image": "ghost-lab/pg:19",
                           "mem_mb": 512, "cpus": 1.0, "cap_add": "[]", "ports_json": "[]", "isolated": 0})
+    env.docker.containers.run("img", name=env.container_name("lab_a", "db"))
     for bid, mem, body in (("bk_app", "app", b"not a tar at all"), ("bk_db", "db", TAR)):
         (tmp_path / f"{bid}.tar").write_bytes(body)
         env.store.x("INSERT INTO backups VALUES (?,?,?,?,?,?,?)", (bid, "p", "chess", mem, 5.0,

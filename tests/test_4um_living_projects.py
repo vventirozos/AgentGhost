@@ -279,7 +279,10 @@ def _lab_det(pid, lifetime="kept", url="https://lab.example:20000/"):
             "app": {"name": "site", "state": "up", "url": url}}
 
 
-async def test_a_lab_put_into_the_project_s_kept_lab_is_recorded(ctx, store, monkeypatch):
+async def test_a_deploy_into_the_project_s_kept_lab_is_recorded_once_per_look(ctx, store, monkeypatch):
+    """§5BK: this pinned a `lab put` as "live"; the running app went on serving the old file. A put into a kept app's
+    code ends as a deploy now, and only a deploy is recorded. Fails where a deploy is not recorded with its URL, or the
+    host is asked about the same kept lab twice."""
     pid, ws = _built(store)
     calls = []
 
@@ -290,10 +293,8 @@ async def test_a_lab_put_into_the_project_s_kept_lab_is_recorded(ctx, store, mon
     _owner_write(ctx, ws, "js/apps/tetris.js", "t", "add tetris", "req-lab")
     tok = request_id_context.set("req-lab")
     try:
-        await LB._note_project_push(ctx, "owner", "lab_0000000a", ws / "js/apps/tetris.js", how="put",
-                                    member="web", path="/app/js/apps/tetris.js")
-        await LB._note_project_push(ctx, "owner", "lab_0000000a", ws / "js", how="put",     # a folder put
-                                    member="web", path="/app/js")
+        await LB._note_project_push(ctx, "owner", "lab_0000000a", ws / "js")
+        await LB._note_project_push(ctx, "owner", "lab_0000000a", ws)
     finally:
         request_id_context.reset(tok)
     assert calls == ["/v1/labs/lab_0000000a"]                           # one look per kept lab
@@ -301,7 +302,7 @@ async def test_a_lab_put_into_the_project_s_kept_lab_is_recorded(ctx, store, mon
     change = store.list_changes(pid, kind="change")[0]
     deploy = store.list_changes(pid, kind="deploy")[0]
     assert change["deployed"] and deploy["url"] == "https://lab.example:20000/"
-    assert set(deploy["changed"]) == {"js/apps/tetris.js", "js/"} and deploy["meta"]["how"] == "put"
+    assert deploy["meta"]["whole"] and deploy["meta"]["how"] == "deploy"
 
 
 async def test_no_record_for_a_disposable_lab_another_owner_a_probe_or_a_simulation(ctx, store, monkeypatch):
@@ -311,17 +312,13 @@ async def test_no_record_for_a_disposable_lab_another_owner_a_probe_or_a_simulat
     async def fake_call(context, method, path, **kw):
         return 200, det["v"]
     monkeypatch.setattr(LB, "_call", fake_call)
-    await LB._note_project_push(ctx, "owner", "lab_0000000b", ws / "index.html", how="put",
-                                path="/app/index.html")
+    await LB._note_project_push(ctx, "owner", "lab_0000000b", ws)
     det["v"] = {"lifetime": "kept", "owner": "conversation:x", "app": {}}
-    await LB._note_project_push(ctx, "owner", "lab_0000000c", ws / "index.html", how="put",
-                                path="/app/index.html")
+    await LB._note_project_push(ctx, "owner", "lab_0000000c", ws)
     det["v"] = _lab_det(pid)
-    await LB._note_project_push(ctx, "probe", "lab_0000000d", ws / "index.html", how="put",
-                                path="/app/index.html")
+    await LB._note_project_push(ctx, "probe", "lab_0000000d", ws)
     ctx.simulated = True
-    await LB._note_project_push(ctx, "owner", "lab_0000000e", ws / "index.html", how="put",
-                                path="/app/index.html")
+    await LB._note_project_push(ctx, "owner", "lab_0000000e", ws)
     assert store.list_changes(pid) == [] and store.live_info(pid) is None
 
 
@@ -336,13 +333,13 @@ async def test_a_deploy_into_a_staged_version_marks_nothing_and_a_deploy_marks_a
     monkeypatch.setattr(LB, "_call", fake_call)
     _owner_write(ctx, ws, "a.js", "1", "a", "req-w1")
     MP.flush_change_log("req-w1", reply="ok")
-    await LB._note_project_push(ctx, "owner", "lab_0000000f", ws, how="deploy", whole=True, staged=True)
+    await LB._note_project_push(ctx, "owner", "lab_0000000f", ws, how="deploy", staged=True)
     assert not store.list_changes(pid, kind="change")[0]["deployed"]     # staged: not live
     assert store.list_changes(pid, kind="deploy") == [] and store.live_info(pid) is None
     assert "staged_deploys" not in (store.get_project(pid).get("metadata") or {})
     _owner_write(ctx, ws, "b.js", "1", "b", "req-w2")
     MP.flush_change_log("req-w2", reply="ok")
-    await LB._note_project_push(ctx, "owner", "lab_0000000f", ws, how="deploy", whole=True)
+    await LB._note_project_push(ctx, "owner", "lab_0000000f", ws, how="deploy")
     assert all(e["deployed"] for e in store.list_changes(pid, kind="change"))
 
 

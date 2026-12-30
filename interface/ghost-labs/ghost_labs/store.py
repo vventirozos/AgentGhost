@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS probe_claims (kind TEXT, key TEXT, lab_id TEXT, at RE
 """
 # columns added after a host already had a database (CREATE TABLE IF NOT EXISTS never adds them)
 MIGRATIONS = (
-    # review 11-05 #4: the pool a lab is counted in when it differs from its lifetime ("kept": the rehearsal twin)
+    # no longer read (it was for the removed rehearsal twin); the column stays: older code writes it, and must be
+    # able to open this file after a rollback
     ("labs", "pool", "TEXT DEFAULT ''"),
 )
 
@@ -132,15 +133,9 @@ class Store:
         r = self.q("SELECT * FROM destroyed WHERE lab_id=? AND at>?", (lab_id, time.time() - within_s))
         return r[0] if r else None
 
-    def recently_destroyed(self, within_s: int) -> List[Dict[str, Any]]:
-        return self.q("SELECT * FROM destroyed WHERE at>? ORDER BY at DESC", (time.time() - within_s,))
-
     # -- secrets -----------------------------------------------------------
     def secrets(self, lineage: str, app: str) -> Dict[str, str]:
         return {r["name"]: r["value"] for r in self.q("SELECT name,value FROM secrets WHERE lineage=? AND app=?", (lineage, app))}
-
-    def all_secret_values(self) -> List[str]:
-        return [r["value"] for r in self.q("SELECT value FROM secrets")]
 
     def set_secret(self, lineage: str, app: str, name: str, value: str) -> None:
         self.x("INSERT OR REPLACE INTO secrets VALUES (?,?,?,?)", (lineage, app, name, value))

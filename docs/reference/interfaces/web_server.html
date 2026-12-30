@@ -118,6 +118,15 @@
   </ul>
 
   <h2>Request timeouts</h2>
+  <p id="restart-5bj"><strong>Restart (§5BJ).</strong> On a stop signal uvicorn closes the port and waits for the running
+  replies to end, without a limit: a certificate renewal during a long reply left the page unreachable until the reply was
+  done. Do not start it with <code>--timeout-graceful-shutdown</code>: when the web server drops its connection the agent
+  cancels the turn (<code>_client_left</code> in <code>routes.py</code>), so the limit would end long work. The renewal waits for a
+  moment without a turn instead (<a href="#tls-renewal">below</a>). A reply cut by a hard stop has no end marker, so a page does
+  not take it for a whole one; the next server answers <code>exists: false</code> for its task, and the page reads the stored
+  conversation. An agent that is away is said in words ("The agent is unreachable; it may be restarting."), in the chat and
+  on every proxied route. The server's log (<code>ghost-client.err</code>, held open by launchd) no longer gets a line per
+  question to the agent: they were 96&nbsp;% of it.</p>
   <p>Chat proxying to the agent backend uses a split <code>httpx.Timeout</code> built by <code>_chat_timeout()</code>, applied to the shared pooled client, the streaming <code>client.stream()</code> call, and the non-streaming <code>client.post()</code> call.</p>
   <ul>
     <li><strong>Read / write / pool: <code>CHAT_TIMEOUT_S</code> (env <code>GHOST_CHAT_TIMEOUT</code>, default 1800s / 30 min; production 14400 s since §4RA, so a coding request's extensions are not cut by the interface).</strong> This is the ceiling that matters for long turns. httpx's read timeout is the <em>max gap between received bytes</em>, not total wall-clock — a long agent turn (deep browser automation, many sequential tool calls) can run for minutes without flushing any SSE bytes. The old flat <code>timeout=600.0</code> fired the read timeout at 600s, aborted the stream, and the UI rendered a bare <em>"No response"</em> because no assistant tokens had arrived yet. Raising this prevents that premature cut.</li>
@@ -283,7 +292,22 @@
     Pinned by <code>tests/test_interface_silent_resume.py</code> (the silence, the latched and
     3-attempt-capped network resume, structured error rendering) and
     <code>tests/test_webui_console_review.py</code> (the ADOPT-not-append property itself —
-    previously attributed to the silent-resume suite, which never asserted it).</li>
+    previously attributed to the silent-resume suite, which never asserted it).
+    <strong>What counts as a lost connection (§5BJ):</strong> the place where it failed, not the words. Reading the
+    reply (<code>reader.read()</code>) or asking for it again (<code>/api/chat/resume</code>) threw something other
+    than an abort: <code>_connectionLost</code>. A list of phrases missed Chromium's "network error", so a cut line or
+    a reload in the middle of a reply lost the reply on this page. A line that breaks after <code>[DONE]</code> lost
+    nothing. After three failed reattachments a tab with a saved conversation hands over to
+    <code>reconcileFromSession</code>, which waits for the reply there. The attempts belong to the conversation the
+    question was sent in: when another one is open by then, the page drops the request, and the reply is in the saved
+    conversation. The recovery says "Recovered the reply" only when a whole reply stands at the end; for a question
+    without a reply, or one with the agent's "Reply cut off" note, it says that and offers Retry
+    (<code>_sayRecoveryEnded</code>). <strong>Retry</strong> asks first
+    (<code>_retryMaySend</code>): when a request of this conversation still runs (<code>/api/turns</code>), or, after a
+    connection error, when the reply is already in the saved conversation, it shows that and does not send the question
+    again. When nobody answers, it sends. A failed or stopped request is announced by a hidden tab as such, not as
+    "Response complete.". Tests: <code>tests/test_5bj_classic_page.py</code> (Chromium, with a real local server
+    for the cut connection).</li>
     <li><strong>Web push</strong> (<code>interface/webpush_notify.py</code>; VAPID keys
     <code>~/Data/AI/.ghost_vapid.json</code>, subscriptions
     <code>~/Data/AI/.ghost_push_subs.json</code>, both 0600). Two producers: (a)
@@ -293,8 +317,8 @@
     drained" is NOT proof: a locked phone's dead socket swallows the tail into TCP
     buffers), every subscribed device gets a push with a preview of the request; (b) the
     agent's notify-severity ledger via a 30&nbsp;s poller under its own watermark
-    consumer <code>web-push</code> (≤5 pushes/cycle; overflow is acked unpushed and
-    stays in the bell). <code>sw.js</code> shows a notification per push (iOS revokes
+    consumer <code>web-push</code> (of a burst the 5 newest are pushed, the others as one line "and N more
+    in the bell"). <code>sw.js</code> shows a notification per push (iOS revokes
     subscriptions on silent pushes) and opens the KEYED url on click.
     Endpoints: <code>GET /api/push/vapid</code>, <code>POST /api/push/subscribe</code>
     (upsert by endpoint; §4XY: the row keeps the page that posted last, from <code>page</code> in the
@@ -303,7 +327,33 @@
     (404/410) are pruned on send. Hardening from the same-day review: pywebpush gets a
     <code>py_vapid.Vapid</code> INSTANCE built from the PEM (passing PEM text dies inside
     <code>Vapid.from_string</code> — push was silently dead until the real-crypto test
-    existed); a user-cancelled turn sets <code>cancelled</code> and never pushes; the
+    existed). <strong>§5BJ, does an alert get through?</strong>
+    <ul>
+      <li><strong>Contact.</strong> Every push names a contact (<code>sub</code>): <code>GHOST_VAPID_SUB</code>
+      (<code>mailto:name@host</code> or <code>https://host</code>), else the key file's <code>sub</code>, else
+      <code>mailto:push@example.com</code>, which names nobody. One on localhost or a private name is not used:
+      Apple answers it with 403 <code>BadJwtToken</code>, and it had refused every alert to an iPhone or a Mac.</li>
+      <li><strong>State.</strong> <code>GET /api/push/vapid</code> also gives <code>delivery</code>: <code>ok</code>
+      (the last send reached a device), <code>refused</code> (every device of the last send was refused) or
+      <code>unknown</code> (nothing sent since the start, or a new device came after a refusal). A refused test says
+      <code>refused</code> only when it is the one stored device. <code>POST /api/push/subscribe</code> answers
+      <code>last</code>, the same three words for that address alone; an outage changes neither. The public key given
+      is computed from the private key.</li>
+      <li><strong>Test.</strong> <code>POST /api/push/subscribe</code> with <code>"test": true</code> sends one alert
+      to that address only and answers <code>test: {"sent": true}</code> or <code>{"sent": false, "reason": …,
+      "stale": …}</code> within 10&nbsp;s. <code>stale</code> = this address is dead or belongs to another key; it is
+      removed here and the page subscribes again.</li>
+      <li><strong>Notices.</strong> While every send is refused the poller asks the agent once an hour only, so the agent
+      names <code>web-push</code> as a client that will show a notice for at most 5 minutes of each hour. A page that
+      posts its address, or a send that worked, ends the pause (within 30&nbsp;s). When no push service answers, a notice
+      is tried again after 30&nbsp;s, then with doubling pauses of at most 10 minutes. A notice is sent once, under its own name (<code>key</code> in the payload, so
+      two of them stand side by side), and one that fails holds back no other. A notice older than 12 hours is not
+      pushed; it is in the bell, and the log says how many were given up. When the agent refuses the question or the
+      acknowledgement, or does not answer, the log has one warning, and one line when it answers again.</li>
+      <li><strong>Pruning.</strong> 404 and 410 always. A refusal that names another key: when any device took ours.
+      Any other refusal: when a device of the same push service got through.</li>
+    </ul>
+    A user-cancelled turn sets <code>cancelled</code> and never pushes; the
     client compares its subscription's <code>applicationServerKey</code> against
     <code>/api/push/vapid</code> and re-binds on VAPID rotation; the notify poller keeps
     a last-acked watermark (no 30&nbsp;s <code>notify_consumers.json</code> mtime churn);
@@ -337,6 +387,11 @@
     <li><strong>Validate before install.</strong> The new pair must parse, name the domain, have a
     matching key and outlive the current cert. Any failure leaves the live files untouched and
     exits 1; the next day retries. The previous pair is kept as <code>*.prev</code>.</li>
+    <li><strong>Waits for a running turn (§5BJ).</strong> A restart of the page cancels the agent's turn that a page waits
+    for. After the install the script asks the agent (<code>GET /api/turns</code>) every 30&nbsp;s, for up to 4 hours; an
+    answer it does not understand counts as busy, an agent that is not there as idle. Still busy: the restart is put off, and
+    the next daily run makes up for it, because it compares the certificate on the wire with the file. Once the served
+    certificate has under 14 days left (<code>GHOST_CERT_FORCE_DAYS</code>) it restarts without waiting.</li>
     <li><strong>Restart.</strong> TERMs the <code>:8080</code> listener only after its argv proves it
     is the web client's uvicorn serving this cert; the wrapper exits and launchd KeepAlive respawns
     <code>com.local.ghost-client</code>. Success is logged only when the NEW listener (different pid)
@@ -346,8 +401,7 @@
     <li><strong>By hand.</strong> <code>~/Data/AI/bin/renew-ghost-cert.sh</code> — to force a renewal now, set <code>GHOST_CERT_RENEW_DAYS</code> above the cert's current
     days left but under ~89 (<code>--min-validity</code> cannot exceed the CA's 90-day lifetime).</li>
     <li><strong>Tests.</strong> <code>tests/test_cert_renewal.py</code> executes the real script
-    against a stub <code>tailscale</code> and a fake web client under a respawn loop (19 tests; 9/9
-    mutants killed).</li>
+    against a stub <code>tailscale</code> and a fake web client under a respawn loop, with a fake agent.</li>
   </ul>
 
   <h2>Static assets</h2>
@@ -359,7 +413,7 @@
   (<code>effort.js</code>, <code>progress.js</code>, <code>tokens.js</code>, <code>turn_caption.js</code>,
   <code>status.js</code>, <code>sessions.js</code>, <code>workspace.js</code>, <code>palette.js</code>,
   <code>notifications.js</code>, <code>bargein.js</code>), <code>style.css</code>, <code>matrix_graph.js</code> (the
-  background face, a three.js scene; with <code>temperament.js</code>, its inner state), <code>cyber_face.png</code> and
+  background face, a three.js scene; with <code>temperament.js</code>, its inner state),
   <code>icons/</code> (notification and home-screen icons) and <code>sw.js</code> (service worker, rendered by the
   server).</p>
   <p><strong>The face today (since 2026-11-06, §4TG):</strong> the roster is <code>FORMS = ['moodtesseract', 'empty']</code>
@@ -564,11 +618,11 @@
 
   <h2>Visualizer iframes &amp; sandboxing</h2>
   <p>The floating "VISUALIZER" window uses <strong>two</strong> iframes. <code>#render-iframe</code> (<code>sandbox="allow-scripts allow-same-origin"</code>) is used <em>only</em> to display our own blob previews — images and PDFs — which need the parent to write into <code>contentDocument</code>. Untrusted agent-authored HTML/CSS/JS from "Visualize" buttons goes into a separate <code>#render-iframe-sandboxed</code> (<code>sandbox="allow-scripts"</code>, no <code>allow-same-origin</code>) via <code>srcdoc</code>, so it runs in an opaque origin and cannot reach <code>window.parent</code> or read the injected <code>GHOST_API_KEY</code>. Mixing <code>allow-scripts</code> + <code>allow-same-origin</code> on a single iframe rendering agent code would let it escape the sandbox and exfiltrate the key.</p>
-  <p>Agent reasoning (<code>&lt;think&gt;…&lt;/think&gt;</code>) and <code>&lt;tool_call&gt;</code> blocks are stripped from the displayed transcript (via <code>_stripInternalTags</code>) so the visible chat matches what the TTS engine speaks.</p>
+  <p>Agent reasoning (<code>&lt;think&gt;…&lt;/think&gt;</code>) and <code>&lt;tool_call&gt;</code> blocks are stripped from the displayed transcript (via <code>_stripInternalTags</code>) so the visible chat matches what the TTS engine speaks. A raw <code>&lt;style&gt;</code> in a reply is removed too (<code>_PURIFY_CONFIG</code>, §5BJ): it would restyle the whole page, and its <code>url()</code> would be fetched.</p>
   <p><strong>Leaked reasoning (§4KO, 2026-09-29).</strong> A reply can open with reasoning that ends in an orphan <code>&lt;/think&gt;</code> (the chat template opened the block in the prompt). Streamed bytes cannot be recalled, so <code>_stripInternalTags</code> also runs <code>_stripOrphanThinkClose</code> (the mirror of <code>agent._strip_orphan_think_close</code>): the prefix disappears from the bubble once the tag and its blank line arrive. The history pushed after the stream uses <code>_historyContent</code> → <code>_stripRawOrphanReasoning</code>, the mirror of the server's narrower raw rule (pure-prose prefix only). Both start after the stream prefix: the frame marked <code>{"ghost": {"stream_prefix": true}}</code> sets <code>currentStreamPrefixLen</code>, reset with the accumulator, so that prefix is never taken for reasoning. The length is also kept on the history entry as a client-only <code>prefixLen</code> (stripped by <code>toWireMessage</code>, carried by <code>mergeClientLabelKeys</code>), so a reload and <em>Copy last reply</em> of a reply this tab streamed cut after it too (a reply adopted from the server carries the length the server stored, §4KP; a workspace zip does not); an aborted reply goes through the same <code>_historyContent</code>. <strong>Speech (§4KP):</strong> on <code>{"ghost": {"reasoning_unparsed": true}}</code> (no reasoning channel before the answer, thinking on) the voice path holds (<code>currentSpeechHold</code>, reset with the accumulator) and, only after the stream's own <code>[DONE]</code> with no error frame, speaks the prefix's unspoken remainder and then <code>_speechSentences(_stripInternalTags(reply, prefixLen))</code> &mdash; what the display shows. A reply adopted from the server carries the stored <code>prefixLen</code>; the resync compares wire shapes on both sides.</p>
   <p><strong>Retracted text (§4MP, 2026-10-08).</strong> The agent streams the reply as it is generated. If a tool call follows, or the finished reply is rewritten, it sends <code>{"ghost": {"retract": true}}</code>. <code>_applyStreamRetract</code> then stops speech (<code>stopTTS</code>), clears the accumulator, the prefix length and the spoken length, cancels a pending render, and empties the bubble. The frames that follow are the replacement. <code>app.js?v=13.9</code>.</p>
 
-  <p><strong>Live steps (§4UT, 2026-11-16).</strong> <code>progress.js</code> keeps one <code>StepList</code> per reply, made on the stream's first <code>ghost.progress</code> frame and inserted as a sibling just above the reply bubble (the bubble's content is replaced on every render). <code>mergeStep</code> joins a frame to its step by <code>seq</code>: a started step <code>{seq, tools, label, running}</code>, its <code>detail</code> while it runs, the done step <code>{seq, tools, summary, failed?, cut?}</code> (a replayed “started” frame never revives a done step), <code>gone</code> (removed), and its sentence <code>{seq, text}</code> or <code>{seq, none: reason}</code>; it ignores a sentence for a step it never saw. While the agent works the list shows the last <code>LIVE_SHOWN</code> (4) steps, the rest behind “N earlier steps”. Only a running step's dot pulses (<code>.is-running</code>); with none running the list ends in a pulsing “Thinking…” row (§4UY S3: the last finished step used to pulse as if it were current). A failed step has a red ✕ (<code>.is-failed</code>); a step without a sentence carries the reason as its tooltip (<code>NO_SENTENCE</code>; a step the answer cut short has the reason <code>cut</code>, “the step was stopped before it finished”, and the sub-line “stopped before it finished”). A visually hidden <code>aria-live</code> region announces each new step. Frames that arrive in one read render once (<code>_schedule</code>, a microtask). The list outlives its bubble (§4UY S1): when a Stop or an error before any reply text removes the empty bubble, the list stays where it stands, folded. After the answer starts it takes no new step, but a sentence (or its reason) for a step it shows still lands (§4UY S16). Every way a turn ends for the page goes through <code>_endSteps()</code> (the turn's end, the recovery's settle, the third failed reattach, a new turn), and a new <code>StepList</code> ends any list still working (§4UY S4). <code>_lists</code> drops a list whose element left the page. With steps off the page sends <code>progress: "off"</code> in the chat body and the proxy turns it into <code>X-Ghost-Progress: steps</code> (no sentences); otherwise <code>1</code> (§4UY S10). When the reply's first visible text renders (<code>_revealAgentBubble</code>), or when the turn ends with no resume coming, <code>answer()</code> folds it to “▸ N steps · 42 s”; a click opens the whole list. A retract calls <code>resume()</code>: the work goes on, and so does the list. Hiding: folding a live list sets <code>ghost.progress.mode</code> = <code>folded</code> in localStorage (later turns show one live line: the count and the latest step); opening one sets <code>live</code>; “hide”, in the header row beside the count (<code>.progress-bar</code>), minimizes the list to its header and sets <code>folded</code> (operator 11-16: “hide steps should minimize”). <code>off</code> is set only from the palette; then the newest reply's list (<code>_latest</code>) shows one “steps hidden · show” button, while working and after the answer, and older replies show nothing. The palette's <em>Agent steps: live / folded / off</em> cycles the three and re-renders the lists on the page. A reconnect that rebuilds the bubble removes the old list (the replayed frames build the new one), and a recovery that ends the lost turn folds it. Reply text after a retract folds the list again. The proxy (<code>interface/server.py</code>, <code>_progress_header</code>) sends <code>X-Ghost-Progress: 1</code> or <code>steps</code> upstream. Storage errors (private windows) leave the default, live. The steps are not saved with the chat: after a reload the reply has no step list. <code>app.js?v=19.34</code>, <code>progress.js?v=1.3</code>, <code>palette.js?v=7.10</code>, <code>workspace.js?v=9.18</code>, <code>style.css?v=9.4</code>. Tests: <code>tests/test_4ut_progress.py</code>, <code>tests/test_4uy_progress.py</code> (Chromium).</p>
+  <p><strong>Live steps (§4UT, 2026-11-16).</strong> <code>progress.js</code> keeps one <code>StepList</code> per reply, made on the stream's first <code>ghost.progress</code> frame and inserted as a sibling just above the reply bubble (the bubble's content is replaced on every render). <code>mergeStep</code> joins a frame to its step by <code>seq</code>: a started step <code>{seq, tools, label, running}</code>, its <code>detail</code> while it runs, the done step <code>{seq, tools, summary, failed?, cut?}</code> (a replayed “started” frame never revives a done step), <code>gone</code> (removed), and its sentence <code>{seq, text}</code> or <code>{seq, none: reason}</code>; it ignores a sentence for a step it never saw. While the agent works the list shows the last <code>LIVE_SHOWN</code> (4) steps, the rest behind “N earlier steps”. Only a running step's dot pulses (<code>.is-running</code>); with none running the list ends in a pulsing “Thinking…” row (§4UY S3: the last finished step used to pulse as if it were current). A failed step has a red ✕ (<code>.is-failed</code>); a step without a sentence carries the reason as its tooltip (<code>NO_SENTENCE</code>; a step the answer cut short has the reason <code>cut</code>, “the step was stopped before it finished”, and the sub-line “stopped before it finished”). A visually hidden <code>aria-live</code> region announces each new step. Frames that arrive in one read render once (<code>_schedule</code>, a microtask). The list outlives its bubble (§4UY S1): when a Stop or an error before any reply text removes the empty bubble, the list stays where it stands, folded. After the answer starts it takes no new step, but a sentence (or its reason) for a step it shows still lands (§4UY S16). Every way a turn ends for the page goes through <code>_endSteps()</code> (the turn's end, the recovery's settle, the third failed reattach, a new turn), and a new <code>StepList</code> ends any list still working (§4UY S4). <code>_lists</code> drops a list whose element left the page. With steps off the page sends <code>progress: "off"</code> in the chat body and the proxy turns it into <code>X-Ghost-Progress: steps</code> (no sentences); otherwise <code>1</code> (§4UY S10). When the reply's first visible text renders (<code>_revealAgentBubble</code>), or when the turn ends with no resume coming, <code>answer()</code> folds it to “▸ N steps · 42 s”; a click opens the whole list. A retract calls <code>resume()</code>: the work goes on, and so does the list. Hiding: folding a live list sets <code>ghost.progress.mode</code> = <code>folded</code> in localStorage (later turns show one live line: the count and the latest step); opening one sets <code>live</code>; “hide”, in the header row beside the count (<code>.progress-bar</code>), minimizes the list to its header and sets <code>folded</code> (operator 11-16: “hide steps should minimize”). <code>off</code> is set only from the palette; then the newest reply's list (<code>_latest</code>) shows one “steps hidden · show” button, while working and after the answer, and older replies show nothing. The palette's <em>Agent steps: live / folded / off</em> cycles the three and re-renders the lists on the page. A reconnect that rebuilds the bubble removes the old list (the replayed frames build the new one), and a recovery that ends the lost turn folds it. Reply text after a retract folds the list again. The proxy (<code>interface/server.py</code>, <code>_progress_header</code>) sends <code>X-Ghost-Progress: 1</code> or <code>steps</code> upstream. Storage errors (private windows) leave the default, live. The steps are not saved with the chat: after a reload the reply has no step list. Tests: <code>tests/test_4ut_progress.py</code>, <code>tests/test_4uy_progress.py</code> (Chromium).</p>
 
   <h2>Inline media handling for <code>/api/download/…</code></h2>
   <p>A <code>MutationObserver</code> in <code>app.js</code> watches <code>#chat-log</code> for tool-emitted artefact links. Two cases:</p>
@@ -652,11 +706,15 @@
     server-side). Sessions-disabled agents degrade to the legacy localStorage-only mode with an
     honest rail note.</li>
     <li><strong>Notifications bell</strong> (<code>notifications.js</code>): polls
-    <code>/api/notifications/pending?consumer=web-ui</code> every 30s (and on tab-visible),
-    baselines silently on first contact, acks the watermark only AFTER rendering (a crash
+    <code>/api/notifications/pending?consumer=web-ui-&lt;8 hex&gt;</code> every 30s (and on tab-visible),
+    baselines silently on first contact, acks the watermark only AFTER the list is kept (a crash
     re-serves instead of drops), dedupes re-served records. Badge + panel (bottom sheet on
-    phones) + severity-accented toasts. The consumer name is per-client, so the Slack bot's
-    watermark is untouched.</li>
+    phones) + severity-accented toasts. The consumer name is one per browser (<code>ghost_bell_reader</code>
+    in localStorage; plain <code>web-ui</code> without storage), so neither the Slack bot nor another computer loses a
+    record to this one. The list (50), what is unread and what was already seen are in <code>ghost_bell_notes</code> and
+    shared by the browser's tabs (§5BJ; before, an acked record lived in the page's memory and was gone after a
+    reload). A new name first reads once what waits under <code>web-ui</code> (the last 7 days), then takes its
+    baseline. <em>Clear</em> empties the list and keeps what was seen.</li>
     <li><strong>Health tag</strong> (<code>status.js</code>): <code>/api/health</code> poll
     turns the ONLINE chip red with a DEGRADED tag when either silent-failure detector fires
     (<code>memory_system_loaded</code> / <code>biological_watchdog_alive</code> false) or the
@@ -1136,7 +1194,15 @@
     click-anywhere prompt is deleted. The bell panel's top row (<code>pushRow</code>,
     notifications.js) reads <code>Core.pushPermissionState()</code> — supported / needsInstall (iOS
     Safari tab: Share → Add to Home Screen) / permission — and an <em>Enable alerts</em> button calls
-    <code>Core.requestNotificationPermission()</code>, which subscribes for push on a grant.</li>
+    <code>Core.requestNotificationPermission()</code>, which subscribes for push on a grant and has the server send
+    one alert to this device (<code>test: true</code>; only then, never at a page load). <strong>The row says what is
+    true (§5BJ):</strong> "alerts are on" needs an accepted subscription whose last alert got through
+    (<code>Core.pushState()</code>: the answer to the test alert, else <code>last</code> in the answer of
+    <code>/api/push/subscribe</code>, for this address alone; an older server has only <code>delivery</code>, for all
+    devices together). An address that got none yet is "allowed, not tried yet on this device". A service worker that
+    is not ready after 10&nbsp;s is said too. Otherwise "Lock-screen alerts do not get through." and the reason. It is asked again
+    each time the bell opens. An address the test finds dead (<code>stale</code>) is replaced and tried once more; when
+    the server reports this address as refused, the page replaces it at most once a day.</li>
     <li><strong>SSE heartbeat.</strong> Both stream readers now share <code>_relay_task_stream</code>,
     which parks on the task's event for at most <code>SSE_PING_S</code> (env
     <code>GHOST_SSE_PING_S</code>, default 15s) and emits <code>: ping</code> — an SSE comment the
@@ -1200,15 +1266,15 @@
     <li><strong>Service worker, rewritten.</strong> <code>GET /sw.js</code> is rendered by
     <code>_render_sw()</code>: <code>_sw_precache_list()</code> collects "/", every <code>?v=</code> asset
     index.html / app.js / workspace.js reference, the two sanitizer vendors and the icons;
-    <code>_sw_build_stamp()</code> hashes that list plus each file's size+mtime, so an edit that forgot
-    its bump still retires the old cache (<code>ghost-shell-&lt;stamp&gt;</code>) on activate. Fetch:
-    "/" is network-first (a 200 is cached under the bare path; on failure the cached copy, then a small
-    offline page); <code>/static/*</code> is cache-first, filled on miss, except <code>/static/dash/</code>,
+    <code>_sw_build_stamp()</code> hashes that list plus the size+mtime of every file under
+    <code>/static</code> except <code>dash/</code> (§5BJ: files loaded without <code>?v=</code>, such as the vendored
+    three.js, count too), so an edit that forgot its bump still retires the old cache (<code>ghost-shell-&lt;stamp&gt;</code>) on activate. Fetch:
+    "/" and "/dash" come from the network only, with a small offline page when it fails (the document may hold the
+    key and is never stored); <code>/static/*</code> is cache-first, filled on miss, except <code>/static/dash/</code>,
     which the worker leaves to the server (§4XY); nothing else is intercepted.
-    The cached document carries the injected key, which the page cookie and the installed app's
-    start_url already persist on the device — no new audience. <em>Install no longer calls
+    <em>Install no longer calls
     skipWaiting()</em>: app.js watches <code>updatefound</code>, offers "A new version of the console is
-    ready — Reload" as a system bubble, posts <code>SKIP_WAITING</code> on click and reloads on
+    ready — Reload" as a system bubble, (it stays when a conversation is drawn or cleared, §5BJ), posts <code>SKIP_WAITING</code> on click and reloads on
     <code>controllerchange</code> (after the running turn, if any). The dashboard has no such line: at its
     start it posts <code>DASH_START</code> to a waiting worker, which takes over only when every open
     window is the dashboard (<code>onlyDash</code>), so a classic page is never reloaded under a running
@@ -1231,9 +1297,9 @@
     <li><strong><code>/api/push/vapid</code> accepts the page cookie</strong>
     (<code>verify_interface_key_or_page_cookie</code>, that ONE read-only route — it returns the public
     VAPID key every subscription already carries). Every writing route keeps the header-only rule; pinned
-    by grepping the decorators. <code>webpush_notify.broadcast</code> now prunes 401/403 endpoints too,
-    but only when another endpoint in the same broadcast accepted our key — all-rejected means OUR VAPID
-    config is wrong and pruning would wipe the store.</li>
+    by grepping the decorators. <code>webpush_notify.broadcast</code> prunes refused endpoints too,
+    but only when another endpoint shows that our side is right (the rule: "Pruning" under Web push above) —
+    all-rejected means OUR VAPID config is wrong and pruning would wipe the store.</li>
     <li><strong>The face pauses while hidden.</strong> <code>matrix_graph.setAnimationPaused(paused)</code>
     cancels the frame / restarts the loop (only once <code>init()</code> built a renderer; idempotent
     while running); <code>animate()</code> guards itself; a <code>visibilitychange</code> listener drives
@@ -1689,7 +1755,7 @@
   <li><strong>Replies cannot draw forms or fetch from anywhere.</strong> <code>_PURIFY_CONFIG</code> forbids form controls and every tag or attribute that fetches when rendered: <code>srcset</code>, <code>style</code> (a CSS background), <code>poster</code>, <code>background</code>, <code>&lt;picture&gt;/&lt;source&gt;</code>, <code>&lt;audio&gt;/&lt;video&gt;</code>, and SVG <code>&lt;image&gt;/&lt;use&gt;</code>. A fresh reader found seven such routes still open after the first fix. marked emits <code>align</code>, never <code>style</code>, so tables keep their alignment. <code>_neutraliseRemoteImages</code> turns any image that is neither ours nor inline data into a link: "🖼 alt (not loaded)". It keeps only GFM task-list checkboxes (disabled) among inputs.</li>
   <li><strong>No CDN at runtime.</strong> three.js r160 is served from <code>/static/vendor/three/</code> (the same files the uConsole uses), and Google Fonts are gone (the system fonts take over). Before this, every page load reached unpkg and Google from the owner's address. A compromised unpkg would have run beside the key, and an unreachable one broke the whole UI.</li>
   <li><strong>An error is not a reply.</strong> After an <code>event: error</code> frame the client ignores the content chunk in which the agent echoes the error. It used to be saved as the assistant's turn and sent back as context.</li>
-  <li><strong>Web pushes are acked only when delivered</strong>, with bounded retries. A broadcast that reached 0 subscriptions leaves the records pending, for up to 10 cycles (5 min). After that they are acked with a warning, so one unreachable subscription cannot freeze the consumer. The records stay in the bell.</li>
+  <li><strong>Web pushes are acked only when delivered</strong>, with bounded retries. A broadcast that reached 0 subscriptions leaves the records pending until they are 12 hours old (§5BJ; before, 5 minutes). After that they are acked with a warning, so one unreachable subscription cannot freeze the consumer. The records stay in the bell.</li>
   <li><strong>Cache-bust:</strong> <code>app.js</code> 13.6 → 13.7 (with <code>matrix_graph.js</code>, which moves with it) and <code>style.css</code> 6.4 → 6.5. Without the bump, a browser that had loaded the page before kept the old <code>app.js</code> for a year, and none of these fixes reached it.</li>
   <li><strong>The turn caption follows this tab's own turn.</strong> Every corridor header seen since send is remembered as <code>{tag, rid8}</code>. The caption adopts the one whose id matches the <code>X-Request-ID</code> the proxy returned.</li>
   <li>Open, the operator's call: the server binds <code>0.0.0.0:8080</code>. Scanners reached it from the internet before 09-25 (the key held). Binding to localhost and the tailnet address would close it, but the uConsole reaches <code>:8080</code> directly over the tailnet.</li>

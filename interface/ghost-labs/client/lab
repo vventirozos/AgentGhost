@@ -8,6 +8,7 @@
     lab sh [LAB] [MEMBER]       interactive shell (bash -l) in a member
     lab psql [LAB] [-- ARGS]    psql in the lab's postgres member
     lab keep LAB NAME           keep the lab: a lasting database reachable from this Mac
+    lab secret APP NAME         set a secret of a kept app (asks for the value, restarts the app)
     lab rm LAB [--kept]         destroy (a kept lab needs --kept and drops its data)
 
 LAB may be the full id (lab_1a2b3c4d), its hex part, or a unique prefix of either; omitted, the
@@ -21,6 +22,7 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import re
@@ -39,6 +41,9 @@ LAUNCHER = Path.home() / "Data/AI/bin/start-ghost-agent.sh"
 KEEPALIVE_S = 300
 PG_IMAGES = ("ghost-lab/pg:", "ghost-lab/patroni:")
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")      # the service's app name rule
+
+
+SECRET_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")     # the service's secret name rule
 
 
 class LabCliError(Exception):
@@ -256,9 +261,13 @@ def cmd_sh(api: Api, args, runner=subprocess.call) -> int:
 
 
 def cmd_psql(api: Api, args, runner=subprocess.call) -> int:
-    lab_id = resolve(api, args.lab)
+    lab_ref, extra = args.lab, list(args.psql_args or [])
+    if lab_ref and lab_ref.startswith("-"):                  # `lab psql -c …`: psql's own option, no lab named
+        lab_ref, extra = None, [lab_ref] + extra
+    if extra and extra[0] == "--":                           # only the separator: a later `--` is psql's
+        extra = extra[1:]
+    lab_id = resolve(api, lab_ref)
     member = pick_member(api.call("GET", f"/v1/labs/{lab_id}"), None, postgres=True)
-    extra = [a for a in (args.psql_args or []) if a != "--"]
     return run_interactive(api, lab_id, exec_argv(ssh_host(), lab_id, member,
                                                    ["bash", "-lc", 'exec psql "$@"', "psql"] + extra), runner)
 
@@ -276,6 +285,30 @@ def cmd_keep(api: Api, args, out=print) -> int:
         host, _, port = str(app["address"]).rpartition(":")
         out(f"from this Mac: psql -h {host} -p {port} -U postgres   (password: lab)")
     out("note: data loaded BEFORE the keep is not carried over — load it now.")
+    return 0
+
+
+def cmd_secret(api: Api, args, out=print, ask=getpass.getpass, stdin=None) -> int:
+    """Set one secret of a kept app of ANY project (the agent names secrets, only the owner gives values)."""
+    if not SECRET_RE.match(args.name):
+        raise LabCliError("NAME: capital letters, digits and '_', like API_KEY")
+    kept = [x for x in api.call("GET", "/v1/labs").get("labs") or [] if x.get("lifetime") == "kept"]
+    apps = {}
+    for x in kept:
+        a = api.call("GET", f"/v1/labs/{x['lab_id']}").get("app")
+        if isinstance(a, dict) and a.get("name"):
+            apps.setdefault(a["name"], []).append(x["lab_id"])
+    ids = apps.get(args.app) or []
+    if len(ids) != 1:
+        raise LabCliError(f"{len(ids)} kept labs run an app named {args.app!r}: {', '.join(ids)}" if ids else
+                          f"no kept app named {args.app!r}; there are: {', '.join(sorted(apps)) or 'none'}")
+    stdin = sys.stdin if stdin is None else stdin
+    value = ask(f"value of {args.name} for {args.app} (not shown): ") if stdin.isatty() else stdin.read().rstrip("\n")
+    if not value:
+        raise LabCliError("empty value: nothing was changed")
+    res = api.call("PUT", f"/v1/labs/{ids[0]}/secrets", {"secret_values": {args.name: value}}, timeout=300)
+    state = (res.get("app") or {}).get("state") if isinstance(res.get("app"), dict) else None
+    out(f"{args.name} is set for {args.app}" + (f"; the app is {state} now" if state else ""))
     return 0
 
 
@@ -317,6 +350,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("keep", help="keep a lab as a lasting database")
     p.add_argument("lab")
     p.add_argument("name")
+    p = sub.add_parser("secret", help="set a secret of a kept app")
+    p.add_argument("app")
+    p.add_argument("name")
     p = sub.add_parser("rm", help="destroy a lab")
     p.add_argument("lab")
     p.add_argument("--kept", action="store_true")
@@ -324,7 +360,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None, api: Optional[Api] = None) -> int:
-    args = build_parser().parse_args(argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["psql"]:
+        # argparse drops a `--` and then reads what follows as LAB: psql's arguments are taken as they stand
+        args = argparse.Namespace(cmd="psql", lab=argv[1] if len(argv) > 1 and argv[1] != "--" else None,
+                                  psql_args=argv[2:] if len(argv) > 1 and argv[1] != "--" else argv[1:])
+        if args.lab in ("-h", "--help"):
+            build_parser().parse_args(argv)
+    else:
+        args = build_parser().parse_args(argv)
     try:
         api = api or Api(labs_base(), labs_key())
         if args.cmd == "pg":
@@ -349,6 +393,8 @@ def main(argv=None, api: Optional[Api] = None) -> int:
             return cmd_psql(api, args)
         if args.cmd == "keep":
             return cmd_keep(api, args)
+        if args.cmd == "secret":
+            return cmd_secret(api, args)
         if args.cmd == "rm":
             return cmd_rm(api, args)
     except LabCliError as e:

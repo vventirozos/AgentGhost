@@ -1,4 +1,4 @@
-import * as matrixGraphFace from './matrix_graph.js?v=19.49';
+import * as matrixGraphFace from './matrix_graph.js?v=19.51';
 import { initEffortSelector, effortForPayload } from './effort.js?v=1.5';   // §4RB
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
@@ -443,7 +443,6 @@ let currentSpeechHold = false;
 // The text of the turn this tab most recently sent — the only identifier
 // available when durable sessions are off. See `_resolveOwnTurnId`.
 let _lastSentUserText = '';
-let currentThinkingInterval = null;
 // When this turn was SENT (ms). The clock under the bubble counts from it, and
 // the in-flight handle carries it, so a reattach after the phone suspended the
 // page (or iOS reloaded it) keeps counting instead of restarting at 0:00.
@@ -536,6 +535,7 @@ if ('serviceWorker' in navigator && (!isIOS || isStandalonePWA)) {
 // system bubble; the swap then reloads the page — after the current turn
 // if one is running.
 let _swReloadPending = false;
+let _swOffer = null;       // the offer on screen: what empties the log puts it back (_keepUpdateOffer)
 function _watchServiceWorkerUpdates(reg) {
     if (!reg) return;
     if (reg.waiting && navigator.serviceWorker.controller) _offerServiceWorkerUpdate(reg);
@@ -558,7 +558,12 @@ function _watchServiceWorkerUpdates(reg) {
         location.reload();
     });
 }
+function _keepUpdateOffer() {
+    if (_swOffer && !_swOffer.isConnected) chatLog.appendChild(_swOffer);
+    return !!_swOffer;
+}
 function _offerServiceWorkerUpdate(reg) {
+    if (_swOffer) return _swOffer;      // a newer worker replaces the waiting one; the button takes what waits then
     const div = addMessage('system', 'A new version of the console is ready.');
     if (!div) return;
     const btn = document.createElement('button');
@@ -574,6 +579,7 @@ function _offerServiceWorkerUpdate(reg) {
     });
     div.appendChild(document.createTextNode(' '));
     div.appendChild(btn);
+    _swOffer = div;
     return div;
 }
 // Messages FROM the worker: a rotated push subscription needs the API key
@@ -623,44 +629,101 @@ function _b64urlToUint8(base64url) {
     return Uint8Array.from(raw, (c) => c.charCodeAt(0));
 }
 
-async function ensurePushSubscription() {
-    try {
-        if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
-        if (isIOS && !isStandalonePWA) return;   // Safari tab: no push context
-        if (Notification.permission !== 'granted') return;
-        const res = await fetch('/api/push/vapid');
-        if (!res.ok) return;
-        const { enabled, key } = await res.json();
-        if (!enabled || !key) return;
-        const registration = await navigator.serviceWorker.ready;
-        let sub = await registration.pushManager.getSubscription();
-        // VAPID rotation: a subscription bound to a RETIRED server key
-        // looks alive on both ends (server upserts it forever, pushes
-        // fail 401/403) and never delivers again. Compare and re-bind.
-        if (sub && sub.options && sub.options.applicationServerKey) {
-            const cur = new Uint8Array(sub.options.applicationServerKey);
-            const want = _b64urlToUint8(key);
-            const same = cur.length === want.length
-                && cur.every((v, i) => v === want[i]);
-            if (!same) {
-                try { await sub.unsubscribe(); } catch (e) { /* re-bind anyway */ }
-                sub = null;
-            }
-        }
-        if (!sub) {
-            sub = await registration.pushManager.subscribe({
-                userVisibleOnly: true,
-                applicationServerKey: _b64urlToUint8(key),
-            });
-        }
-        await fetch('/api/push/subscribe', {
+//
+// `_pushState` is what the bell says: 'on' only when the server took this
+// device's subscription and the last alert to THIS address got through
+// (`last`; an older server gives only `delivery`, for all devices together),
+// 'untried' when none was sent to it yet, 'off' with the reason.
+let _pushState = { state: 'unknown', why: '' };
+let _pushRun = null;                                  // one run at a time
+const PUSH_RENEWED_KEY = 'ghost.push.renewed';        // when this browser last replaced a refused subscription
+const PUSH_RENEW_MS = 24 * 60 * 60 * 1000;
+const PUSH_READY_MS = 10000;
+function ensurePushSubscription(test = false) {
+    if (_pushRun && !test) return _pushRun;           // the running one answers this too
+    const run = Promise.resolve(_pushRun).then(() => _subscribeForPush(test === true))
+        .catch((e) => {
+            console.warn('Push subscription unavailable:', e);
+            return { state: 'off', why: String((e && e.message) || e) };
+        })
+        .then((got) => {
+            if (_pushRun === run) _pushRun = null;
+            if (got) _pushState = got;
+            window.GhostCore?.events?.dispatchEvent(new CustomEvent('push-state'));
+            return _pushState;
+        });
+    _pushRun = run;
+    return run;
+}
+
+// null = there is nothing to subscribe here (no permission, no push).
+async function _subscribeForPush(test) {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) return null;
+    if (isIOS && !isStandalonePWA) return null;       // Safari tab: no push context
+    if (Notification.permission !== 'granted') return null;
+    const res = await fetch('/api/push/vapid', { signal: _timeoutSignal(20000) });
+    if (!res.ok) throw await _httpError(res);
+    const { enabled, key, delivery } = await res.json();
+    if (!enabled || !key) return { state: 'off', why: 'The server has no working key for them.' };
+    const want = _b64urlToUint8(key);
+    // `ready` waits for ever when the worker cannot start
+    const worker = await Promise.race([navigator.serviceWorker.ready,
+        new Promise((done) => { setTimeout(done, PUSH_READY_MS, null); })]);
+    if (!worker) return { state: 'off', why: 'The part of the page that receives them did not start. Reload the page.' };
+    const manager = worker.pushManager;
+    const post = async (sub, asTest) => {
+        const r = await fetch('/api/push/subscribe', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ subscription: sub.toJSON() }),
+            body: JSON.stringify({ subscription: sub.toJSON(), ...(asTest ? { test: true } : {}) }),
+            signal: _timeoutSignal(20000),
         });
-    } catch (e) {
-        console.warn('Push subscription unavailable:', e);
+        if (!r.ok) throw await _httpError(r);
+        return r.json().catch(() => ({}));
+    };
+    // A fresh address in place of `old`; the server forgets the old one.
+    const renew = async (old) => {
+        const endpoint = old.endpoint;
+        try { await old.unsubscribe(); } catch (e) { /* re-bind anyway */ }
+        if (endpoint) {
+            await fetch('/api/push/unsubscribe', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ endpoint }),
+                signal: _timeoutSignal(20000),
+            }).catch(() => {});
+        }
+        return manager.subscribe({ userVisibleOnly: true, applicationServerKey: want });
+    };
+    let sub = await manager.getSubscription();
+    if (!sub) {
+        sub = await manager.subscribe({ userVisibleOnly: true, applicationServerKey: want });
+    } else {
+        // VAPID rotation: a subscription bound to a RETIRED server key looks
+        // alive on both ends and never delivers again. Compare and re-bind.
+        const bound = sub.options && sub.options.applicationServerKey;
+        const cur = bound ? new Uint8Array(bound) : null;
+        const retired = !!cur && !(cur.length === want.length && cur.every((v, i) => v === want[i]));
+        if (retired) sub = await renew(sub);
     }
+    let got = await post(sub, test);
+    if (got.test) {
+        if (got.test.sent === false && got.test.stale === true) got = await post(await renew(sub), true);
+        if (got.test && got.test.sent) return { state: 'on', why: '' };
+        // refused a moment ago: another address today would only hide it
+        safeStorage.set(PUSH_RENEWED_KEY, String(Date.now()));
+        return { state: 'off', why: String((got.test && got.test.reason) || '') };
+    }
+    const refused = (g) => (g.last ? g.last === 'refused' : delivery === 'refused');
+    // The key fits and the push service still refuses: a new address is the
+    // one repair this page has. Once a day at most, for the fault may be the
+    // server's.
+    if (refused(got) && Date.now() - (Number(safeStorage.get(PUSH_RENEWED_KEY)) || 0) > PUSH_RENEW_MS) {
+        safeStorage.set(PUSH_RENEWED_KEY, String(Date.now()));
+        got = await post(await renew(sub), false);
+    }
+    if (refused(got)) return { state: 'off', why: 'The push service refused the last one.' };
+    return { state: got.last === 'unknown' ? 'untried' : 'on', why: '' };
 }
 
 // Permission is asked from an EXPLICIT control (the bell panel's
@@ -685,7 +748,8 @@ function pushPermissionState() {
 }
 
 // The user gesture that unlocks the OS prompt; resolves to the resulting
-// permission. Subscribes for push on a grant.
+// permission. Subscribes for push on a grant, and one alert goes out at once
+// (`test`): the owner sees whether they get through.
 async function requestNotificationPermission() {
     const st = pushPermissionState();
     if (!st.supported) return st.permission;
@@ -700,7 +764,7 @@ async function requestNotificationPermission() {
     } catch (e) {
         console.error('Notification permission error:', e);
     }
-    if (result === 'granted') ensurePushSubscription();
+    if (result === 'granted') await ensurePushSubscription(true);
     return result || Notification.permission;
 }
 
@@ -1309,6 +1373,7 @@ function decorateCodeBlocks(root) {
 // billboard: a hairline wordmark, a rule, and one line of orientation.
 function renderEmptyStateHero() {
     if (!chatLog) return;
+    if (typeof _keepUpdateOffer === 'function' && _keepUpdateOffer()) return;   // the offer stands where the hero would
     // Don't stack heroes if one's already there.
     if (chatLog.querySelector('.empty-hero')) return;
 
@@ -1367,7 +1432,8 @@ const _PURIFY_CONFIG = {
     FORBID_TAGS: ['form', 'button', 'select', 'textarea', 'option',
                   'picture', 'source', 'video', 'audio', 'track',
                   'image', 'use', 'feimage', 'object', 'embed', 'iframe',
-                  'link', 'meta', 'base'],
+                  'link', 'meta', 'base',
+                  'style'],          // it restyles the whole page, and its url() is fetched
     FORBID_ATTR: ['action', 'formaction', 'srcset', 'poster', 'background',
                   'style', 'ping', 'xlink:href'],
 };
@@ -1902,6 +1968,7 @@ function _truncateToUserTurn(idx, send) {
             if (!cutting && node.dataset && Number(node.dataset.hidx) >= at) cutting = true;
             if (cutting) node.remove();
         }
+        if (typeof _keepUpdateOffer === 'function') _keepUpdateOffer();
     }
     chatHistory = chatHistory.slice(0, at);
     saveChatState();
@@ -1925,10 +1992,42 @@ function retryLastTurn() {
     return _truncateToUserTurn(chatHistory.length - 1, true);
 }
 
+// The page's toasts live in workspace.js, which loads after this file.
+function _toast(text, kind) {
+    if (typeof window.__ghostWorkspace?.toast === 'function') window.__ghostWorkspace.toast(text, kind);
+    else console.warn('[Ghost] ' + text);
+}
+const BUSY_TEXT = 'Wait for the current turn to finish first';     // the words sessions.js uses
+
+// Before a Retry sends: does the first request still run, or did its reply
+// arrive unseen? Then sending again would do the work twice. True = send.
+// `lost` = this page never saw how the request ended (a connection error); a
+// stopped or failed one is retried even though the session holds its remains.
+async function _retryMaySend(sid, lost) {
+    if (!sid) return true;                       // no session: nothing to ask about
+    try {
+        const res = await fetch('/api/turns', { signal: _timeoutSignal(8000) });
+        const turns = res.ok ? (await res.json()).turns || [] : [];
+        if (!_sessionStillCurrent(sid) || isProcessingRequest) return false;
+        const runs = turns.some((t) => t.session_id === sid && (t.running || t.queued) && !t.cancelled);
+        if (!runs && lost) {
+            const copy = await fetch(`/api/sessions/${encodeURIComponent(sid)}`, { signal: _timeoutSignal(8000) });
+            const msgs = copy.ok ? (await copy.json()).messages || [] : [];
+            if (!_sessionStillCurrent(sid) || isProcessingRequest) return false;
+            const adopted = msgs.length ? _reconcileWithLocal(msgs, chatHistory) : chatHistory;
+            const last = adopted[adopted.length - 1];
+            if (!(last && last.role === 'assistant' && _adoptionChanges(adopted, chatHistory))) return true;
+        } else if (!runs) return true;
+    } catch (e) { return true; }                 // nobody answers: the send reports that itself
+    // it runs (the recovery waits for it) or it is finished (the recovery shows it)
+    reconcileFromSession(sid, null);
+    return false;
+}
+
 // A system bubble with a Retry button — for the turn outcomes that leave
 // the user with nothing to do but retype: Stop, a network error, an error
 // frame from the agent. `retryLastTurn` re-checks isProcessing at click.
-function addRetryableSystemMessage(text) {
+function addRetryableSystemMessage(text, lost = false) {
     const div = addMessage('system', text);
     if (!div) return div;
     const btn = document.createElement('button');
@@ -1936,12 +2035,16 @@ function addRetryableSystemMessage(text) {
     btn.className = 'msg-retry-btn';
     btn.textContent = 'Retry';
     btn.setAttribute('aria-label', 'Retry the last message');
-    btn.addEventListener('click', (ev) => {
+    btn.addEventListener('click', async (ev) => {
         ev.stopPropagation();
+        if (btn.disabled) return;
+        if (speakReplies) unlockAudio();         // while the click still counts as a gesture
+        btn.disabled = true;
+        let send;
+        try { send = await _retryMaySend(_queuedSid(), lost); } finally { btn.disabled = false; }
+        if (!send) return;
         const r = retryLastTurn();
-        if (!r.ok && typeof window.__ghostWorkspace?.toast === 'function') {
-            window.__ghostWorkspace.toast(r.reason, 'error');
-        }
+        if (!r.ok) _toast(r.reason, 'error');
     });
     div.appendChild(document.createTextNode(' '));
     div.appendChild(btn);
@@ -2552,6 +2655,7 @@ function _isQuotaError(name) {
 }
 let _quotaWarned = false;
 function saveChatState() {
+    if (typeof updateWorkspaceBtnState === 'function') updateWorkspaceBtnState();   // Save follows the history, whoever changed it
     const key = _historyKey();
     if (safeStorage.set(key, JSON.stringify(chatHistory))) return true;
     if (!_isQuotaError(safeStorage.lastError)) return false;   // private mode etc.
@@ -2561,8 +2665,7 @@ function saveChatState() {
         const msg = ok
             ? 'Browser storage is full: older messages and inline images are kept only on the server now.'
             : 'Browser storage is full: this conversation is not being saved locally (the server copy is unaffected).';
-        if (typeof window.__ghostWorkspace?.toast === 'function') window.__ghostWorkspace.toast(msg, 'error');
-        else console.warn('[Ghost] ' + msg);
+        _toast(msg, 'error');
     }
     return ok;
 }
@@ -2612,6 +2715,7 @@ function renderHistoryToLog(history) {
                 }
             }
         }
+        if (typeof _keepUpdateOffer === 'function') _keepUpdateOffer();
         decorateMessageActions();
         scrollToBottom();
         if (typeof attachRenderButtons === 'function') attachRenderButtons();
@@ -2855,6 +2959,7 @@ function _scheduleReconcilePoll(sid, handle) {
         addMessage('system', 'Gave up waiting for this turn. If it finished, '
             + 'switching sessions and back will show the reply.');
         stopTurnTicker();
+        if (typeof _endSteps === 'function') _endSteps();
         clearInflightHandle(handle);
         _reconcileAnnounced = false;
         _reconcileTries = 0;
@@ -2903,6 +3008,21 @@ function _endRecoveryForNewTurn(silent = false) {
     if (!silent) addMessage('system', 'Stopped waiting for the earlier reply — if it finished, it '
         + (elsewhere ? 'appears when you switch back to that session.'
                      : 'appears when you switch to this session again.'));
+}
+
+// What the recovery ends with. "Recovered" only when a whole reply stands at
+// the end: a question without one, or the agent's note of a cut reply
+// (STREAM_CUT_NOTE in api/routes.py), is said, with a Retry.
+function _sayRecoveryEnded(changed) {
+    const last = chatHistory[chatHistory.length - 1];
+    if (last && last.role === 'user') {
+        addRetryableSystemMessage('The previous request could not be recovered: your last message has no reply.', true);
+    } else if (last && /_\(Reply cut off: [^)]*\)_\s*$/.test(_historyEntryText(last) || '')) {
+        addRetryableSystemMessage('The connection was lost and the reply was cut off before its end.', true);
+    } else {
+        addMessage('system', changed ? 'Recovered the reply that finished while you were away.'
+            : 'The previous request could not be recovered.');
+    }
 }
 
 async function reconcileFromSession(sid, handle) {
@@ -2984,11 +3104,11 @@ async function reconcileFromSession(sid, handle) {
                     chatHistory = mergeClientLabelKeys(adopted);
                     renderHistoryToLog(chatHistory);
                     saveChatState();
-                    addMessage('system', 'Recovered the reply that finished while you were away.');
+                    _sayRecoveryEnded(true);
                     _reconcileAnnounced = false;
                     _reconcileTries = 0;
                 } else {
-                    addMessage('system', 'The previous request could not be recovered.');
+                    _sayRecoveryEnded(false);
                     // Reset the budget on EVERY terminal exit, not only the
                     // successful one: a later recovery in the same page
                     // otherwise started with whatever was left and gave up
@@ -2997,7 +3117,7 @@ async function reconcileFromSession(sid, handle) {
                     _reconcileTries = 0;
                 }
             } else if (res.status === 404) {
-                addMessage('system', 'The previous request could not be recovered.');
+                _sayRecoveryEnded(false);
                 _reconcileAnnounced = false;
                 _reconcileTries = 0;
             } else {
@@ -3446,7 +3566,7 @@ function _lastCancelUndelivered() {
     return (d && Array.isArray(d.undelivered)) ? d.undelivered : [];
 }
 
-async function _cancelAgentTurn(reqId, sentText, hard) {
+async function _cancelAgentTurn(reqId, sentText) {
     _cancelAgentTurn.lastAnswer = null;
     const target = reqId || await _resolveOwnTurnId(sentText);
     if (!target) {
@@ -3454,16 +3574,13 @@ async function _cancelAgentTurn(reqId, sentText, hard) {
         // unrelated background turn.
         addMessage('system', '⚠ Stopped listening, but this tab could not '
             + 'identify its turn on the agent, so nothing was cancelled — it '
-            + 'may still be running. The turn panel (status strip) lists '
-            + 'in-flight turns and can cancel by id.');
+            + 'may still be running.');
         return false;
     }
-    const body = hard ? { request_id: target, hard: true }
-                      : { request_id: target };
     return fetch('/api/turn/cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ request_id: target }),
         // bounded (§4RZ r6a3): an unanswered cancel stalled the queued-message settle
         signal: AbortSignal.timeout(15000),
     }).then(async (res) => {
@@ -3477,7 +3594,7 @@ async function _cancelAgentTurn(reqId, sentText, hard) {
             addMessage('system', '⚠ Stop reached this tab but NOT the agent — '
                 + 'the turn is still running (' + (data.detail || data.error
                 || ('HTTP ' + res.status)) + '). Its reply will appear in this '
-                + 'session when it finishes; the turn panel can hard-cancel.');
+                + 'session when it finishes.');
         }
         return false;
     }).catch((e) => {
@@ -3999,7 +4116,6 @@ function _leftoverSeqs(info, texts) {
     if (info) info.typed.forEach((t, i) => slots.set(t, [...(slots.get(t) || []), info.typedSeq[i]]));
     return texts.map(t => { const s = slots.get(t); return s && s.length ? s.pop() : -1; });
 }
-function _isHoldWord(text) { return _holdWordIn(text) !== null; }
 function _holdNote(text, word) {
     return `'${word}' is a ${_STOP_WORD_RE.test(_foldText(text).trim()) ? 'stop' : 'hold'} word — never sent on its own.`;
 }
@@ -4514,6 +4630,7 @@ async function sendMessage(isResume = false, queuedText = null) {
         // left alone, the next reconcile would resurrect the cleared
         // transcript into the freshly minted session.
         clearInflightHandle();
+        currentTaskId = null;            // nor may a waiting reattach bring it back
         // Close the visualizer BEFORE revoking: it may be displaying one
         // of these blobs right now (blank preview + dead Download button
         // otherwise).
@@ -4604,7 +4721,6 @@ async function sendMessage(isResume = false, queuedText = null) {
         // description - icon`) — see the Turn status block above.
         startTurnTicker(currentAgentMessageDiv, currentTurnStartedAt);
         scrollToBottom();
-        currentThinkingInterval = null;
     } else {
         // Cross-reload resumes have no surviving bubble; same-page resumes
         // keep theirs (this is a no-op then). Reconnects are silent — the
@@ -4637,6 +4753,13 @@ async function sendMessage(isResume = false, queuedText = null) {
     // a resume this page holds no live record of (a reload) gets a fresh one
     if (resuming && !(_turnInfo.get(_turnGen) && !_turnInfo.get(_turnGen).ended)) _beginQueuedTurn();
     const _myGen = _turnGen;
+    // The connection to a running turn broke. Known by WHERE it failed (reading the reply, or asking for it
+    // again), never by the error's words: every browser has its own ("Load failed", "network error", …).
+    let _connectionLost = false;
+    const _lost = (err) => { _connectionLost = true; throw err; };       // (a Stop's AbortError has its own branch)
+    // The conversation this turn belongs to: it cannot change while the turn runs, but it can in the second
+    // between two attempts to reattach.
+    const _sid = window.__ghostSessionId || storedSessionId();
     try {
         // Deliberately omit `model`: the agent validates a supplied model
         // name against its single configured model and returns 404
@@ -4670,7 +4793,6 @@ async function sendMessage(isResume = false, queuedText = null) {
         // (which protects user messages but not assistant ones) then deleted
         // the reply the user was reading. `saveInflightHandle` has had this
         // exact fallback all along (R3 lens B).
-        const _sid = window.__ghostSessionId || storedSessionId();
         if (_sid) payload.session_id = _sid;
         currentChatController = new AbortController();
 
@@ -4683,7 +4805,7 @@ async function sendMessage(isResume = false, queuedText = null) {
             currentChunkIndex = 0;
             response = await fetch(`/api/chat/resume/${currentTaskId}?offset=0`, {
                 signal: currentChatController.signal
-            });
+            }).catch(_lost);
             setTimeout(scrollToBottom, 50);
         } else {
             // A genuinely NEW upstream turn (also reachable on a resume
@@ -4736,7 +4858,13 @@ async function sendMessage(isResume = false, queuedText = null) {
         _netResumeTries = 0;
 
         while (true) {
-            const { done, value } = await reader.read();
+            let _read;
+            try { _read = await reader.read(); } catch (err) {
+                // after the end marker the reply is whole: nothing was lost
+                if (streamSawDone && !(err && err.name === 'AbortError')) break;
+                _lost(err);
+            }
+            const { done, value } = _read;
             if (done) break;
             currentChunkIndex++;
 
@@ -4835,20 +4963,10 @@ async function sendMessage(isResume = false, queuedText = null) {
                     // the durable session and context for the next request.
                     if (streamHadError) continue;
                     if (chunkContent) {
-                        if (currentAccumulatedContent === "") {
-                            if (currentThinkingInterval) {
-                                clearInterval(currentThinkingInterval);
-                                currentThinkingInterval = null;
-                            }
-                            // The typing dots are NOT torn down here. The
-                            // first chunk of most replies opens a <think>
-                            // block, which the renderer strips — so tearing
-                            // the indicator down on the first CHUNK left an
-                            // EMPTY bubble for the whole reasoning phase.
-                            // _renderStreamingContent reveals the bubble on
-                            // the first VISIBLE character instead.
-                        }
-
+                        // The typing dots are NOT torn down here. The first
+                        // chunk of most replies opens a <think> block, which
+                        // the renderer strips: _renderStreamingContent reveals
+                        // the bubble on the first VISIBLE character instead.
                         _streamChars += chunkContent.length;
                         currentAccumulatedContent += chunkContent;
                         if (data.ghost && data.ghost.stream_prefix === true) {
@@ -4953,7 +5071,10 @@ async function sendMessage(isResume = false, queuedText = null) {
             _stampReqId(currentAgentMessageDiv, null);
         }
         if (typeof saveChatState === 'function') saveChatState();
-        if (typeof notifyUser === 'function') notifyUser("Response complete.");
+        if (typeof notifyUser === 'function') {
+            notifyUser(streamHadError ? 'The request failed.'
+                : streamStopped ? 'The request was stopped.' : 'Response complete.');
+        }
         // Delivery ack: proof that live JS rendered the reply. Without it
         // the server assumes the phone is locked and sends the reply-ready
         // push after the grace window.
@@ -4967,7 +5088,6 @@ async function sendMessage(isResume = false, queuedText = null) {
         if (typeof updateWorkspaceBtnState === 'function') updateWorkspaceBtnState();
     } catch (e) {
         if (e.name === 'AbortError') {
-            if (currentThinkingInterval) { clearInterval(currentThinkingInterval); currentThinkingInterval = null; }
             // Stop is ONE call now (2026-09-11): /api/chat/cancel tears
             // down the proxy relay AND cancels the agent's turn by the id
             // the proxy minted, answering {agent: {cancelled}}. Only when
@@ -5031,14 +5151,14 @@ async function sendMessage(isResume = false, queuedText = null) {
             } catch (err) { /* workspace modules not loaded */ }
         } else {
             _turnOutcome = 'unknown';    // §4RZ: a failed request — the page cannot tell how the turn ended
-            if (currentThinkingInterval) { clearInterval(currentThinkingInterval); currentThinkingInterval = null; }
 
-            const errMsg = e.message.toLowerCase();
             // §4PR: only a turn that EXISTS can be resumed. A POST that never
             // reached the server (proxy down, Wi-Fi off) has no task id, and
             // the silent branch dropped it with no message and no Retry.
-            if (currentTaskId && (errMsg.includes('load failed') || errMsg.includes('networkerror') || errMsg.includes('fetch'))) {
-                // Safari killed the fetch by suspending the tab. Resume
+            if (currentTaskId && _connectionLost) {
+                // The tab was suspended, the network went away, or the page is
+                // being reloaded (this runs in the page that goes: the handle
+                // must stay for the one that comes). Resume
                 // silently — no system bubble; the reply continuing is the
                 // only signal.
                 // ⚠ GUARDED RESUME. These two callbacks are the FOURTH
@@ -5055,6 +5175,15 @@ async function sendMessage(isResume = false, queuedText = null) {
                 const _resumeAttempt = () => {
                     if (!currentTaskId) { _settleLostTurns(); return; }   // resumed, or a recovery took it (§4RZ r6a2)
                     if (isProcessingRequest) return;     // the latch's job
+                    if (_sid && !_sessionStillCurrent(_sid)) {
+                        // Another conversation is open: this reply belongs to the
+                        // one that was left, and its saved copy shows it there.
+                        const _lh = readInflightHandle();
+                        if (_lh && _lh.taskId === currentTaskId) clearInflightHandle(_lh);
+                        currentTaskId = null;
+                        _settleLostTurns();
+                        return;
+                    }
                     // §4PR r4: a recovery already owns this turn (the
                     // visibility path found its stream gone); a resume here
                     // 404'd, cleared the recovery and offered a Retry that
@@ -5065,10 +5194,19 @@ async function sendMessage(isResume = false, queuedText = null) {
                         // are settled as unknown (the session copy shows
                         // them), never swept into the next turn
                         _settleQueuedTurn(_myGen, null, 'unknown');
+                        if (_sid) {
+                            // The agent may still be at it: its session copy
+                            // brings the reply once the server answers again.
+                            const _gh = readInflightHandle();
+                            currentTaskId = null;
+                            _netResumeTries = 0;
+                            reconcileFromSession(_sid, _gh);
+                            return;
+                        }
                         addMessage('system',
                             '⚠ Lost the connection to this turn and could ' +
                             'not reattach after 3 tries. The turn may still ' +
-                            'be running — reload to pick it up.');
+                            'be running.');
                         _netResumeTries = 0;
                         if (typeof _endSteps === 'function') _endSteps();      // §4UY S4: the list pulsed for ever after the give-up
                         // ⚠ RELEASE THE HANDLE. The 5s inflight heartbeat
@@ -5111,19 +5249,18 @@ async function sendMessage(isResume = false, queuedText = null) {
                     // (404 after a long lock). The agent may still finish or
                     // have finished it: hand over to the session recovery —
                     // a Retry here re-ran a completed turn.
-                    const _rsid = window.__ghostSessionId || storedSessionId();
                     const _rh = readInflightHandle();
                     currentTaskId = null;
-                    if (_rsid) {
+                    if (_sid) {
                         _turnStillLive = true;
                         _settleQueuedTurn(_myGen, null, 'unknown');   // §4RZ: the recovery owns the turn now
-                        setTimeout(() => reconcileFromSession(_rsid, _rh), 0);   // after `finally`
+                        setTimeout(() => reconcileFromSession(_sid, _rh), 0);   // after `finally`
                     } else {
-                        addRetryableSystemMessage(`Network Error: ${_m}`);
+                        addRetryableSystemMessage(`Network Error: ${_m}`, true);
                         clearInflightHandle();
                     }
                 } else {
-                    addRetryableSystemMessage(`Network Error: ${_m}`);
+                    addRetryableSystemMessage(`Network Error: ${_m}`, true);
                 }
                 _faceError(_m, 'network');
                 // The turn is abandoned client-side. If the agent finishes
@@ -5132,7 +5269,6 @@ async function sendMessage(isResume = false, queuedText = null) {
             }
         }
     } finally {
-        if (currentThinkingInterval) { clearInterval(currentThinkingInterval); currentThinkingInterval = null; }
         // (§4UT: the step list folds below, once the bubble's fate is known)
         // Cancel any throttled render still queued for a future frame —
         // otherwise it fires after this point and re-adds `streaming`.
@@ -5380,7 +5516,7 @@ function updateWorkspaceBtnState() {
 
 if (workspaceLoadBtn && workspaceUploadInput) {
     workspaceLoadBtn.addEventListener('click', () => {
-        if (isProcessingRequest) return;
+        if (isProcessingRequest) { _toast(BUSY_TEXT, 'error'); return; }
         // §4UK (operator 11-12): no confirmation dialog — loading opens a NEW session; this chat stays listed
         workspaceUploadInput.click();
     });
@@ -5390,7 +5526,8 @@ if (workspaceSaveBtn) {
     updateWorkspaceBtnState();
 
     workspaceSaveBtn.addEventListener('click', async () => {
-        if (isProcessingRequest || chatHistory.length === 0) return;
+        if (isProcessingRequest) { _toast(BUSY_TEXT, 'error'); return; }
+        if (chatHistory.length === 0) return;
         isProcessingRequest = true;
         activeFace.setWorkingState(true);
         // The composer must SHOW the busy state: without this the
@@ -5458,6 +5595,8 @@ if (workspaceUploadInput) {
         const file = e.target.files[0];
         if (!file) return;
         workspaceUploadInput.value = '';
+        // a held message may have started a turn while the file was being picked
+        if (isProcessingRequest) { _toast(BUSY_TEXT, 'error'); return; }
 
         isProcessingRequest = true;
         activeFace.setWorkingState(true);
@@ -5550,7 +5689,7 @@ const fileUploadInput = document.getElementById('file-upload-input');
 
 if (uploadBtn && fileUploadInput) {
     uploadBtn.addEventListener('click', () => {
-        if (isProcessingRequest) return;
+        if (isProcessingRequest) { _toast(BUSY_TEXT, 'error'); return; }
         fileUploadInput.click();
     });
 
@@ -5788,7 +5927,8 @@ function _sendVoice(text) {
 }
 
 async function confirmUploadAsk() {
-    if (!pendingUpload || isProcessingRequest) return;
+    if (!pendingUpload) return;
+    if (isProcessingRequest) { _toast(BUSY_TEXT, 'error'); return; }     // the sheet keeps the file and the question
     typedTurnSpeech();     // here, while the click still counts as a gesture
     const { file, storedName } = pendingUpload;
     const question = uploadAskInput ? uploadAskInput.value : '';
@@ -5841,7 +5981,7 @@ if (uploadAskModal) {
 
 if (downloadBtn) {
     downloadBtn.addEventListener('click', () => {
-        if (isProcessingRequest) return;
+        if (isProcessingRequest) { _toast(BUSY_TEXT, 'error'); return; }
         const filename = prompt("Enter the exact filename to download from the sandbox:");
         if (filename && filename.trim() !== '') {
             addMessage('system', `Starting download for ${filename}...`);
@@ -7865,31 +8005,23 @@ if (micBtn) {
 // ═══════════════════════════════════════════════════════════════
 window.GhostCore = {
     events: new EventTarget(),
-    addMessage,
-    renderMarkdown,
     renderHistoryToLog,
-    decorateCodeBlocks,
-    decorateTables,
     decorateMessageActions,
-    attachRenderButtons,
     stripInternalTags: _stripInternalTags,
     safeStorage,
-    scrollToBottom,
     renderEmptyStateHero,
-    dismissEmptyStateHero,
     activeFace,
     stopTTS,
     toggleBargeIn: _toggleBargeIn,
     endVoiceSession: _endVoiceSession,
-    sendMessage,
     // Cancel THIS TAB's turn (resolving its request id first). Exposed so
     // the palette can stop a turn without the blind "whatever holds the
     // semaphore" cancel it used to issue (R3 lens B).
-    cancelOwnTurn: (hard) => {
+    cancelOwnTurn: () => {
         _heldWords.forget();
         _endVoiceSession();
         if (currentChatController) { try { currentChatController.abort(); } catch (e) {} }
-        return _cancelAgentTurn(currentReqId, _lastSentUserText, hard);
+        return _cancelAgentTurn(currentReqId, _lastSentUserText);
     },
     getChatHistory: () => chatHistory,
     // A session load sets the identity first, then the history: the token
@@ -7930,15 +8062,16 @@ window.GhostCore = {
     localHistoryKeys,
     resendFromIndex: (idx) => _truncateToUserTurn(idx, true),
     editFromIndex: (idx) => _truncateToUserTurn(idx, false),
-    retryLastTurn,
     // Lock-screen alerts row in the bell panel.
     pushPermissionState,
+    pushState: () => _pushState,
+    checkPush: () => ensurePushSubscription(),
     requestNotificationPermission,
     elements: { chatLog, chatInput, logToggleBtn },
     toggleLogConsole: () => { if (logToggleBtn) logToggleBtn.click(); },
 };
 
-import('./workspace.js?v=9.18').catch(e => {
+import('./workspace.js?v=9.20').catch(e => {
     // ⚠ VISIBLE, not console-only. This module owns the sessions rail, and
     // with it `window.__ghostSessionId` — so when it fails to load, every
     // turn silently reverts to CLIENT-CARRIED history: no durable session,

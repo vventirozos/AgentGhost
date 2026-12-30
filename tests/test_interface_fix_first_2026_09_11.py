@@ -183,9 +183,9 @@ function decorateCodeBlocks() {{}}
         assert out == [True, False, False]
 
     def test_first_chunk_no_longer_tears_down_the_indicator(self, app_js_nc):
-        """The old site: `if (currentAccumulatedContent === "")` removed
-        `.thinking` and cleared textContent. Both must be gone from there."""
-        i = app_js_nc.index('if (currentAccumulatedContent === "") {')
+        """The old site, just before the chunk is added, removed `.thinking` and
+        cleared textContent. Both must be gone from there."""
+        i = app_js_nc.index('_streamChars += chunkContent.length;') - 300
         window = app_js_nc[i:i + 600]
         assert "classList.remove('thinking')" not in window
         assert 'textContent = ""' not in window
@@ -300,11 +300,12 @@ const made = [];
 function addMessage(role, text) { const d = _el('div'); d.role = role; d.textContent = text; made.push(d); return d; }
 const retried = [];
 function retryLastTurn() { retried.push(1); return { ok: true }; }
+const speakReplies = false; const _queuedSid = () => null; const _retryMaySend = async () => true;
 globalThis.window = {};
-""" + fn.replace("btn.addEventListener('click',", "btn.onclick = ("), """(() => {
+""" + fn.replace("btn.addEventListener('click',", "btn.onclick = ("), """await (async () => {
             const d = addRetryableSystemMessage('Network Error: x');
             const btn = d.children.find(c => c.tag === 'button');
-            btn.onclick({ stopPropagation() {} });
+            await btn.onclick({ stopPropagation() {} });
             return { role: d.role, label: btn.textContent, retried: retried.length };
         })()""")
         assert out == {"role": "system", "label": "Retry", "retried": 1}
@@ -317,10 +318,10 @@ globalThis.window = {};
         assert "'Regenerate'" in body and "'Edit & resend'" in body
         assert "!Core.isProcessing()" in body, "the menu offers a cut mid-turn"
 
-    def test_core_exports_the_three_entry_points(self, app_js_nc):
+    def test_core_exports_the_entry_points(self, app_js_nc):
         i = app_js_nc.index("window.GhostCore = {")
         core = app_js_nc[i:]
-        for name in ("resendFromIndex:", "editFromIndex:", "retryLastTurn,"):
+        for name in ("resendFromIndex:", "editFromIndex:"):
             assert name in core, name
 
 
@@ -742,10 +743,10 @@ class TestStopIsOneCall:
 # ═══════════════════════════════════════════════════════════════════════════
 
 def test_touched_modules_bumped(index_html, app_js):
-    assert "app.js?v=19.49" in index_html and "style.css?v=9.5" in index_html   # 9.4: §4UY step list
-    assert "workspace.js?v=9.18" in app_js and "matrix_graph.js?v=19.49" in app_js
+    assert "app.js?v=19.51" in index_html and "style.css?v=9.5" in index_html   # 9.4: §4UY step list
+    assert "workspace.js?v=9.20" in app_js and "matrix_graph.js?v=19.51" in app_js
     ws = (_STATIC / "workspace.js").read_text(encoding="utf-8")
-    assert "notifications.js?v=7.2" in ws
+    assert "notifications.js?v=7.4" in ws
 
 
 # 2026-10-24: streaming jitter. #chat-log has `scroll-behavior: smooth`, so a

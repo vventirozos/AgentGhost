@@ -324,7 +324,7 @@ def test_description_says_what_persists_and_how_deploy_runs():
     d = L.LAB_TOOL_DEFINITION["function"]["description"]
     for want in ("ONLY /data survives a deploy and is backed up", "data_seed", "params.requirements",
                  "{pip, apt}", "health {http", "$PORT", "DATA_DIR=/data", "owner origin", "static-site", "node-app",
-                 "python-pg", ".deployignore", "params.subdir", "npm ci", "rolled back automatically",
+                 "python-pg", ".deployignore", "\"subdir\": \"dist\"", "npm ci", "rolled back automatically",
                  "params.members"):
         assert want in d, want
     assert "the owner's call only" not in d and "python3 -I -m http.server" not in d

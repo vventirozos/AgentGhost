@@ -103,7 +103,7 @@ def _consts(app_js):
 class TestRecoveryPathReconciles:
     def _run(self, app_js, server_msgs, local_msgs):
         fn = _helpers(app_js, "_msgKey", "_lcsPairs", "toWireMessage",
-                      "_reconcileWithLocal", "_adoptionChanges", "_reconcileBlocked", "reconcileFromSession")
+                      "_reconcileWithLocal", "_adoptionChanges", "_reconcileBlocked", "_historyEntryText", "_sayRecoveryEnded", "reconcileFromSession")
         pre = f"""
 let isProcessingRequest = false, _reconcileAnnounced = false, _reconcileTries = 0;
 let _reconcileHandle = null, _reconcileGen = 0, _reconcileRunning = 0, _reconcileSid = null;   // §4PR
@@ -117,6 +117,7 @@ function clearInflightHandle(h) {{ cleared.push(h || null); }}
 function _scheduleReconcilePoll() {{}}
 function ensureAgentBubbleForResume() {{}}
 function addMessage(role, text) {{ said.push(text); }}
+const addRetryableSystemMessage = (text) => said.push(text);
 function renderHistoryToLog(h) {{ painted.push(h.map(m => m.content)); }}
 function saveChatState() {{}}
 function mergeClientLabelKeys(m) {{ return m; }}
@@ -140,7 +141,8 @@ globalThis.fetch = async (url) => {{
             "[{role:'user',content:'q1'},{role:'assistant',content:'a1'},{role:'user',content:'the failed one'}]")
         assert out["hist"] == ["q1", "a1", "late", "the failed one"], out
         assert out["painted"], "the recovered reply was never painted"
-        assert any("Recovered" in s for s in out["said"]), out["said"]
+        # §5BJ: the page said "Recovered the reply" here, under a question that has none
+        assert out["said"] == ["The previous request could not be recovered: your last message has no reply."]
 
     def test_a_missed_reply_is_adopted(self, app_js):
         out = self._run(
@@ -347,7 +349,7 @@ class TestFallbackAndQuota:
         src = (_STORAGE_SHIM.replace("_mkStorage(0);\nglobalThis.sessionStorage", f"_mkStorage({quota_at});\nglobalThis.sessionStorage")
                + _consts(app_js)
                + _helpers(app_js, "storedSessionId", "_historyKey", "_slimHistoryForStorage",
-                          "_isQuotaError", "saveChatState"))
+                          "_isQuotaError", "_toast", "saveChatState"))
         return eval_js(src + f"""
 const LOCAL_HISTORY_MAX = 2;
 const activeFace = {{}};      // 2026-09-11: saveChatState also feeds the conversation form
@@ -510,7 +512,7 @@ class TestStaticDelivery:
 
 
 def test_touched_modules_bumped(index_html, app_js):
-    assert "app.js?v=19.49" in index_html
-    assert "workspace.js?v=9.18" in app_js and "matrix_graph.js?v=19.49" in app_js
+    assert "app.js?v=19.51" in index_html
+    assert "workspace.js?v=9.20" in app_js and "matrix_graph.js?v=19.51" in app_js
     ws = (_STATIC / "workspace.js").read_text(encoding="utf-8")
     assert "sessions.js?v=7.15" in ws

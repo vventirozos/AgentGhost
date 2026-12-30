@@ -29,7 +29,7 @@ The agent side needs `GHOST_LABS_HOST=http://<tailnet IP>:8700` and the key from
 `exec_default_timeout_s: 120`, `exec_max_timeout_s: 1800`, `output_cap_bytes: 262144`, `file_max_bytes: 20971520`,
 `address_pool: 10.89.0.0/16`, `gw_subnet: 10.88.0.0/24`, `api_subnet: 10.88.1.0/24`, `disk_floor_mb: 10240`,
 `ttl: {adhoc: {idle_s: 14400, max_s: 86400}, project: {idle_s: 43200, max_s: 259200}, probe: {idle_s: 1800, max_s: 7200}}`,
-`backup_keep: 7`, `crashloop: {max: 5, window_s: 600}`, `health_interval_s: 60`, `owner_grace_s: 1800` (still read, no longer used: §4XL), `ts_services: true`.
+`backup_keep: 7`, `crashloop: {max: 5, window_s: 600}`, `health_interval_s: 60`, `ts_services: true`. (`owner_grace_s` was removed; a file that still sets it loads.)
 
 ## Security model
 
@@ -73,6 +73,7 @@ curl "${H[@]}" -X POST $B/v1/labs/lab_1234abcd/exec -d '{"member":"pg1","cmd":"p
 curl "${H[@]}" $B/v1/labs/lab_1234abcd/jobs     # and /jobs/<job_id>?tail_bytes=65536 ; DELETE kills it
 #   a detached job is its process group: when the command ends, the rest of the group is ended before the exit code is written
 curl "${H[@]}" -X PUT $B/v1/labs/lab_1234abcd/files -d '{"member":"pg1","path":"/root/x.sql","content_b64":"...","mode":"0644"}'
+#   a path that is a folder (or ends in /) needs "name":"x.sql": the file goes inside it. See "Files" below
 curl "${H[@]}" "$B/v1/labs/lab_1234abcd/files?member=pg1&path=/root/x.sql"
 curl "${H[@]}" -X POST $B/v1/labs/lab_1234abcd/members/pg2/isolate   # stop|start|restart|kill|pause|unpause|isolate|rejoin
 curl "${H[@]}" "$B/v1/labs/lab_1234abcd/logs?member=pg1&tail=200"
@@ -82,7 +83,7 @@ curl "${H[@]}" -X POST $B/v1/labs/lab_1234abcd/screenshot -d '{"member":"web1","
 curl "${H[@]}" $B/v1/labs/lab_1234abcd/spec
 curl "${H[@]}" -X DELETE $B/v1/labs/lab_1234abcd          # kept: ?include_kept=1 (&drop_data=1 after a final backup)
 curl "${H[@]}" -X DELETE "$B/v1/labs?owner=project:p1"   # disposable labs of an owner (+include_kept=1, owner only)
-curl "${H[@]}" -X POST $B/v1/gc                          # owner only: reap once + prune dangling images/build cache
+curl "${H[@]}" -X POST $B/v1/gc                          # owner only: reap once + clean this service's own old images and build cache
 # kept machines (owner origin only)
 curl "${H[@]}" -X POST $B/v1/labs/lab_1234abcd/keep -d '{"app":{"name":"chess","member":"app","cmd":"python3 app.py","port":8080,"health":{"http":"/"}},"secrets":["APP_KEY"],"data":"shared","lan":false}'
 curl "${H[@]}" -X POST $B/v1/labs/lab_1234abcd/deploy -d '{"archive_b64":"<tgz>","requirements":{"pip":["flask"],"build":"none"},"data_seed":["saves"]}'
@@ -109,6 +110,7 @@ lab new python-pg      # any template; --no-shell to only create
 lab ls | lab templates
 lab sh [LAB] [MEMBER]  # bash -l in a member;  lab psql [LAB] [-- ARGS]
 lab keep LAB NAME      # kept database, reachable over the tailnet (prints the psql line)
+lab secret APP NAME    # sets a secret of a kept app of any project: asks for the value (or reads it from a pipe)
 lab rm LAB [--kept]    # a kept lab needs --kept + its id typed, and drops its data
 ```
 
@@ -206,7 +208,7 @@ Reboot: `make itest-reboot-pre`, reboot, `make itest-reboot-post`.
 
 - `/screenshot` helper has **no default route** (it reaches lab members only). Pages that load resources from the internet
   render without them. Stricter than §11.19, chosen so the page can't make the helper fetch anything.
-- `Manager.create(pool="kept")` and the `pool` column remain from the removed rehearsal twin; no route uses them.
+- The `pool` column of the store is no longer read; it stays so that the version before can open the file after a rollback.
 - Daily backups run from the app supervisor; the first one happens on the first tick after `/keep`.
 - Export/import (§7, §11.17) is Phase E and not built yet.
 - A backup (daily, manual, pre-deploy, final) copies `/data` of every member; a restore's `pre_restore` snapshot
@@ -332,6 +334,27 @@ timeout uses the same helper and field. While a command that could not be killed
 "command running" mark and the command stays in the cancel list: a later cancel sends the same kill again. Each `cancelled[]` item carries `outcome`:
 `killed`, `not_killed`, `ended` (it ended by itself first) or `""` (no word within `CANCEL_CONFIRM_S`, 8 s).
 An older client ignores both fields. `/v1/health` `features` names `exec_cancel` and `member_ready`.
+
+## Files: what a put does (2026-12-30)
+
+The file is written whole beside its place under a name of its own (`.ghost-put-…`) and then moved, so a put that is cut
+off leaves the old file as it was. Docker loses the output of about one very short command in a hundred on a busy host
+(exit 0, nothing printed): such a question is asked up to three times, then 409 `not_ready`, and nothing was written.
+
+Links are followed inside the member (never onto the host: Docker resolves them in the container), and the link stays:
+`/app/app.db -> /data/app.db` is written on `/data`. `GET` follows them too.
+
+| the path is | with `name` | without `name` |
+|---|---|---|
+| a file, or nothing (its folder is made) | written there | written there |
+| a folder, or ends in `/` | written inside it as `name`; the answer's `path` says where | 400, naming the right path |
+| a folder that holds a folder called `name` | 400 | 400 |
+| a device, pipe, socket, a file with `/` behind it, links in a circle | 400 | 400 |
+
+`PUT .../tree`: a file where the member has a folder, or a folder where it has a file, refuses the whole put; a folder that
+is there keeps its owner and mode. Nothing is ever deleted by a put. `"published": false` in either answer: it went into a
+KEPT app's code folder, which the next deploy replaces; `/data` is not meant. A stopped or paused member: 409 `not_ready`.
+`/v1/health` `features` names `put_into_folder`; a build without it deletes the folder.
 
 ## Folders (§4UD F-C)
 
@@ -466,3 +489,33 @@ contents are redacted as in `GET /files`. `GET /files` of a directory now adds `
 - Health probe and restore step: see "Kept apps" above (K6, K1).
 - Tests: `tests/unit/test_4xl_fixes.py`; integration `test_kept.py` (410, `app_exists`, `not_keepable`) and
   `test_lifecycle.py` (owner-used lab) — written by reading, to be run on the labs host.
+
+## Fix round of 2026-12-30: what changed on the host
+
+- **A keep that stops halfway** (Docker error, restart) writes down the members still to build (`app.keep_left`). The same
+  keep, or an app start, deploy, config change or restore, goes on from there. A member whose container is gone is built
+  again by the same actions, on its own `/data`, with the code of the last deploy. A member that has a container is never
+  touched. A rebuild that stops halfway is written down too (`app.rebuild_left`: members, `app.rebuild_code`: the code): the
+  action answers with an error, and the next one goes on. A deploy does not need the old code to come back first.
+  A delete with `drop_data` that can take no final backup removes the lab and leaves the data volumes; for `data: fresh`
+  the answer names them, because no new keep uses them.
+- **Jobs.** `lost` only when the member is stopped or gone. Paused, restarting, or Docker not answering: 409 `not_ready`, and
+  the job goes on. `GET .../jobs` looks at the ones written down as running. A detached command whose `workdir` does not
+  exist is refused (400).
+- **iptables** is always called with `-w 5`. A check that failed is `firewall: unknown` in `/v1/health`: creates are still
+  refused ("could not be checked just now"), the rules are not rebuilt for it.
+- **A start of the service** leaves a forwarder that runs with the right settings alone (open database connections
+  survive). A port that could not be published is tried again every minute; it no longer keeps the service from starting.
+- **Addresses** (`url`, `address`, `lan_url`, `name_url`) are made from the host's name and address of now.
+- **A visit counts as use**: a connection to a published port (`/proc/net/tcp`, once a minute) moves the lab's idle clock. Not
+  its maximum lifetime, and it does not make the lab the owner's.
+- **Backups.** Written as `*.part` and renamed when whole; `*.part` files are removed at the start. One the disk cannot hold is
+  not started and the app is not stopped (`disk_low`); the daily one leaves 512 MB free.
+- **Cleaning**, once a day and by `gc`: only image ids and build cache entries that `build-images` wrote down in
+  `/var/lib/ghost-labs/built.json`. After a rebuild that changed something the replaced image is `<tag>-prev`; the one
+  before it goes. (While a build runs the image has a second tag, `<tag>-held`: without one the containerd image store
+  drops it at once.) Never with
+  force, never one a container uses, never a volume, never a prune of everything dangling. Cache: 30 days unused. What was
+  built before this version is not in the record and stays.
+- Go back to the image before: `docker tag ghost-lab/pg:19-prev ghost-lab/pg:19`.
+- Tests: `tests/unit/test_5bj_fixes.py`, with a store written by the version before (`tests/unit/data/`).

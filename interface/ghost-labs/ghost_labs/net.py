@@ -118,13 +118,27 @@ def expected_fw_rules(pool: str, gw_subnet: str, api_subnet: str) -> List[List[s
     return rules
 
 
+#: every iptables call waits for the lock Docker and tailscaled hold while they change rules (legacy iptables gives
+#: up at once without it: exit 4, which read as "no rules")
+IPTABLES = ("iptables", "-w", "5")
+
+
+class FirewallUnreadable(RuntimeError):
+    """iptables could not say what the rules are (busy, or it failed): not the same as rules that are missing."""
+
+
 def firewall_missing(pool: str, gw_subnet: str, api_subnet: str, runner=subprocess.run) -> List[str]:
     """Expected rules that are NOT present, plus the jump if it is not INPUT's FIRST rule
     (tailscaled puts ts-input on top, which ACCEPTs udp 41641 from anywhere). Empty = ok."""
     lines = {}
     for table in FW_TABLES:
-        r = runner(["iptables", "-t", table, "-S"], capture_output=True, text=True, timeout=10)
-        lines[table] = r.stdout.splitlines() if r.returncode == 0 else []
+        try:
+            r = runner([*IPTABLES, "-t", table, "-S"], capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired as e:
+            raise FirewallUnreadable(f"iptables -t {table} did not answer in 10 s") from e
+        if r.returncode != 0:
+            raise FirewallUnreadable(f"iptables -t {table}: exit {r.returncode}: {(r.stderr or '').strip()[:160]}")
+        lines[table] = r.stdout.splitlines()
     missing = []
     for table, rule in expected_fw_rules(pool, gw_subnet, api_subnet):
         if rule not in lines[table]:

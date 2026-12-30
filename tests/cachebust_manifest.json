@@ -1,7 +1,7 @@
 {
   "app.js": {
-    "sha": "ea718a5ef9a81d88",
-    "version": "19.49"
+    "sha": "52375e3e37b240bb",
+    "version": "19.51"
   },
   "bargein.js": {
     "sha": "4273c8c6a1d39c71",
@@ -17,15 +17,15 @@
   },
   "matrix_graph.js": {
     "sha": "aea8ab7652c792ac",
-    "version": "19.49"
+    "version": "19.51"
   },
   "notifications.js": {
-    "sha": "487030a97676874f",
-    "version": "7.2"
+    "sha": "5feddebec9a42bb8",
+    "version": "7.4"
   },
   "palette.js": {
-    "sha": "43071fb8c59ab7f7",
-    "version": "7.10"
+    "sha": "67f041d530581b71",
+    "version": "7.11"
   },
   "progress.js": {
     "sha": "6d31dff16dd1fc23",
@@ -56,7 +56,7 @@
     "version": "1.1"
   },
   "workspace.js": {
-    "sha": "172be223d202420a",
-    "version": "9.18"
+    "sha": "9a42be7ef7bc1ba5",
+    "version": "9.20"
   }
 }
