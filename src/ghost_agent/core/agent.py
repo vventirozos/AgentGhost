@@ -25384,7 +25384,7 @@ class GhostAgent:
                                 pass
 
                             # Format 7: Single-argument pure text fallback
-                            if not args_val and func_name in ["image_generation", "vision_analysis", "deep_research", "deep_think"]:
+                            if not args_val and func_name in ["image_generation", "vision_analysis", "deep_research"]:
                                         # Extract text between <function> and </function>
                                         raw_content_match = re.search(r'<function[^>]*>(.*?)</function>', block_content, re.DOTALL | re.IGNORECASE)
                                         if raw_content_match:
@@ -25396,7 +25396,7 @@ class GhostAgent:
                                                 elif func_name == "vision_analysis":
                                                     args_val["target"] = raw_text
                                                     args_val["action"] = "describe_picture"
-                                                elif func_name == "deep_research" or func_name == "deep_think":
+                                                elif func_name == "deep_research":
                                                     args_val["query"] = raw_text
 
                         t_data = {"name": func_name, "arguments": args_val}
@@ -25475,13 +25475,13 @@ class GhostAgent:
                                     if b.group(1).lower() not in [func_fallback.lower(), 'tool_call']:
                                         args_fallback[b.group(1)] = b.group(2).strip('\r\n')
 
-                                if not args_fallback and func_fallback in ["image_generation", "vision_analysis", "deep_research", "deep_think"]:
+                                if not args_fallback and func_fallback in ["image_generation", "vision_analysis", "deep_research"]:
                                     if inner_content and not inner_content.startswith('<') and not inner_content.startswith('{'):
                                         if func_fallback == "image_generation": args_fallback["prompt"] = inner_content
                                         elif func_fallback == "vision_analysis":
                                             args_fallback["target"] = inner_content
                                             args_fallback["action"] = "describe_picture"
-                                        elif func_fallback in ["deep_research", "deep_think"]: args_fallback["query"] = inner_content
+                                        elif func_fallback == "deep_research": args_fallback["query"] = inner_content
 
                                 t_data = {"name": func_fallback, "arguments": args_fallback}
 
@@ -25581,7 +25581,7 @@ class GhostAgent:
                                     })
                                     continue
 
-                            elif tool_name_fallback in ['vision_analysis', 'image_generation', 'deep_research', 'deep_think']:
+                            elif tool_name_fallback in ['vision_analysis', 'image_generation', 'deep_research']:
                                 target_match = re.search(r'<(target|prompt|query)>(.*?)</\1>', block_content, re.DOTALL | re.IGNORECASE)
                                 if not target_match:
                                     target_match = re.search(r'(?:"|\')(?:target|prompt|query)(?:"|\')\s*:\s*(?:"|\')(.*?)(?:"|\')', block_content, re.DOTALL)

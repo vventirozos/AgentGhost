@@ -26,7 +26,7 @@ import pytest
 
 from ghost_agent.core.agent import GhostAgent
 
-TOOLS = ("execute", "file_system", "deep_research", "deep_think",
+TOOLS = ("execute", "file_system", "deep_research",
          "image_generation", "vision_analysis", "web_search")
 
 
@@ -152,9 +152,6 @@ ROWS = {
     "text_fallback_deep_research": (
         '<tool_call>\n<function name="deep_research">quantum computing</function>'
         '\n</tool_call>', ("deep_research", {"query": "quantum computing"})),
-    "text_fallback_deep_think": (
-        '<tool_call>\n<function name="deep_think">why?</function>\n</tool_call>',
-        ("deep_think", {"query": "why?"})),
     "text_fallback_image_generation": (
         '<tool_call>\n<function name="image_generation">a red fox</function>\n'
         '</tool_call>', ("image_generation", {"prompt": "a red fox"})),
@@ -190,9 +187,6 @@ ROWS = {
     "tool_name_tag_text_deep_research": (
         '<tool_call>\n<deep_research>quantum computing</deep_research>\n'
         '</tool_call>', ("deep_research", {"query": "quantum computing"})),
-    "tool_name_tag_text_deep_think": (
-        '<tool_call>\n<deep_think>why?</deep_think>\n</tool_call>',
-        ("deep_think", {"query": "why?"})),
     "tool_name_tag_text_image_generation": (
         '<tool_call>\n<image_generation>a red fox</image_generation>\n'
         '</tool_call>', ("image_generation", {"prompt": "a red fox"})),
