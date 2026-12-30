@@ -298,7 +298,11 @@
     than an abort: <code>_connectionLost</code>. A list of phrases missed Chromium's "network error", so a cut line or
     a reload in the middle of a reply lost the reply on this page. A line that breaks after <code>[DONE]</code> lost
     nothing. After three failed reattachments a tab with a saved conversation hands over to
-    <code>reconcileFromSession</code>, which waits for the reply there. <strong>Retry</strong> asks first
+    <code>reconcileFromSession</code>, which waits for the reply there. The attempts belong to the conversation the
+    question was sent in: when another one is open by then, the page drops the request, and the reply is in the saved
+    conversation. The recovery says "Recovered the reply" only when a whole reply stands at the end; for a question
+    without a reply, or one with the agent's "Reply cut off" note, it says that and offers Retry
+    (<code>_sayRecoveryEnded</code>). <strong>Retry</strong> asks first
     (<code>_retryMaySend</code>): when a request of this conversation still runs (<code>/api/turns</code>), or, after a
     connection error, when the reply is already in the saved conversation, it shows that and does not send the question
     again. When nobody answers, it sends. A failed or stopped request is announced by a hidden tab as such, not as
@@ -709,7 +713,8 @@
     in localStorage; plain <code>web-ui</code> without storage), so neither the Slack bot nor another computer loses a
     record to this one. The list (50), what is unread and what was already seen are in <code>ghost_bell_notes</code> and
     shared by the browser's tabs (§5BJ; before, an acked record lived in the page's memory and was gone after a
-    reload). <em>Clear</em> empties the list and keeps what was seen.</li>
+    reload). A new name first reads once what waits under <code>web-ui</code> (the last 7 days), then takes its
+    baseline. <em>Clear</em> empties the list and keeps what was seen.</li>
     <li><strong>Health tag</strong> (<code>status.js</code>): <code>/api/health</code> poll
     turns the ONLINE chip red with a DEGRADED tag when either silent-failure detector fires
     (<code>memory_system_loaded</code> / <code>biological_watchdog_alive</code> false) or the
@@ -1191,11 +1196,13 @@
     Safari tab: Share → Add to Home Screen) / permission — and an <em>Enable alerts</em> button calls
     <code>Core.requestNotificationPermission()</code>, which subscribes for push on a grant and has the server send
     one alert to this device (<code>test: true</code>; only then, never at a page load). <strong>The row says what is
-    true (§5BJ):</strong> "alerts are on" needs an accepted subscription and no refusal
-    (<code>Core.pushState()</code>: the answer to the test alert, else <code>delivery</code> of
-    <code>/api/push/vapid</code>); otherwise "Lock-screen alerts do not get through." and the reason. It is asked again
+    true (§5BJ):</strong> "alerts are on" needs an accepted subscription whose last alert got through
+    (<code>Core.pushState()</code>: the answer to the test alert, else <code>last</code> in the answer of
+    <code>/api/push/subscribe</code>, for this address alone; an older server has only <code>delivery</code>, for all
+    devices together). An address that got none yet is "allowed, not tried yet on this device". A service worker that
+    is not ready after 10&nbsp;s is said too. Otherwise "Lock-screen alerts do not get through." and the reason. It is asked again
     each time the bell opens. An address the test finds dead (<code>stale</code>) is replaced and tried once more; when
-    the server reports <code>delivery: "refused"</code>, the page replaces its address at most once a day.</li>
+    the server reports this address as refused, the page replaces it at most once a day.</li>
     <li><strong>SSE heartbeat.</strong> Both stream readers now share <code>_relay_task_stream</code>,
     which parks on the task's event for at most <code>SSE_PING_S</code> (env
     <code>GHOST_SSE_PING_S</code>, default 15s) and emits <code>: ping</code> — an SSE comment the

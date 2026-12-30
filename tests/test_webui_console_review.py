@@ -775,7 +775,7 @@ class TestWorkspaceLoadPersistsAndRebinds:
         it the recovered reply lives only in the DOM, so the next reload
         restores the pre-recovery localStorage copy and the reply the user
         just got back disappears again."""
-        i = app_js.index("Recovered the reply that finished")
+        i = app_js.index("_sayRecoveryEnded(true);")
         body = app_js[max(0, i - 700):i + 200]
         assert "saveChatState()" in body, (
             "the recovered history is never persisted client-side")

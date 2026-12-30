@@ -743,10 +743,10 @@ class TestStopIsOneCall:
 # ═══════════════════════════════════════════════════════════════════════════
 
 def test_touched_modules_bumped(index_html, app_js):
-    assert "app.js?v=19.50" in index_html and "style.css?v=9.5" in index_html   # 9.4: §4UY step list
-    assert "workspace.js?v=9.19" in app_js and "matrix_graph.js?v=19.50" in app_js
+    assert "app.js?v=19.51" in index_html and "style.css?v=9.5" in index_html   # 9.4: §4UY step list
+    assert "workspace.js?v=9.20" in app_js and "matrix_graph.js?v=19.51" in app_js
     ws = (_STATIC / "workspace.js").read_text(encoding="utf-8")
-    assert "notifications.js?v=7.3" in ws
+    assert "notifications.js?v=7.4" in ws
 
 
 # 2026-10-24: streaming jitter. #chat-log has `scroll-behavior: smooth`, so a

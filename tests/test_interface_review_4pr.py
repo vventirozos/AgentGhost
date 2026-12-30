@@ -696,11 +696,11 @@ def test_order_a_resume_does_not_fight_a_recovery():
     over to the session recovery instead of offering a Retry."""
     app = _js("app.js")
     i = app.index("const _resumeAttempt = () => {")
-    head = app[i:i + 700]
+    head = app[i:i + 1500]       # (§5BJ: the change of conversation is looked at first)
     assert "if (reconcilePollTimer || _reconcileRunning) return;" in head
     j = app.index("} else if (resuming) {")
     branch = app[j:j + 900]
-    assert "reconcileFromSession(_rsid, _rh)" in branch and "currentTaskId = null;" in branch
+    assert "reconcileFromSession(_sid, _rh)" in branch and "currentTaskId = null;" in branch
     assert "addRetryableSystemMessage" in branch.split("} else {", 1)[1][:200]
     assert "if (!resuming) clearInflightHandle();" in app
 
@@ -733,7 +733,7 @@ function ensureAgentBubbleForResume() {} function stopTurnTicker() {}
 function clearInflightHandle() {} function renderHistoryToLog() {} function saveChatState() {}
 function mergeClientLabelKeys(m) { return m; } function _sessionStillCurrent() { return true; }
 function _reconcileWithLocal(a) { return a; } function _adoptionChanges() { return true; }
-function setTimeout() { return 1; }
+function setTimeout() { return 1; } function _sayRecoveryEnded() {}
 globalThis.fetch = async (url, opts) => {
     signals.push(!!(opts && opts.signal));
     if (url === '/api/turns') return { ok: true, json: async () => ({ turns: [] }) };

@@ -12,12 +12,16 @@
 //  ('web-ui-<8 hex>'): it never takes a record from the Slack bot or from
 //  another computer. An acked record is served to nobody again, so the
 //  list is kept in localStorage; the browser's tabs share it.
+//  Until §5BJ every browser read as 'web-ui': a new name looks there once
+//  for what still waits, before it takes its baseline.
 // ═══════════════════════════════════════════════════════════════
 
 const READER_KEY = 'ghost_bell_reader';
 const NOTES_KEY = 'ghost_bell_notes';      // {list: [{ts, phase, summary, fresh}] newest first, known: ['ts|summary']}
 const POLL_MS = 30_000;
 const KEEP = 100;
+const OLD_NAME = 'web-ui';
+const OLD_DAYS = 7;       // nobody reads under it any more: a browser new next month must not get that month
 
 // This browser's consumer name; without storage, one name for all of them.
 export function readerName(storage) {
@@ -25,7 +29,7 @@ export function readerName(storage) {
     if (kept) return kept;
     const id = Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => b.toString(16).padStart(2, '0')).join('');
     storage.set(READER_KEY, `web-ui-${id}`);
-    return storage.get(READER_KEY) || 'web-ui';
+    return storage.get(READER_KEY) || OLD_NAME;
 }
 
 export function initNotifications(ctx) {
@@ -93,6 +97,7 @@ export function initNotifications(ctx) {
             text.textContent = state === 'on'
                 ? 'Lock-screen alerts are on: you are told when a reply is ready while this tab is hidden or the phone is locked.'
                 : state === 'off' ? `Lock-screen alerts do not get through. ${why}`.trim()
+                : state === 'untried' ? 'Lock-screen alerts are allowed, not tried yet on this device.'
                 : 'Lock-screen alerts are allowed in this browser.';
             return row;
         }
@@ -162,7 +167,12 @@ export function initNotifications(ctx) {
             const data = await res.json();
             enabled = !!data.enabled;
             if (!enabled) { renderList(); return; }
-            if (data.baseline) { await ack(data.watermark); return; }
+            if (data.baseline && consumer !== OLD_NAME) {
+                const r = await fetch(`/api/notifications/pending?consumer=${OLD_NAME}&limit=200`);
+                const old = r.ok ? await r.json() : null;
+                if (!old || old.quiet_hours) return;      // the next poll asks again
+                data.records = (old.records || []).filter(x => x && x.ts * 1000 > Date.now() - OLD_DAYS * 86400000);
+            }
             const n = notes(), known = new Set(n.known);
             const fresh = (data.records || []).filter(r => r && !known.has(`${r.ts}|${r.summary}`)
                 && known.add(`${r.ts}|${r.summary}`));
