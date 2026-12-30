@@ -354,14 +354,14 @@ export function initUI(stage){
   // Each browser tab keeps its own ({conversation: {tab: [...]}}); what a closed tab left behind is taken over by the next one to open the conversation.
   const QUEUE='ghost_dash_queue', TAB='ghost_dash_tab'; let Q=[], settling=null, qid=0, loaded=null, tab_=null;
   const queues=()=>{ try{ const m=JSON.parse(store.get(QUEUE)); return m&&typeof m==='object'?m:{}; }catch{ return {}; } };
-  const saveQ=()=>{ if(loaded!==sid) return; const m=queues(), own={...m[sid]}; if(Q.length) own[tab_]=Q.map(q=>({text:q.text,state:q.state,note:q.note})); else delete own[tab_]; if(Object.keys(own).length) m[sid]=own; else delete m[sid]; store.set(QUEUE,JSON.stringify(m)); };
+  const saveQ=()=>{ if(loaded!==sid) return; const m=queues(), own={...m[sid]}; if(Q.length) own[tab_]=Q.map(q=>({text:q.text,state:q.state,note:q.note,n:q.n})); else delete own[tab_]; if(Object.keys(own).length) m[sid]=own; else delete m[sid]; store.set(QUEUE,JSON.stringify(m)); };
   const forgetQ=id=>{ const m=queues(); delete m[id]; store.set(QUEUE,JSON.stringify(m)); drafts.set(id,null); drafts.set(SENT+id,null); if(id===sid) drafted=null; };
   // a lock held for the life of the page says which tabs are open; a duplicated tab finds its name taken and gets a new one
   const tabName=(async()=>{ let name=null; try{ name=sessionStorage.getItem(TAB); }catch{} const L=navigator.locks, hold=n=>new Promise(r=>L.request('ghost-dash-'+n,{ifAvailable:true},l=>{ r(!!l); return l?new Promise(()=>{}):null; }).catch(()=>r(false)));
     if(L&&name){ let mine=false; for(let i=0;i<6&&!mine;i++){ mine=await hold(name); if(!mine) await nap(60); } if(!mine) name=null; }
     if(!name){ name=uuid(); if(L) await hold(name); } try{ sessionStorage.setItem(TAB,name); }catch{} return tab_=name; })();
   async function loadQ(){ const id=sid; await tabName; let open=[]; try{ open=(await navigator.locks.query()).held.map(l=>l.name); }catch{} if(sid!==id||loaded===id) return;
-    const read=(l,own)=>(Array.isArray(l)?l:[]).filter(q=>typeof q?.text==='string').map(q=>({id:++qid,text:q.text,state:q.state==='out'?'lost':own||q.state==='back'?q.state:q.state==='later'?'back':'lost',note:q.note||(q.state==='later'?'Not sent yet':''),turn:null}));
+    const read=(l,own)=>(Array.isArray(l)?l:[]).filter(q=>typeof q?.text==='string').map(q=>({id:++qid,text:q.text,state:q.state==='out'?'lost':own||q.state==='back'?q.state:q.state==='later'?'back':'lost',note:q.note||(q.state==='later'?'Not sent yet':''),n:q.n,turn:null}));
     const m=queues(), all_=m[id]||{}, old=[]; for(const t of Object.keys(all_)){ if(t===tab_) old.push(...read(all_[t],true)); else if(!open.includes('ghost-dash-'+t)){ old.push(...read(all_[t],false)); delete all_[t]; } }
     store.set(QUEUE,JSON.stringify(m)); Q=[...old,...Q]; loaded=id; saveQ(); drawQ(); }
   const SAYS={sending:'Sending',taken:'Ghost reads this at its next step',maybe:'The agent did not answer; it may have this',later:'Goes out after this reply',lost:'Checking'};
@@ -407,7 +407,7 @@ export function initUI(stage){
   function redo(entry){ const u=again(entry); if(!u) return false; endEdit(); cut(u); send(plain(u.content)); return true; }
   const banner=$('#edit');
   function edit(entry){ const u=again(entry); if(!u) return; endEdit(); editing={entry:u,draft:input.value}; banner.hidden=false; els.get(u)?.classList.add('editing'); input.value=plain(u.content); buttons(); input.focus(); input.setSelectionRange(input.value.length,input.value.length); }
-  const putBack=(text,note)=>{ Q.push({id:++qid,text,state:'back',note,turn:null}); saveQ(); drawQ(); };
+  const putBack=(text,note,n)=>{ Q.push({id:++qid,text,state:'back',note,n,turn:null}); saveQ(); drawQ(); };
   const changed=()=>{ const t=input.value.trim(); return editing&&t!==plain(editing.entry.content).trim()?t:''; };
   function endEdit(sent){ const E=editing, t=sent?'':changed(); if(!E||sending) return false; if(t) putBack(t,'Your edit, not sent'); editing=null; banner.hidden=true; els.get(E.entry)?.classList.remove('editing'); input.value=E.draft; buttons(); return true; }
   banner.querySelector('button').onclick=()=>{ endEdit(); input.focus(); };
@@ -519,8 +519,8 @@ export function initUI(stage){
   async function load(mine){ try{ const s=await api.session(mine); if(s&&!turn&&sid===mine&&!history.length){ fill(s.messages); if(history.length) show(true); } return null; }catch(e){ return e; } }
   const times=t=>history.filter(m=>m.role==='user'&&plain(m.content).trim()===t.trim()).length;
   // a request of this conversation that was still running when the page was left
-  const unanswered=f=>{ if(times(f.text)<(f.n||1)&&!Q.some(q=>q.text===f.text)) putBack(f.text,'There is no answer to this. Ghost may have read it'); };
-  async function pickUp(mine){ if(turn||sid!==mine) return; const s=drafts.get(SENT+mine), f=flight.get(); if(typeof s?.text==='string'){ drafts.set(SENT+mine,null); unanswered(s); } if(!f||f.sid!==mine||turn||sid!==mine) return;
+  const unanswered=f=>{ if(times(f.text)<(f.n||1)&&!Q.some(q=>q.text===f.text)) putBack(f.text,'There is no answer to this. Ghost may have read it',f.n||1); };      // n: with that many of it in the conversation, it did arrive
+  async function pickUp(mine){ if(turn||sid!==mine) return; for(const q of [...Q]) if(q.n&&times(q.text)>=q.n) dropQ(q); const s=drafts.get(SENT+mine), f=flight.get(); if(typeof s?.text==='string'){ drafts.set(SENT+mine,null); unanswered(s); } if(!f||f.sid!==mine||turn||sid!==mine) return;
     try{ const st=await api.state(f.task); if(turn||sid!==mine) return; if(!st.exists||st.cancelled){ flight.drop(l=>l.task===f.task);
         // nobody has the request any more, and the conversation does not have its question: it is not lost, it waits for a click
         if(!st.exists) unanswered(f);

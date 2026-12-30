@@ -909,6 +909,43 @@ def test_a_question_sent_just_before_a_reload_is_there_once(web, opened, arrived
     assert pg.locator("#queue .q").count() + pg.locator(".msg.user").count() == 1 and pg.input_value("#ask") == ""
 
 
+@pytest.mark.parametrize("again", ["a reload", "opened from the list"])
+@pytest.mark.parametrize("before", [0, 1])
+def test_the_row_of_a_question_goes_when_its_answer_is_there(web, opened, before, again):
+    """Fails where a question that did reach the agent waits over the box beside its own answer, and Send asks it twice."""
+    web.sessions["other"] = _history(3)
+    pg = opened()
+    for _ in range(before):                                     # the same words, asked and answered earlier: not this question's answer
+        ask(pg, "What is new?")
+        idle(pg)
+    web.chat = lambda body: (x for x in [1.2, text("This is new."), DONE])
+    _late(web, .8)
+    ask(pg, "What is new?")
+    pg.wait_for_timeout(200)
+    pg.reload()
+    ready(pg)
+    pg.wait_for_selector("#queue .q")
+    pg.reload()
+    ready(pg)
+    pg.wait_for_selector("#queue .q")                           # still no answer: it stays
+    for _ in range(100):
+        if any("This is new." in m["content"] for s in web.sessions.values() for m in s):
+            break
+        pg.wait_for_timeout(100)
+    if again == "a reload":
+        pg.reload()
+    else:
+        for row in ("Question 0", "What is new?"):
+            pg.click("#tab")
+            pg.wait_for_timeout(200)
+            pg.click(f"#slist .open:has-text('{row}')")
+            ready(pg)
+    pg.wait_for_function("document.querySelector('#log').textContent.includes('This is new.')")
+    ready(pg)
+    pg.wait_for_timeout(200)
+    assert pg.is_hidden("#queue") and pg.locator(".msg.user").count() == before + 1
+
+
 def test_a_question_that_was_refused_outlives_a_reload_until_it_is_sent(web, opened):
     """Fails where the web server is away for a moment, and what was written goes with the page."""
     web.over["POST /api/chat"] = lambda h: h.js({"detail": "away"}, 503)
