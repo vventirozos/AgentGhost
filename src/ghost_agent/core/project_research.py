@@ -1097,10 +1097,15 @@ async def propose_topics(context, project_id: str, n: int = MAX_TOPICS_DEFAULT,
     return fallback
 
 
+#: what stands before a topic on its line: bullets, "#", a list number — never the topic's own figure
+#: (§5BL: "2026 ferry prices" lost its year, "3D printing" its 3)
+_TOPIC_LEAD_RE = re.compile(r"^(?:[-*•#]+\s*|\d{1,3}[.)]\s+)+")
+
+
 def _clean_topic_lines(text: str, n: int) -> List[str]:
     out: List[str] = []
     for ln in (text or "").splitlines():
-        s = ln.strip().lstrip("-*0123456789.)# \t").strip().strip('"')
+        s = _TOPIC_LEAD_RE.sub("", ln.strip()).strip().strip('"')
         if s and len(s) > 2 and s not in out:
             out.append(s)
         if len(out) >= n:

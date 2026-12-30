@@ -4955,27 +4955,56 @@ _SENTINEL_LINE_RE = re.compile(r"^[\s\-*•]*NONE[\s.]*$")
 _EXTRACT_HEAD = "[EDGE EXTRACTED FACTS]:"
 
 
+#: a line's bullet: its mark, or its number in a list ("2. "), with the space after it
+_BULLET_RE = re.compile(r"^\s*(?:(?:[-*•]|\d{1,3}[.)])\s+)*")
+_BULLET_MARK_RE = re.compile(r"^\s*(?:[-*•]\s+)*")
+
+
 def _fact_key(line: str) -> str:
-    """A fact line as compared for repeats: no bullet, no case, single spaces, no closing full stop."""
-    t = re.sub(r"^[\s\-*•\d.)]*", "", str(line or ""))
-    return " ".join(t.casefold().split()).rstrip(".")
+    """A fact line as compared for repeats: no bullet mark, no case, single spaces, no closing full stop.
+    Digits stay, a list number too (§5BL: "2021: Elena won" and "2022: Elena won" were one fact, and so were
+    "10:00 ferry" and "12:00 ferry")."""
+    return " ".join(_BULLET_MARK_RE.sub("", str(line or "")).casefold().split()).rstrip(".")
+
+
+def _opens_a_list(line: str, following: str) -> bool:
+    """Is ``line`` the heading of the lines after it? It ends with a colon, is a markdown heading, stands above
+    a deeper line, or is a plain line above a bulleted one."""
+    bare = line.strip().rstrip("*_ ")
+    if bare.endswith(":") or bare.startswith("#"):
+        return True
+    if not following:
+        return False
+    if len(following) - len(following.lstrip()) > len(line) - len(line.lstrip()):
+        return True
+    return not _BULLET_RE.match(line).group(0).strip() and bool(_BULLET_RE.match(following).group(0).strip())
 
 
 def tidy_extract(text: str) -> str:
     """§4UY N15: an extractor's answer as it goes into a report — the "nothing relevant" sentinel (`NONE`)
     removed from an answer that ALSO holds facts (live: facts, then a literal "NONE" line, read as a
     source that both had and did not have facts), and a fact repeated word for word kept once. An answer
-    that is only the sentinel stays exactly "NONE"."""
+    that is only the sentinel stays exactly "NONE". §5BL: the same words under another heading are another
+    fact ("Model A: / - 89 euro / Model B: / - 89 euro")."""
     lines = str(text or "").split("\n")
     content = [ln for ln in lines if ln.strip() and not _SENTINEL_LINE_RE.match(ln)]
     if not content:
         return "NONE" if any(_SENTINEL_LINE_RE.match(ln) for ln in lines if ln.strip()) else str(text or "")
     out: List[str] = []
     seen = set()
+    heading, nth = "", -1
     for ln in lines:
-        if ln.strip() and _SENTINEL_LINE_RE.match(ln):
+        if not ln.strip():
+            out.append(ln)
             continue
+        if _SENTINEL_LINE_RE.match(ln):
+            continue
+        nth += 1
         k = _fact_key(ln)
+        if k and _opens_a_list(ln, content[nth + 1] if nth + 1 < len(content) else ""):
+            heading, k = k, ("", k)
+        else:
+            k = (heading, k) if k else None
         if k and k in seen:
             continue
         if k:
