@@ -581,7 +581,7 @@ def test_what_was_changed_step_by_step_is_what_is_drawn_at_once(opened, seed):
     """Fails where a text cut at some place leaves the page in another state than the same text drawn in one go, or makes a picture anew."""
     pg = opened()
     wrong = pg.evaluate("""async texts => {
-      const { patch, stands, settle, h } = await import('/static/dash/dom.js?v=3'), { renderMarkdown } = await import('/static/dash/shared.js?v=5');
+      const { patch, stands, settle, h } = await import('/static/dash/dom.js?v=3'), { renderMarkdown } = await import('/static/dash/shared.js?v=6');
       const make = (text, own) => { const t = document.createElement('template'), nth = {}; t.innerHTML = renderMarkdown(text);
         for (const i of t.content.querySelectorAll('img')) { const s = i.getAttribute('src'), k = s + '#' + (nth[s] = (nth[s] || 0) + 1); let e = own.get(k); if (!e) { e = h('div', 'made', k); own.set(k, e); } i.replaceWith(stands(e)); }
         return t.content; };

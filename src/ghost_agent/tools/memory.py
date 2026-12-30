@@ -5338,6 +5338,8 @@ async def _forget_words(target, gone, said, profile_memory, document=False, sure
         from ..core.tail_notes import forget_all as _forget_carried_notes
         _forget_carried_notes()         # §5BI: a note of an earlier question can hold the fact as it was recalled, the
                                         # diary or a tone line too (the other ways of removing: `tail_notes.held`)
+        from ..core.step_memory import forget_lookups as _forget_lookups
+        _forget_lookups()               # §5BL: a kept question or search query may name it
     if not said or _member_block() is not None:
         return []
     from ..utils.logging import active_session_context, request_id_context

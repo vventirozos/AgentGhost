@@ -6,9 +6,10 @@ a garbled DuckDuckGo onion and a retired v2 one. A link the user follows
 should lead where the answer says; an invented deep link leads to a 404 or
 to someone else's page, and a wrong onion can be a phishing clone.
 
-``ground_links`` runs at finalize on a NON-STREAMED turn that called a
-research tool (a streamed reply has already gone out word by word; there the
-user sees them as written). The in-loop judged text is not
+``ground_links`` runs at finalize on a turn that called a research tool, and
+(§5BL) on the tool-free turn right after one ("where did you get that?"). A
+reply written by the forced last call goes out word by word and is not
+checked. The in-loop judged text is not
 grounded, so a removal costs one recomputed verdict. A clearnet URL with a path, or a v3 onion
 address, that appears in nothing the conversation saw is removed: a markdown
 link or image keeps its label, a bare URL keeps its domain, an onion address
@@ -50,7 +51,8 @@ REMOVED_NOTE_PREFIX = "_Removed "
 #: quadratic on a reply of newlines — the §4FY lesson, repeated here once).
 #: A whole LINE, wherever it sits — a line appended after it (§4LH
 #: final review) hid it from a tail-anchored match.
-REMOVED_NOTE_RE = re.compile(r"(?m)^_Removed \d+ links? that appears? in no page or search result I read this turn\._[ \t]*$\n?")
+REMOVED_NOTE_RE = re.compile(r"(?m)^_Removed \d+ links? that appears? in "
+                             r"(?:no page or search result I read this turn|nothing I read or was given here)\._[ \t]*$\n?")
 
 
 def enabled() -> bool:
@@ -154,6 +156,20 @@ def trim_result_url(url: str) -> str:
     return u
 
 
+def _url_core(raw: str) -> str:
+    """A URL found in running text, without the punctuation after it. A closing bracket goes only when the URL has no
+    opening one for it (§5BL: "…/Tallow_(database)" was listed, and cut, as "…/Tallow_(database")."""
+    u = str(raw or "")
+    while u and u[-1] in _TRAIL and not (u[-1] == ")" and u.count("(") >= u.count(")")):
+        u = u[:-1]
+    return u
+
+
+def _partial_check(row: dict) -> bool:
+    """A `fact_check` that hands back the research report itself (its verify step failed), not a verdict (§5BL)."""
+    return row.get("name") == "fact_check" and not str(row.get("content") or "").startswith("FACT CHECK COMPLETE")
+
+
 def fetched_urls(tools_run) -> List[str]:
     """§4OE-4: the URLs this request actually READ — the URL/FINAL_URL line
     of every browser result that did not fail — in order, deduplicated."""
@@ -183,7 +199,7 @@ def fetched_urls(tools_run) -> List[str]:
         if _dv in ("failed", "rejected") or _failed_browser_result(content):
             continue                      # a declared failure read nothing (review 2)
         text = content if isinstance(content, str) else str(content or "")
-        if t.get("name") == "fact_check":
+        if t.get("name") == "fact_check" and not _partial_check(t):
             # §4TB (review): the sources a completed check LISTS are pages its
             # research fetched — a report citing one drew "NOT fetched". Only
             # the URL of each row counts (`factcheck_listed_urls`): a title or
@@ -195,7 +211,7 @@ def fetched_urls(tools_run) -> List[str]:
                 listed = []
             out.extend(u for u in listed if u not in out)
             continue
-        if t.get("name") in ("deep_research", "darkweb_research"):
+        if t.get("name") != "browser":
             # per-source blocks: a block the fetcher wrote as a failure is not a page read
             try:
                 from ..tools.search import source_block_failed
@@ -242,7 +258,7 @@ def search_result_urls(tools_run) -> List[str]:
             except Exception:  # noqa: BLE001
                 pass
         for m in _URL_RE.finditer(_txt):
-            u = m.group(0).rstrip(_TRAIL)
+            u = _url_core(m.group(0))
             if u not in out:
                 out.append(u)
     return out
@@ -253,26 +269,32 @@ SOURCES_MAX = 5
 #: §4UY N7: the head of the appended sources line (pages read) and of its snippet-only form
 SOURCES_HEAD = "Sources:"
 SOURCES_SNIPPET_HEAD = "Search results used (pages not opened):"
-SOURCES_NOTE_RE = re.compile(r"(?m)^(?:Sources:|Search results used \(pages not opened\):)[ \t]*$")
+#: §5BL: pages web_search opened by itself, when no quote of the reply says that it rests on one of them
+PAGES_READ_HEAD = "Pages read:"
+#: ("Pages read:" only over a link: an answer's own list may stand under such a line)
+_HEAD = r"(?:Sources:|Search results used \(pages not opened\):|Pages read:(?=[ \t]*\n[ \t]*- https?://))"
+SOURCES_NOTE_RE = re.compile(r"(?m)^" + _HEAD + r"[ \t]*$")
 #: §4UY N7 r2: the whole appended block (head + its "- " lines) — what a voice path drops
-SOURCES_BLOCK_RE = re.compile(r"(?m)^(?:Sources:|Search results used \(pages not opened\):)[ \t]*\n"
-                              r"(?:[ \t]*- [^\n]*(?:\n|$))*")
+SOURCES_BLOCK_RE = re.compile(r"(?m)^" + _HEAD + r"[ \t]*\n(?:[ \t]*- [^\n]*(?:\n|$))*")
 #: §4UY N7 r2: a reply this short is an answer, not a report — no list under it
 SOURCES_MIN_REPLY_CHARS = 40
-#: §4UY N7 r2: the request fixed the WHOLE reply's form — "reply only with …", "just the number", "as JSON",
-#: "no links". Review r2: words that only shape the content ("just the top 3", "only the important parts",
+#: §4UY N7 r2: the request fixed the WHOLE reply's form — "reply only with …", "just the number", "no links". Review r2: words that only shape the content ("just the top 3", "only the important parts",
 #: "exactly which one") do not, and "no sources of lithium" is a topic, not a form.
 OUTPUT_FORM_RE = re.compile(
     r"\b(?:reply|respond|answer)\b(?:\s+back)?\s+(?:only|just|exactly)\s+with\b"
     r"|\b(?:reply|respond|answer)\b(?:\s+with)?\s+(?:only|just)\s+(?:the|a|one)\s+(?:number|word|name|value|figure|digit|letter|line)\b"
     r"|\b(?:just|only)\s+the\s+(?:number|word|name|value|figure|digits?)\b(?!\s+of\b)"
-    r"|\b(?:in|as)\s+(?:json|csv|yaml|xml)\b|\bjson\s+only\b|\bnothing else\b|\bone[- ]word answer\b"
+    r"|\bone[- ]word answer\b"
     r"|\b(?:no|without)\s+(?:links?|urls?|citations?)\b"
     # r3: "no sources (please)", "without sources", "don't include (the) sources" — the word ends the clause
     # ("no sources of lithium" is a topic)
     r"|\b(?:no|without)\s+(?:the\s+)?sources\b(?!\s+(?:of|for|on|about|in|that|which|who)\b)"
     r"|\b(?:do\s*n[o'’]?t|do\s+not|never)\s+(?:include|add|list|give|show|append|cite)\s+(?:the\s+|any\s+)?"
     r"(?:sources|links|urls|citations)\b", re.I)
+#: §5BL: a data format named in the request says nothing by itself ("can it read YAML?" lost its sources): it counts
+#: when the reply HAS that form (`_is_data`)
+_FORMAT_NAMED_RE = re.compile(r"\b(?:csv|yaml|xml)\b", re.I)
+_YAML_LINE_RE = re.compile(r"\s*(?:- )?[\w-]+:(?: .*)?|\s*- \S.*|---")
 _PRIVATE_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home.arpa", ".ts.net", ".onion")
 
 
@@ -293,6 +315,17 @@ def is_public_source_url(url: str) -> bool:
         return "." in host
 
 
+def _is_data(text: str) -> bool:
+    """A reply that is CSV, YAML or XML from its first line to its last."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if text.startswith("<") and text.endswith(">"):
+        return True
+    if len(lines) < 2:
+        return False
+    commas = {ln.count(",") for ln in lines}
+    return (len(commas) == 1 and commas != {0}) or all(_YAML_LINE_RE.fullmatch(ln) for ln in lines)
+
+
 def reply_takes_sources(reply: str, request: str = "") -> bool:
     """§4UY N7 r2: a reply that may carry the list — at least SOURCES_MIN_REPLY_CHARS, not a bare JSON/code
     answer, and the request did not fix the reply's form."""
@@ -303,6 +336,8 @@ def reply_takes_sources(reply: str, request: str = "") -> bool:
         return False                                                          # sources (12-10 news_headlines)
     if (text[0] in "{[" and text[-1] in "}]") or (text.startswith("```") and text.endswith("```")):
         return False
+    if _FORMAT_NAMED_RE.search(str(request or "")) and _is_data(text):
+        return False
     return not OUTPUT_FORM_RE.search(str(request or ""))
 
 
@@ -311,7 +346,7 @@ def irrelevant_urls(tools_run) -> List[str]:
     one (`fetched_urls` keeps them) — never a source the answer was built from."""
     out: List[str] = []
     for t in tools_run or []:
-        if isinstance(t, dict) and t.get("name") in ("deep_research", "darkweb_research"):
+        if isinstance(t, dict) and (t.get("name") in ("deep_research", "darkweb_research") or _partial_check(t)):
             try:
                 from ..tools.search import nothing_relevant_urls
                 out.extend(nothing_relevant_urls(str(t.get("content") or "")))
@@ -327,7 +362,7 @@ def _page_texts(tools_run) -> tuple:
         if not isinstance(t, dict):
             continue
         name, text = t.get("name"), str(t.get("content") or "")
-        if name in ("deep_research", "darkweb_research"):
+        if name in ("deep_research", "darkweb_research") or _partial_check(t):
             for block in re.split(r"(?m)^(?=###\s*SOURCE:)", text):
                 m = re.match(r"###\s*SOURCE:\s*(https?://\S+)", block)
                 if m:
@@ -347,7 +382,7 @@ def _page_texts(tools_run) -> tuple:
                 if m:
                     read.append((trim_result_url(m.group(1)), page))
             for item in re.split(r"(?m)^(?=###\s*\d+\.)", listing):
-                m = re.search(r"\[Source: (https?://[^\]\s]+)\]", item)
+                m = re.search(r"\[Source: (https?://[^\]\s]+)[^\]\n]*\]", item)   # a tag may follow (§5BL)
                 if m:
                     listed.append((trim_result_url(m.group(1)), item))
     return read, listed
@@ -385,9 +420,11 @@ def sources_note(reply: str, tools_run, request: str = "", quotes=()) -> str:
     link, at most ``SOURCES_MAX``.
 
     §4YI: the list names what the answer RESTS on. ``quotes`` (the passages the reply's markers copied) that
-    stand in a page pick that page, and only those are listed; with no quote to go by, every page read except
-    the ones the research tool itself reported as holding nothing relevant (3 of 3 replies about a treaty that
-    does not exist listed five pages on other treaties as their sources)."""
+    stand in a page pick that page, and only those are listed (results only listed under a head of their own, §5BL);
+    with no quote in one, every page read — called "Pages read:" when web_search opened them by itself or the quotes
+    stand in a listed result — except
+    the ones the research tool itself reported as holding nothing relevant (3 of 3 replies about a treaty that does
+    not exist listed five pages on other treaties as their sources)."""
     text = str(reply or "")
     if not reply_takes_sources(text, request):
         return ""
@@ -398,32 +435,42 @@ def sources_note(reply: str, tools_run, request: str = "", quotes=()) -> str:
     if cited & {_cite_norm(u) for u in read}:
         return ""
     off = {_cite_norm(u) for u in irrelevant_urls(tools_run)}
-    head, urls = SOURCES_HEAD, [u for u in read if _cite_norm(u) not in off]
+    read_n = {_cite_norm(u) for u in read}
     q_read, q_listed = ([u for u in part if is_public_source_url(u)]
                         for part in quoted_source_urls(quotes, tools_run))
-    if q_read:
-        urls = q_read
-    elif q_listed and (not urls or any(_cite_norm(u) in {_cite_norm(x) for x in read} for u in q_listed)):
-        # a listed page that was also opened is a page read, whatever text its copy of the quote stood in; pages that
-        # were read are never replaced by one that was only listed
-        opened = [u for u in q_listed if _cite_norm(u) in {_cite_norm(x) for x in read}]
-        head, urls = (SOURCES_HEAD, opened) if opened else (SOURCES_SNIPPET_HEAD, q_listed)
-    elif not urls and read:
+    # a listed page that was also opened is a page read, whatever text its copy of the quote stood in
+    q_read += [u for u in q_listed if _cite_norm(u) in read_n]
+    q_listed = [u for u in q_listed if _cite_norm(u) not in read_n]
+    head, urls = SOURCES_HEAD, q_read or [u for u in read if _cite_norm(u) not in off]
+    if not urls and read and not q_listed:
         return ""                                   # it read pages and none held anything relevant
-    elif not urls:
-        head, urls = SOURCES_SNIPPET_HEAD, [u for u in search_result_urls(tools_run) if is_public_source_url(u)]
-    if not urls:
+    if urls and not q_read and (q_listed or not _pages_asked_for(tools_run, urls)):
+        head = PAGES_READ_HEAD
+    # §5BL: what rests on a result that was only listed is named too, under its own head ("the encyclopedia still says
+    # 9.3" lost its page beside the one that was opened)
+    listed = q_listed if (urls or q_listed) else [u for u in search_result_urls(tools_run) if is_public_source_url(u)]
+    # The reply carries its own source: a page named here, or, when no quote says what it rests on, any address this
+    # research found. Three items with a listed Reuters link each had two other opened pages under "Sources:".
+    known = urls + listed if (q_read or q_listed) else read + search_result_urls(tools_run)
+    if cited & {_cite_norm(u) for u in known}:
         return ""
-    if cited & {_cite_norm(u) for u in urls}:
-        return ""
-    seen: List[str] = []
-    for u in urls:
-        if _cite_norm(u) not in {_cite_norm(x) for x in seen}:
-            seen.append(u)
-    shown = seen[:SOURCES_MAX]
-    more = len(seen) - len(shown)
-    return ("\n\n" + head + "\n" + "\n".join(f"- {u}" for u in shown)
-            + (f"\n- (+{more} more)" if more > 0 else ""))
+    out, left = "", SOURCES_MAX
+    for title, part in ((head, urls), (SOURCES_SNIPPET_HEAD, listed)):
+        seen = list({_cite_norm(u): u for u in reversed(part)}.values())[::-1]
+        shown, more = seen[:left], len(seen) - len(seen[:left])
+        if shown:
+            left -= len(shown)
+            out += ("\n\n" + title + "\n" + "\n".join(f"- {u}" for u in shown)
+                    + (f"\n- (+{more} more)" if more > 0 else ""))
+    return out
+
+
+def _pages_asked_for(tools_run, urls) -> bool:
+    """§5BL: did the model ask for one of these pages? What `web_search` opened by itself says nothing about the answer:
+    "I found nothing about a marathon" had a page about a database as its source."""
+    asked = {_cite_norm(u) for u in fetched_urls([t for t in tools_run or [] if isinstance(t, dict)
+                                                  and t.get("name") != "web_search"])}
+    return any(_cite_norm(u) in asked for u in urls)
 
 
 def reply_is_contained(context) -> bool:
@@ -546,7 +593,7 @@ def unfetched_links(text: str, fetched: Iterable[str], *, markup: bool = False) 
     out: List[str] = []
     seen = set()
     for m in _URL_RE.finditer(body):
-        raw = m.group(0).rstrip(_TRAIL)
+        raw = _url_core(m.group(0))
         key = _cite_norm(raw)
         if not key or key in seen:
             continue
@@ -679,8 +726,13 @@ def _search_for_what_was_read(url: str, hay: str) -> bool:
     return bool(words) and all(re.search(rf"\b{re.escape(w)}\b", hay) for w in words)
 
 
-def ground_links(reply: str, hay: str) -> Tuple[str, List[str]]:
-    """Return ``(reply, removed)``. ``hay`` is ``haystack_from(...)``. §5AV N-5: an address that is no public page
+#: `<https://…>`: without its address the brackets would hide what is left as an HTML tag
+_AUTOLINK_RE = re.compile(r"<(https?://[^<>\s]+)>", re.I)
+
+
+def ground_links(reply: str, hay: str, follow_up: bool = False) -> Tuple[str, List[str]]:
+    """Return ``(reply, removed)``. ``hay`` is ``haystack_from(...)``. ``follow_up`` (§5BL): the question came right
+    after a lookup and ran no tool ("where did you get that?"): a removed link leaves its site beside its words. §5AV N-5: an address that is no public page
     (localhost, a tailnet or private host) is no source: it is a setting, or the agent's own app — kept."""
     if not reply:
         return reply, []
@@ -698,14 +750,16 @@ def ground_links(reply: str, hay: str) -> Tuple[str, List[str]]:
         if _url_ok(url):
             return m.group(0)
         removed.append(url)
-        if _ONION_RE.search(label):
+        if _ONION_RE.search(label) or _ONION_RE.search(url) and follow_up:
             return _ONION_MARK
         # a label that IS the url would be found again by the bare pass
-        return _domain(url) if _URL_RE.fullmatch(label.strip()) else label
+        if _URL_RE.fullmatch(label.strip()) or not label.strip():
+            return _domain(url)
+        return f"{label} ({_domain(url)})" if follow_up and _domain(url) not in label.lower() else label
 
     def _bare(m):
         url = m.group(0)
-        core = url.rstrip(_TRAIL)
+        core = _url_core(url)
         tail = url[len(core):]
         if _url_ok(core):
             return url
@@ -725,6 +779,7 @@ def ground_links(reply: str, hay: str) -> Tuple[str, List[str]]:
 
     def _prose(seg: str) -> str:
         seg = _MD_LINK_RE.sub(_md, seg)
+        seg = _AUTOLINK_RE.sub(lambda m: m.group(0) if _url_ok(_url_core(m.group(1))) else m.group(1), seg)
         seg = _URL_RE.sub(_bare, seg)
         return re.sub(r"(?<![/\w.])" + _ONION_RE.pattern, _bare_onion, seg, flags=re.I)
 
@@ -744,6 +799,7 @@ def ground_links(reply: str, hay: str) -> Tuple[str, List[str]]:
         n = len(removed)
         text = (text.rstrip() + "\n\n" + REMOVED_NOTE_PREFIX
                 + (f"{n} link that appears" if n == 1 else f"{n} links that appear")
-                + " in no page or search result I read this turn._")
+                + (" in nothing I read or was given here._" if follow_up
+                   else " in no page or search result I read this turn._"))
     return text, removed
 

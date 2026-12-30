@@ -117,7 +117,7 @@ function _historyContent(text, prefixLen) {
 }
 
 function _stripSourcesList(text) {
-    return String(text ?? "").replace(/(^|\n)[ \t]*(?:Sources:|Search results used \(pages not opened\):)[ \t]*\n(?:[ \t]*- [^\n]*(?:\n|$))*/g, "$1");
+    return String(text ?? "").replace(/(^|\n)[ \t]*(?:Sources:|Search results used \(pages not opened\):|Pages read:(?=[ \t]*\n[ \t]*- https?:))[ \t]*\n(?:[ \t]*- [^\n]*(?:\n|$))*/g, "$1");
 }
 
 const SPEECH_CHUNK_UNITS = 3;
@@ -359,7 +359,7 @@ function _speechLive(buffer, firstSaid) {
     if (call > raw.lastIndexOf('</tool_call>')) opens.push(call);
     const cut = opens.length ? Math.min(...opens) : raw.length;
     const clean = _speechStrip(raw.slice(0, cut), true);
-    const holds = [clean.search(/(^|\n)[ \t]*(?:Sources:|Search results used \(pages not opened\):)[ \t]*(?=\n|$)/),
+    const holds = [clean.search(/(^|\n)[ \t]*(?:Sources:|Search results used \(pages not opened\):|Pages read:)[ \t]*(?=\n|$)/),
                    clean.search(_SPEECH_FENCE_OPEN), _speechTableOpen(clean)].filter(i => i >= 0);  // a code block or a table still open
     const took = _speechTake(holds.length ? clean.slice(0, Math.min(...holds)) : clean, firstSaid, false);
     let rest = raw;

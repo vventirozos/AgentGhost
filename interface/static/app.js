@@ -1,4 +1,4 @@
-import * as matrixGraphFace from './matrix_graph.js?v=19.51';
+import * as matrixGraphFace from './matrix_graph.js?v=19.52';
 import { initEffortSelector, effortForPayload } from './effort.js?v=1.5';   // §4RB
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
@@ -1527,10 +1527,10 @@ function _stripRawOrphanReasoning(text) {
 }
 
 // §4UY N7: the agent's sources list ("Sources:" / "Search results used (pages not
-// opened):" and its "- <url>" lines, link_grounding.SOURCES_BLOCK_RE) is for the eye —
+// opened):" / "Pages read:" and its "- <url>" lines, link_grounding.SOURCES_BLOCK_RE) is for the eye —
 // voice never reads it. Run BEFORE the markup cleanup (it drops the parentheses).
 function _stripSourcesList(text) {
-    return String(text ?? "").replace(/(^|\n)[ \t]*(?:Sources:|Search results used \(pages not opened\):)[ \t]*\n(?:[ \t]*- [^\n]*(?:\n|$))*/g, "$1");
+    return String(text ?? "").replace(/(^|\n)[ \t]*(?:Sources:|Search results used \(pages not opened\):|Pages read:(?=[ \t]*\n[ \t]*- https?:))[ \t]*\n(?:[ \t]*- [^\n]*(?:\n|$))*/g, "$1");
 }
 
 // ── What the voice says (2026-12-14) ──────────────────────────────────────
@@ -1813,7 +1813,7 @@ function _speechLive(buffer, firstSaid) {
     if (call > raw.lastIndexOf('</tool_call>')) opens.push(call);
     const cut = opens.length ? Math.min(...opens) : raw.length;
     const clean = _speechStrip(raw.slice(0, cut), true);
-    const holds = [clean.search(/(^|\n)[ \t]*(?:Sources:|Search results used \(pages not opened\):)[ \t]*(?=\n|$)/),
+    const holds = [clean.search(/(^|\n)[ \t]*(?:Sources:|Search results used \(pages not opened\):|Pages read:)[ \t]*(?=\n|$)/),
                    clean.search(_SPEECH_FENCE_OPEN), _speechTableOpen(clean)].filter(i => i >= 0);  // a code block or a table still open
     const took = _speechTake(holds.length ? clean.slice(0, Math.min(...holds)) : clean, firstSaid, false);
     let rest = raw;

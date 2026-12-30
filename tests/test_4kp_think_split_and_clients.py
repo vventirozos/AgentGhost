@@ -349,7 +349,7 @@ def test_speech_chunks_speak_the_cleaned_text(app_js):
     got = eval_js(fn, "_speechChunks(" + json.dumps("**Bold** first. Second, `code`! Third? ...") + ")")
     assert got == ["Bold first.", "Second, code! Third?"]          # the first sentence alone, then grouped
     # §4UY N7: the appended source list is never spoken (both heads)
-    for head in ("Sources:", "Search results used (pages not opened):"):
+    for head in ("Sources:", "Search results used (pages not opened):", "Pages read:"):
         text = "Elena won the award on Friday.\n\n" + head + "\n- https://news.example/a\n- https://b.example/x"
         got = eval_js(fn, "_speechChunks(" + json.dumps(text) + ")")
         assert got == ["Elena won the award on Friday."], got

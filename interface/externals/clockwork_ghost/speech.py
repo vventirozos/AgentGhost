@@ -77,9 +77,10 @@ _TABLE_RULE_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$"
 # on it is spoken until its newline arrives and says which.
 _HOLD_PREFIX_RE = re.compile(r"^\s*[`~]")
 # The agent's sources list (link_grounding.SOURCES_NOTE_RE: "Sources:" / "Search results used (pages not
-# opened):" and its "- <url>" lines) is for the eye — never spoken (§4UY N7)
-_SOURCES_HEAD_RE = re.compile(r"^\s*(?:Sources:|Search results used \(pages not opened\):)\s*$")
+# opened):" / "Pages read:" and its "- <url>" lines) is for the eye — never spoken (§4UY N7)
+_SOURCES_HEAD_RE = re.compile(r"^\s*(?:Sources:|Search results used \(pages not opened\):|(Pages read:))\s*$")
 _SOURCES_ITEM_RE = re.compile(r"^\s*- ")
+_SOURCES_LINK_RE = re.compile(r"^\s*- (?:https?://|\(\+\d)")        # under "Pages read:", which an answer may write too
 
 # ── links, images, bare URLs ────────────────────────────────────────────────
 _IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
@@ -194,7 +195,7 @@ class SpeechChunker:
         self._fence = None         # (char, length) while inside a code fence
         self._in_table = False
         self._held = None          # a line with a `|` waiting to learn if it heads a table
-        self._in_sources = False   # inside the agent's sources list (§4UY N7)
+        self._in_sources = False   # inside the agent's sources list (§4UY N7): the pattern of its lines
 
     def feed(self, text: str) -> list:
         out = []
@@ -233,11 +234,12 @@ class SpeechChunker:
         """A line is complete (its newline arrived, or the reply ended)."""
         start = self._line_start
         if start and self._fence is None:
-            if _SOURCES_HEAD_RE.match(line):
+            head = _SOURCES_HEAD_RE.match(line)
+            if head:
                 out = self._release_held()
-                self._in_sources = True
+                self._in_sources = _SOURCES_LINK_RE if head.group(1) else _SOURCES_ITEM_RE
                 return out
-            if self._in_sources and (_SOURCES_ITEM_RE.match(line) or not line.strip()):
+            if self._in_sources and (self._in_sources.match(line) or not line.strip()):
                 return []
             self._in_sources = False
         if self._fence is not None:

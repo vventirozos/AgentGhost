@@ -29914,15 +29914,25 @@ class GhostAgent:
         # invented deep link or onion address is removed (link_grounding).
         try:
             from . import link_grounding as _lg
+            _lg_sid = str((body or {}).get("session_id") or "") if isinstance(body, dict) else ""
+            _lg_before = _step_memory.recall_lookup(_lg_sid) if not requester_is_member() and not reply_is_public() else ""
+            # §5BL: "where did you get that?", right after a lookup and without a tool
+            _lg_follow = bool(not tools_run_this_turn and _lg_before
+                              and _step_memory.recall_lookup(_lg_sid, just_before=True))
             if (final_ai_content and _lg.enabled()
-                    and any(isinstance(t, dict) and t.get("name") in _lg.RESEARCH_TOOLS
-                            for t in (tools_run_this_turn or []))):
+                    and (_lg_follow or any(isinstance(t, dict) and t.get("name") in _lg.RESEARCH_TOOLS
+                                           for t in (tools_run_this_turn or [])))):
                 # §4OE-4 note: a URL shown in a SEARCH RESULT stays citable in the chat
                 # reply (§4LH design: the result proves the page exists); the strict
                 # "cite only what was fetched" list applies to a continued report file
                 _hay = _lg.haystack_from(messages, (
                     _lg.tool_row_text(t) for t in tools_run_this_turn if isinstance(t, dict)))
-                _grounded, _removed = _lg.ground_links(final_ai_content, _hay)
+                if _lg_before:              # shown to the model: an address of the lookup before may be named
+                    _hay += "\n" + _lg.haystack_from((), [_lg_before])
+                if _lg_follow:              # nothing the conversation or the prompt's state holds is taken away
+                    _hay += "".join("\n" + _lg.haystack_from((_src or {}).get("messages"))
+                                    for _src in (body, payload) if isinstance(_src, dict))
+                _grounded, _removed = _lg.ground_links(final_ai_content, _hay, follow_up=_lg_follow)
                 if _removed:
                     pretty_log("Link Grounding",
                                f"removed {len(_removed)} link(s) seen in no result: "
@@ -30007,6 +30017,8 @@ class GhostAgent:
                                                              else " · marks hidden")),
                            icon=Icons.BRAIN_CTX, durable_only=True)
                 _src_quotes = _qb_stats.pop("found_quotes", None)        # §4YI: for the sources line
+                if not requester_is_member() and not reply_is_public():               # §5BL: and for the lookup's record
+                    _step_memory.note_quotes((body or {}).get("session_id"), _src_quotes)
                 _fc_quote_stats = _qb_stats
             except Exception as _qb_exc:  # noqa: BLE001
                 logger.warning("quote-bound check skipped: %s", _qb_exc)
@@ -36413,6 +36425,11 @@ class GhostAgent:
                             _sow_runs, ask=str(locals().get("last_user_content") or ""),
                             outside=bool(_outside_seen(req_id) or _outside_seen(request_id_context.get())),
                             at=datetime.datetime.now().strftime("%H:%M")))
+                if _sow_sid and _held_lock and not requester_is_member() and not reply_is_public():   # §5BL
+                    _step_memory.note_lookup(_sow_sid, _step_memory.lookup_text(
+                        _sow_runs, ask=str(locals().get("last_user_content") or ""),
+                        at=datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                        quotes=_step_memory.take_quotes(_sow_sid)))
                 if _held_lock:                                                     # §5AU
                     self.context._sow_shown_sid = ""                               # reader 3 m1: a queued Stop raises before the start block
                 _frs(req_id); _frs(request_id_context.get())            # the registry may uniquify req_id
