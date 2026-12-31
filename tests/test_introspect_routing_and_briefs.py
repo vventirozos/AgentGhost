@@ -508,7 +508,8 @@ async def test_one_experience_renders_identically_on_recent_recall_and_summary(t
     recent = await tool_introspect(action="recent", self_model=sm)
     recall = await tool_introspect(action="recall", query="toast", self_model=sm)
     summary = await tool_introspect(action="summary", self_model=sm)
+    day = I._exp_day(sm.autobio.recent(limit=1)[0].timestamp)                    # §5BU
     line = ('  - I worked on "size the toast tables". I reached for postgres_admin.'
-            ' (just now)\n      → my answer: Total is 41 GB including toast and indexes.')
+            f' ({day}, just now)\n      → my answer: Total is 41 GB including toast and indexes.')
     for out in (recent, recall, summary):
         assert line in out, out

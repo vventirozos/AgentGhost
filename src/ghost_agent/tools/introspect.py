@@ -127,8 +127,8 @@ _LEARNING_CACHE_TTL_S = 600.0
 _LEARNING_CACHE: Dict[str, Tuple[float, str]] = {}
 
 # action='overview' — the one-call "how are you" briefing.
-_OVERVIEW_MAX_CHARS = 4500     # §4SV-b: 3200 + the longest self-image line, so no other section pays for it;
-#                                §4YL: + the owner's line and the longer jobs heading; §4YT: + the earlier messages (600). The closing rule comes on top
+_OVERVIEW_MAX_CHARS = 4900     # §4SV-b: 3200 + the longest self-image line, so no other section pays for it;
+#                                §4YL: + the owner's line and the longer jobs heading; §4YT: + the earlier messages (600); §5BU: + their days (400). The closing rule comes on top
 _OVERVIEW_BUSY_N = 10          # §4YL: from this many requests on, the overview says in words that it was a busy day
 _OVERVIEW_BUSY_RECENT_H = 12.0 #                 … when the last of them is not older than this
 _OVERVIEW_OWNER_SCAN = 250     # §4YL: the owner's requests counted at most ("at least N" beyond it)
@@ -174,6 +174,55 @@ def _exp_age(ts_iso) -> str:
         return ""
 
 
+def _exp_day(ts_iso, now=None) -> str:
+    """§5BU (req 5b4f8cb6): the calendar day and local time of a diary row: "today 14:05", "yesterday, Wed 30 Dec
+    20:14", "Sun 27 Dec 12:21". What failed: the owner's "tomorrow" was shown with no date (or "8.2h ago", which
+    does not say that midnight has passed), and next morning the plan for that day was asked about as past.
+    "" for a stamp that cannot be read."""
+    from ..selfhood.mood import parse_iso_utc
+    try:
+        at = parse_iso_utc(str(ts_iso or ""))
+        if at is None:
+            return ""
+        at = at.astimezone()
+        today = (now or datetime.datetime.now(datetime.timezone.utc)).astimezone().date()
+        days = (today - at.date()).days
+        if days == 0:
+            return at.strftime("today %H:%M")
+        year = "" if at.year == today.year else f" {at.year}"
+        return ("yesterday, " if days == 1 else "") + at.strftime(f"%a {at.day} %b{year} %H:%M")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+_TOMORROW = re.compile(r"(?<!day after )(?<!day-after-)\btomorrow\b(?!\.\w)", re.IGNORECASE)
+
+
+def _tomorrow_was(words, ts_iso, now=None) -> str:
+    """§5BU: which day the "tomorrow" in a message of an EARLIER day is, and whether it is still ahead: the conclusion
+    in words. What failed in the replay (12 requests per wording): with the message's date, and also with
+    '"tomorrow" there = today, Thu 31 Dec', the model still asked at 04:50 how the ride had gone. "" for a message of
+    today (the word still holds), and for one said before 04:00, when it may mean the day just begun."""
+    from ..selfhood.mood import parse_iso_utc
+    try:
+        at = parse_iso_utc(str(ts_iso or ""))
+        if at is None or not _TOMORROW.search(str(words or "")):
+            return ""
+        at, here = at.astimezone(), (now or datetime.datetime.now(datetime.timezone.utc)).astimezone()
+        if at.hour < 4 or at.date() >= here.date():
+            return ""
+        day = at.date() + datetime.timedelta(days=1)
+        name, gone = day.strftime(f"%a {day.day} %b"), (here.date() - day).days
+        if gone:
+            return f' → that "tomorrow" was {"yesterday, " if gone == 1 else ""}{name}: that day is over'
+        if here.hour < 12:           # an early appointment may be over: no claim that nothing has happened
+            return (f' → that "tomorrow" is TODAY, {name}, and most of the day is still ahead ({here:%H:%M}): it is a '
+                    "plan for today, not for yesterday, so ask whether it is still on")
+        return f' → that "tomorrow" is TODAY, {name} (now {here:%H:%M}): it may or may not have happened yet'
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
 def _format_experience(exp, *, count: int = 1, answer: bool = True) -> str:
     """One rendered experience. The trailing "without a verdict either way"
     is dropped (the missing ``[outcome]`` tag already says it); ``count``
@@ -187,12 +236,17 @@ def _format_experience(exp, *, count: int = 1, answer: bool = True) -> str:
     outcome = getattr(exp, "outcome", "") or ""
     if outcome and outcome != "unknown":
         line += f" [{outcome}]"
-    age = _exp_age(getattr(exp, "timestamp", ""))
-    if age:
-        line += f" ({age})"
+    when = ", ".join(w for w in (_exp_day(getattr(exp, "timestamp", "")), _exp_age(getattr(exp, "timestamp", ""))) if w)
+    if when:
+        line += f" ({when})"
+    if not str(exp.summary).startswith("[Consolidated]"):       # a roll-up of many days has no one "tomorrow"
+        line += (note := _tomorrow_was(exp.summary, getattr(exp, "timestamp", "")))
+    else:
+        note = "-"
     gist = (getattr(exp, "answer_gist", "") or "").strip() if answer else ""
     if gist:
         line += f"\n      → my answer: {gist}"
+        line += "" if note else _tomorrow_was(gist, getattr(exp, "timestamp", ""))      # "Tomorrow looks calm": the answer's own word
     return line
 
 
@@ -965,7 +1019,8 @@ def _earlier_in_that_talk(self_model, oldest, profile_memory=None) -> list:
         at = t
         words = " ".join(str(e.user_first_words or "").split())
         if words and not _hidden(words) and not _only_about_me(e) and not _template_marker_for(e.user_first_words):
-            said.append(f'    - earlier in that conversation the owner said: "{words}"')
+            note = _tomorrow_was(f"{e.user_first_words} {e.summary}", e.timestamp)     # the quote is cut at 80 characters
+            said.append(f'    - {_exp_day(e.timestamp)}, earlier in that conversation the owner said: "{words}"{note}')
     return said[::-1]
 
 

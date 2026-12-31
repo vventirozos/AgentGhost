@@ -1658,7 +1658,8 @@ def test_today_is_asked_of_mood_day_and_nowhere_else():
     """No calendar "today" in the mood's code: every `.date()` and `date.today()` in the selfhood modules and
     in `introspect` is listed here — `mood_day` itself (the one place that named UTC day FOLDERS,
     `loop._replies_since`, went with the daily self-look, §4UH-noself)."""
-    allowed = {("mood.py", "mood_day")}
+    # §5BU: the day of a DIARY line is the calendar day, not the mood's (04:00): the model reads it beside CURRENT TIME
+    allowed = {("mood.py", "mood_day"), ("introspect.py", "_exp_day"), ("introspect.py", "_tomorrow_was")}
     found = set()
     for path in sorted((SRC / "selfhood").glob("*.py")) + [SRC / "tools" / "introspect.py"]:
         tree = ast.parse(path.read_text(encoding="utf-8"))

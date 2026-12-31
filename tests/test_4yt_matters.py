@@ -242,7 +242,7 @@ async def _lately(sm):
     return await tool_introspect(action="overview", self_model=sm, context=ctx)
 
 
-COUSIN = '    - earlier in that conversation the owner said: "my cousin is in the clinic"'
+COUSIN = ', earlier in that conversation the owner said: "my cousin is in the clinic"'
 
 
 async def test_the_message_that_named_him_stands_before_the_three(tmp_path):

@@ -1,5 +1,6 @@
 """§5BH: the reason Ghost gives for its mood, the notes a forget must reach, the memo /clear must drop, thanks sent
 with a picture, and the four manners the owner asks for by name ("be warmer"). Every person here is invented."""
+import time
 import asyncio
 import datetime as dt
 import itertools
@@ -314,7 +315,19 @@ def test_an_old_reason_is_told_with_its_own_time(tmp_path):
         assert lines == [f"mood: irritable, {v.intensity} of 3 — {TOLD} (that was 6.5h ago)"]
 
 
-def test_every_place_that_prints_a_cause_dates_it(tmp_path):
+@pytest.fixture
+def afternoon(monkeypatch):
+    """A local clock at 15:xx, whatever the hour: from 04:00 to 10:30 "6.5 hours ago" is the mood's day before, which
+    today's story does not tell (§5BU: the test failed every morning)."""
+    ahead = (15 - dt.datetime.now(dt.timezone.utc).hour + 11) % 24 - 11          # -11 … +12
+    monkeypatch.setenv("TZ", f"X{-ahead:+d}")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_every_place_that_prints_a_cause_dates_it(tmp_path, afternoon):
     """Fails where "Why", the day's story, the step not yet written, or the face's tooltip says "in this turn" of
     something hours old, or leaves its time out."""
     from ghost_agent.api.routes import _health_mood

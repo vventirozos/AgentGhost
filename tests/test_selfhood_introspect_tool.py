@@ -12,6 +12,7 @@ IDF-weighted recall over the autobiographical log. It must:
     table built by ``get_available_tools``.
 """
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -447,7 +448,7 @@ async def test_recent_lines_carry_an_age(tmp_path: Path):
     sm = SelfModel(root=tmp_path)
     await _populate(sm)
     out = await tool_introspect(action="recent", self_model=sm)
-    assert "(just now)" in out
+    assert re.search(r"\((today|yesterday, \w+ \d+ \w+) \d\d:\d\d, just now\)", out)      # §5BU: the day too
 
 
 def test_exp_age_is_defensive():

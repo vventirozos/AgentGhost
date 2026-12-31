@@ -65557,3 +65557,13 @@ Open: formulas stay raw; the text after a landscape page starts a new page.
 ## §5BT — A button for the reply window (operator 12-30: "in the main screen, we need a button to open the reply window, even if it's empty")
 
 - `Tile` "Reply window" in `PopoverView` → `Voice.show`, then the bar takes the keyboard. It does not close by itself while it has it.
+
+## §5BU — The diary lines say which day, and what an old "tomorrow" means (operator 12-31: "is this normal?")
+
+- **The request** (5b4f8cb6, a new conversation at 04:50): the evening before, the owner had asked about the weather for a ride "tomorrow". The overview quoted that with no date, and the reply asked whether the ride had happened "yesterday". The ride was for that day.
+- `_exp_day` (calendar day + local time) on both kinds of diary line, `_tomorrow_was` for a message of an earlier day. `tools/introspect.py` only.
+- **Measured on Muse**, the recorded request with a question about the plan added. Replies that put the ride on "yesterday": 9 of 12 as it was; the date alone did not help; '"tomorrow" there = today, Thu 31 Dec' hardly did. "It is a plan for today, not for yesterday, so ask whether it is still on": 4 of 28 at 04:50, 0 of 14 at 09:30. Telling it what to do beat telling it what not to do ("never ask how it went": 4 of 30), and "unless its hour has already passed" brought the fault back (6 of 24). The bare greeting showed it too rarely to compare wordings with (0 of 12).
+- **A second reader** found: the quote is cut at 80 characters and lost the word (the summary is read too now); "it has not happened yet" is false at 11:00 for an 08:30 appointment (gone); an answer that says "tomorrow" got no note (it does now). Left: in `recall`, a question asked on several days is shown with the day of the best match, not the newest; a title or a name with the word "Tomorrow" gets the note too.
+- The overview's limit is 4,900 characters (was 4,500), so no other section pays for the days.
+- Not covered: "tonight", "on Friday", and Greek words. The wording was not tried on Qwen4.
+- `test_5bh_mood_reasons::test_every_place_that_prints_a_cause_dates_it` failed every morning from 04:00 to 10:30, without this change too: its failures "6.5 hours ago" were then on the mood's day before. It has its own afternoon clock now.

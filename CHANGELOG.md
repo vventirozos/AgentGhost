@@ -8,6 +8,10 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-31 — Ghost knows which day your "tomorrow" was
+
+- You say in the evening that you plan something for tomorrow. The next morning Ghost now knows that it means today, and asks far less often how it went "yesterday". Its notes on earlier talks carry the day and the time. (§5BU)
+
 ## 2026-12-30 — Type in the reply window; pointing at words works on large screens
 
 - The Mac app's reply window has a field to type in. The eye beside it shows whether the message goes with a picture of your screen; "look at my screen, …" works there too.
