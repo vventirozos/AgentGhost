@@ -447,15 +447,6 @@ def test_a_thumb_with_no_hold_says_nothing_more(tmp_path):
     assert out["ok"] and "mood_note" not in out
 
 
-def test_the_web_client_shows_the_note_once():
-    """The page's own ``sendFeedback`` run by node (the §4SZ harness): the note is a system line, once."""
-    from tests.test_4sz_thumbs_down_hint import _run
-    note = "Your set mood holds until 04:00 — this thumb is saved but doesn't move the mood."
-    out = _run([{"ok": True, "mood_note": note}, {"ok": True, "mood_note": note}, {"ok": True, "mood_note": 7}],
-               ["positive", "negative", "positive"])
-    assert out == {"shown": [["system", note]], "latched": ["positive", "negative", "positive"]}
-
-
 # ── 12. (§4UH-loop: the Mirror's look and its skip reasons went with the Mirror) ──
 
 # ── 13. introspect quotes what a reply hears ────────────────────────────────

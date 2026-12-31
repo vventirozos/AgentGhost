@@ -134,16 +134,5 @@ def test_a_reversed_moving_target_question_is_recognised(q):
 
 
 # ── the web client (executed under node) ─────────────────────────────
-STATIC = ROOT / "interface" / "static"
-APP = (STATIC / "app.js").read_text(encoding="utf-8")
 
 
-def test_an_svg_image_blob_never_keeps_a_scriptable_type():
-    """Lens 5: a blob kept the server's type; "open image in new tab" on an
-    agent-linked SVG ran script in the page's origin, next to the key."""
-    from tests.helpers import eval_js, extract_js_function
-    src = ("const _RASTER_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp',"
-           " 'image/avif', 'image/bmp']);\n" + extract_js_function(APP, "_safeImageBlobType"))
-    got = eval_js(src, "['image/png', 'IMAGE/JPEG; charset=x', 'image/svg+xml', 'text/html', ''].map(_safeImageBlobType)")
-    assert got == ["image/png", "image/jpeg", "application/octet-stream", "application/octet-stream",
-                   "application/octet-stream"]

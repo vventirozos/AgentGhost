@@ -1,8 +1,8 @@
 // The dashboard's chat, tool tiles and voice. stage.js owns the 3D scene; live.js talks to the agent.
-import { api, call, cubesOf, landStep, lastSaid, mindOf, newlySaid, readStream, runSecs, stepHead, taskTitle, thoughtMs } from './live.js?v=24';
-import { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _isCleanReply, _holdWordIn, composeUploadRequest } from './shared.js?v=6';
+import { api, call, cubesOf, landStep, lastSaid, mindOf, newlySaid, readStream, runSecs, stepHead, taskTitle, thoughtMs } from './live.js?v=25';
+import { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _isCleanReply, _holdWordIn, composeUploadRequest } from './shared.js?v=7';
 import { $, h, icon, I, store, uuid, stands, patch, settle as placed } from './dom.js?v=3';
-import { initExtras } from './extras.js?v=21';
+import { initExtras } from './extras.js?v=22';
 import { createConversation, endsReading, endWord, isEcho, likeStop, talkedOver, TALK } from './converse.js?v=11';
 import { openMic } from './mic.js?v=2';
 import { isStopWord, isWordless } from '../bargein.js?v=1.6';
@@ -399,7 +399,7 @@ export function initUI(stage){
     for(const q of left){ const k=got.indexOf(q.text); if(k>=0) got.splice(k,1); q.note=k>=0||q.state==='later'?'Not sent yet':'Ghost may have read this already'; q.state='back'; }
     for(const t of got) Q.push({id:++qid,text:t,state:'back',note:'Not sent yet',turn:null}); saveQ(); drawQ(); }
   // ----- doing a message again: the page drops everything from that message on, then sends it as a new request. The agent's
-  // own copy of the conversation keeps the earlier answer (core/sessions.py never deletes), as on the classic page. -----
+  // own copy of the conversation keeps the earlier answer (core/sessions.py never deletes). -----
   const asked_=entry=>{ for(let i=history.indexOf(entry);i>=0;i--) if(history[i].role==='user') return history[i]; return null; };
   const ready=()=>{ if(busy()) say('Wait until the current request is finished, or stop it.'); return !busy(); };
   function again(entry){ const u=asked_(entry), c=u?.content; if(!u||!ready()) return null; if(typeof c!=='string'&&!(Array.isArray(c)&&c.every(p=>p?.type==='text'))){ say('That message holds a picture, so it cannot be sent again from here.'); return null; } return u; }

@@ -1,8 +1,8 @@
 // The dashboard beside the conversation: files, the buttons of a message, notifications, reasoning effort.
-import { api } from './live.js?v=24';
-import { uploadNameFor, _b64urlToUint8 } from './shared.js?v=6';
+import { api } from './live.js?v=25';
+import { uploadNameFor, _b64urlToUint8 } from './shared.js?v=7';
 import { $, h, icon, I, store, uuid } from './dom.js?v=3';
-import { keyNeededText, showKeyNeeded } from '../key.js?v=1.0';
+import { keyNeededText, showKeyNeeded } from '../key.js?v=1.1';
 import { applyEffortSelector, effortForPayload, pickEffort, effortBars } from '../effort.js?v=1.5';
 
 const size = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`;
@@ -152,7 +152,7 @@ export function initExtras(c) {
   let alerts = { on: false, why: '' }, turning = null;
   /** `asked`: the owner has just turned alerts on, so one is sent to this browser as a test. Never at a page's load. */
   function turnOn(asked) { const go = async () => { try { await push(asked); alerts = { on: true, why: '' }; } catch (e) { alerts = { on: false, why: e.message || String(e) }; } drawBell(); }; return turning = (turning || Promise.resolve()).then(go); }
-  async function push(asked, again) {                  // classic's service worker: one for the site
+  async function push(asked, again) {                  // one service worker for the site
     const reg = await navigator.serviceWorker.register('/sw.js') && await navigator.serviceWorker.ready, { enabled, key, delivery } = await api.pushKey(); if (!enabled || !key) throw new Error('The server has no key for them.');
     const want = _b64urlToUint8(key); let s = await reg.pushManager.getSubscription(); const cur = s?.options?.applicationServerKey && new Uint8Array(s.options.applicationServerKey);
     if (cur && !(cur.length === want.length && cur.every((v, i) => v === want[i]))) { await s.unsubscribe().catch(() => {}); s = null; }      // made for an older server key: it would never deliver

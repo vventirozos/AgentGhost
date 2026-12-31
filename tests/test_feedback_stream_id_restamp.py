@@ -201,11 +201,9 @@ class TestRouteReStampsWhatTheClientSees:
 
 def _client_captured_id(body: bytes):
     """Replay the web client's capture rule over the frames it received.
-    The rule is lifted from app.js by text so a change there fails HERE."""
-    app_js = strip_js_comments((_STATIC / "app.js").read_text(encoding="utf-8"))
-    rule = re.search(r"if \(!currentReqId && typeof data\.id === 'string' && data\.id\) \{\s*"
-                     r"currentReqId = data\.id\.replace\(/\^chatcmpl-/, ''\);", app_js)
-    assert rule, "the client's id capture rule moved — update the replay"
+    The rule is lifted from live.js by text so a change there fails HERE."""
+    live = strip_js_comments((_STATIC / "dash" / "live.js").read_text(encoding="utf-8"))
+    assert re.search(r"replace\(/\^chatcmpl-/, ?''\)", live), "the client's id capture rule moved — update the replay"
     for frame in body.decode("utf-8").split("\n\n"):
         s = frame.strip()
         if not s.startswith("data:") or not s[5:].strip().startswith("{"):
@@ -252,60 +250,6 @@ class TestClientAndCorpusAgree:
 # ═══════════════════════════════════════════════════════════════════════
 #  4. the notice: once per bubble
 # ═══════════════════════════════════════════════════════════════════════
-
-_NOTICE_HARNESS = """
-const said = [];
-function addMessage(role, text) { said.push(role + ':' + text); }
-"""
-
-
-class TestFailureNoticeOnce:
-
-    @pytest.fixture(scope="class")
-    def fn(self):
-        app_js = strip_js_comments((_STATIC / "app.js").read_text(encoding="utf-8"))
-        return _NOTICE_HARNESS + extract_js_function(app_js, "_noteFeedbackFailure")
-
-    def test_same_failure_speaks_once_different_speaks_again(self, fn):
-        out = eval_js(fn + """
-const div = { dataset: {} };
-const r = [
-  _noteFeedbackFailure(div, 'Feedback not recorded: no trajectory found'),
-  _noteFeedbackFailure(div, 'Feedback not recorded: no trajectory found'),
-  _noteFeedbackFailure(div, 'Feedback not recorded: no trajectory found'),
-  _noteFeedbackFailure(div, 'Feedback not recorded: network error — tap again.'),
-];
-""", "({ r, said, latch: div.dataset.fbFailure })")
-        assert out["r"] == [True, False, False, True]
-        assert out["said"] == ["system:Feedback not recorded: no trajectory found",
-                               "system:Feedback not recorded: network error — tap again."]
-        assert out["latch"] == "Feedback not recorded: network error — tap again."
-
-    def test_a_cleared_latch_speaks_again(self, fn):
-        out = eval_js(fn + """
-const div = { dataset: {} };
-_noteFeedbackFailure(div, 'x'); delete div.dataset.fbFailure; _noteFeedbackFailure(div, 'x');
-""", "said.length")
-        assert out == 2
-
-    def test_a_second_bubble_has_its_own_latch(self, fn):
-        out = eval_js(fn + """
-const a = { dataset: {} }, b = { dataset: {} };
-_noteFeedbackFailure(a, 'x'); _noteFeedbackFailure(b, 'x');
-""", "said.length")
-        assert out == 2
-
-    def test_a_missing_bubble_still_reports(self, fn):
-        assert eval_js(fn + "\n_noteFeedbackFailure(null, 'x');\n", "said.length") == 1
-
-    def test_both_failure_sites_route_through_it_and_success_clears_it(self):
-        app_js = strip_js_comments((_STATIC / "app.js").read_text(encoding="utf-8"))
-        fn = extract_js_function(app_js, "sendFeedback")
-        assert fn.count("_noteFeedbackFailure(div,") == 2, "a failure site bypasses the latch"
-        assert "addMessage('system', `Feedback not recorded" not in fn
-        assert "addMessage('system', 'Feedback not recorded" not in fn
-        assert "delete div.dataset.fbFailure;" in fn
-        assert fn.index("delete div.dataset.fbFailure;") > fn.index("if (!r.ok) {")
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -432,49 +376,3 @@ class TestRouteMarksTrivialReplies:
         assert flags and all(f is None for f in flags), flags
 
 
-class TestClientRendersNoThumbsOnUnlabelable:
-
-    @pytest.fixture(scope="class")
-    def app_js(self):
-        return strip_js_comments((_STATIC / "app.js").read_text(encoding="utf-8"))
-
-    def test_stamp_sets_and_clears_the_flag_with_the_id(self, app_js):
-        fn = extract_js_function(app_js, "_stampReqId")
-        src = fn + """
-const mk = () => ({ dataset: {}, querySelector: () => null, _fbTimer: null });
-const a = mk(); _stampReqId(a, 'r1', true);
-const b = mk(); _stampReqId(b, 'r2', false);
-const c = mk(); _stampReqId(c, 'r3', true); _stampReqId(c, 'r4', false);   // reused bubble, new turn
-const d = mk(); d.dataset.reqId = 'old'; d.dataset.feedback = 'positive'; _stampReqId(d, 'new', true);
-"""
-        out = eval_js(src, "({a: a.dataset, b: b.dataset, c: c.dataset, d: d.dataset})")
-        assert out["a"] == {"reqId": "r1", "unlabelable": "1"}
-        assert out["b"] == {"reqId": "r2"}
-        assert out["c"] == {"reqId": "r4"}, "a reused bubble kept the old turn's no-thumbs flag"
-        assert out["d"] == {"reqId": "new", "unlabelable": "1"}, "the stale feedback latch survived a new id"
-
-    def test_the_feedback_row_is_skipped_for_an_unlabelable_bubble(self, app_js):
-        fn = extract_js_function(app_js, "_ensureFeedbackRow")
-        head = fn[:fn.index("const fbRow")]
-        assert "if (div.dataset.unlabelable) return;" in head
-        assert head.index("!div.dataset.reqId) return;") < head.index("div.dataset.unlabelable")
-
-    def test_the_parser_reads_the_marker_and_every_reset_clears_it(self, app_js):
-        assert "if (data.ghost && data.ghost.labelable === false) currentTurnUnlabelable = true;" in app_js
-        # Declaration + every reset: wherever the id is cleared, the flag is
-        # cleared beside it (a stale flag would strip thumbs from the NEXT
-        # real reply; a stale id would label the wrong turn).
-        assert app_js.count("currentReqId = null;") == 3
-        assert app_js.count("currentTurnUnlabelable = false;") == app_js.count("currentReqId = null;"), (
-            "a reset site clears currentReqId without clearing currentTurnUnlabelable")
-
-    def test_history_and_wire_shape(self, app_js):
-        # both assistant pushes carry the flag, next to the reqId they belong to
-        assert app_js.count("unlabelable: currentTurnUnlabelable || undefined") == 2
-        assert app_js.count("_stampReqId(currentAgentMessageDiv, currentReqId, currentTurnUnlabelable)") == 2
-        # restore + server-history adoption keep it; the wire never sees it
-        assert "if (msg.unlabelable) div.dataset.unlabelable = '1';" in app_js
-        assert "if (loc.unlabelable) out[i].unlabelable = true;" in app_js
-        fn = extract_js_function(app_js, "toWireMessage")
-        out = eval_js(fn, "toWireMessage({role: 'assistant', content: 'x', reqId: 'r', feedback: 'positive', unlabelable: true})")
-        assert out == {"role": "assistant", "content": "x"}

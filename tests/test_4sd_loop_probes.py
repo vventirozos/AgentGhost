@@ -106,10 +106,10 @@ def test_what_a_text_line_is(raw, want):
 
 def test_real_source_drafted_whole_fires_no_probe():
     # world: any probe kills a real file drafted in thinking — the four that
-    # fired the old probes (line probe: tasks.py, style.css; n-gram: llm.py)
+    # fired the old probes (line probe: tasks.py, a stylesheet; n-gram: llm.py)
     # (core/llm.py's three sibling client builders still fire the n-gram
     # probe — a gate for them cost real loops, see the n-gram section)
-    for rel in ("src/ghost_agent/tools/tasks.py", "interface/static/style.css"):
+    for rel in ("src/ghost_agent/tools/tasks.py", "interface/static/dash/index.html"):
         text = (ROOT / rel).read_text(encoding="utf-8")[:120_000]
         draft = "Let me draft the file now, then I will write it with the tool.\n" + text
         assert _any_fire(draft) == {}, rel

@@ -35,14 +35,12 @@ FNS = ""
 @pytest.fixture(scope="module", autouse=True)
 def _speech_js(app_js):  # noqa: F811
     """The speech helpers and their constants, runnable under node."""
-    global FNS, APP_FNS
+    global FNS
     consts = "".join(m.group(0) + "\n" for m in re.finditer(
         r"^const (?:SPEECH_CHUNK_UNITS|SPEECH_CHUNK_CHARS|SPEECH_TABLE|_SPEECH_\w+) = .*;$", app_js, re.M))
-    APP_FNS = {n: extract_js_function(app_js, n) for n in ("stopTTS", "_forgetTurnSpeech", "_openMarkupTail")}
     FNS = consts + "".join(extract_js_function(app_js, n) for n in _SPEECH_FUNCS) + _STREAM
 
 
-APP_FNS = {}
 _STREAM = """
 // the live voice path as sendMessage drives it: chunks fed as they stream, then the clean end
 function stream(text, sizes) {
@@ -207,25 +205,6 @@ def test_after_a_stop_the_next_chunk_goes_alone_again():
     """stopTTS resets ttsFirstSaid: speech that resumes starts fast."""
     r = js("_speechLive('One more thing. And another. ', false)")
     assert r["chunks"] == ["One more thing."] and r["firstSaid"] is True
-
-
-# ── the wiring in app.js: executed here; end to end in tests/test_interface_bargein_page.py ────────────────
-
-def test_a_stop_resets_the_first_chunk_and_keeps_open_reasoning():
-    prelude = ("let _ttsGeneration = 0, ttsAudioQueue = [], ttsTextQueue = ['Queued.'], currentAudioSource = null;"
-               "let isPlayingTTS = true, isFetchingTTS = true, ttsFirstSaid = true, graced = 0;"
-               "let ttsBuffer = 'Said. <think>still open';"
-               "function _bargeArmGrace() { graced++; } function _stopTTSAudioPump() {}\n")
-    got = eval_js(prelude + APP_FNS["_openMarkupTail"] + APP_FNS["stopTTS"],
-                  "(stopTTS(), [ttsFirstSaid, ttsBuffer, ttsTextQueue.length, isFetchingTTS, graced])")
-    assert got == [False, "<think>still open", 0, False, 1]
-
-
-def test_a_forgotten_turn_resets_the_first_chunk():
-    prelude = ("let _streamChars = 5, _replayUpTo = 3, _replayHadText = true, _speechCut = true;"
-               "let ttsBuffer = 'Half a sen', ttsFirstSaid = true;\n")
-    got = eval_js(prelude + APP_FNS["_forgetTurnSpeech"], "(_forgetTurnSpeech(), [ttsFirstSaid, ttsBuffer])")
-    assert got == [False, ""]
 
 
 # ── the handheld ──────────────────────────────────────────────────────────────────────────────────────────

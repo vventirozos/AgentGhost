@@ -2,9 +2,8 @@
 //
 // Shown only while the agent's /api/health says the switch is on
 // (GHOST_REASONING_EFFORT=1 — the 27B); hidden, it is reset to the default so a
-// stale choice is never sent. status.js announces every health result as a
-// `ghost-health` window event (detail = the health object, null when the
-// agent did not answer — then the selector is left as it is).
+// stale choice is never sent. dash/extras.js passes every health result
+// on (null when the agent did not answer — then the selector is left as it is).
 //
 // The choice rides the chat body as `reasoning_effort`; the interface turns
 // it into the X-Ghost-Effort header.

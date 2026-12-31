@@ -1,7 +1,6 @@
 // The API key of this page. `apiKey()` is the ONE place it is worked out, and it leaves the answer in
-// `window.GHOST_API_KEY`, the name every reader uses (app.js: the fetch wrapper and the log stream's
-// address; dash/live.js: `call`). Each page calls it first: app.js at its top, dash/boot.js before it
-// loads any module that calls the API.
+// `window.GHOST_API_KEY`, the name every reader uses (dash/live.js: `call`).
+// dash/boot.js calls it before it loads any module that calls the API.
 //
 // The server writes the key into the document only for a request that itself proved it (the key link,
 // `…/?key=<key>`). A reload shows the server nothing but the page cookie, and a browser sends that cookie
@@ -15,7 +14,7 @@ export const KEY_STORE = 'ghost_api_key';
 
 export function apiKey(win = globalThis) {
     // Only a document the SERVER wrote a key field into (the page routes) may take the stored key. The
-    // bare static copy of a page (/static/index.html) is served to anyone, with no key field and no
+    // bare static copy of a page (/static/dash/index.html) is served to anyone, with no key field and no
     // frame protection: with the stored key it ran as a full owner page inside any page that framed it.
     if (typeof win.GHOST_API_KEY !== 'string') return '';
     const inline = win.GHOST_API_KEY;
@@ -38,8 +37,7 @@ export function ensureManifest(win = globalThis) {
     if (!key || !doc || doc.querySelector('link[rel="manifest"]')) return null;
     const link = doc.createElement('link');
     link.rel = 'manifest';
-    link.href = '/manifest.webmanifest?key=' + encodeURIComponent(key)
-        + (win.location.pathname === '/dash' ? '&page=dash' : '');
+    link.href = '/manifest.webmanifest?key=' + encodeURIComponent(key);
     doc.head.appendChild(link);
     return link;
 }

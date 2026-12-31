@@ -402,66 +402,6 @@ def test_the_omitted_marker_survives_the_interface_proxy(omitted, expected):
     assert r.content == b"PK\x03\x04zipbytes"
 
 
-def _save_click_handler() -> str:
-    src = (_ROOT / "interface" / "static" / "app.js").read_text()
-    needle = "workspaceSaveBtn.addEventListener('click'"
-    i = src.index(needle)
-    j = src.index("{", src.index("=>", i))
-    depth = 0
-    for k in range(j, len(src)):
-        if src[k] == "{":
-            depth += 1
-        elif src[k] == "}":
-            depth -= 1
-            if depth == 0:
-                return "async function handler() " + src[j:k + 1]
-    raise AssertionError("unbalanced braces in the workspace-save listener")
-
-
-@pytest.mark.parametrize("header, wanted", [
-    ("'2'", "MISSING"),
-    ("null", "successfully"),
-])
-def test_the_web_client_does_not_call_a_short_archive_a_clean_save(header, wanted):
-    """`if (!response.ok) throw …` then "Workspace saved successfully." — so
-    a 200 carrying `X-Ghost-Archive-Omitted: 2` told the operator their whole
-    workspace was on disk. They restore from it weeks later, the restore
-    wipes the sandbox and writes back the readable subset, and the omission
-    is what turned a permissions glitch into data loss.
-
-    The listener is EXTRACTED AND RUN: a text assertion cannot see that the
-    header is read from the response the handler actually got."""
-    pre = """
-let isProcessingRequest = false;
-let chatHistory = [{ role: 'user', content: 'hi' }];
-const messages = [];
-function addMessage(role, text) { messages.push([role, text]); }
-function toWireMessage(m) { return m; }
-function toggleSendButtonUI() {}
-async function _httpError(r, m) { return new Error(m); }
-const activeFace = { setWorkingState() {}, triggerSpike() {} };
-const _hdr = %s;
-globalThis.fetch = async () => ({
-    ok: true,
-    headers: { get: (k) => (k.toLowerCase() === 'x-ghost-archive-omitted' ? _hdr : null) },
-    blob: async () => ({ size: 9 }),
-});
-globalThis.window = { URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} } };
-globalThis.document = {
-    createElement: () => ({ click() {}, remove() {} }),
-    body: { appendChild() {} },
-};
-""" % header
-    out = eval_js(pre + _save_click_handler(),
-                  "await (async () => { await handler(); return messages; })()")
-    assert len(out) == 1, out
-    role, text = out[0]
-    assert role == "system"
-    assert wanted in text, text
-    if wanted == "MISSING":
-        assert "2" in text and "omitted.json" in text, text
-
-
 # ═══════════════════════════════════════════════════════════════════════════
 # 6. the archiver's open cannot be parked by a non-regular file
 # ═══════════════════════════════════════════════════════════════════════════

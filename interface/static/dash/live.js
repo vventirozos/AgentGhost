@@ -1,6 +1,6 @@
 // The dashboard's line to the agent: which cube a tool belongs to, the steps of a turn, and the reply stream.
 // No page code here; tests/test_interface_dash.py runs this file under node.
-import { _httpError } from './shared.js?v=6';
+import { _httpError } from './shared.js?v=7';
 
 /** Every registered tool -> its cube (a test walks the agent's tool list). */
 export const CUBE = {
@@ -175,12 +175,12 @@ export const api = {
   load: async (file) => { const f = new FormData(); f.append('file', file); const d = await (await ok(await call('/api/workspace/load', { method: 'POST', body: f }))).json(); if (d.error) throw new Error(String(d.error)); return d; },
   label: async (request_id, signal) => (await ok(await post('/api/feedback', { request_id, signal, source: 'web' }))).json().catch(() => ({})),
   memory: async (match, replacement) => { const d = await (await ok(await post(replacement ? '/api/memory/correct' : '/api/memory/delete', replacement ? { match, replacement } : { match }))).json(); if (d.ok === false) throw new Error(String(d.error || 'It was not changed.')); },
-  // each reader has its own place in the agent's notices: this one takes none from the classic page or Slack
+  // each reader has its own place in the agent's notices: this one takes none from the CLI or Slack
   notices: async (who) => (await ok(await call(`/api/notifications/pending?consumer=${encodeURIComponent(who)}&limit=50`))).json(),
   noticed: async (who, watermark) => ok(await post('/api/notifications/ack', { consumer: who, watermark })),
   pushKey: async () => (await ok(await call('/api/push/vapid'))).json(),
   // `test`: one alert goes to this address at once, and the answer says whether it was taken ({sent, reason, stale})
-  subscribe: async (subscription, test) => (await ok(await post('/api/push/subscribe', { subscription, page: 'dash', ...(test ? { test: true } : {}) }))).json().catch(() => ({})),
+  subscribe: async (subscription, test) => (await ok(await post('/api/push/subscribe', { subscription, ...(test ? { test: true } : {}) }))).json().catch(() => ({})),
 };
 
 /** Is this click a plain click, not the end of a text selection? `down`: where the button went down and whether text

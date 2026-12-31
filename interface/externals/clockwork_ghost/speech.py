@@ -19,7 +19,7 @@ request, so one request per sentence sounded flat, with a gap after each.
 first sentence alone, so audio starts fast, then groups of up to
 :data:`CHUNK_SENTENCES` sentences and about :data:`CHUNK_CHARS` characters,
 never across a blank line or a code block. The web client does the same
-(app.js ``_speechTake``). Grouping depends only on the sentence sequence, so
+(dash/shared.js ``_speechTake``). Grouping depends only on the sentence sequence, so
 the contract above still holds.
 
 **The chime.** A long turn used to end in silence; with the panel asleep the
@@ -143,7 +143,7 @@ class SpeechGrouper:
     """Sentences in, what is sent to the voice out: the first sentence alone,
     then up to CHUNK_SENTENCES sentences / about CHUNK_CHARS characters per
     chunk; :data:`_PARA` sends the group so far. One sentence longer than
-    CHUNK_CHARS goes alone. Mirrors app.js ``_speechTake``."""
+    CHUNK_CHARS goes alone. Mirrors dash/shared.js ``_speechTake``."""
 
     def __init__(self):
         self._group, self._len, self._first_said = [], 0, False

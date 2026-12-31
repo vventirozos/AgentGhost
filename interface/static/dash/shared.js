@@ -1,5 +1,4 @@
-// Copied word for word from ../app.js: what a reply may draw, what is hidden from it, and what the voice says.
-// Never edit here: change app.js and copy. tests/test_interface_dash.py fails when the two differ.
+// What a reply may draw, what is hidden from it, and what the voice says. The Mac app runs this file too (its bundle.sh).
 
 function _ownApiUrl(u, prefix = '/api/') {
     try {

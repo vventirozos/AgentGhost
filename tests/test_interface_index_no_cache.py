@@ -21,7 +21,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 import interface.server as server  # noqa: E402
-from interface.server import get  # noqa: E402
+from interface.server import get_dash as get  # noqa: E402
 # ⚠ THE KEY IS READ FROM THE MODULE AT ASSERT TIME, never bound by value at
 # import. `interface.server` computes `GHOST_API_KEY` from the environment
 # at import, and `test_interface_chat_timeout.py` calls
@@ -74,9 +74,9 @@ async def test_root_html_injects_key_and_serves_fresh_from_disk():
     assert "window.GHOST_API_KEY=" in body
     # Served body reflects the current on-disk index.html (proves the
     # per-request read at server.py — no restart needed for edits).
-    on_disk = (server.static_dir / "index.html").read_text()
-    assert "chat-container" in on_disk
-    assert "chat-container" in body
+    on_disk = (server.static_dir / "dash" / "index.html").read_text()
+    assert "Ghost dashboard" in on_disk
+    assert "Ghost dashboard" in body
 
 
 @pytest.mark.asyncio

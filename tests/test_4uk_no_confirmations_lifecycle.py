@@ -139,9 +139,3 @@ def test_a_lifecycle_result_no_longer_reads_as_a_go_ahead_wait():
     assert _awaits_owner_go_ahead(row)
 
 
-def test_the_web_console_has_no_confirm_dialogs():
-    from pathlib import Path
-    root = Path(__file__).resolve().parent.parent / "interface" / "static"
-    for name in ("sessions.js", "app.js"):
-        txt = (root / name).read_text()
-        assert "window.confirm(" not in txt and "!confirm(" not in txt, name

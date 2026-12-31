@@ -3,7 +3,7 @@
 // Hearing speech pauses the reply; words cut it and go to the agent, while a cough
 // or an empty transcript lets it carry on.
 //
-// No DOM and no browser audio here: app.js hands in the microphone and the audio
+// No DOM and no browser audio here: the page hands in the microphone and the audio
 // frames, so all of this runs under node in tests/test_interface_bargein.py.
 
 export const BARGE_DEFAULTS = {

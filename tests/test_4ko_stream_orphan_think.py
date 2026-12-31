@@ -26,8 +26,7 @@ from tests.helpers import eval_js, extract_js_function
 from tests.test_finalize_stream_pins import make_stream_agent, sse
 from tests.test_stream_forced_final_retry import _state
 
-APP_JS = "interface/static/app.js"
-PALETTE_JS = "interface/static/palette.js"   # executed under node, not matched as text
+APP_JS = "interface/static/dash/shared.js"
 
 
 @pytest.fixture(scope="module")
@@ -354,92 +353,6 @@ def test_only_the_marked_frame_is_the_prefix():
     assert not _sse_is_stream_prefix(b"data: [DONE]\n\n") and not _sse_is_stream_prefix(b"data: {bad\n\n")
 
 
-def test_the_stream_loop_records_the_prefix_and_every_reset_clears_it(app_js):
-    """The chunk loop lives inside sendMessage's fetch — pinned by shape: the
-    marked frame sets the length right after the append, and EVERY accumulator
-    reset clears it (a stale length would shield the next reply's reasoning)."""
-    import re
-    append = app_js.index("currentAccumulatedContent += chunkContent;")
-    assert re.match(r'\s*if \(data\.ghost && data\.ghost\.stream_prefix === true\) \{\s*'
-                    r'currentStreamPrefixLen = currentAccumulatedContent\.length;',
-                    app_js[append + len("currentAccumulatedContent += chunkContent;"):])
-    resets = [m.end() for m in re.finditer(r'\n[ \t]+currentAccumulatedContent = "";', app_js)]
-    assert len(resets) >= 3
-    assert all(re.match(r'\s*currentStreamPrefixLen = 0;', app_js[i:]) for i in resets)
-
-
 # ── R4 review: re-renders and the abort path ─────────────────────────────
 
-def test_the_prefix_length_is_client_only_and_survives_adoption(app_js):
-    fn = extract_js_function(app_js, "toWireMessage") + extract_js_function(app_js, "mergeClientLabelKeys")
-    wire = eval_js(fn, "toWireMessage({role: 'assistant', content: 'x', reqId: 'r', prefixLen: 12})")
-    assert wire == {"role": "assistant", "content": "x"}
-    got = eval_js("let chatHistory = [{role: 'assistant', content: 'x', reqId: 'r', prefixLen: 12}];\n" + fn,
-                  "mergeClientLabelKeys([{role: 'assistant', content: 'x'}])")
-    assert got == [{"role": "assistant", "content": "x", "reqId": "r", "prefixLen": 12}]
 
-
-def test_every_re_render_of_a_stored_reply_passes_its_prefix_length(app_js):
-    """A reply whose leak the raw rule declined (a fence in it) keeps its orphan
-    close in history; a re-render at length 0 would take the banner with it."""
-    assert "_stripInternalTags(displayContent, msg.prefixLen)" in app_js          # restore / reconcile
-    assert app_js.count("prefixLen: currentStreamPrefixLen || undefined") == 2      # both pushes record it
-    fn = extract_js_function(app_js, "_stripOrphanThinkClose") + extract_js_function(app_js, "_stripInternalTags")
-    stored = BANNER + "Maybe the file has:\n```\nh,w\n```\nI can't fetch it.\n</think>\n\nI cannot download the CSV."
-    assert A.strip_raw_orphan_reasoning(stored[len(BANNER):]) == stored[len(BANNER):]   # the raw rule declines
-    shown = eval_js(fn, f"_stripInternalTags({json.dumps(stored)}, {len(BANNER)})")
-    assert shown.startswith("⚠️ **Correction") and shown.endswith("I cannot download the CSV.")
-
-
-def test_an_aborted_reply_is_cleaned_like_a_finished_one_and_keeps_its_label(app_js):
-    """The abort push used the raw text: the leak went back as history and the
-    label merge (server copy cut, local copy not) dropped the 👎 target."""
-    assert 'content: _historyContent(currentAccumulatedContent, currentStreamPrefixLen) + "\\n\\n*[Aborted]*",' in app_js
-    fn = (extract_js_function(app_js, "_stripRawOrphanReasoning") + extract_js_function(app_js, "_historyContent")
-          + extract_js_function(app_js, "mergeClientLabelKeys"))
-    acc = BANNER + "".join(LEAK)
-    server = A.strip_raw_orphan_reasoning("".join(LEAK))      # the route's cut on the full reply
-    got = eval_js(
-        f"const ACC = {json.dumps(acc[:-20])};\n"
-        "let chatHistory = [{role: 'assistant', reqId: 'abc', feedback: 'down'}];\n" + fn,
-        f"(() => {{ chatHistory[0].content = _historyContent(ACC, {len(BANNER)}) + '\\n\\n*[Aborted]*';"
-        f" return mergeClientLabelKeys([{{role: 'assistant', content: {json.dumps(BANNER + server)}}}]); }})()")
-    assert got[0].get("reqId") == "abc" and got[0].get("feedback") == "down"
-
-
-def test_the_prefix_length_moves_only_onto_the_same_reply(app_js):
-    """R5 review: a length grafted onto a DIFFERENT reply would shield that
-    reply's leaked reasoning from the cut. Same content gate as the label."""
-    fn = extract_js_function(app_js, "mergeClientLabelKeys")
-    other = eval_js("let chatHistory = [{role: 'assistant', content: 'x', reqId: 'r', prefixLen: 12}];\n" + fn,
-                    "mergeClientLabelKeys([{role: 'assistant', content: 'y'}])")
-    assert other == [{"role": "assistant", "content": "y"}]
-    local = BANNER + "I cannot download the CSV. Paste the height"         # an aborted tail
-    aborted = eval_js(
-        f"let chatHistory = [{{role: 'assistant', content: {json.dumps(local + chr(10) * 2 + '*[Aborted]*')},"
-        f" reqId: 'r', prefixLen: {len(BANNER)}}}];\n" + fn,
-        f"mergeClientLabelKeys([{{role: 'assistant', content: {json.dumps(BANNER + 'I cannot download the CSV. Paste the height column.')}}}])")
-    assert aborted[0].get("prefixLen") == len(BANNER)
-
-
-@pytest.fixture(scope="module")
-def palette_js():
-    from pathlib import Path
-    return (Path(__file__).resolve().parents[1] / PALETTE_JS).read_text()
-
-
-def test_copy_last_reply_keeps_the_prefix(app_js, palette_js):
-    """The palette's Copy command, run under node: the stored reply's prefix
-    length reaches the strip (R4 review)."""
-    fn = (extract_js_function(app_js, "_stripOrphanThinkClose") + extract_js_function(app_js, "_stripInternalTags")
-          + extract_js_function(palette_js, "commandList"))
-    stored = BANNER + "Maybe the file has:\n```\nh,w\n```\nI can't fetch it.\n</think>\n\nI cannot download the CSV."
-    pre = (f"const HIST = [{{role: 'assistant', content: {json.dumps(stored)}, prefixLen: {len(BANNER)}}}];\n"
-           "let copied = null;\n"
-           "Object.defineProperty(globalThis, 'navigator', { configurable: true, value:"
-           " { clipboard: { writeText: (t) => { copied = t; return Promise.resolve(); } } } });\n"
-           "const Core = { getChatHistory: () => HIST, stripInternalTags: _stripInternalTags };\n"
-           "const toast = () => {}; const toggleRail = () => {}; const toggleDensity = () => {};\n"
-           "const sessions = { list: () => [] }; const notifications = {};\n")
-    got = eval_js(pre + fn, "(() => { commandList().find(c => c.label === 'Copy last reply').run(); return copied; })()")
-    assert got.startswith("⚠️ **Correction") and got.endswith("I cannot download the CSV.")

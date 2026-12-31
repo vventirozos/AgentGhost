@@ -215,35 +215,6 @@ def test_other_background_turns_ignore_an_inherited_pick(on, rid):
         L.effort_override_context.reset(tok)
 
 
-def test_the_selectors_options():
-    from html.parser import HTMLParser
-
-    class P(HTMLParser):
-        def __init__(self):
-            super().__init__(); self.inside = False; self.sel = None; self.opts = []
-        def handle_starttag(self, tag, attrs):
-            d = dict(attrs)
-            if tag == "select" and d.get("id") == "effort-select":
-                self.inside, self.sel = True, d
-            elif tag == "option" and self.inside:
-                self.opts.append([d.get("value"), ""])
-        def handle_endtag(self, tag):
-            if tag == "select":
-                self.inside = False
-        def handle_data(self, data):
-            if self.inside and self.opts and data.strip():
-                self.opts[-1][1] += data.strip()
-    def parse(html):                                            # an HTML tree walk, not a text match
-        tree = P()
-        tree.feed(html)
-        return tree
-    p = parse((ROOT / "interface/static/index.html").read_text())
-    assert p.sel is not None and "hidden" in p.sel.get("class", "").split()
-    # r4 M1: every level is reachable. §4WD (operator): no "Default" entry — the selector
-    # starts on the server's own level and sends nothing on it (test_4wd_effort_names.py)
-    assert p.opts == [["xhigh", "X-high"], ["high", "High"], ["medium", "Med"], ["low", "Low"]]
-
-
 @pytest.mark.parametrize("rid", [L.PROBE_REQUEST_PREFIX + "fr-1", "sched-1", "job-1", "sub-1", "replay-1"])
 def test_background_turns_do_not_move_the_warm_up(on, rid):
     a = _agent()
@@ -439,55 +410,3 @@ def test_nothing_escalates_the_effort_on_its_own():
         assert not hasattr(_E, name), name
 
 
-def test_the_selector_is_a_bars_icon_that_follows_the_select():
-    """2026-10-24 (operator): grey bars icon, hollow = Default, 1/2/3/4 filled =
-    Low/Med/High/X-high; the select sits invisibly on top and the icon reads it in CSS."""
-    import asyncio
-    pw = pytest.importorskip("playwright.async_api")
-
-    async def render():
-        async with pw.async_playwright() as p:
-            try:
-                b = await p.chromium.launch()
-            except Exception as e:                       # no browser installed
-                pytest.skip(f"no Chromium: {e}")
-            try:
-                page = await b.new_page()
-                # the page links /static/…: serve that folder; the page's own
-                # scripts need the server, and the CSS alone drives the icon
-                static = ROOT / "interface/static"
-
-                async def serve(route):
-                    path = route.request.url.split("?", 1)[0].split("ghost.test", 1)[1]
-                    f = static / "index.html" if path == "/" else static / path.removeprefix("/static/")
-                    if f.suffix == ".js" or not f.is_file():
-                        return await route.abort()
-                    await route.fulfill(path=str(f))
-                await page.route("http://ghost.test/**", serve)
-                await page.goto("http://ghost.test/")
-                return await page.evaluate("""() => {
-                  const sel = document.getElementById('effort-select');
-                  const wrap = document.getElementById('effort-wrap');
-                  const bars = () => ['b1', 'b2', 'b3', 'b4'].map(c =>
-                    getComputedStyle(wrap.querySelector('rect.' + c)).fillOpacity);
-                  const out = {hidden_wrap: getComputedStyle(wrap).display};
-                  sel.classList.remove('hidden');
-                  out.shown_wrap = getComputedStyle(wrap).display;
-                  out.initial = sel.value;
-                  for (const v of ['low', 'medium', 'high', 'xhigh']) { sel.value = v; out[v] = bars(); }
-                  out.select_opacity = getComputedStyle(sel).opacity;
-                  const a = sel.getBoundingClientRect(), i = document.getElementById('effort-icon').getBoundingClientRect();
-                  out.select_covers_icon = a.left <= i.left && a.right >= i.right && a.top <= i.top && a.bottom >= i.bottom;
-                  return out;
-                }""")
-            finally:
-                await b.close()
-
-    got = asyncio.run(render())
-    assert got["hidden_wrap"] == "none" and got["shown_wrap"] != "none"
-    assert got["initial"] == "medium"                        # §4WD: no Default entry; starts on the middle level
-    assert got["low"] == ["1", "0", "0", "0"]
-    assert got["medium"] == ["1", "1", "0", "0"]
-    assert got["high"] == ["1", "1", "1", "0"]
-    assert got["xhigh"] == ["1", "1", "1", "1"]
-    assert got["select_opacity"] == "0" and got["select_covers_icon"]

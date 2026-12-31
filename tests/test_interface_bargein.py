@@ -3,21 +3,19 @@ bargein.js holds the decisions and has no browser in it, so it is EXECUTED here 
 import json
 import struct
 
+from pathlib import Path
+
 import pytest
 
 from tests.helpers import eval_js
-from tests.test_interface_header_simplify import _js
 
+_BARGEIN = Path(__file__).resolve().parents[1] / "interface/static/bargein.js"
 FRAME_MS = 40
 QUIET, LOUD = 0.002, 0.2
 
 
-def _module():
-    return _js("bargein.js").replace("export const ", "const ").replace("export function ", "function ")
-
-
 def _run(expr, setup=""):
-    return eval_js(_module() + "\n" + setup, expr)
+    return eval_js(f"Object.assign(globalThis, await import({_BARGEIN.as_uri()!r}));\n{setup}", expr)
 
 
 def _events(levels, options="{}"):

@@ -31,8 +31,7 @@ from tests.helpers import eval_js, extract_js_function
 from tests.test_4ko_stream_orphan_think import PARITY
 
 ROOT = Path(__file__).resolve().parents[1]
-APP_JS = "interface/static/app.js"
-SESSIONS_JS = "interface/static/sessions.js"
+APP_JS = "interface/static/dash/shared.js"
 CLOCKWORK = "interface/externals/clockwork_ghost/client.py"
 
 
@@ -355,21 +354,6 @@ def test_speech_chunks_speak_the_cleaned_text(app_js):
         assert got == ["Elena won the award on Friday."], got
 
 
-def test_the_ui_holds_speech_on_the_hint_and_speaks_the_display_at_the_end(app_js):
-    """The hold lives inside sendMessage's fetch loop — pinned by shape: the
-    hint sets the flag, the live voice path skips while it is set, every
-    accumulator reset clears it, and the end speaks the stripped display."""
-    import re
-    assert "if (data.ghost && data.ghost.reasoning_unparsed === true) currentSpeechHold = true;" in app_js
-    assert "if (isTTSActive && !currentSpeechHold && _streamChars > _replayUpTo)" in app_js
-    resets = [m.end() for m in re.finditer(r'\n[ \t]+currentStreamPrefixLen = 0;', app_js)]
-    assert len(resets) >= 3 and all(re.match(r'\s*currentSpeechHold = false;', app_js[i:]) for i in resets)
-    end = app_js.index("if (isTTSActive && currentSpeechHold && streamSawDone && !streamHadError) {")
-    assert "_heldSpeech(ttsBuffer, currentAccumulatedContent, currentStreamPrefixLen, ttsFirstSaid)" in app_js[end:end + 700]
-    # on the clean path only: after the post-loop render, before the catch
-    assert app_js.index("_renderStreamingContent();\n\n        if (isTTSActive && currentSpeechHold") < app_js.index("if (e.name === 'AbortError')")
-
-
 # ── 3. the stored prefix length ────────────────────────────────────────────
 
 def test_the_store_keeps_the_prefix_length_and_the_model_never_sees_it(tmp_path):
@@ -437,14 +421,6 @@ async def test_the_route_stores_the_length_and_strips_it_from_the_model_request(
     assert any(m.get("content") == "B: old" for m in seen["messages"])
     from ghost_agent.core.sessions import utf16_len
     assert store.append_turn.call_args.args[3] == utf16_len(banner)
-
-
-def test_the_resync_compares_wire_shapes_on_both_sides():
-    """A server copy now carries prefixLen; comparing it raw against the
-    stripped local copy read "drifted" on every tab focus."""
-    src = (ROOT / SESSIONS_JS).read_text()
-    fn = extract_js_function(src, "resyncCurrent")
-    assert "JSON.stringify(wire(adopted[adopted.length - 1] || null))" in fn
 
 
 # ── 4. the other streaming clients ─────────────────────────────────────────
@@ -661,11 +637,6 @@ def test_a_held_reply_speaks_the_prefix_remainder_then_the_generation(app_js):
     acc = prefix + "Let me look it up.\n</think>\n\nThe answer is four."
     got = eval_js(fn, f"_heldSpeech({json.dumps(' And a tail')}, {json.dumps(acc)}, {len(prefix)})")
     assert got == ["And a tail", "The answer is four."]
-
-
-def test_the_ui_speaks_a_held_reply_only_after_the_streams_done(app_js):
-    assert 'if (dataStr === "[DONE]") { streamSawDone = true; continue; }' in app_js
-    assert "if (isTTSActive && currentSpeechHold && streamSawDone && !streamHadError) {" in app_js
 
 
 def test_a_cli_reply_that_ends_without_done_is_not_released(monkeypatch):
@@ -917,14 +888,6 @@ def test_an_unflagged_clockwork_reply_still_shows_the_agents_fallback_after_an_e
                                         'data: {"choices":[{"delta":{"content":"I prepared a tool call. "}}]}',
                                         "data: [DONE]"])
     assert "I prepared a tool call." in shown and ("error", "Upstream stalled") in events
-
-
-def test_the_ui_done_flag_is_set_only_by_the_done_frame(app_js):
-    """J1/J2: a read that just ends must not count as [DONE]; an error frame
-    must set streamHadError."""
-    assert app_js.count("streamSawDone = true") == 1
-    err = app_js.index("} else if (data.error) {")
-    assert "streamHadError = true;" in app_js[err:err + 2000]
 
 
 # ── R4 review ──────────────────────────────────────────────────────────────

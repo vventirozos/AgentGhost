@@ -68,11 +68,6 @@ for _live_var, _live_default in (
          os.path.join(_LIVE_ISOLATION_DIR, "push_subs.json")),
         ("GHOST_VAPID_FILE",
          os.path.join(_LIVE_ISOLATION_DIR, "vapid.json")),
-        # The web UI's server-side preferences (face form, 2026-09-05):
-        # written by interface/server.py on every face pick — a test that
-        # POSTs one must not become the operator's face.
-        ("GHOST_UI_PREFS_FILE",
-         os.path.join(_LIVE_ISOLATION_DIR, "ui_prefs.json")),
         # §4OM: free-form graph writes are OFF in production (operator "A");
         # the writers' own logic stays pinned by the legacy tests, so the suite
         # turns them on — tests/test_4om_memory.py pins the production default.
@@ -1344,7 +1339,7 @@ def _labs_host_id_memo():
 #   simulated close re-reads every day so far). Every test builds its own home
 #   under tmp_path; the autouse `_fresh` clears `character._MEMO`; module-level
 #   names are read-only tables; its patches go through monkeypatch.
-_SPLIT_FILES = {"test_interface_bargein_page.py": 10, "test_4xn_character.py": 4}
+_SPLIT_FILES = {"test_4xn_character.py": 4}
 
 
 @pytest.hookimpl(tryfirst=True)

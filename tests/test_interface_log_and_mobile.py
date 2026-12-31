@@ -80,20 +80,3 @@ class TestSttFormFieldGuard:
         assert "400" in src
 
 
-class TestMobileTouchHardening:
-    def test_mic_button_owns_its_touch_gesture(self):
-        css = (_ROOT / "interface" / "static" / "style.css").read_text()
-        mic = css.split("#mic-btn {", 1)[1].split("}", 1)[0]
-        # Hold-to-talk must not fight text-selection / iOS callout / scroll.
-        assert "touch-action: none" in mic
-        assert "-webkit-touch-callout: none" in mic
-        assert "user-select: none" in mic
-
-    def test_mic_button_has_full_touch_lifecycle(self):
-        js = (_ROOT / "interface" / "static" / "app.js").read_text()
-        for evt in ("touchstart", "touchend", "touchcancel"):
-            assert f"micBtn.addEventListener('{evt}'" in js, evt
-
-    def test_stylesheet_cache_buster_bumped(self):
-        html = (_ROOT / "interface" / "static" / "index.html").read_text()
-        assert "style.css?v=2.12" not in html

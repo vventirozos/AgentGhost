@@ -150,7 +150,7 @@ exact markdown so the file is offered for download:
     <thead><tr><th>File</th><th>What it is</th><th>Who uses it</th></tr></thead>
     <tbody>
       <tr><td><code>NAME.chart.json</code></td><td>The chart ready to draw: type, the kind of x axis, the series (thinned to at most 1,600 points a line), marks, limits, title, caption, source, notes.</td><td>The dashboard, which draws it itself (<code>interface/static/dash/chart.js</code>).</td></tr>
-      <tr><td><code>NAME.chart.png</code></td><td>The same chart as a picture, drawn in the sandbox by the report's own runner, with the title inside.</td><td>Every other client: the classic page, Slack, the CLI.</td></tr>
+      <tr><td><code>NAME.chart.png</code></td><td>The same chart as a picture, drawn in the sandbox by the report's own runner, with the title inside.</td><td>Every other client: Slack, the CLI.</td></tr>
     </tbody>
   </table></div>
   <p>The reply carries one markdown line, <code>![title](/api/download/NAME.chart.png)</code>. The dashboard sees the <code>.chart.png</code> name, asks for the <code>.chart.json</code> beside it and draws from that; if the json is missing or is not a chart, it shows the picture. So the model writes the same line whoever is asking, and nothing in the agent depends on the client. <code>NAME</code> is <code>chart_</code>, the title (or the data file's name) in lower case letters, digits and underscores, and six random hex digits: a new call never replaces the chart of an earlier reply. The picture carries the title above the drawing and the caption and source under it. A chart picture in a project folder is never cleared away as a stray screenshot.</p>

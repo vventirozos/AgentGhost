@@ -4,6 +4,7 @@ Page tests run the real page in Chromium against the made-up agent of test_inter
 import asyncio
 import io
 import json
+from urllib.parse import quote
 import os
 import sys
 import time
@@ -32,18 +33,18 @@ STATIC = _ROOT / "interface" / "static"
 # ───────────────────────── the web server ─────────────────────────
 
 def test_a_dashboard_file_is_never_cached_as_immutable():
-    """One forgotten `?v=` bump pinned old code for a year; the classic page's files keep their rule."""
+    """One forgotten `?v=` bump pinned old code for a year; the libraries keep theirs."""
     c = D._client()
     for name in ("ui.js?v=14", "stage.js?v=1", "boot.js?v=3", "live.js"):
         r = c.get("/static/dash/" + name)
         assert r.status_code == 200 and "immutable" not in r.headers["cache-control"], name
         assert "must-revalidate" in r.headers["cache-control"] and r.headers.get("etag"), name
-    assert "immutable" in c.get("/static/app.js?v=1").headers["cache-control"]
+    assert "immutable" in c.get("/static/vendor/marked.min.js?v=1").headers["cache-control"]
     assert "immutable" not in c.get("/static/DASH/ui.js?v=14").headers.get("cache-control", "")     # macOS serves this spelling too
     etag = c.get("/static/dash/ui.js?v=14").headers.get("etag")
     again = c.get("/static/dash/ui.js?v=14", headers={"If-None-Match": etag})
     assert again.status_code == 304 and "must-revalidate" in again.headers["cache-control"]
-    assert "immutable" not in c.get("/static/app.js").headers["cache-control"]
+    assert "immutable" not in c.get("/static/key.js").headers["cache-control"]
 
 
 @D.needs_node
@@ -51,61 +52,48 @@ def test_the_service_worker_leaves_the_dashboards_files_to_the_server():
     from helpers import eval_js, extract_js_function
     sw = (STATIC / "sw.js").read_text()
     fn = extract_js_function(sw, "routeFor")
-    assert eval_js(fn, "['/', '/static/app.js', '/static/dash/ui.js', '/static/dash/boot.js', '/dash'].map(routeFor)") == ["shell", "static", None, None, "shell"]
+    assert eval_js(fn, "['/', '/static/key.js', '/static/dash/ui.js', '/static/dash/boot.js', '/dash'].map(routeFor)") == ["shell", "static", None, None, "shell"]
 
 
 @D.needs_node
-def test_a_notification_goes_to_a_window_that_shows_its_page():
+def test_a_notification_goes_to_the_window_in_use():
     from helpers import eval_js, extract_js_function
     fn = extract_js_function((STATIC / "sw.js").read_text(), "pickClient")
-    two = "[{id:1, focused:true, url:'https://h/?x=1'}, {id:2, visibilityState:'hidden', url:'https://h/dash'}]"
-    assert eval_js(fn, f"pickClient({two}, '/dash').id") == 2
-    assert eval_js(fn, f"pickClient({two}, '/').id") == 1
-    assert eval_js(fn, f"pickClient({two}).id") == 1                       # no page named: as before
-    assert eval_js(fn, "pickClient([{id:1, url:'https://h/'}], '/dash').id") == 1   # none shows it: the window that is open
-    only = extract_js_function((STATIC / "sw.js").read_text(), "onlyDash")
-    assert eval_js(only, "onlyDash([{url:'https://h/dash?key=k'}, {url:'https://h/dash'}])") is True
-    assert eval_js(only, "onlyDash([{url:'https://h/dash'}, {url:'https://h/'}])") is False     # a classic page is open: it decides itself
+    assert eval_js(fn, "pickClient([{id:1, visibilityState:'hidden'}, {id:2, visibilityState:'visible'}, {id:3, focused:true}]).id") == 3
+    assert eval_js(fn, "pickClient([{id:1, visibilityState:'hidden'}, {id:2, visibilityState:'visible'}]).id") == 2
+    assert eval_js(fn, "pickClient([{id:1, visibilityState:'hidden'}]).id") == 1 and eval_js(fn, "pickClient([])") is None
 
 
-def test_the_app_installed_from_the_dashboard_opens_the_dashboard():
+def test_the_installed_app_opens_the_dashboard():
     c, key = D._client(), server.GHOST_API_KEY
-    assert c.get("/manifest.webmanifest", params={"key": key, "page": "dash"}).json()["start_url"].startswith("/dash?key=")
-    assert c.get("/manifest.webmanifest", params={"key": key}).json()["start_url"].startswith("/?key=")
-    icons = c.get("/manifest.webmanifest", params={"key": key, "page": "dash"}).json()["icons"]
+    for extra in ({}, {"page": "dash"}, {"page": "//evil.example"}):
+        assert c.get("/manifest.webmanifest", params={"key": key, **extra}).json()["start_url"] == f"/dash?key={quote(key)}"
+    icons = c.get("/manifest.webmanifest", params={"key": key}).json()["icons"]
     assert {i["sizes"] for i in icons} >= {"180x180", "512x512"} and not any("?" in i["src"] for i in icons)      # §5AM: an iPhone skips those
     assert all(c.get(i["src"]).headers["content-type"] == "image/png" for i in icons)
-    assert c.get("/manifest.webmanifest", params={"key": key, "page": "//evil.example"}).json()["start_url"].startswith("/?key=")
-    assert "&page=dash" in c.get("/dash", params={"key": key}).text
-    assert "&page=dash" not in c.get("/", params={"key": key}).text
 
 
-def test_a_device_opens_the_page_that_subscribed_it_last(monkeypatch, tmp_path):
+def test_an_alert_opens_the_dashboard_on_every_device(monkeypatch, tmp_path):
+    """Also on a device that subscribed on the classic page, whose stored row names no page (§5CB)."""
     sent, store = [], {}
     monkeypatch.setattr(webpush_notify, "_load_subs", lambda: dict(store))
     monkeypatch.setattr(webpush_notify, "_load_subs_or_empty", lambda: dict(store))
     monkeypatch.setattr(webpush_notify, "_save_subs", lambda s: (store.clear(), store.update(s)))
     monkeypatch.setattr(webpush_notify, "_push_endpoint_allowed", lambda e: True)
     keys = {"p256dh": "k", "auth": "a"}
-    assert webpush_notify.add_subscription({"endpoint": "https://push/dash", "keys": keys}, page="dash")
-    assert webpush_notify.add_subscription({"endpoint": "https://push/classic", "keys": keys})
-    assert webpush_notify.add_subscription({"endpoint": "https://push/odd", "keys": keys}, page="https://evil.example/")
-    assert [s.get("page") for s in store.values()] == ["/dash", None, None]
+    assert webpush_notify.add_subscription({"endpoint": "https://push/new", "keys": keys})
+    store["https://push/classic"] = {"endpoint": "https://push/classic", "keys": keys}
+    store["https://push/dash"] = {"endpoint": "https://push/dash", "keys": keys, "page": "/dash"}
     monkeypatch.setattr(webpush_notify, "vapid_config", lambda: {"sub": "mailto:x@y"})
     monkeypatch.setattr(webpush_notify, "_vapid_key_object", lambda: object())
     import pywebpush
     monkeypatch.setattr(pywebpush, "webpush", lambda **k: sent.append((k["subscription_info"], json.loads(k["data"])["url"])))
     assert webpush_notify.broadcast("Ghost", "Reply ready", url="/", tag="t") == 3
-    assert [u for _, u in sent] == ["/dash", "/", "/"]
-    assert all(set(info) == {"endpoint", "keys"} for info, _ in sent)      # the push service is sent nothing new
+    assert [u for _, u in sent] == ["/dash"] * 3
+    assert all(set(info) == {"endpoint", "keys"} for info, _ in sent)      # the push service is sent nothing else
     sent.clear()
     assert webpush_notify.broadcast("Ghost", "Lab ready", url="/dash?x=1", tag="t") == 3
     assert [u for _, u in sent] == ["/dash?x=1"] * 3                        # a url the caller named is every device's
-    # one browser, both pages: a post that names no page keeps the one stored; a named one replaces it (r2)
-    dash = {"endpoint": "https://push/dash", "keys": keys}
-    assert webpush_notify.add_subscription(dict(dash)) and store["https://push/dash"]["page"] == "/dash"
-    assert webpush_notify.add_subscription(dict(dash), page="nonsense") and store["https://push/dash"]["page"] == "/dash"
-    assert webpush_notify.add_subscription(dict(dash), page="classic") and "page" not in store["https://push/dash"]
     # the address a push goes to is the one that was checked, never one inside the row
     store["https://push/dash"]["endpoint"] = "https://evil.example/steal"
     sent.clear()
@@ -162,14 +150,13 @@ const click = async (url) => { let p; on.notificationclick({notification: {close
 globalThis.__wins = [win(1, 'https://h/'), win(2, 'https://h/dash')]; await click('/dash');
 globalThis.__wins = []; await click('/dash');
 globalThis.__wins = [win(3, 'https://h/dash')]; let p; on.message({data: {type: 'DASH_START'}, waitUntil: x => { p = x; }}); await p;
-globalThis.__wins = [win(3, 'https://h/dash'), win(4, 'https://h/')]; on.message({data: {type: 'DASH_START'}, waitUntil: x => { p = x; }}); await p;
 console.log(JSON.stringify(said));"""
     import os
     import subprocess
     r = subprocess.run([D._node, "--input-type=module", "-e", body], capture_output=True, text=True, timeout=30, env={**os.environ, "SW": str(STATIC / "sw.js")})
     assert r.returncode == 0, r.stderr[:2000]
     out = json.loads(r.stdout)
-    assert out == ["focus 2", "post 2 /dash", "open /dash", "skip"]
+    assert out == ["focus 1", "post 1 /dash", "open /dash", "skip"]
 
 
 # ───────────────────────── the agent ─────────────────────────
@@ -241,10 +228,6 @@ def test_an_upload_asked_to_keep_what_is_there_takes_the_next_free_name(tmp_path
 
 def _ex(cmd, out, code=0):
     return {"tool": "execute", "args": {"command": cmd}, "result": f"EXIT CODE: {code}\nSTDOUT/STDERR:\n{out}", "how": "ok"}
-
-
-def _shown(call):
-    return json.dumps(previews([call]), ensure_ascii=False)
 
 
 HIDDEN = "Hidden: it looks like settings or credentials"
@@ -414,12 +397,12 @@ def test_the_tools_still_write_what_the_new_readers_read():
 
 
 @D.needs_node
-def test_the_page_names_itself_when_it_subscribes_and_asks_for_a_new_name_when_it_uploads():
+def test_the_page_subscribes_and_asks_for_a_new_name_when_it_uploads():
     out = D._js("""
 const seen=[]; globalThis.fetch=async(u,o)=>{ seen.push([String(u),typeof o.body==='string'?JSON.parse(o.body):null]); return new Response(JSON.stringify({filename:'a-2.txt'}),{status:200}); };
 await api.subscribe({endpoint:'e'}); const name=await api.upload(new Blob(['x']),'a.txt','s1');
 console.log(JSON.stringify({seen,name}));""")
-    assert out["seen"][0] == ["/api/push/subscribe", {"subscription": {"endpoint": "e"}, "page": "dash"}]
+    assert out["seen"][0] == ["/api/push/subscribe", {"subscription": {"endpoint": "e"}}]
     assert out["seen"][1][0] == "/api/upload?on_conflict=rename&session_id=s1" and out["name"] == "a-2.txt"
 
 
@@ -714,21 +697,6 @@ def test_the_upload_route_itself_keeps_the_file_only_when_asked(tmp_path, monkey
     assert out["filename"] == "report-2.txt" and (box / "report.txt").read_text() == "the agent's" and (box / "report-2.txt").read_text() == "mine"
     out = _run(R.upload_file(_fake_request(agent, {"on_conflict": "overwrite"}), file=_Upload(b"mine", "report.txt")))
     assert out["filename"] == "report.txt" and (box / "report.txt").read_text() == "mine"      # any other word: replace, as before
-
-
-def test_the_subscribe_route_passes_the_page_on(monkeypatch):
-    got = []
-    monkeypatch.setattr(webpush_notify, "add_subscription", lambda sub, page=None: got.append(page) or True)
-    monkeypatch.setattr(webpush_notify, "subscription_count", lambda: 1)
-    c, key = D._client(), {"X-Ghost-Key": server.GHOST_API_KEY}
-    sub = {"endpoint": "https://push/x", "keys": {"p256dh": "k", "auth": "a"}}
-    assert c.post("/api/push/subscribe", json={"subscription": sub, "page": "dash"}, headers=key).status_code == 200
-    assert c.post("/api/push/subscribe", json={"subscription": sub}, headers=key).status_code == 200
-    # the classic page names none: the page that posted is read from where the request came from
-    assert c.post("/api/push/subscribe", json={"subscription": sub}, headers={**key, "Referer": "https://h/?key=k"}).status_code == 200
-    assert c.post("/api/push/subscribe", json={"subscription": sub}, headers={**key, "Referer": "https://h/dash"}).status_code == 200
-    assert c.post("/api/push/subscribe", json={"subscription": sub, "page": 7}, headers={**key, "Referer": "https://h/other"}).status_code == 200
-    assert got == ["dash", None, "classic", "dash", None]
 
 
 def test_no_pattern_of_the_dashboard_is_slow_on_its_own_alphabet():

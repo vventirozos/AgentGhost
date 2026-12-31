@@ -33,7 +33,6 @@ from tests.helpers import eval_js, extract_js_function
 
 _ROOT = Path(__file__).resolve().parent.parent
 _DIR = _ROOT / "interface" / "externals" / "clockwork_ghost"
-_APP_JS = _ROOT / "interface" / "static" / "app.js"
 
 sys.path.insert(0, str(_DIR))
 import agentapi  # noqa: E402
@@ -1052,52 +1051,6 @@ def test_every_command_is_handled_by_the_client():
 # the face: signals, and the frame-rate gear
 # ════════════════════════════════════════════════════════════════════════════
 
-STEPS = [
-    ("web search", "🌐", "qwen release"), ("web read", "🌎", "https://x"), ("browser", "🌐", ""),
-    ("memory search", "🔎", "who"), ("hydrated context", "📚", ""), ("file read", "📖", "notes.md"),
-    ("sandbox exec", "🐚", "ls"), ("file write", "📝", "a.py"), ("tool call", "🔧", "execute"),
-    ("something", "🧰", ""), ("recall", "📍", ""), ("verifier", "🧪", "CONFIRMED: grounded"),
-    ("verifier", "🧪", "  refuted: no evidence"), ("verify depth", "🧭", "full"),
-    ("verifier", "🧪", "UNCERTAIN"), ("planning", "📋", "3 steps"), ("", "", ""),
-]
-
-
-_RUN_THE_ORIGINAL = r"""
-// Node reads app.js ITSELF, lifts the table and the function out of it by
-// brace matching, and runs them — so what is compared below is the browser
-// code's behaviour, executed, not its text.
-import fs from 'node:fs';
-const src = fs.readFileSync(%s, 'utf8');
-function lift(needle) {
-    const i = src.indexOf(needle);
-    if (i < 0) throw new Error('app.js no longer has: ' + needle);
-    let depth = 0;
-    for (let k = src.indexOf('{', i); k < src.length; k++) {
-        if (src[k] === '{') depth++;
-        else if (src[k] === '}' && --depth === 0) return src.slice(i, k + 1);
-    }
-    throw new Error('unbalanced braces after: ' + needle);
-}
-const STEPS = %s;
-const result = (0, eval)(
-    lift('const _FACE_PHASE_BY_TITLE = {') + ';\n' + lift('function faceSignalsForTicker(') +
-    ';\n({ table: _FACE_PHASE_BY_TITLE,' +
-    '    signals: ' + JSON.stringify(STEPS) + '.map(s => faceSignalsForTicker(s[0], s[1], s[2])) })');
-"""
-
-
-def test_face_signals_match_the_browsers():
-    """`face_signals_for_ticker` is a port of app.js's `faceSignalsForTicker`;
-    nothing at runtime can catch drift (the device never sees app.js), so the
-    original is RUN here, under node, and compared step for step."""
-    want = eval_js(_RUN_THE_ORIGINAL % (json.dumps(str(_APP_JS)), json.dumps(STEPS)), "result")
-    got = [turnstatus.face_signals_for_ticker(*s) for s in STEPS]
-    assert got == want["signals"]
-    assert {g["phase"] for g in got} >= {"search", "read", "tool", "verify", None}
-    assert [g["verdict"] for g in got if g["verdict"]] == ["pass", "refute"]
-    # the table itself, key for key — the steps above reach only some of it
-    assert turnstatus.FACE_PHASE_BY_TITLE == want["table"] and len(want["table"]) >= 14   # §4SI: the delegate row left
-
 
 HEADER = "┌─ 99 9961f364  request started  15:16:26 ─────────────"
 TOOL = "│  99  🔧  +8.06s  tool call           execute"
@@ -1450,8 +1403,7 @@ def test_deploy_ships_every_module_the_client_imports():
     assert all((_DIR / m).exists() for m in shipped), "deploy.sh lists a file that does not exist"
 
 
-def _deploy(tmp_path, probe_rc=0, compile_rc=0, pids="4242 4242", crash_line="", old_backups=0,
-            static=None):
+def _deploy(tmp_path, probe_rc=0, compile_rc=0, pids="4242 4242", crash_line="", old_backups=0):
     """Run the REAL deploy.sh end to end against a fake device.
 
     `ssh` is replaced by a stub that runs the remote command LOCALLY, with
@@ -1480,9 +1432,7 @@ def _deploy(tmp_path, probe_rc=0, compile_rc=0, pids="4242 4242", crash_line="",
 
     tree = tmp_path / "repo" / "interface" / "externals" / "clockwork_ghost"
     (tree / "webface").mkdir(parents=True)
-    (tmp_path / "repo" / "interface" / "static").mkdir(parents=True)
-    for name, text in (static or {"matrix_graph.js": "// canonical\n"}).items():
-        (tmp_path / "repo" / "interface" / "static" / name).write_text(text)
+    (tree / "webface" / "matrix_graph.js").write_text("// the face\n")
     deploy = (_DIR / "deploy.sh").read_text()
     assert deploy.count("\nSTAGE=bin/.stage\n") == 1
     (tree / "deploy.sh").write_text(
@@ -1552,41 +1502,17 @@ set -- {pids}; shift $n; echo "$1"
     return proc, home, read
 
 
-def test_deploy_ships_the_modules_the_face_imports(tmp_path):
-    """2026-10-31: matrix_graph.js gained `import … from './temperament.js?v=1.3'`
-    (§4SG) and deploy.sh copied only matrix_graph.js — the device's face died
-    on a failed dynamic import, on a black background. Every ./sibling.js the
-    face imports is shipped, followed transitively; three/addons are not."""
-    proc, home, read = _deploy(tmp_path, static={
-        "matrix_graph.js": "import * as THREE from 'three';\n"
-                           "import { createTemperament } from './temperament.js?v=1.3';\n"
-                           "import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';\n",
-        "temperament.js": 'import { x } from "./mood.js";\n// temperament\n',
-        "mood.js": "import { y } from './temperament.js';\n// mood\n",   # a cycle ends
-        "unrelated.js": "// not imported\n",
-    })
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    face = home / "bin" / "webface"
-    assert (face / "temperament.js").read_text().endswith("// temperament\n")
-    assert (face / "mood.js").read_text().endswith("// mood\n")
-    assert not (face / "unrelated.js").exists()
-    assert proc.stdout.count("+ temperament.js") == 1 and proc.stdout.count("+ mood.js") == 1
-
-
-def test_deploy_stops_before_the_device_when_a_face_import_is_missing(tmp_path):
-    proc, home, read = _deploy(tmp_path, static={
-        "matrix_graph.js": "import { createTemperament } from './temperament.js?v=1.3';\n"})
-    assert proc.returncode != 0
-    assert read("ssh") == "" and read("scp") == "", "reached the device"
-    assert (home / "bin" / "client.py").read_text() == "OLD BUILD\n"
-
-
-def test_the_real_face_imports_exist_in_static():
-    """The canonical face's sibling imports are files in interface/static."""
-    static = _ROOT / "interface" / "static"
-    deps = re.findall(r"""from +['"]\./([A-Za-z0-9_.-]+\.js)""", (static / "matrix_graph.js").read_text())
-    assert "temperament.js" in deps
-    assert all((static / d).exists() for d in deps)
+def test_every_module_the_face_imports_ships_with_it():
+    """The device's face died on a black background when a module it imports was not there (§4SG). The face has lived
+    in webface/ since the classic page went (§5CB), and deploy.sh copies that whole folder."""
+    web, todo, seen = _DIR / "webface", ["matrix_graph.js"], set()
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        todo += re.findall(r"""from +['"]\./([\w.-]+\.js)""", (web / name).read_text())
+    assert "temperament.js" in seen
 
 
 def test_a_deploy_stages_probes_installs_and_restarts(tmp_path):
@@ -1596,7 +1522,7 @@ def test_a_deploy_stages_probes_installs_and_restarts(tmp_path):
     # the new build is live, compiled and probed IN STAGING first
     assert (live / "client.py").read_text() == "NEW BUILD client.py\n"
     assert (live / "device_probe.py").exists() and (live / "webface" / "face.html").exists()
-    assert (live / "webface" / "matrix_graph.js").read_text() == "// canonical\n"     # the face re-synced
+    assert (live / "webface" / "matrix_graph.js").read_text() == "// the face\n"
     assert not (live / ".stage").exists()
     assert all(".stage/" in line for line in read("scp").splitlines()), "copied over the LIVE build"
     runs = read("python3").splitlines()

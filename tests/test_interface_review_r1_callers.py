@@ -24,14 +24,14 @@ def _kw(method, route):
     if route in ("/api/upload", "/api/workspace/load", "/api/stt"):
         return {"files": {"file": ("notes.txt", b"hello", "text/plain")}}
     if method in ("POST", "DELETE"):
-        return {"json": {"session_id": "s1", "request_id": "r1", "text": "hi", "face_form": "vortex", **SUB,
+        return {"json": {"session_id": "s1", "request_id": "r1", "text": "hi", **SUB,
                          "endpoint": SUB["subscription"]["endpoint"], "messages": [{"role": "user", "content": "hi"}]}}
     return {}
 
 
 def test_every_keyed_route_has_a_rule_and_no_rule_is_left_over():
     routes = {(m, route) for m, _, route in _api_routes()}
-    assert len(routes) >= 33
+    assert len(routes) >= 31
     assert routes - set(server._CALLER_RULES) == set()
     assert set(server._CALLER_RULES) - routes == set()
     assert set(server._CALLER_RULES.values()) <= {server._TO_THE_AGENT, server._OWNER_ONLY, server._PROBE_TOO,
@@ -57,14 +57,14 @@ async def test_a_member_gets_the_agents_routes_with_its_mark_and_none_of_this_se
             else:
                 local.append((method, route))
                 assert r.status_code == 403 and r.json()["error"] and sent == [], (method, route, r.status_code)
-    assert len(local) >= 13 and len(forwarded) >= 19
-    assert webpush_notify.subscription_count() == 0 and server._read_ui_prefs() == {}
+    assert len(local) >= 11 and len(forwarded) >= 19
+    assert webpush_notify.subscription_count() == 0
 
 
 @pytest.mark.parametrize("who", ["owner", "OWNER", "  Owner  ", ""])
 async def test_the_word_owner_in_any_case_is_the_owner(agent, who):
     async with _iface(_auth({"X-Ghost-Requester": who})) as c:
-        assert (await c.post("/api/ui/prefs", json={"face_form": "vortex"})).status_code == 200
+        assert (await c.post("/api/push/unsubscribe", json={"endpoint": "https://push.example.test/elena"})).status_code == 200
         assert (await c.get("/api/interface/health")).status_code == 200
 
 
@@ -137,9 +137,9 @@ async def test_a_probe_changes_nothing_of_the_owners_and_may_use_the_rest(agent,
             r = await c.request(method, path, **_kw(method, route))
             (refused if r.status_code == 403 else allowed).append((method, route))
             assert (r.status_code == 403) is (rule == server._OWNER_ONLY), (method, route, r.status_code)
-    assert sorted(refused) == [("POST", "/api/push/subscribe"), ("POST", "/api/push/unsubscribe"), ("POST", "/api/ui/prefs")]
-    assert {("GET", "/api/ui/prefs"), ("GET", "/api/push/vapid"), ("POST", "/api/tts"), ("GET", "/api/interface/health")} <= set(allowed)
-    assert webpush_notify.subscription_count() == 0 and server._read_ui_prefs() == {}
+    assert sorted(refused) == [("POST", "/api/push/subscribe"), ("POST", "/api/push/unsubscribe")]
+    assert {("GET", "/api/push/vapid"), ("POST", "/api/tts"), ("GET", "/api/interface/health")} <= set(allowed)
+    assert webpush_notify.subscription_count() == 0
 
 
 async def _wav():
@@ -165,8 +165,8 @@ async def test_a_probe_request_id_marks_the_turn_a_probe_for_the_agent_too(agent
 
 async def test_the_mark_is_judged_after_the_key_and_a_preflight_is_let_through():
     async with _iface({**MEMBER}) as c:                                         # no key
-        assert (await c.post("/api/ui/prefs", json={"face_form": "vortex"})).status_code == 401
-        pre = await c.options("/api/ui/prefs", headers={"Origin": "http://elena.example.test",
+        assert (await c.post("/api/push/unsubscribe", json={"endpoint": "https://push.example.test/elena"})).status_code == 401
+        pre = await c.options("/api/push/unsubscribe", headers={"Origin": "http://elena.example.test",
                                                         "Access-Control-Request-Method": "POST"})
         assert pre.status_code == 200
     cookie_only = httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://eve.example.ts.net",
@@ -186,7 +186,7 @@ async def test_the_mark_is_judged_after_the_key_and_a_preflight_is_let_through()
     b'{"temperature": NaN, "messages": []}',
     b'{"n": Infinity}',
 ], ids=["deep", "lone surrogate", "NaN", "Infinity"])
-@pytest.mark.parametrize("path", ["/api/chat", "/api/ui/prefs", "/api/push/subscribe", "/api/workspace/save"])
+@pytest.mark.parametrize("path", ["/api/chat", "/api/push/subscribe", "/api/workspace/save"])
 async def test_a_body_that_cannot_be_parsed_or_sent_on_is_a_400_and_never_reaches_the_agent(agent, raw, path):
     seen = []
 

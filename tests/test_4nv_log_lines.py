@@ -9,7 +9,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "ghost_agent"
-_STATIC = Path(__file__).resolve().parents[1] / "interface" / "static"
 _FUNCS = {"pretty_log", "_safe_pretty_log", "_plog"}
 
 
@@ -108,29 +107,6 @@ def test_a_verdict_line_wears_its_verdict(verdict, icon_name):
     from ghost_agent.core.verifier import verdict_icon
     from ghost_agent.utils.logging import Icons
     assert verdict_icon(verdict) == getattr(Icons, icon_name)
-
-
-@pytest.fixture(scope="module")
-def app_js() -> str:
-    return (_STATIC / "app.js").read_text(encoding="utf-8")
-
-
-def _js_map(app_js, name):
-    """The map's keys as node EVALUATES the literal (a commented-out key is
-    not a key)."""
-    from tests.helpers import eval_js, strip_js_comments
-    src = strip_js_comments(app_js)
-    i = src.index(f"const {name} = {{")
-    return set(eval_js(src[i:src.index("};", i) + 2], f"Object.keys({name})"))
-
-
-@pytest.mark.parametrize("name", ["TICKER_VERBS", "_FACE_PHASE_BY_TITLE"])
-def test_every_client_title_key_is_a_title_the_code_prints(name, app_js):
-    """Fails where the web face keyed on 'memory search' / 'hydrated context'
-    / 'belief revision' — titles nothing prints, so the face never moved."""
-    titles = _titles()
-    missing = sorted(k for k in _js_map(app_js, name) if k not in titles)
-    assert not missing, missing
 
 
 def test_the_title_table_in_the_docs_is_current():

@@ -55,7 +55,7 @@
     <dt>memory_system_loaded</dt>
     <dd><code>false</code> means Ghost booted <strong>degraded</strong>: HTTP answers normally, but there's no memory and every background pass is silently disabled. It will chat with you and remember nothing.</dd>
     <dt>biological_watchdog_alive</dt>
-    <dd><code>false</code> means the background loop — the idle scheduler — died (the key keeps its old name). Ghost still answers, but it has stopped its idle work: the memory journal, maintenance, store hygiene and the workspace tidy. The web status chip shows <em>idle scheduler DEAD</em>; at boot a healthy one logs <code>Idle Scheduler — started; jobs: …</code>. Nothing will tell you this — it just goes quiet.</dd>
+    <dd><code>false</code> means the background loop — the idle scheduler — died (the key keeps its old name). Ghost still answers, but it has stopped its idle work: the memory journal, maintenance, store hygiene and the workspace tidy. At boot a healthy one logs <code>Idle Scheduler — started; jobs: …</code>. Nothing will tell you this — it just goes quiet.</dd>
   </dl>
 
   <h3>Beyond the two fields: the live verification harnesses</h3>
@@ -175,7 +175,7 @@ docker info --format '{{.ServerVersion}}'</pre>
   <p><code>ghost_llm_calls</code> tells you how many model calls the turn took. A simple question that made eight calls is doing more work than you asked for.</p>
 
   <h3>One turn takes forever</h3>
-  <p>Watch the log panel in the web UI. A request with a time limit has no fixed count of passes through the tool loop — the clock is the bound (<code>GHOST_MAX_REQUEST_S</code>, 3600&nbsp;s in production; a request that is making progress can be extended, and production sets no ceiling on that, §4SD); one without a clock stops at 40 passes. Something like deep research legitimately takes minutes because every page is fetched over Tor. If it's stuck on the same tool repeatedly with the same result, that's a loop and Ghost's own guards end it: after about three identical looks with nothing changed in between, or after 20 when something changed each time. A single tool call that runs long is named in the log as <em>Tool Still Running</em> after 3, 10 and 30 minutes; it is not cut.</p>
+  <p>Watch the log (<code>tail -f $GHOST_HOME/system/ghost-agent.log</code>). A request with a time limit has no fixed count of passes through the tool loop — the clock is the bound (<code>GHOST_MAX_REQUEST_S</code>, 3600&nbsp;s in production; a request that is making progress can be extended, and production sets no ceiling on that, §4SD); one without a clock stops at 40 passes. Something like deep research legitimately takes minutes because every page is fetched over Tor. If it's stuck on the same tool repeatedly with the same result, that's a loop and Ghost's own guards end it: after about three identical looks with nothing changed in between, or after 20 when something changed each time. A single tool call that runs long is named in the log as <em>Tool Still Running</em> after 3, 10 and 30 minutes; it is not cut.</p>
 
   <h3>A configured node stopped being used</h3>
   <p>Look at <code>node_health</code> on the health endpoint. A node that keeps failing gets its circuit breaker opened and is taken out of rotation. The most common cause is an address that moved — point node flags at tailnet addresses or stable hostnames, not DHCP-assigned LAN IPs.</p>
@@ -221,7 +221,7 @@ docker info --format '{{.ServerVersion}}'</pre>
 
   <dl class="kv terms">
     <dt>The live stream</dt>
-    <dd>What the agent prints as it works — boxed per request, colour-coded, one icon per subsystem. This is for <strong>watching</strong>. The web UI shows it in a panel beside the conversation, which is the easiest way to see it. If you run Ghost under a service manager, that manager captures it (with <code>launchd</code>, whatever you set as <code>StandardOutPath</code>).</dd>
+    <dd>What the agent prints as it works — boxed per request, colour-coded, one icon per subsystem. This is for <strong>watching</strong>. The same lines go to <code>$GHOST_HOME/system/ghost-agent.log</code>. If you run Ghost under a service manager, that manager captures it (with <code>launchd</code>, whatever you set as <code>StandardOutPath</code>).</dd>
 
     <dt>The durable file</dt>
     <dd><code>$GHOST_HOME/system/ghost-agent.log</code>. Same events, one line each, timestamped and with a log level. This is for <strong>grepping</strong> — after the fact, when you know roughly what you're looking for.</dd>
@@ -343,7 +343,7 @@ grep "\[SYSTEM\]" "$GHOST_HOME/system/ghost-agent.log" | tail -40</pre>
       </li>
       <li>
         <h4>What is it doing right now?</h4>
-        <p>The live log, in the web UI panel or <code>$GHOST_HOME/system/ghost-agent.log</code>.</p>
+        <p>The live log: <code>$GHOST_HOME/system/ghost-agent.log</code>.</p>
       </li>
       <li>
         <h4>What has it been doing?</h4>

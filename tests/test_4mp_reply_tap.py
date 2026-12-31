@@ -346,63 +346,6 @@ async def test_the_real_loop_latches_on_a_native_tool_call():
 # under node, not matched as text)
 from pathlib import Path as _Path  # noqa: E402
 
-STATIC = _Path(__file__).resolve().parents[1] / "interface" / "static"
-APP = (STATIC / "app.js").read_text(encoding="utf-8")
-
-def test_the_web_client_drops_the_retracted_text_and_its_speech():
-    from tests.helpers import eval_js, extract_js_function
-    fn = extract_js_function(APP, "_applyStreamRetract")
-    prelude = ("let currentAccumulatedContent = 'Narration before a call.'; let currentStreamPrefixLen = 4;"
-               "let _streamChars = 9, _replayUpTo = 0; let currentAgentMessageDiv = {innerHTML: '<p>x</p>'};"
-               "let currentSpeechHold = true; let _speechCut = false;"
-               "let ttsBuffer = ''; let stopped = 0; let cancelled = 0; function stopTTS() { stopped++; }"
-               "function _cancelScheduledStreamRender() { cancelled++; }\n")
-    got = eval_js(prelude + fn, "[_applyStreamRetract(), currentAccumulatedContent, currentStreamPrefixLen,"
-                                " currentAgentMessageDiv.innerHTML, stopped, cancelled,"
-                                " _applyStreamRetract(), stopped, currentSpeechHold]")
-    assert got == [True, "", 0, "", 1, 1, False, 1, False]          # a second retract with nothing shown is a no-op
-
-
-def test_a_resumed_clip_paused_again_before_it_started_is_not_over():
-    """play() rejects with AbortError when a new pause lands first, and that pause's resume plays it."""
-    from tests.helpers import eval_js, extract_js_function
-    fn = extract_js_function(APP, "_bargeResume")
-    prelude = ("let ended = 0, _bargeHold = false, micBtn = null, isRecording = false, isPlayingTTS = true;"
-               "function _bargeListen() { _bargeHold = true; } function playNextAudio() {}"
-               "const fail = (name) => ({ onended() { ended++; }, play() { return Promise.reject({ name }); } });"
-               "let currentAudioSource = null;\n")
-    got = eval_js(prelude + fn, """await (async () => {
-        currentAudioSource = fail('AbortError'); _bargeResume(); await new Promise(r => setTimeout(r, 0));
-        const abort = ended;
-        currentAudioSource = fail('NotSupportedError'); _bargeResume(); await new Promise(r => setTimeout(r, 0));
-        return [abort, ended]; })()""")
-    assert got == [0, 1]
-
-
-def test_noting_a_replay_twice_keeps_what_the_first_one_saw():
-    """A return to the tab notes it and empties the text, then the resume notes it again."""
-    from tests.helpers import eval_js, extract_js_function
-    fn = extract_js_function(APP, "_noteStreamReplay")
-    prelude = ("let _streamChars = 12, _replayUpTo = 3, _replayHadText = false, currentAccumulatedContent = 'Said so far.';"
-               "const _stripInternalTags = (t) => t;\n")
-    got = eval_js(prelude + fn, """(() => { _noteStreamReplay(); currentAccumulatedContent = ''; _noteStreamReplay();
-        return [_streamChars, _replayUpTo, _replayHadText]; })()""")
-    assert got == [0, 12, True]
-
-
-def test_the_web_stream_loop_calls_the_retract_on_the_frame():
-    """Executed shape: the frame loop routes a `ghost.retract` frame to the
-    helper and reads no content from it (AST-free: the node parser checks
-    the call sits inside the retract branch)."""
-    from tests.helpers import eval_js
-    i = APP.index("data.ghost.retract === true")
-    branch = APP[i:APP.index("}", i) + 1]
-    got = eval_js("let n = 0; function _applyStreamRetract() { n++; }\n"
-                  "function step(data) { for (const _ of [0]) { if (data.ghost && " + branch
-                  + " return 'content'; } return 'skipped'; }",
-                  "[step({ghost: {retract: true}}), n, step({choices: []}), n]")
-    assert got == ["skipped", 1, "content", 1]
-
 
 def _cw():
     from tests.test_4kp_think_split_and_clients import _clockwork_send
@@ -462,7 +405,6 @@ def test_piped_cli_output_asks_for_the_final_reply_only(monkeypatch):
     monkeypatch.setattr(api.http, "post", post)
     cli.one_shot(api, "q", None)
     assert seen.get("X-Ghost-Stream") == "final" and buf.getvalue().strip() == "Done."
-
 
 
 # ── r2 (fresh reader) ─────────────────────────────────────────────────
@@ -563,7 +505,6 @@ async def test_the_real_loop_holds_content_that_came_without_reasoning():
     chunks = [ANSWER[i:i + 9] for i in range(0, len(ANSWER), 9)]
     out, tap = await _run_turn([[{"content": c} for c in chunks]])
     assert _frames(tap) == [] and tap.released_generations == 0
-
 
 
 # ── §4MR (fresh-eye verification) ─────────────────────────────────────

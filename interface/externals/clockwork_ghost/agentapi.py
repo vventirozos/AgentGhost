@@ -420,9 +420,9 @@ async def fetch_turns(client, base: str, key: str):
 # §4UD. ``mood_view`` is the only reader of health's ``mood`` block here: the
 # face's look, the words on the status line and "unknown" after too many polls
 # without one are all made from what it returns. These are the web UI's rules
-# (interface/static/status.js ``moodView``, ``moodWords``, ``moodClock``,
-# ``moodTrack``, ``faceLookFor``) in Python; tests/test_4ud_mood_ui.py runs one
-# table of payloads through both and they must give the same look and words.
+# (the classic web page's status.js, git tag classic-web-final: ``moodView``, ``moodWords``, ``moodClock``,
+# ``moodTrack``, ``faceLookFor``) in Python; tests/test_4ud_mood_ui.py pins the
+# look and the words.
 
 #: the labels a face has a look for (matrix_graph.js MOOD_LOOKS) + neutral
 MOOD_LABELS = ("neutral", "cheerful", "content", "calm", "restless", "bored",

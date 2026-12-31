@@ -150,5 +150,5 @@ Ghost is released under the [BSD 3-Clause License](LICENSE). Copyright (c) 2026 
 Use it, change it, sell it, embed it; keep the notice and the disclaimer.
 
 Bundled third-party code keeps its own licence, all MIT: [three.js](interface/static/vendor/three/),
-[marked](interface/static/vendor/marked.min.js), [mermaid](interface/static/vendor/mermaid.min.js).
+[marked](interface/static/vendor/marked.min.js).
 Python dependencies are listed in `requirements.txt` under their own licences.

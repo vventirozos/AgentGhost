@@ -17,7 +17,7 @@ import httpx
 import pytest
 import uvicorn
 
-from tests.test_4rn_turn_clock_browser import chromium  # noqa: F401  (the browser, or a skip)
+from tests.browser_page import chromium  # noqa: F401  (the browser, or a skip)
 from tests.test_interface_review_f1_f7 import server
 from interface import webpush_notify
 
@@ -44,7 +44,6 @@ def site(tmp_path_factory):
     and no file of the real installation read or written."""
     tmp = tmp_path_factory.mktemp("r1-key")
     mp = pytest.MonkeyPatch()
-    mp.setenv("GHOST_UI_PREFS_FILE", str(tmp / "ui_prefs.json"))
     mp.setattr(webpush_notify, "_SUBS_FILE", tmp / "push_subs.json")
     mp.setattr(webpush_notify, "_VAPID_FILE", tmp / "vapid.json")
     mp.setattr(webpush_notify, "_vapid_cache", None)
@@ -93,7 +92,7 @@ def _wait(page, what, seconds=15.0):
     return bool(what())
 
 
-_UP = {"/": "document.getElementById('chat-input') !== null", "/dash": "window.__ready === true"}
+_UP = dict.fromkeys(("/", "/dash"), "window.__ready === true")
 
 
 @pytest.mark.parametrize("path", ["/", "/dash"])
@@ -124,9 +123,7 @@ def test_a_page_opened_with_the_key_link_still_works_after_a_reload_without_it(c
         assert page.evaluate("document.getElementById('key-needed')") is None
         assert page.evaluate("window.GHOST_API_KEY") == KEY
         manifest = page.evaluate("document.querySelector('link[rel=\"manifest\"]').getAttribute('href')")
-        assert manifest == f"/manifest.webmanifest?key={KEY}" + ("&page=dash" if path == "/dash" else "")
-        if path == "/":                                                              # the classic page's log stream
-            assert _wait(page, lambda: any(u.endswith(f"/ws?key={KEY}") for u in watch.sockets))
+        assert manifest == f"/manifest.webmanifest?key={KEY}"
         # the worker stored no document: neither page is in Cache Storage
         kept = page.evaluate("""async () => { const out = []; for (const name of await caches.keys()) {
             for (const req of await (await caches.open(name)).keys()) out.push(new URL(req.url).pathname); } return out; }""")
@@ -154,12 +151,7 @@ def test_a_browser_with_the_cookie_and_no_stored_key_is_told_and_calls_nothing(c
         assert watch.sockets == []
         assert not any("x-ghost-key" in r.headers for r in watch.requests)
         assert page.evaluate("localStorage.getItem('ghost_api_key')") is None
-        if path == "/dash":
-            assert page.evaluate("document.getElementById('nogl').hidden") is True
-        else:
-            # a call the page makes later is answered in the page, not sent
-            status = page.evaluate("fetch('/api/sessions').then(r => r.status)")
-            assert status == 401 and watch.api() == []
+        assert page.evaluate("document.getElementById('nogl').hidden") is True
         assert errors == []
 
         # the key link heals it, for this visit and the next
@@ -171,5 +163,22 @@ def test_a_browser_with_the_cookie_and_no_stored_key_is_told_and_calls_nothing(c
         assert _wait(page, lambda: len(watch.api()) >= 1)
         assert page.evaluate("document.getElementById('key-needed')") is None
         assert {r.headers.get("x-ghost-key") for r in watch.api()} == {KEY}
+    finally:
+        ctx.close()
+
+
+def test_every_control_of_the_running_page_has_a_name(chromium, site):  # noqa: F811
+    """A button that holds only an icon says nothing to a screen reader; four get their name from the scripts."""
+    ctx = chromium.new_context()
+    page = ctx.new_page()
+    try:
+        page.goto(f"{site}/dash?key={KEY}")
+        page.wait_for_function(_UP["/dash"], timeout=30_000)
+        seen, nameless = page.evaluate("""() => {
+          const all = [...document.querySelectorAll('button, select, textarea, input:not([type=file])')];
+          const named = e => (e.getAttribute('aria-label') || e.title || e.textContent || (e.labels && [...e.labels].map(l => l.textContent).join('')) || '').trim();
+          return [all.length, all.filter(e => e.tagName === 'BUTTON' ? !named(e) : !(e.getAttribute('aria-label') || e.title || e.labels?.length)).map(e => e.id || e.outerHTML)];
+        }""")
+        assert seen >= 20 and nameless == []
     finally:
         ctx.close()

@@ -4,9 +4,7 @@
 // from the assets it actually ships: BUILD is a stamp over the shipped
 // files' sizes/mtimes and the precache list, so any static change yields a
 // new cache name and the old one is swept on activate; PRECACHE is the list
-// server.py renders: "/" plus every versioned module and stylesheet index.html
-// and the import chain reference, plus the sanitizer vendors and the icons.
-// Only its /static/ entries are stored (see `storable`).
+// server.py renders: the vendored scripts and the icons (see `storable`).
 //
 // Routing (fetch): GET, same-origin only.
 //   "/", "/dash" network only; when the network fails, a small offline page.
@@ -19,8 +17,7 @@
 //   everything else (/api/*, /ws, /manifest, /sw.js) is NOT intercepted.
 //
 // Updates: install no longer calls skipWaiting() — that swapped the worker
-// under a page mid-turn. The page shows "new version ready — Reload" and
-// posts SKIP_WAITING when the operator says so.
+// under a page mid-turn. The page asks for it at its start (DASH_START).
 const BUILD = '__GHOST_SW_BUILD__';
 const PRECACHE = __GHOST_SW_PRECACHE__;
 const CACHE = 'ghost-shell-' + BUILD;
@@ -53,20 +50,10 @@ function storable(url, mode) {
     return mode !== 'navigate' && routeFor(path) === 'static';
 }
 
-function onlyDash(clients) {
-    return (clients || []).every((c) => { try { return new URL(c.url).pathname === '/dash'; } catch (e) { return false; } });
-}
-
 // The client a notification click should land on: the focused window,
 // else a visible one, else the first. Pure; executed under node.
-function pickClient(clients, url) {
+function pickClient(clients) {
     if (!clients || !clients.length) return null;
-    // §4XY: a notification for one page goes to a window showing that page, when there is one
-    let path = null;
-    try { path = url ? new URL(url, 'http://x').pathname : null; } catch (e) { path = null; }
-    const at = (c) => { try { return new URL(c.url).pathname; } catch (e) { return null; } };
-    const same = path ? clients.filter((c) => c && at(c) === path) : [];
-    if (same.length) clients = same;
     return clients.find((c) => c && c.focused)
         || clients.find((c) => c && c.visibilityState === 'visible')
         || clients[0];
@@ -116,14 +103,8 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('message', (event) => {
-    if (event.data && event.data.type === 'SKIP_WAITING') self.skipWaiting();
-    // The dashboard has no "new version" line: it asks at its start, and a waiting worker takes over only when
-    // no other page is open (the classic page reloads when its worker changes, which would cut a running request).
-    if (event.data && event.data.type === 'DASH_START') {
-        event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((all) => {
-            if (onlyDash(all)) return self.skipWaiting();
-        }));
-    }
+    // the page asks at its start; SKIP_WAITING is the Reload button of a classic page still open since before §5CB
+    if (event.data && (event.data.type === 'DASH_START' || event.data.type === 'SKIP_WAITING')) event.waitUntil(self.skipWaiting());
 });
 
 async function shellResponse(request) {
@@ -215,7 +196,7 @@ self.addEventListener('notificationclick', (event) => {
     const tag = (event.notification.data && event.notification.data.tag) || event.notification.tag || null;
     event.waitUntil((async () => {
         const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-        const target = pickClient(clients, url);
+        const target = pickClient(clients);
         if (target) {
             // Focus alone fires no visibilitychange on an already-visible
             // window, so the page's resume/resync chain never ran — say it.

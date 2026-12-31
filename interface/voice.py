@@ -226,7 +226,7 @@ TTS_VOICE = os.environ.get("GHOST_TTS_VOICE", "Ava (Premium)")
 # reply was spoken by an English voice. "Melina" (el_GR) ships with macOS.
 # Empty = off. The choice is per /api/tts chunk (usually one sentence).
 #
-# The rule counts WORDS, not letters, after dropping URLs (review: app.js
+# The rule counts WORDS, not letters, after dropping URLs (review: the page
 # leaves a link's URL in the text, so "Πηγή: Καθημερινή https://www.kathimerini.gr/…"
 # was 14 Greek of 74 letters → Ava, the very failure this fixes). It leans
 # Greek on purpose: Melina reading an English word is accented, Ava reading
@@ -569,7 +569,7 @@ async def synthesize(text: str, *, client=None) -> bytes:
 # Phonon's own normaliser (ptts.normalize) drops an em dash entirely and turns "..." into ".", so an aside
 # or a trailing thought ran straight on or became a full stop; the web client also deleted parentheses.
 # A comma is the pause the model does say, so dashes, ellipses and parentheses become commas here. The web
-# client does the same before it sends (app.js `_speechProse`, kept identical: a test runs both on the same
+# client does the same before it sends (dash/shared.js `_speechProse`, kept identical: a test runs both on the same
 # strings), and this pass catches every other client (the handheld). Running it twice changes nothing.
 # Order matters: a link keeps its label before brackets go; parentheses go before the dashes (so a comma they
 # leave is seen by the hyphen rule, and a second pass changes nothing); an ellipsis that ends the text or comes before a

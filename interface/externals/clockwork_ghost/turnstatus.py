@@ -9,10 +9,10 @@ the step the agent is on, and that step's icon::
 
 **Where the data comes from.** The agent's ``/api/chat`` stream carries content
 tokens only — it says nothing about tools, memory or thinking, so the client
-cannot learn any of this from the reply it is already reading. The web UI gets
-it from a SECOND channel: the interface server (port 8080) tails the agent's
-pretty log and rebroadcasts every line over a websocket, and ``app.js`` turns
-those lines into captions. This module is the Python half of exactly that —
+cannot learn any of this from the reply it is already reading. It comes
+from a SECOND channel: the interface server (port 8080) tails the agent's
+pretty log and rebroadcasts every line over a websocket. This module turns those
+lines into captions —
 :func:`stream_log_lines` is the socket, :class:`TurnTicker` is the caption logic.
 
 **Corridor filtering.** Background work (self-play, dreams, other clients)
@@ -22,10 +22,9 @@ and ignores every line that does not carry it — otherwise the handheld would
 narrate the agent's dreams while the operator waits on their own question.
 
 **Kept in sync by hand.** ``ICON_CLASS`` / ``TICKER_VERBS`` / ``TICKER_NOISE``
-are ports of the tables in ``interface/static/app.js`` (which themselves mirror
-``utils/logging.py``'s ``Icons``). Nothing at runtime can catch drift — the
-device never sees app.js — so ``tests/test_clockwork_turnstatus.py`` parses BOTH
-files and fails when they diverge. Update the JS and the Python together.
+follow ``utils/logging.py``'s ``Icons`` and the titles the agent prints. They began
+as a port of the classic web page's ``app.js``, which the name "app.js" below refers to; it is
+gone since §5CB (git tag ``classic-web-final``) and these tables are the originals now.
 """
 
 from __future__ import annotations
@@ -58,7 +57,7 @@ def header_matches(header_rid8: str, own_rid: str) -> bool:
     return bool(own) and header_rid8 in (own[:8], ("probe-" + own)[:8])
 _DELTA_RE = re.compile(r"^\+[\d.\s]*m?s$")
 
-# ── icon → priority class (port of app.js ICON_CLASS) ───────────────────────
+# ── icon → priority class (covers utils/logging.py's Icons) ───────────────────────
 ICON_CLASS = {
     # --- lifecycle / status (accent) ---
     "⚡": "accent",
@@ -185,7 +184,7 @@ ICON_CLASS = {
     "🌙": "plan",
     "🫀": "idle",
 
-    # --- metacognition (§LOG-7 — mirrors app.js) ---
+    # --- metacognition (§LOG-7) ---
     "🫧": "plan",     # METACOG (generic uplift)
     "🌱": "plan",     # METACOG_BOOT
     "📊": "plan",     # METACOG_SUMMARY
@@ -203,8 +202,7 @@ ICON_CLASS = {
 }
 
 # Terminal-bookkeeping glyphs (human feedback receipts) that must never
-# read as turn activity. Mirrors app.js _NON_WORKING_ICONS — drift-pinned
-# by tests/test_clockwork_turnstatus.py.
+# read as turn activity.
 NON_WORKING_ICONS = {"👍", "👎"}
 
 # Titles that narrate plumbing, not progress — never shown.
@@ -232,13 +230,9 @@ TICKER_VERBS = {
     "vision": "looking at an image",
 }
 
-# ── what a step means to the FACE (port of app.js, 2026-10-01) ──────────────
-# The browser's face has had a gait per step class, a kick per tool call, a
-# comet per memory recall and a verdict-shaped release since 2026-09-11; the
-# handheld showed the same face with none of them, although it already
-# receives the lines that drive them. `_FACE_PHASE_BY_TITLE` and
-# `faceSignalsForTicker` in app.js are the originals — the drift test runs the
-# JS under node and compares, so change them together.
+# ── what a step means to the FACE (2026-10-01) ──────────────
+# A gait per step class, a kick per tool call, a comet per memory recall and a
+# verdict-shaped release, from the log lines the client already receives.
 FACE_PHASE_BY_TITLE = {
     "web search": "search", "browser": "search",
     "memory recall": "search", "file read": "read",

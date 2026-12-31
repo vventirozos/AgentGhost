@@ -44,7 +44,7 @@ def _has_key(response):
 
 def test_the_key_under_test_is_not_a_substring_of_the_page():
     """The walks below look for the key as text: it must not occur in a page by accident."""
-    for page in ("index.html", "dash/index.html"):
+    for page in ("dash/index.html",):
         assert KEY not in (Path(server.static_dir) / page).read_text()
     assert len(KEY) >= 8 and KEY not in TOKEN
 
@@ -70,7 +70,7 @@ def test_the_cookie_alone_gets_the_page_without_the_key(page):
 
 def test_what_the_cookie_alone_can_fetch_holds_the_key_nowhere(agent):
     """What a service on another port can do with the cookie a browser sent it: every route and every static
-    file of the two pages, asked for with the cookie and with the token as the key."""
+    file of the page, asked for with the cookie and with the token as the key."""
     c = _with_cookie(TOKEN)
     asked = []
     for path in _open_routes() + [p for m, p, _r in _api_routes() if m == "GET"]:
@@ -102,7 +102,7 @@ def test_a_request_that_proves_the_key_gets_it_and_the_token_cookie(page, proof)
         r = _with_cookie(TOKEN).get(page, params={"key": KEY})
     assert r.status_code == 200 and _inline_key(r.text) == KEY
     link = re.search(r'<link rel="manifest" href="([^"]+)">', r.text).group(1)
-    assert link == f"/manifest.webmanifest?key={KEY}" + ("&page=dash" if page == "/dash" else "")
+    assert link == f"/manifest.webmanifest?key={KEY}"
     cookie = r.headers["set-cookie"]
     assert f"{server._PAGE_COOKIE}={TOKEN};" in cookie and KEY not in cookie
 
@@ -186,7 +186,7 @@ def test_the_bare_static_file_is_not_a_page_that_lost_its_key():
     assert got["key"] == "" and got["missing"] is False and got["global"] is None
 
 
-@pytest.mark.parametrize("path, tail", [("/", ""), ("/dash", "&page=dash")])
+@pytest.mark.parametrize("path, tail", [("/", ""), ("/dash", "")])
 def test_the_manifest_link_is_added_from_the_stored_key_once(path, tail):
     got = _key_js("", stored="k elena/+", path=path, expr="[K.ensureManifest(win) !== null, K.ensureManifest(win) !== null]")
     assert got["links"] == [["manifest", "/manifest.webmanifest?key=k%20elena%2F%2B" + tail]] and got["extra"] == [True, False]
@@ -263,14 +263,14 @@ def test_a_control_character_or_an_over_long_mark_is_still_refused(value):
 # ── review round 2: the static copy of a page ────────────────────────────────────────────────────
 
 def test_the_bare_static_file_does_not_take_the_stored_key():
-    """`/static/index.html` is served to anyone and no server wrote a key field into it. With the key
+    """`/static/dash/index.html` is served to anyone and no server wrote a key field into it. With the key
     a keyed visit had stored it ran as a full owner page, inside any page that framed it."""
     got = _key_js(None, stored="k-elena", expr="K.ensureManifest(win)")
     assert got["key"] == got["again"] == "" and got["global"] is None and got["links"] == []
     assert got["stored"] == "k-elena"                                      # read by nobody, changed by nobody
 
 
-@pytest.mark.parametrize("path", ["/static/index.html", "/static/dash/index.html"])
+@pytest.mark.parametrize("path", ["/static/dash/index.html"])
 def test_the_static_copy_of_a_page_is_not_to_be_framed(path):
     from starlette.testclient import TestClient
     r = TestClient(server.app).get(path)

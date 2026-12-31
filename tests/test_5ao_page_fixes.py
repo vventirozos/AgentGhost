@@ -67,7 +67,7 @@ new Function(%s).call(globalThis);
 
 
 def _worker():
-    """The worker as the web server serves it: the real list, which names "/"."""
+    """The worker as the web server serves it: the real list."""
     return _SCOPE % (json.dumps(DOC), json.dumps(server._render_sw()))
 
 
@@ -82,21 +82,21 @@ await run('fetch', { request: new Request('https://ghost.test/') });
 const s = await stored();
 """, "({ afterInstall: Object.values(afterInstall), paths: Object.keys(s).map((k) => k.split(' ')[1]), bodies: Object.values(s), page })")
     assert out["page"] == DOC, "the page itself must still arrive"
-    assert len(out["paths"]) >= 9, "the static files are still stored"
+    assert len(out["paths"]) >= 4, "the static files are still stored"
     assert all(p.startswith("/static/") for p in out["paths"]), out["paths"]
     assert not any(KEY in b for b in out["afterInstall"] + out["bodies"])
 
 
 def test_a_navigation_is_never_stored_even_for_a_static_address():
     out = eval_js(_worker() + """
-await run('fetch', { request: nav('https://ghost.test/static/app.js?v=1') });
+await run('fetch', { request: nav('https://ghost.test/static/key.js?v=1') });
 const navKept = Object.keys(await stored()).length;
-await run('fetch', { request: new Request('https://ghost.test/static/app.js?v=1') });
+await run('fetch', { request: new Request('https://ghost.test/static/key.js?v=1') });
 const asked = fetched.length;
-const again = await run('fetch', { request: new Request('https://ghost.test/static/app.js?v=1') });
+const again = await run('fetch', { request: new Request('https://ghost.test/static/key.js?v=1') });
 """, "({ nav: navKept, kept: Object.keys(await stored()).length, asked, after: fetched.length, body: await again.text() })")
     assert out["nav"] == 0 and out["kept"] == 1
-    assert out["after"] == out["asked"] and out["body"] == "asset /static/app.js", "a stored file is served without the network"
+    assert out["after"] == out["asked"] and out["body"] == "asset /static/key.js", "a stored file is served without the network"
 
 
 def test_offline_the_page_is_a_note_without_the_key():
@@ -126,7 +126,7 @@ await run('activate', {});
 const s = await stored();
 """, "({ before, paths: Object.keys(s).map((k) => k.split(' ')[1]), names: [...stores.keys()], bodies: Object.values(s) })")
     assert out["before"] - len(out["paths"]) == 3
-    assert len(out["names"]) == 1 and len(out["paths"]) >= 9
+    assert len(out["names"]) == 1 and len(out["paths"]) >= 4
     assert all(p.startswith("/static/") for p in out["paths"]) and not any(KEY in b for b in out["bodies"])
 
 
@@ -145,14 +145,13 @@ _SOURCES = [
 ]
 
 
-@pytest.mark.parametrize("copy", ["app.js", "dash/shared.js"])
-def test_only_a_web_address_becomes_a_link(copy):
+def test_only_a_web_address_becomes_a_link():
     """Fails where `<img src="data:text/html,…">` came out as a link that opens the document in a new tab."""
     M = pytest.importorskip("tests.test_4ml_interfaces")
     from tests.helpers import extract_js_function
-    fn = extract_js_function((M.STATIC / copy).read_text(encoding="utf-8"), "_neutraliseRemoteImages")
+    fn = extract_js_function((M.STATIC / "dash/shared.js").read_text(encoding="utf-8"), "_neutraliseRemoteImages")
     html = "".join(f'<p><img src="{s.replace(chr(34), "&quot;")}" alt="chart {i}"></p>' for i, (s, _) in enumerate(_SOURCES))
-    # the function under its own name, so app.js's copy on the page is not the one that runs
+    # the function under its own name, so the page's own copy is not the one that runs
     script = ("(() => { const f = (" + fn.replace("function _neutraliseRemoteImages", "function") + ");"
               " const d = document.createElement('div'); d.innerHTML = f(" + json.dumps(html) + ");"
               " return [...d.querySelectorAll('p')].map((p) => ({ text: p.textContent, imgs: p.querySelectorAll('img').length,"

@@ -745,7 +745,7 @@ def test_after_a_cut_reply_the_next_server_sends_the_page_to_the_stored_conversa
         port = q.getsockname()[1]
     env = {**os.environ, "GHOST_API_KEY": "an-invented-test-key", "PYTHONPATH": f"{tmp_path}{os.pathsep}{ROOT}",
            "GHOST_AGENT_LOG": str(tmp_path / "agent.log"), "GHOST_PUSH_SUBS_FILE": str(tmp_path / "s.json"),
-           "GHOST_VAPID_FILE": str(tmp_path / "v.json"), "GHOST_UI_PREFS_FILE": str(tmp_path / "p.json")}
+           "GHOST_VAPID_FILE": str(tmp_path / "v.json")}
     base, head = f"http://127.0.0.1:{port}", {"X-Ghost-Key": "an-invented-test-key"}
     log = open(tmp_path / "out.txt", "w+")
 

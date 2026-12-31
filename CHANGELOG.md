@@ -8,6 +8,12 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-31 — One web page: the dashboard
+
+- The old web page is gone. Its address now opens the dashboard, so old bookmarks, home-screen icons and alerts keep working. A runnable copy is kept outside the project, and its last state is the git tag `classic-web-final`. (§5CB)
+- What only the old page had goes with it: the animated face in the browser, the live log window, the mood in the status chip, the PDF viewer, Mermaid diagrams, the token counter and the ⌘K menu. The ClockworkPi keeps its face and its log.
+- This is the first of four steps. Next, the dashboard and the Mac app will show the same conversation live, and the app gets the dashboard's chat and its cloud as two windows of its own.
+
 ## 2026-12-31 — A stopped request stays stopped
 
 - After Stop, the next message could be answered together with the ones you had stopped. The agent now marks them as stopped and leaves them alone, unless you come back to them. (§5CA)

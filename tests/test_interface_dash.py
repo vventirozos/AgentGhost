@@ -1,4 +1,4 @@
-"""§4XU — the dashboard page (/dash): the second web client beside the classic page."""
+"""§4XU — the dashboard page (/ and /dash)."""
 import json
 import os
 import re
@@ -46,30 +46,12 @@ def test_dash_is_behind_the_key_and_the_key_is_not_in_the_static_file(monkeypatc
     assert r.status_code == 200 and "GHOST_API_KEY" not in r.text and server.GHOST_API_KEY not in r.text
 
 
-def test_the_page_name_is_never_request_input():
+def test_the_old_address_opens_the_dashboard():
+    """§5CB: bookmarks and icons of the classic page point at `/`."""
     c = _client()
-    r = c.get("/dash", params={"key": server.GHOST_API_KEY, "page": "index.html"})
-    assert "Ghost dashboard" in r.text
-    assert "Ghost dashboard" not in c.get("/", params={"key": server.GHOST_API_KEY, "page": "dash/index.html"}).text
-
-
-def _top_level(text):
-    """{name: source} of the top-level functions and constants."""
-    out = {}
-    for m in re.finditer(r"^(?:async )?function (\w+)\(.*?^}\n", text, re.M | re.S):
-        out[m.group(1)] = m.group(0)
-    for m in re.finditer(r"^const (\w+) = (?:\{.*?^};|[^\n]*;)\n", text, re.M | re.S):
-        out.setdefault(m.group(1), m.group(0))
-    return out
-
-
-def test_the_shared_code_is_the_classic_clients_word_for_word():
-    """What a reply may draw and what is hidden from it must not differ between the two clients."""
-    app, shared = _top_level((STATIC / "app.js").read_text()), _top_level((DASH / "shared.js").read_text())
-    assert {"renderMarkdown", "_PURIFY_CONFIG", "_stripInternalTags", "_speechLive"} <= set(shared)
-    assert len(shared) >= 20
-    for name, src in shared.items():
-        assert app.get(name) == src, f"{name} differs from app.js: copy it again"
+    q = {"key": server.GHOST_API_KEY}
+    assert c.get("/", params=q).text == c.get("/dash", params=q).text and "Ghost dashboard" in c.get("/", params=q).text
+    assert _client().get("/").status_code == 401
 
 
 def _references(text):
@@ -100,8 +82,7 @@ def test_every_script_the_page_loads_is_served():
 
 
 def _js(body):
-    src = (DASH / "live.js").read_text().replace(
-        "import { _httpError } from './shared.js?v=6';", "const _httpError = async (r) => new Error('HTTP ' + r.status);")
+    src = re.sub(r"import \{ _httpError \} from '\./shared\.js\?v=\d+';", "const _httpError = async (r) => new Error('HTTP ' + r.status);", (DASH / "live.js").read_text())
     assert "import {" not in src
     r = subprocess.run([_node, "--input-type=module", "-e", src + "\n" + body], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr[:2000]

@@ -97,7 +97,7 @@
     <li><strong>What leaves the browser:</strong> the first two seconds or so of anything said near the microphone go to the speech service on your Mac mini, to look for the phrase. They are not stored or logged. The rest is not sent; of talk that never pauses, a short piece is checked every few seconds. The browser shows the microphone as in use the whole time.</li>
     <li><strong>In noise</strong> “Hey Ghost” is sometimes missed; “Okay Ghost” is heard better. It must be the first thing you say after a pause.</li>
   </ul>
-  <p>The classic page and the handheld still work with single recordings, as described below.</p>
+  <p>The handheld still works with single recordings, as described below.</p>
 
   <h2 id="mac-app">The same in the Mac app</h2>
   <p><a href="mac-app.html">Ghost AI</a>, the menu-bar app, does the hands-free conversation without a browser tab: “Hey Ghost”, the time to answer without the phrase, talking over a reply, “stop” and “OK, thanks” all work as described above, because the app runs the dashboard's own rule file. What differs:</p>
@@ -114,12 +114,9 @@
     <li><h4>Answer</h4><p>The text is sent as a normal chat message, so everything Ghost can do in text it can do by voice.</p></li>
     <li><h4>Speak</h4><p>The reply is split into chunks while it streams: the first sentence alone, so the voice starts quickly, then up to three sentences (about 300 characters) at a time, never across a paragraph break. Code blocks, the sources list and markdown marks are not read, and a link is read as its label. Phonon starts a new melody for every chunk it gets, so several sentences in one chunk sound less flat than one sentence at a time. Dashes, "..." and brackets become commas, the pause Phonon does say. Chunks written mostly in Greek letters go to the macOS Greek voice; the rest go to Phonon on the Mac mini. If the Mac mini does not answer, the macOS English voice takes over so the reply is never silent.</p></li>
   </ol>
-  <h3 id="talk-over">Talking over a reply on the classic page</h3>
-  <p>With the speaker button on, after a message you sent from the mic, the microphone keeps listening while the reply is spoken and for three seconds after. The mic button shows a ring while it does. A typed message never opens it. When it hears you, the reply pauses: real words stop it and are sent, noise or an empty transcript lets it continue. With loudspeakers the mic may hear the reply itself; after three false starts it stops listening for that reply and says so. A headset avoids this. Turn the feature off with <em>Toggle voice interrupt</em> in the command palette (⌘K).</p>
   <h3 id="speaker">The speaker button</h3>
   <p><strong>When something goes wrong</strong> Ghost does not lose your words silently. If they cannot be written down, Ghost keeps the recording, tries again and sends it when it works, up to two minutes after you said it. Later than that nothing is sent by itself: the words wait over the text field, and after ten minutes they are gone, with a note. Esc, Stop, a new chat, or closing the conversation drops what is kept. If a request made by voice fails, you hear three quiet falling notes. If the voice itself fails, Ghost stops reading that reply instead of leaving out a sentence. Tables are not read: you hear “The table is on the screen.”</p>
-  <p>The button alone decides, on the dashboard and on the classic page: off means that no reply is read aloud, also when you used the microphone.</p>
-  <p>On the classic page, turning it on during a reply starts speech with the next reply. Reloading the page does not read out a reply already running.</p>
+  <p>The button alone decides: off means that no reply is read aloud, also when you used the microphone.</p>
 
   <h2 id="where">Where it runs</h2>
   <p>The web console server on the Mac Studio (eve) receives the audio and passes it on. Speech-to-text (Cohere Transcribe 2) and English speech (Phonon) run as services on the Mac mini (nova). The macOS <code>say</code> voices used for Greek (Melina) and as the fallback (Ava (Premium)) run on the machine with the console server. Everything travels only over your private network.</p>

@@ -102,13 +102,12 @@ class _Options(HTMLParser):
                 self.chosen.append(d.get("value"))
 
 
-@pytest.mark.parametrize("page", ["index.html", "dash/index.html"])
-def test_both_pages_list_four_levels_with_medium_chosen(page):
+def test_the_page_lists_four_levels_with_medium_chosen():
     def parse(html):                                            # an HTML tree walk, not a text match
         t = _Options()
         t.feed(html)
         return t
-    tree = parse((ROOT / "interface/static" / page).read_text(encoding="utf-8"))
+    tree = parse((ROOT / "interface/static/dash/index.html").read_text(encoding="utf-8"))
     assert sorted(tree.values) == sorted(E.LEVELS) and tree.chosen == ["medium"]
 
 

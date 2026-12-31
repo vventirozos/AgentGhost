@@ -5,10 +5,8 @@ Two kinds of guard here:
   * **Behaviour** — the corridor parser is exercised against REAL log lines
     lifted from ``Logs/ghost-agent.log`` (ANSI codes and all), because the
     parser's whole job is surviving that exact format.
-  * **Drift** — ``turnstatus.py`` is a hand port of tables that live in
-    ``interface/static/app.js``, and the handheld never sees app.js, so nothing
-    at runtime can notice when the two diverge. These tests parse both files and
-    fail when they do.
+  * **Drift** — every icon the agent prints has a class in ``ICON_CLASS``, once.
+    (The tables began as a port of the classic web page's app.js, which went in §5CB; that comparison went with it.)
 
 Unlike ``test_clockwork_client_ui.py`` (source-level AST guards, because
 ``client.py`` imports PyQt6 which this venv does not have), this module imports
@@ -25,7 +23,6 @@ import pytest
 
 _ROOT = Path(__file__).resolve().parent.parent
 _CLIENT_DIR = _ROOT / "interface" / "externals" / "clockwork_ghost"
-_APP_JS = _ROOT / "interface" / "static" / "app.js"
 
 sys.path.insert(0, str(_CLIENT_DIR))
 import turnstatus as ts  # noqa: E402
@@ -249,37 +246,6 @@ def test_short_captions_are_left_alone():
 
 
 # ── drift guards against app.js ─────────────────────────────────────────────
-def _js_object(name: str) -> dict:
-    """Pull `const <name> = { 'k': 'v', … }` out of app.js."""
-    src = _APP_JS.read_text()
-    m = re.search(r"const %s = \{(.*?)\n\};" % name, src, re.S)
-    assert m, f"{name} not found in app.js — the tables moved, re-point this test"
-    return dict(re.findall(r"'([^']+)':\s*'([^']+)'", m.group(1)))
-
-
-def _js_set(name: str) -> set:
-    src = _APP_JS.read_text()
-    m = re.search(r"const %s = new Set\(\[(.*?)\]\);" % name, src, re.S)
-    assert m, f"{name} not found in app.js — the tables moved, re-point this test"
-    return set(re.findall(r"'([^']+)'", m.group(1)))
-
-
-def test_icon_class_matches_the_web_client():
-    assert ts.ICON_CLASS == _js_object("ICON_CLASS")
-
-
-def test_non_working_icons_match_the_web_client():
-    # Terminal-bookkeeping glyphs (👍/👎 feedback receipts) excluded from
-    # ticker captions — hand-mirrored constant, so drift-pin it (§4BF R4).
-    assert ts.NON_WORKING_ICONS == _js_set("_NON_WORKING_ICONS")
-
-
-def test_ticker_verbs_match_the_web_client():
-    assert ts.TICKER_VERBS == _js_object("TICKER_VERBS")
-
-
-def test_ticker_noise_matches_the_web_client():
-    assert ts.TICKER_NOISE == _js_set("TICKER_NOISE")
 
 
 # ── the log socket ──────────────────────────────────────────────────────────
@@ -397,3 +363,39 @@ def test_real_pretty_log_lines_with_the_clock_column_drive_the_ticker(capsys):
     t.note_line(begin)
     assert t.note_line(body) is True
     assert t.desc == "reading a file · notes.md" and t.icon == "📖"
+
+
+# ── the tables follow what the agent prints (compared with the web page's copy until §5CB) ──
+
+def _icons():
+    from ghost_agent.utils.logging import Icons
+    return {v for k, v in vars(Icons).items() if k.isupper() and isinstance(v, str) and any(ord(c) > 0x2000 for c in v)}
+
+
+def test_every_icon_the_agent_prints_has_a_class_once():
+    import ast
+    assert len(_icons()) > 80 and _icons() - set(ts.ICON_CLASS) == set()
+    table = next(n for n in ast.parse((_CLIENT_DIR / "turnstatus.py").read_text(encoding="utf-8")).body
+                 if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "ICON_CLASS")
+    keys = [k.value for k in table.value.keys]
+    assert len(keys) == len(set(keys)), sorted({k for k in keys if keys.count(k) > 1})      # the later one would win, silently
+    assert not [k for k in keys if "\ufe0f" in k]                                            # the extractor strips that mark
+
+
+@pytest.mark.parametrize("title, icon, detail, want", [
+    ("web search", "🌐", "ferries to Naxos", ("search", False, False, None)),
+    ("File Read", "📖", "notes.md", ("read", False, False, None)),
+    ("sandbox exec", "🐚", "ls", ("tool", False, False, None)),
+    ("tool call", "🧰", "file_system", ("tool", True, False, None)),
+    ("memory recall", "🔍", "", ("search", False, True, None)),
+    ("anything", "🔎", "", (None, False, True, None)),
+    ("verifier", "✅", "CONFIRMED · 0.9", ("verify", False, False, "pass")),
+    ("verifier", "❌", " refuted: no source", ("verify", False, False, "refute")),
+    ("verifier", "🔶", "UNCERTAIN, not CONFIRMED", ("verify", False, False, None)),
+    ("prefill cache", "💾", "", (None, False, False, None)),
+    (None, None, None, (None, False, False, None)),
+])
+def test_what_a_step_tells_the_face(title, icon, detail, want):
+    got = ts.face_signals_for_ticker(title, icon, detail)
+    assert (got["phase"], got["tool"], got["recall"], got["verdict"]) == want
+

@@ -9,7 +9,6 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
-from urllib.parse import urlsplit as _urlsplit
 import uuid
 from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.requests import ClientDisconnect as _ClientDisconnect
@@ -341,8 +340,8 @@ _PAGE_COOKIE_CONTEXT = b"ghost-ui-page-cookie-v1"
 def _page_cookie_token() -> str:
     """The page cookie's value: an HMAC of a fixed label under the key.
 
-    What it opens, exactly: the two page documents (`/`, `/dash`) WITHOUT the key in them (see
-    `_keyed_page`: the shell, the face-form name and nothing else of the owner's), and
+    What it opens, exactly: the page's document (`/`, `/dash`) WITHOUT the key in them (see
+    `_keyed_page`: the shell and nothing of the owner's), and
     `GET /api/push/vapid` (the public VAPID key and an on/off flag). It is not the key: no other
     route, the manifest and the websocket included, takes it, here or on the agent."""
     return hmac.new(GHOST_API_KEY.encode("utf-8"), _PAGE_COOKIE_CONTEXT, hashlib.sha256).hexdigest()
@@ -542,7 +541,7 @@ def _err_json(status: int, msg: str) -> JSONResponse:
 class _JSONBodyError(HTTPException):
     """Malformed-JSON client error rendered in the interface's standard
     {"error": ...} shape (see the app-level handler below) instead of
-    FastAPI's default {"detail": ...} — the bundled client (app.js) only
+    FastAPI's default {"detail": ...} — the page only
     reads `.error`, so a detail-shaped 400 showed a generic "HTTP 400"."""
 
 
@@ -703,15 +702,15 @@ def _get_http_client() -> httpx.AsyncClient:
 # so every browser applied its own heuristic freshness — the hand-maintained
 # `?v=` strings were the only deliberate cache control the project had, and
 # a cold phone load re-validated ~4 MB of vendor script one asset at a time.
-# Now: an asset fetched WITH a `?v=` query is immutable for a year (the
-# version IS the content key; a bump is a new URL), one fetched without it
-# must revalidate every time (still cheap: ETag → 304).
+# Now: a vendored library fetched WITH a `?v=` query is immutable for a year
+# (the version IS the content key), everything else must revalidate every
+# time (still cheap: ETag → 304).
 STATIC_IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 STATIC_REVALIDATE_CACHE_CONTROL = "public, max-age=0, must-revalidate"
 
 
-def _is_dash_asset(path: str) -> bool:
-    return "/dash/" in str(path or "").replace("\\", "/").lower()      # macOS serves /static/DASH/ too
+def _is_vendored_asset(path: str) -> bool:
+    return "/vendor/" in str(path or "").replace("\\", "/")
 
 
 class VersionedStaticFiles(StaticFiles):
@@ -724,10 +723,10 @@ class VersionedStaticFiles(StaticFiles):
             qs = qs.decode("latin-1", errors="replace")
         versioned = any(part.startswith("v=") and len(part) > 2
                         for part in qs.split("&"))
-        # §4XY: the dashboard's files are never "immutable". Its modules import each other by
-        # `?v=`, so one forgotten bump (or a bump in the wrong file) pinned old code for a year;
-        # an ETag round trip per file costs nothing on this network.
-        if _is_dash_asset(scope.get("path", "")):
+        # §4XY, §5CB: our own files are never "immutable", only the vendored libraries. The modules import
+        # each other by `?v=`, so one forgotten bump (or a bump in the wrong file) pinned old code for a
+        # year; an ETag round trip per file costs nothing on this network.
+        if not _is_vendored_asset(scope.get("path", "")):
             versioned = False
         response.headers["Cache-Control"] = (
             STATIC_IMMUTABLE_CACHE_CONTROL if versioned else STATIC_REVALIDATE_CACHE_CONTROL)
@@ -933,8 +932,6 @@ _PROBE_OWN_TASK = "own_task"     # no member; a probe only for a chat task a pro
 # NB: spelled without the "/api/" prefix, like `_UPLOAD_PATHS`: each full route string appears once in
 # this file, in its decorator, where the auth regression tests look for it.
 _CALLER_RULES = {(_m, _p if _p.startswith("/") else "/api/" + _p): _rule for (_m, _p), _rule in {
-    ("GET", "ui/prefs"): _PROBE_TOO,              # the face form's name, which the page carries anyway
-    ("POST", "ui/prefs"): _OWNER_ONLY,
     ("POST", "chat"): _TO_THE_AGENT,
     ("GET", "chat/resume/{task_id}"): _PROBE_OWN_TASK,
     ("POST", "chat/ack/{task_id}"): _PROBE_OWN_TASK,
@@ -1052,8 +1049,7 @@ app.add_middleware(
 )
 
 # Response compression (2026-09-11). Measured on the shipped bundle:
-# 3.98 MB → 1.19 MB (app.js 213K→65K, style.css 79K→18K, the vendored
-# mermaid 3.2 MB→966K). Starlette's GZipMiddleware excludes
+# 3.98 MB → 1.19 MB. Starlette's GZipMiddleware excludes
 # `text/event-stream` by default (DEFAULT_EXCLUDED_CONTENT_TYPES), so the
 # chat stream, whose per-chunk delivery a compressor would buffer, is left
 # alone — pinned in tests/test_interface_batch2_2026_09_11.py rather than
@@ -1263,99 +1259,16 @@ def _request_is_https(request: "Request") -> bool:
     return (fwd or request.url.scheme).lower() == "https"
 
 
-# ── UI preferences: the face form (2026-09-05) ─────────────────────────
-#
-# The face form used to persist ONLY in localStorage, which is scoped to
-# one origin in one browser on one device — and Safari drops it after a
-# week without a visit. So the form picked on the Mac never reached the
-# phone PWA, a LAN-IP tab came up different from the Tailscale-name tab,
-# and an iOS storage purge quietly reset the face to the default. The
-# operator's rule is "the last face used is the default until changed":
-# ONE server-side file holds it, `/` carries it into the page as a <meta>
-# so the face boots straight into it (no blend from the default), and
-# every pick writes it back through the keyed API (app.js). localStorage
-# stays as the fallback for a browser whose save never arrived.
-_UI_PREFS_FILE_ENV = "GHOST_UI_PREFS_FILE"
-# Form names are matrix_graph.js identifiers (`abyssal`, `vortex`, …):
-# lowercase word characters only. The value is interpolated into a <meta>
-# attribute, so the charset IS the escaping — anything else is refused at
-# the door, and refused again on READ so a hand-edited file cannot inject.
-_FACE_FORM_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
-_FACE_FORM_META = "ghost-face-form"
-
-
-def _ui_prefs_path() -> Path:
-    return Path(os.environ.get(
-        _UI_PREFS_FILE_ENV, str(Path.home() / "Data/AI/.ghost_ui_prefs.json")))
-
-
-def _sanitize_ui_prefs(raw) -> dict:
-    """The stored/posted shape reduced to the keys and values this server
-    vouches for. ONE function for both directions, so a value that cannot
-    be written can never be read either."""
-    out: dict = {}
-    if isinstance(raw, dict):
-        ff = raw.get("face_form")
-        if isinstance(ff, str) and _FACE_FORM_RE.fullmatch(ff):
-            out["face_form"] = ff
-    return out
-
-
-def _read_ui_prefs() -> dict:
-    try:
-        raw = json.loads(_ui_prefs_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return _sanitize_ui_prefs(raw)
-
-
-def _write_ui_prefs(prefs: dict) -> None:
-    path = _ui_prefs_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
-    tmp.write_text(json.dumps(prefs, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)   # atomic: a reader sees the old file or the new one
-
-
-@app.get("/api/ui/prefs", dependencies=[Depends(verify_interface_key)])
-async def ui_prefs_get():
-    return JSONResponse(_read_ui_prefs())
-
-
-@app.post("/api/ui/prefs", dependencies=[Depends(verify_interface_key)])
-async def ui_prefs_set(request: Request):
-    body = await _parse_json_body(request)
-    if not isinstance(body, dict):
-        return _err_json(400, "Request body must be a JSON object.")
-    # ONE check: every key the client sent must have come back accepted.
-    # An unknown key and a malformed value are the same refusal (nothing
-    # is half-applied); a separate unknown-keys branch was redundant with
-    # this comparison and only differed in wording.
-    accepted = _sanitize_ui_prefs(body)
-    if set(accepted) != set(body):
-        return _err_json(400, "Body may only set face_form, a short lowercase form name.")
-    merged = {**_read_ui_prefs(), **accepted}
-    try:
-        _write_ui_prefs(merged)
-    except OSError as e:
-        return _err_json(503, "Could not save UI preferences on the server: "
-                              f"{e.__class__.__name__}")
-    return JSONResponse(merged)
-
-
 @app.get("/")
-async def get(request: Request, key: str | None = None):
-    return _keyed_page(request, key, "index.html")
-
-
 @app.get("/dash")
 async def get_dash(request: Request, key: str | None = None):
-    """The dashboard (§4XU): the second web client, same key, same API, beside the classic page."""
-    return _keyed_page(request, key, "dash/index.html")
+    """The dashboard (§4XU), the one web client. `/` was the classic page until §5CB (git tag classic-web-final);
+    bookmarks and installed icons of it open the dashboard."""
+    return _keyed_page(request, key)
 
 
-def _keyed_page(request: Request, key: str | None, page: str):
-    """One of the two pages. ``page`` is one of OUR file names, never request input.
+def _keyed_page(request: Request, key: str | None):
+    """The page, for a request that may have it.
 
     The document carries the API key ONLY for a request that itself proves the key: `?key=`, the
     `X-Ghost-Key` header, or a cookie from before the derived token that still holds the raw key
@@ -1381,7 +1294,7 @@ def _keyed_page(request: Request, key: str | None, page: str):
             content="<h1>401 Unauthorized</h1><p>Append <code>?key=YOUR_KEY</code> to the URL.</p>",
             status_code=401,
         )
-    html = (static_dir / page).read_text()
+    html = (static_dir / "dash" / "index.html").read_text()
     # The key as a global, which static/key.js (the ONE place the pages read it) stores in localStorage;
     # empty for a cookie-only request, and key.js then reads localStorage.
     # The manifest link is injected too (not static markup): its URL must
@@ -1397,16 +1310,7 @@ def _keyed_page(request: Request, key: str | None, page: str):
         + URL_KEY_SCRUB_SCRIPT
     )
     if proved:
-        injected += (f'<link rel="manifest" href="/manifest.webmanifest?key={quote(GHOST_API_KEY)}'
-                     f'{"&page=dash" if page.startswith("dash/") else ""}">\n')
-    # The last face picked (any browser, any device) rides in as a <meta>
-    # so matrix_graph.js boots straight into it. Only when a pick has ever
-    # been saved: an absent tag means "fall back to localStorage, then the
-    # default" (see resolveInitialForm). The value passed _FACE_FORM_RE on
-    # read, which is what makes it safe to place in an attribute unescaped.
-    prefs = _read_ui_prefs()
-    if "face_form" in prefs:
-        injected += f'<meta name="{_FACE_FORM_META}" content="{prefs["face_form"]}">\n'
+        injected += f'<link rel="manifest" href="/manifest.webmanifest?key={quote(GHOST_API_KEY)}">\n'
     html = html.replace("</head>", f"{injected}</head>", 1)
     # `no-cache` forces the browser to revalidate the document with the
     # server on every load instead of serving a stale copy from disk
@@ -1453,7 +1357,7 @@ def _keyed_page(request: Request, key: str | None, page: str):
     return response
 
 @app.get("/manifest.webmanifest")
-async def get_manifest(key: str | None = None, page: str | None = None):
+async def get_manifest(key: str | None = None):
     """PWA manifest (key-gated like `/`). iOS requires a manifest for
     Add-to-Home-Screen installation, which in turn is the ONLY context
     Safari delivers web push to. start_url embeds the key so the
@@ -1466,8 +1370,7 @@ async def get_manifest(key: str | None = None, page: str | None = None):
         "name": "Ghost",
         "short_name": "Ghost",
         "description": "Ghost agent console",
-        # §4XY: installed from the dashboard, the app opens the dashboard
-        "start_url": f"{webpush_notify.click_page(page)}?key={quote(GHOST_API_KEY)}",
+        "start_url": f"/dash?key={quote(GHOST_API_KEY)}",
         "scope": "/",
         "display": "standalone",
         "background_color": "#05060a",
@@ -1512,38 +1415,17 @@ async def get_root_touch_icon():
 
 
 # ── Service worker rendering (2026-09-11) ─────────────────────────────
-# sw.js carries two placeholders. The precache list is derived from the
-# assets index.html and the import chain actually reference (their `?v=`
-# is the version key), so a bump anywhere changes the list; the build
-# stamp also folds in each shipped file's size+mtime, so an edit that
-# forgot its bump STILL retires the old cache on the next activate.
-_SW_ASSET_RE = re.compile(r"(?:/static/|\./)([A-Za-z0-9_./-]+\.(?:js|css|png))\?v=([0-9][0-9.]*)")
+# sw.js carries two placeholders: the files to store at its install, and a
+# build stamp over every shipped file's size+mtime, so an edit that forgot
+# its `?v=` bump STILL retires the old cache on the next activate.
 _SW_UNVERSIONED = (
     "/static/vendor/marked.min.js", "/static/vendor/purify.min.js",
     "/static/icons/icon-180.png", "/static/icons/icon-192.png",
 )
-_SW_SOURCE_FILES = ("index.html", "app.js", "workspace.js")
 
 
-def _sw_precache_list(root: Path | None = None) -> list:
-    root = root or static_dir
-    urls = ["/"]
-    seen = set()
-    for name in _SW_SOURCE_FILES:
-        try:
-            text = (root / name).read_text(encoding="utf-8")
-        except OSError:
-            continue
-        for m in _SW_ASSET_RE.finditer(text):
-            u = f"/static/{m.group(1)}?v={m.group(2)}"
-            if u not in seen:
-                seen.add(u)
-                urls.append(u)
-    for u in _SW_UNVERSIONED:
-        if u not in seen:
-            seen.add(u)
-            urls.append(u)
-    return urls
+def _sw_precache_list() -> list:
+    return list(_SW_UNVERSIONED)
 
 
 def _sw_build_stamp(urls, root: Path | None = None) -> str:
@@ -1567,7 +1449,7 @@ def _sw_build_stamp(urls, root: Path | None = None) -> str:
 
 def _render_sw(root: Path | None = None) -> str:
     root = root or static_dir
-    urls = _sw_precache_list(root)
+    urls = _sw_precache_list()
     src = (root / "sw.js").read_text(encoding="utf-8")
     return (src.replace("'__GHOST_SW_BUILD__'", json.dumps(_sw_build_stamp(urls, root)))
                .replace("__GHOST_SW_PRECACHE__", json.dumps(urls)))
@@ -2494,16 +2376,8 @@ async def push_subscribe(request: Request):
     sub = body.get("subscription")
     if not isinstance(sub, dict):
         return _err_json(400, "Malformed push subscription.")
-    page = body.get("page")
-    if not isinstance(page, str):
-        # the classic page names none: the page that sent this is in its Referer. Without one, what is stored stays
-        try:
-            path = _urlsplit(request.headers.get("referer") or "").path
-        except ValueError:
-            path = ""
-        page = {"/": "classic", "/dash": "dash"}.get(path)
     try:
-        added = webpush_notify.add_subscription(sub, page=page)
+        added = webpush_notify.add_subscription(sub)
     except OSError as e:
         return _push_store_unavailable(e)
     if not added:
@@ -2964,7 +2838,7 @@ async def stt_proxy(request: Request):
 
     Formerly a proxy to a Raspberry-Pi voice server that no longer exists;
     now ffmpeg transcode + nova (see interface/voice.py). The wire contract
-    is unchanged — app.js reads ``{"text": ...}`` and auto-sends it as a chat
+    is unchanged — the page reads ``{"text": ...}`` and auto-sends it as a chat
     message — so the existing push-to-talk UI needs no changes.
     """
     try:
@@ -3005,7 +2879,7 @@ async def tts_proxy(request: Request):
 
     Formerly a streaming proxy to the (now nonexistent) Pi voice server. Both
     synthesisers are fast, so the response is a single buffered body rather
-    than a stream — app.js calls ``res.blob()`` and hands the result to
+    than a stream — the page calls ``res.blob()`` and hands the result to
     ``new Audio()``, which needs the complete object anyway.
     """
     try:

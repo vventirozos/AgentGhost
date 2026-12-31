@@ -89,7 +89,6 @@ async def _read(task, offset=0):
 @pytest.fixture(autouse=True)
 async def _isolated(tmp_path, monkeypatch):
     """No file of the real installation is read or written, and no task or push outlives its test."""
-    monkeypatch.setenv("GHOST_UI_PREFS_FILE", str(tmp_path / "ui_prefs.json"))
     monkeypatch.setattr(webpush_notify, "_SUBS_FILE", tmp_path / "push_subs.json")
     monkeypatch.setattr(webpush_notify, "_VAPID_FILE", tmp_path / "vapid.json")
     monkeypatch.setattr(webpush_notify, "_vapid_cache", None)
@@ -169,7 +168,7 @@ def _api_routes():
 
 def test_the_route_walk_sees_the_api():
     paths = {p for _, _, p in _api_routes()}
-    assert len(_api_routes()) >= 33
+    assert len(_api_routes()) >= 31
     assert {"/api/chat", "/api/upload", "/api/workspace/load", "/api/download/{filename:path}",
             "/api/chat/cancel/{task_id}", "/api/push/vapid", "/openapi.json"} <= paths
 
@@ -232,10 +231,10 @@ async def test_a_stranger_gets_401_not_a_verdict_on_the_size_of_the_body():
 
 
 async def test_with_the_key_the_body_is_read_and_the_route_answers():
-    body = json.dumps({"face_form": "vortex"}).encode()
+    body = json.dumps({"endpoint": "https://push.example.test/elena"}).encode()
     status, out, asked = await _asgi(
-        "POST", "/api/ui/prefs", [(b"x-ghost-key", server.GHOST_API_KEY.encode()), (b"content-type", b"application/json")], [body])
-    assert status == 200 and json.loads(out) == {"face_form": "vortex"} and asked >= 1
+        "POST", "/api/push/unsubscribe", [(b"x-ghost-key", server.GHOST_API_KEY.encode()), (b"content-type", b"application/json")], [body])
+    assert status == 200 and json.loads(out)["ok"] is True and asked >= 1
 
 
 async def test_the_gate_lets_a_preflight_and_the_vapid_cookie_through_and_nothing_else():
@@ -744,8 +743,8 @@ _DASH = _ROOT / "interface" / "static" / "dash"
 
 @pytest.mark.skipif(not _NODE, reason="node not on PATH")
 def test_the_dashboard_reader_takes_a_stopped_stream_as_not_a_whole_reply():
-    imp = "import { _httpError } from './shared.js?v=6';"
     src = (_DASH / "live.js").read_text(encoding="utf-8")
+    imp = re.search(r"import \{ _httpError \} from '\./shared\.js\?v=\d+';", src).group(0)
     assert src.count(imp) == 1
     body = """
 const run = async (s) => { const got = []; const on = {progress(){}, retract(){}, unparsed(){}, text(t){ got.push(t); }, error(e){ got.push('ERR ' + e); }};

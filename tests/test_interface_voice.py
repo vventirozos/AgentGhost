@@ -44,7 +44,6 @@ def _audio_node_placeholder(monkeypatch):
     monkeypatch.setattr(_ai, "AUDIO_NODE_URL", "http://100.64.0.2:8088")
 
 
-
 def _make_wav(seconds: float, rate: int = 16000) -> bytes:
     """A real, parseable mono PCM WAV of a given duration."""
     buf = io.BytesIO()
@@ -343,31 +342,6 @@ def test_retired_gpu_voice_external_and_its_orphan_pin_stay_gone():
     )
 
 
-def test_mic_button_is_restored_in_the_input_area():
-    """The mic was deleted 2026-08-01 as "unused" — unused because its backend
-    was dead. It is restored in the INPUT AREA, not the header: the header was
-    trimmed to six controls for a single-row mobile layout, and putting the mic
-    back there would undo that."""
-    html = (_ROOT / "interface" / "static" / "index.html").read_text()
-    assert 'id="mic-btn"' in html, "push-to-talk button missing"
-    footer_idx = html.find('id="input-area-wrapper"')
-    assert footer_idx != -1
-    assert html.find('id="mic-btn"') > footer_idx, (
-        "mic-btn must live in the input area, not the header (mobile layout)")
-
-
-def test_voice_in_gives_voice_out_and_typing_turns_it_off():
-    """Holding the mic unlocks autoplay, which browsers only allow from a user
-    gesture; a transcript it sends is spoken; a typed message goes back to the
-    speaker button's setting, off unless the operator turned it on (§4TL)."""
-    js = (_ROOT / "interface" / "static" / "app.js").read_text()
-    start = js.find("const startRecording")
-    assert start != -1, "push-to-talk engine missing"
-    body = js[start:start + 1600]
-    assert "createBuffer" in body, "mic press must unlock autoplay (iOS needs it)"
-    assert "function sendTypedMessage" in js
-
-
 def test_binaries_resolve_without_a_usable_path(tmp_path, monkeypatch):
     """The interface runs under launchd, which hands a service a MINIMAL PATH
     (/usr/bin:/bin:/usr/sbin:/sbin) that excludes Homebrew. `say` is in
@@ -404,54 +378,6 @@ async def test_missing_binary_explains_the_launchd_path_trap(monkeypatch):
     msg = str(exc.value)
     assert "launchd" in msg and "GHOST_FFMPEG_BIN" in msg, (
         "the error must name the actual cause, not just 'not installed'")
-
-
-def test_push_to_talk_block_calls_no_undefined_helpers():
-    """Dormant code is not dead code — it is code whose references stop being
-    checked.
-
-    The mic engine sat behind `if (micBtn)` from 2026-08-01 (button deleted)
-    until 2026-08-02 (restored). In between, one of its calls rotted:
-    `updateActivityIcon` was removed along with the center-stage
-    `#activity-icon` on 2026-07-29, but TWO call sites survived. Reviving the
-    button revived the ReferenceError and broke STT with "can't find variable"
-    — and the second site had been failing every SUCCESSFUL file upload the
-    whole time (its catch reported "Upload Error" for uploads that worked).
-    """
-    import re
-
-    js = (_ROOT / "interface" / "static" / "app.js").read_text()
-    start = js.find("// --- Push-To-Talk Audio Engine (Mic) ---")
-    assert start != -1, "push-to-talk block missing"
-    block = js[start:start + 6000]
-    # Strip comments: prose that NAMES a removed helper must not count as a call.
-    code = re.sub(r"//.*", "", block)
-
-    called = set(re.findall(r"(?<![\w.$])([a-z][A-Za-z0-9_]{3,})\s*\(", code))
-    defined = (set(re.findall(r"function\s+([A-Za-z0-9_]+)", js))
-               | set(re.findall(r"(?:const|let|var)\s+([A-Za-z0-9_]+)\s*=", js)))
-    browser_globals = {"setTimeout", "clearTimeout", "setInterval", "fetch",
-                       "parseInt", "parseFloat", "isNaN", "requestAnimationFrame",
-                       "encodeURIComponent", "decodeURIComponent", "queueMicrotask"}
-    # `foo(` also matches JS keywords that take a parenthesised head
-    # (`async (e) =>`, `catch (err)`) and locally-bound names the file-wide
-    # `defined` scan cannot see (Promise executor params). Neither is a helper.
-    keywords_and_locals = {"async", "await", "catch", "if", "for", "while",
-                           "switch", "return", "typeof", "function",
-                           "resolve", "reject"}
-
-    missing = called - defined - browser_globals - keywords_and_locals
-    assert not missing, f"push-to-talk calls undefined helper(s): {sorted(missing)}"
-
-
-def test_removed_activity_icon_api_has_no_callers():
-    """`updateActivityIcon` was deleted with #activity-icon on 2026-07-29."""
-    import re
-
-    js = (_ROOT / "interface" / "static" / "app.js").read_text()
-    code = re.sub(r"//.*", "", js)
-    assert "updateActivityIcon" not in code, (
-        "updateActivityIcon was removed in 2026-07; it must have no call sites")
 
 
 def test_clockwork_client_voice_is_repointed_and_authenticated():

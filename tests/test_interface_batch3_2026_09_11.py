@@ -44,16 +44,6 @@ AUTH = {"X-Ghost-Key": server.GHOST_API_KEY}
 
 
 @pytest.fixture(scope="module")
-def app_js() -> str:
-    return (_STATIC / "app.js").read_text(encoding="utf-8")
-
-
-@pytest.fixture(scope="module")
-def app_js_nc(app_js) -> str:
-    return strip_js_comments(app_js)
-
-
-@pytest.fixture(scope="module")
 def sw_js() -> str:
     """The worker AS SERVED — placeholders filled by the server."""
     return server._render_sw()
@@ -62,21 +52,6 @@ def sw_js() -> str:
 @pytest.fixture(scope="module")
 def sw_js_nc(sw_js) -> str:
     return strip_js_comments(sw_js)
-
-
-@pytest.fixture(scope="module")
-def status_js() -> str:
-    return strip_js_comments((_STATIC / "status.js").read_text(encoding="utf-8"))
-
-
-@pytest.fixture(scope="module")
-def graph_js() -> str:
-    return strip_js_comments((_STATIC / "matrix_graph.js").read_text(encoding="utf-8"))
-
-
-@pytest.fixture(scope="module")
-def sessions_js() -> str:
-    return strip_js_comments((_STATIC / "sessions.js").read_text(encoding="utf-8"))
 
 
 # Evaluate the whole worker with a recording ServiceWorkerGlobalScope stub.
@@ -133,27 +108,16 @@ class TestRenderedWorker:
         build = re.search(r'const BUILD = "([0-9a-f]{12})";', sw_js)
         assert build, "no build stamp"
         pre = json.loads(re.search(r"const PRECACHE = (\[.*?\]);", sw_js).group(1))
-        index = (_STATIC / "index.html").read_text()
-        app = (_STATIC / "app.js").read_text()
-        ws = (_STATIC / "workspace.js").read_text()
-        for src, pat in ((index, r"/static/(app\.js\?v=[\d.]+)"), (index, r"/static/(style\.css\?v=[\d.]+)"),
-                         (app, r"\./(workspace\.js\?v=[\d.]+)"), (ws, r"\./(sessions\.js\?v=[\d.]+)")):
-            m = re.search(pat, src)
-            assert m and f"/static/{m.group(1)}" in pre, (m and m.group(1), pre)
-        assert pre[0] == "/" and "/static/vendor/purify.min.js" in pre
-        assert not any("mermaid" in u for u in pre), "the lazy 3.3 MB library must not be precached"
+        assert "/static/vendor/purify.min.js" in pre and all(u.startswith("/static/") for u in pre), "a document is never stored"
+        assert all(TestClient(server.app).get(u).status_code == 200 for u in pre)
 
     def test_build_stamp_moves_when_a_shipped_file_changes(self, tmp_path):
-        (tmp_path / "index.html").write_text('<script src="/static/app.js?v=1.0"></script>')
-        (tmp_path / "app.js").write_text("a")
-        (tmp_path / "workspace.js").write_text("")
-        (tmp_path / "sw.js").write_text("")
-        urls = server._sw_precache_list(tmp_path)
-        assert urls[:2] == ["/", "/static/app.js?v=1.0"]
+        (tmp_path / "key.js").write_text("a")
+        urls = server._sw_precache_list()
         a = server._sw_build_stamp(urls, tmp_path)
         assert a == server._sw_build_stamp(urls, tmp_path)
         time.sleep(1.05)                      # mtime resolution is a second
-        (tmp_path / "app.js").write_text("ab")   # edit WITHOUT a ?v= bump
+        (tmp_path / "key.js").write_text("ab")   # edit WITHOUT a ?v= bump
         assert server._sw_build_stamp(urls, tmp_path) != a, (
             "an unbumped edit kept the old cache name — stale code for the cache's lifetime")
 
@@ -244,16 +208,16 @@ const e = evt({}); h('install', e); await Promise.all(e._waits);
 const names = [...cacheStore.keys()];
 """, "({ names, n: cacheStore.get(names[0]).size, posted })")
         assert len(out["names"]) == 1 and out["names"][0].startswith("ghost-shell-")
-        assert out["n"] >= 10, "the shell was not precached"
+        assert out["n"] >= 4, "the files were not precached"
         assert "skipWaiting" not in out["posted"]
 
     def test_install_tolerates_one_missing_asset(self, sw_js):
         out = eval_js(_sw_env(sw_js) + """
-globalThis.fetch = async (req) => { if (req.url.includes('palette')) throw new TypeError('404'); return new Response('x'); };
+globalThis.fetch = async (req) => { if (req.url.includes('marked')) throw new TypeError('404'); return new Response('x'); };
 const e = evt({}); h('install', e); let failed = false;
 try { await Promise.all(e._waits); } catch (err) { failed = true; }
 """, "({ failed, n: cacheStore.get([...cacheStore.keys()][0]).size })")
-        assert out["failed"] is False and out["n"] >= 9
+        assert out["failed"] is False and out["n"] >= 3
 
     def test_activate_sweeps_old_shells_and_claims(self, sw_js):
         out = eval_js(_sw_env(sw_js) + """
@@ -267,9 +231,10 @@ const e = evt({}); h('activate', e); await Promise.all(e._waits);
         out = eval_js(_sw_env(sw_js) + """
 h('message', { data: { type: 'something-else' } });
 const before = posted.length;
-h('message', { data: { type: 'SKIP_WAITING' } });
+h('message', { data: { type: 'DASH_START' }, waitUntil() {} });
+h('message', { data: { type: 'SKIP_WAITING' }, waitUntil() {} });      // the Reload button of a classic tab still open
 """, "({ before, after: posted })")
-        assert out["before"] == 0 and out["after"] == ["skipWaiting"]
+        assert out["before"] == 0 and out["after"] == ["skipWaiting", "skipWaiting"]
 
 
 class TestWorkerPush:
@@ -321,59 +286,6 @@ const e = evt({ notification: { close() {}, tag: 't', data: { url: '/?key=k' } }
 h('notificationclick', e); await Promise.all(e._waits);
 """, "posted")
         assert out == [["open", "/?key=k"]]
-
-
-class TestPageSideOfTheWorker:
-    def test_worker_messages_are_acted_on(self, app_js):
-        fn = extract_js_function(app_js, "_onServiceWorkerMessage")
-        out = eval_js("""
-const calls = [];
-function ensurePushSubscription() { calls.push('subscribe'); }
-function resumeOrReconcileInflightTurn() { calls.push('resume'); }
-const dispatched = [];
-globalThis.window = { GhostCore: { events: { dispatchEvent: (e) => dispatched.push(e.type) } } };
-globalThis.CustomEvent = class { constructor(t, o) { this.type = t; this.detail = o && o.detail; } };
-""" + fn, """[
-            _onServiceWorkerMessage({type: 'push-resubscribed'}),
-            _onServiceWorkerMessage({type: 'push-click', url: '/'}),
-            _onServiceWorkerMessage({type: 'nope'}), _onServiceWorkerMessage(null),
-            calls, dispatched]""")
-        assert out == [True, True, False, False, ["subscribe", "resume"], ["push-click"]]
-
-    def test_update_offer_posts_skip_waiting_only_on_reload_click(self, app_js):
-        fn = extract_js_function(app_js, "_offerServiceWorkerUpdate")
-        out = eval_js("""
-let _swReloadPending = false, _swOffer = null;
-const made = [];
-function addMessage(role, text) { const d = { role, text, kids: [], appendChild(c) { this.kids.push(c); } }; made.push(d); return d; }
-globalThis.document = { createElement: (t) => ({ tag: t, on: {}, addEventListener(ev, fn) { this.on[ev] = fn; }, setAttribute() {} }),
-                        createTextNode: (t) => ({ t }) };
-const sent = [];
-const reg = { waiting: { postMessage: (m) => sent.push(m) } };
-globalThis.location = { reload: () => sent.push('reload') };
-""" + fn, """(() => {
-            const d = _offerServiceWorkerUpdate(reg);
-            const before = sent.slice();
-            const btn = d.kids.find(k => k.tag === 'button');
-            btn.on.click();
-            return { role: d.role, before, after: sent, pending: _swReloadPending, label: btn.textContent };
-        })()""")
-        assert out == {"role": "system", "before": [], "after": [{"type": "SKIP_WAITING"}], "pending": True, "label": "Reload"}
-
-    def test_registration_watches_for_updates_and_listens_to_the_worker(self, app_js_nc):
-        i = app_js_nc.index("navigator.serviceWorker.register('/sw.js')")
-        body = app_js_nc[i:i + 400]
-        assert "_watchServiceWorkerUpdates(reg)" in body
-        assert "navigator.serviceWorker.addEventListener('message'" in app_js_nc
-        assert "'controllerchange'" in app_js_nc and "if (!_swReloadPending) return;" in app_js_nc
-
-    def test_offline_state_reaches_the_chip(self, app_js_nc):
-        assert "window.addEventListener('offline', () => setConnectionState('error', 'OFFLINE'))" in app_js_nc
-        assert "window.addEventListener('online'" in app_js_nc
-
-    def test_sessions_realign_on_a_push_click(self, sessions_js):
-        i = sessions_js.index("Core.events.addEventListener('push-click'")
-        assert "resyncCurrent();" in sessions_js[i:i + 200] and "scheduleRefresh();" in sessions_js[i:i + 200]
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -457,35 +369,6 @@ class TestVapidCookieAndPrune:
 # 3. The face pauses while hidden
 # ═══════════════════════════════════════════════════════════════════════════
 
-class TestFacePausesWhenHidden:
-    def _run(self, graph_js, expr, renderer="{}"):
-        fn = extract_js_function(graph_js, "setAnimationPaused").replace("export function", "function")
-        return eval_js(f"""
-let animationFrameId = 7, renderer = {renderer}, _animationPaused = false, _lastFrameTs = 123;
-const cancelled = [], started = [];
-globalThis.cancelAnimationFrame = (id) => cancelled.push(id);
-function animate() {{ started.push(1); animationFrameId = 9; }}
-const resumed = []; function _playPendingShade() {{ resumed.push(1); }}   // §4UG review: a held moment, on resume
-""" + fn, expr)
-
-    def test_pause_cancels_the_frame_and_resume_restarts_it(self, graph_js):
-        out = self._run(graph_js, "[setAnimationPaused(true), animationFrameId, cancelled, _lastFrameTs, setAnimationPaused(false), started.length, animationFrameId]")
-        # pausing also drops the frame stamp so the first resumed frame steps one frame (2026-09-20)
-        assert out == [False, None, [7], None, True, 1, 9]
-
-    def test_resume_before_init_does_not_start_a_loop_without_a_renderer(self, graph_js):
-        out = self._run(graph_js, "[setAnimationPaused(true), setAnimationPaused(false), started.length]", renderer="null")
-        assert out == [False, False, 0]
-
-    def test_resume_is_idempotent_while_running(self, graph_js):
-        out = self._run(graph_js, "[setAnimationPaused(false), started.length]")
-        assert out == [True, 0], "a running loop was started a second time (two frames per tick)"
-
-    def test_the_loop_guards_itself_and_visibility_drives_it(self, graph_js):
-        i = graph_js.index("function animate(ts) {")   # rAF timestamp since 2026-09-20
-        assert graph_js[i:i + 120].count("if (_animationPaused) { animationFrameId = null; return; }") == 1
-        assert "document.addEventListener('visibilitychange', () => setAnimationPaused(!!document.hidden))" in graph_js
-
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 4. TLS expiry watch
@@ -555,38 +438,4 @@ class TestTlsWatch:
         src = inspect.getsource(server._lifespan)
         assert "_tls_expiry_watch()" in src
 
-    def test_chip_warning_text(self, status_js):
-        fn = extract_js_function(status_js, "tlsWarning")
-        out = eval_js("const TLS_WARN_DAYS = 14;\n" + fn, """[
-            tlsWarning(null), tlsWarning({}), tlsWarning({tls: {error: 'no certificate configured'}}),
-            tlsWarning({tls: {days_left: 40}}), tlsWarning({tls: {days_left: 9.7}}), tlsWarning({tls: {days_left: -1.2}})]""")
-        assert out[:4] == [None, None, None, None]
-        assert "expires in 9 day" in out[4] and "tailscale cert" in out[4]
-        assert "EXPIRED 2 day" in out[5]
 
-    def test_chip_goes_amber_on_tls_alone(self, status_js):
-        harness = """
-const HEALTH_POLL_MS = 25_000, TLS_WARN_DAYS = 14;
-const indicator = { classes: new Set(), title: 'Live log', getAttribute: (n) => n === 'data-title' ? 'Live log' : null,
-    classList: { toggle(c, on) { on ? indicator.classes.add(c) : indicator.classes.delete(c); } } };
-globalThis.document = { getElementById: (id) => id === 'status-indicator' ? indicator : null, addEventListener() {}, visibilityState: 'visible' };
-globalThis.window = {}; globalThis.setInterval = () => 0;
-globalThis.fetch = async (url) => ({ ok: true, status: 200, json: async () => url.includes('interface')
-    ? { ok: true, tls: { days_left: 6 } } : { memory_system_loaded: true, biological_watchdog_alive: true } });
-"""
-        from tests.test_4ud_mood_ui import status_mood_scope      # §4UD: initStatus reads the mood through these
-        out = eval_js(harness + status_mood_scope(status_js) + extract_js_function(status_js, "initStatus")
-                      + "\ninitStatus({});\nawait new Promise(r => setTimeout(r, 30));\n",
-                      "({ degraded: indicator.classes.has('degraded'), title: indicator.title })")
-        assert out["degraded"] is True
-        assert out["title"].startswith("DEGRADED") and "TLS certificate expires in 6 day" in out["title"]
-        assert "memory" not in out["title"].lower(), "a healthy agent was blamed alongside the certificate"
-
-
-def test_touched_modules_bumped():
-    index = (_STATIC / "index.html").read_text()
-    app = (_STATIC / "app.js").read_text()
-    ws = (_STATIC / "workspace.js").read_text()
-    assert "app.js?v=19.52" in index
-    assert "workspace.js?v=9.20" in app and "matrix_graph.js?v=19.52" in app
-    assert "sessions.js?v=7.15" in ws and "status.js?v=8.4" in ws
