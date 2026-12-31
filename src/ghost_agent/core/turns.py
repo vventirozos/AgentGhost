@@ -34,6 +34,8 @@ logger = logging.getLogger("GhostAgent")
 
 # Reason strings surfaced to the operator / stored on the turn.
 REASON_USER = "cancelled by user"
+#: §5BV: a scheduled run stopped for a message that waited behind it (`main._give_way`); it runs again later
+REASON_GAVE_WAY = "it gave way to a message that was waiting"
 
 #: §4RD-c: how often a generation in flight reads its cancel flag (seconds).
 #: A cooperative Stop used to wait for the whole generation — minutes on

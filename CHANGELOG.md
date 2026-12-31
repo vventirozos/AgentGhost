@@ -13,6 +13,11 @@ Entries before 2026-12-08 were written afterwards from that journal.
 - The speech model on nova is now the larger Cohere Transcribe 2. In tests it got 4.6 % of Greek words wrong instead of 7.8 %, 4.2 % of English words instead of 5.2 %, and about half as many as before in noise. A sentence takes about 0.2 s longer, and several seconds while a picture is being made. (§5BW)
 - A cough that the new model writes down as "Cough." does not stop the reading.
 
+## 2026-12-31 — Your message no longer waits behind a scheduled task
+
+- When you write while a scheduled task runs, the task stops within seconds, you get your answer, and the task starts again ten minutes later. (§5BV)
+- A scheduled task has 5 minutes; then it reports what it has. A task that belongs to a project keeps its time.
+
 ## 2026-12-31 — Ghost knows which day your "tomorrow" was
 
 - You say in the evening that you plan something for tomorrow. The next morning Ghost now knows that it means today, and asks far less often how it went "yesterday". Its notes on earlier talks carry the day and the time. (§5BU)

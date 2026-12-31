@@ -15,11 +15,12 @@ from ghost_agent.utils.logging import (client_deadline_context, reply_surface_co
 
 
 # ── a scheduled turn's context ───────────────────────────────────────────────
-def test_an_autonomous_turn_runs_as_the_owner_on_no_surface():
+def test_an_autonomous_turn_runs_as_the_owner_on_no_surface(monkeypatch):
     """Fails where APScheduler's wake-up copied the last task-creating turn's
     contextvars into every later fire: a task created in a Slack channel made
     every scheduled run a PUBLIC reply, a web client's deadline cut it short."""
     import ghost_agent.main as M
+    monkeypatch.delenv("GHOST_SCHED_TASK_S", raising=False)
     seen = {}
 
     async def _hc(body, bg, request_id=None):
@@ -31,7 +32,7 @@ def test_an_autonomous_turn_runs_as_the_owner_on_no_surface():
                                        (client_deadline_context, 30.0))]
     try:
         asyncio.run(M._handle_chat_foreground(ctx, {"messages": []}, "sched-x"))
-        assert seen == {"role": "owner", "surface": "", "deadline": 0.0}
+        assert seen == {"role": "owner", "surface": "", "deadline": 300.0}     # its own (§5BV), not the caller's 30
         assert reply_surface_context.get() == "public"           # the caller's context is restored
     finally:
         for v, t in reversed(toks):

@@ -351,24 +351,28 @@ def test_the_wake_records_the_jobs_exit_as_status(monkeypatch):
 
 @pytest.mark.parametrize("rid,env,expect", [
     ("job-958c1ed3", None, 2700.0), ("sub-job-958c1ed3", None, 2700.0),
-    ("sched-nightly", None, 0.0), ("chatcmpl-1", None, 0.0),
+    ("chatcmpl-1", None, 0.0), ("sub-leaf", None, 0.0),
+    ("sched-nightly", None, 300.0), ("sched-nightly", "900", 900.0), ("sched-nightly", "0", 0.0),     # §5BV
     ("job-958c1ed3", "600", 600.0), ("job-958c1ed3", "0", 0.0), ("job-958c1ed3", "inf", 0.0),
     ("job-958c1ed3", "junk", 2700.0),
 ])
 def test_the_wake_deadline(monkeypatch, rid, env, expect):
     from ghost_agent import main as M
+    mine, other = ("GHOST_SCHED_TASK_S", "GHOST_JOB_WAKE_S")[::-1 if "job-" in rid else 1]
+    monkeypatch.setenv(other, "77")                              # the other kind's setting is not read
     if env is None:
-        monkeypatch.delenv("GHOST_JOB_WAKE_S", raising=False)
+        monkeypatch.delenv(mine, raising=False)
     else:
-        monkeypatch.setenv("GHOST_JOB_WAKE_S", env)
+        monkeypatch.setenv(mine, env)
     assert M.unattended_turn_deadline_s(rid) == expect
 
 
-@pytest.mark.parametrize("rid,expect", [("job-958c1ed3", 2700.0), ("sched-x", 0.0)])
-def test_a_job_wake_runs_under_the_deadline_and_a_scheduled_task_does_not(monkeypatch, rid, expect):
+@pytest.mark.parametrize("rid,expect", [("job-958c1ed3", 2700.0), ("sched-x", 300.0), ("chatcmpl-1", 0.0)])
+def test_an_unattended_turn_runs_under_its_deadline(monkeypatch, rid, expect):
     import ghost_agent.main as M
     from ghost_agent.utils.logging import client_deadline_context
     monkeypatch.delenv("GHOST_JOB_WAKE_S", raising=False)
+    monkeypatch.delenv("GHOST_SCHED_TASK_S", raising=False)
     monkeypatch.setattr(M, "_project_turn_scope", lambda ctx, pid: (None, ""))
     seen = {}
 

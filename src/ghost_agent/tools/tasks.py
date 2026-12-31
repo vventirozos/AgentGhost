@@ -203,6 +203,7 @@ def set_watch_state(job_id: str, last_fired: bool, created_at=None) -> None:
         if not _same_task(tasks.get(job_id), created_at):
             return False
         tasks[job_id]["last_fired"] = bool(last_fired)
+        tasks[job_id].pop("gave_way_ts", None)            # §5BV
         return True
     _update_task_store(_set)
 
@@ -555,12 +556,35 @@ def finish_run(run: TaskRun) -> None:
         if is_one_time(rec.get("cron_expression")):
             del tasks[run.base_id]
             return True
+        gave_way = rec.pop("gave_way_ts", None)
         if run.watch:
-            return False
+            return gave_way is not None
         if not run.began:
             rec["last_fire_ts"] = time.time()         # over without a turn: used up, not missed
         rec.pop("waiting_ts", None)
         rec.pop("run_started_ts", None)
+        return True
+    _update_task_store(_set)
+
+
+#: §5BV: a run that gave way comes back this much later (a minute, and it would start in every pause of a chat)
+GAVE_WAY_RETRY_S = 600
+
+
+def put_back_run(run: TaskRun, ts: float) -> None:
+    """§5BV: the run was stopped to let somebody's message through. It is owed, not over: no "interrupted" mark for
+    the next boot, a note to catch it up from, and ``gave_way_ts``, which tells the next run that this one began."""
+    run.over = True
+    _RUNS.discard(run)
+
+    def _set(tasks):
+        rec = tasks.get(run.base_id)
+        if not run.known or not _same_task(rec, run.created_at):
+            return False
+        rec["gave_way_ts"] = float(ts)
+        if not run.watch:
+            rec.pop("run_started_ts", None)
+            rec["waiting_ts"] = float(ts)
         return True
     _update_task_store(_set)
 
@@ -709,6 +733,7 @@ def restore_persisted_tasks(scheduler, only_new: bool = False) -> int:
             _cut = rec.pop("run_started_ts", None)
             if _cut:
                 changed[job_id] = rec
+                rec.pop("gave_way_ts", None)              # §5BV: told here; the next run is another one
                 _tell_owner(job_id, str(rec.get("task_name") or job_id),
                             f"was interrupted by a restart of the agent: the run that started at {_utc_text(_cut)} "
                             f"did not finish, and is not repeated by itself (it may have done part of its work). "

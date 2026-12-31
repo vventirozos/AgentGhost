@@ -264,14 +264,20 @@ def test_the_web_server_passes_the_hint_on(monkeypatch, answer, want):
 
 
 def test_the_start_script_serves_the_2b_only_where_its_file_is(tmp_path):
-    """Operator 12-31: the 2B "only on nova". A host without the file keeps Nano."""
+    """Operator 12-31: the 2B "only on nova". A host without the file keeps Nano. The script runs whole; the network
+    address and the start of the service are stand-ins."""
     import subprocess
-    script = (Path(__file__).resolve().parents[1] / "interface/stt-service/deploy/start-stt-service.sh").read_text()
-    lines = script[script.index('model="$S/model/'):script.index("exec ")]
-    assert '--model "$model"' in script
+    script = Path(__file__).resolve().parents[1] / "interface/stt-service/deploy/start-stt-service.sh"
+    stand_ins = ('function /sbin/ifconfig { printf "utun4: flags\\n\\tinet 100.100.0.1 --> 100.100.0.1\\n"; }; '
+                 'function exec { printf "%s\\n" "$@"; }; source "$0"')
+    home = tmp_path / "Data/AI/stt-service"
+    (home / "app").mkdir(parents=True)
+    (home / "model").mkdir()
+
     def chosen():
-        return subprocess.run(["bash", "-uc", lines + 'echo "${model##*/}"'], env={"S": str(tmp_path)}, capture_output=True, text=True, check=True).stdout.strip()
-    (tmp_path / "model").mkdir()
+        out = subprocess.run(["bash", "-c", stand_ins, str(script)], env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+                             capture_output=True, text=True, check=True, timeout=20).stdout.splitlines()
+        return Path(out[out.index("--model") + 1]).name
     assert chosen() == "cohere-transcribe-2.0-nano-Q8_0.gguf"
-    (tmp_path / "model" / "cohere-transcribe-2.0-Q8_0.gguf").touch()
+    (home / "model" / "cohere-transcribe-2.0-Q8_0.gguf").touch()
     assert chosen() == "cohere-transcribe-2.0-Q8_0.gguf"

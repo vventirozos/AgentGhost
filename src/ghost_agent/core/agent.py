@@ -33744,7 +33744,7 @@ class GhostAgent:
         # turns are globally serialized, so a request QUEUED behind a runaway
         # turn must be cancellable too — otherwise the only way out of a
         # wedged turn is a restart. See core/turns.py.
-        from .turns import get_turn_registry, TurnCancelled
+        from .turns import get_turn_registry, REASON_GAVE_WAY, TurnCancelled
         _turn_reg = get_turn_registry(self)
         from ..utils.logging import request_kind as _rk
         # a MEMBER turn is "member" even when probed: member turns have no inbox
@@ -36235,6 +36235,8 @@ class GhostAgent:
                 messages=locals().get("messages"),
                 user_request=str(locals().get("last_user_content") or _asked_in(body)),
                 model=str(locals().get("model") or ""),
+                # §5BV: a run that gave way was cut from outside: no failure of the attempt
+                **({"marker": TURN_INTERRUPTED_MARKER} if _tc.reason == REASON_GAVE_WAY else {}),
                 partial=_partial, trajectory_id=str(locals().get("current_trajectory_id") or ""))
             return _content, int(datetime.datetime.now().timestamp()), req_id
 
@@ -36313,7 +36315,7 @@ class GhostAgent:
             # kept data dies with it
             try:
                 import sys as _sys
-                from ..tools.notify_tool import flush_held as _notify_flush
+                from ..tools.notify_tool import drop_held as _notify_drop, flush_held as _notify_flush
                 from .request_data import forget as _rd_forget
                 _exc_now = _sys.exc_info()[1]
                 if _exc_now is locals().get("_exc_before_request"):
@@ -36325,6 +36327,8 @@ class GhostAgent:
                               else f"it ended with an error ({type(_exc_now).__name__})"
                               if _exc_now is not None else "")
                 for _nrid in dict.fromkeys((request_id_context.get(), req_id)):
+                    if locals().get("_turn_cancelled_reason") == REASON_GAVE_WAY:
+                        _notify_drop(_nrid)            # §5BV: it runs again and says it then
                     _notify_flush(_nrid, ended_early=_why_early)
                     _rd_forget(_nrid)
             except Exception:  # noqa: BLE001

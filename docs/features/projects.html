@@ -146,6 +146,8 @@
     <li>The idle autopilot loop needs the agent to run with <code>--autoadvance-idle</code> (set in production).</li>
     <li>Watches poll no faster than every 60 seconds. Scheduled-task times are UTC.</li>
     <li>A scheduled run that a restart cut short is reported to you once and not repeated by itself. "Stop" also stops a run that has already started.</li>
+    <li>A message from you (or a Slack member) does not wait behind a scheduled run: the run stops within seconds and starts again ten minutes later. A build of a project is let finish its step first.</li>
+    <li>A scheduled run has 5 minutes (<code>GHOST_SCHED_TASK_S</code>, in seconds; 0 = no limit) and writes its report in the last part of it. A project's own scheduled task has no such limit.</li>
     <li>Background jobs run in the sandbox and are recorded on the host, so they outlive an agent restart (not a restart of the sandbox container). Each job is stopped after 45 minutes whether it finished or not (<code>GHOST_SANDBOX_JOB_TTL_S</code>), and at most 3 run at once (<code>GHOST_SANDBOX_JOB_MAX</code>). Finished results are kept for a while so a later turn can collect them.</li>
     <li>"Archive" keeps a project and its files; "delete" removes it. A delete destroys the project's kept lab last, and only when everything else it owns was stopped; a delete that is refused because something still runs leaves the kept app serving, with its data.</li>
     <li>A task's checks are mechanical. A DONE task proves a real file exists and passed its check, not that the work is perfect.</li>

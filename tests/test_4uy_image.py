@@ -982,6 +982,8 @@ _SPAWN_SITES = {
     "task-store-retry": True,
     # §5BI: asks the main server which model it runs; what it learns lives in memory
     "model-watch": True,
+    # §5BV: looks whether a message waits behind a scheduled run; ends with that run and writes nothing
+    "give-way": True,
 }
 
 

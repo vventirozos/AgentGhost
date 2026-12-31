@@ -65568,6 +65568,15 @@ Open: formulas stay raw; the text after a landscape page starts a new page.
 - Not covered: "tonight", "on Friday", and Greek words. The wording was not tried on Qwen4.
 - `test_5bh_mood_reasons::test_every_place_that_prints_a_cause_dates_it` failed every morning from 04:00 to 10:30, without this change too: its failures "6.5 hours ago" were then on the mood's day before. It has its own afternoon clock now.
 
+## §5BV — A scheduled run gives way to a message, and has 5 minutes (operator 12-31: "proceed")
+
+- **The request** (sched-task, 05:55): a parcel check whose page wants a captcha that times out over Tor. 8 to 12 minutes each time, one of three runs with a result; it read the site's scripts to get round the page. The owner's message sent at 05:57 waited 4 min 20 s and was dropped when its client gave up. The busy check looked only BEFORE a run.
+- `main._give_way`, `turns.REASON_GAVE_WAY`, `tasks.put_back_run`, `GHOST_SCHED_TASK_S` (300 s). All other scheduled runs on eve and g took under 3 minutes.
+- **A live run on an empty home with the real model** (own port): the message was answered and the task came back and said it had been cut before. It also showed that a running command is only cut with `GHOST_QUEUED_MESSAGES=1` (both hosts have it; the first try had not).
+- **A second reader found six faults** that the scheduler tests could not see, because they replace `handle_chat`: the "do not do it twice" note outlived its event (a watch whose condition cleared, a restart); a held `notify_operator` message went out as "ended early" and again from the next run; 300 s cut the builds of a project's own task to 240 s a turn; a regular fire inside the ten minutes made two runs; giving way was filed as a failed attempt; a probe with a member's role stopped a run. All fixed, each with a test but the filing as interrupted, which the live run showed.
+- The full suite then caught what the quick set had not: the watcher was a bare `create_task`, so a crash in it would have been silent. It is a `spawn_bg` service task now.
+- Left: job follow-up turns (45 minutes) do not give way. The parcel task was deleted by the operator.
+
 ## §5BW — The 2B speech model replaces Nano on nova (operator 12-31: "yes, run the cough check and switch to the 2B. only on nova")
 
 - Began with "is TinyASR a good replacement?": no (published FLEURS errors 7.8 % English, 10.6 % Greek, one pack per language; not run here).

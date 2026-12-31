@@ -798,20 +798,60 @@ PROJECT_TURN_SKIPPED = "[PROJECT TURN SKIPPED"
 #: (40 turns of up to 27 min thinking). It gets the job reaper's own 45 min as a deadline: the report reserve
 #: writes the reply, the hard limit stops it. Loop breakers stay advisory (§4UI). 0 = no clock.
 JOB_WAKE_DEADLINE_S_DEFAULT = 2700.0
+#: §5BV (operator 12-31): a scheduled task or a watch's reaction had no clock at all: a parcel check whose page
+#: wanted a captcha took 8 to 12 minutes every six hours. All other runs seen took under 3.
+SCHED_TASK_DEADLINE_S_DEFAULT = 300.0
 
 
 def unattended_turn_deadline_s(request_id) -> float:
     """§4VK: the deadline an autonomous turn runs under — `GHOST_JOB_WAKE_S` (default 2700 s) for a job's
-    follow-up turn (`job-…`, `sub-job-…`), 0.0 (none) for every other kind (scheduled tasks keep theirs)."""
+    follow-up turn (`job-…`, `sub-job-…`), `GHOST_SCHED_TASK_S` (default 300 s) for a scheduled one (`sched-…`,
+    §5BV), 0.0 (none) for every other kind. 0 in the variable = no clock."""
     rid = str(request_id or "")
-    if not (rid.startswith("job-") or rid.startswith("sub-job-")):
+    if rid.startswith(("job-", "sub-job-")):
+        name, default = "GHOST_JOB_WAKE_S", JOB_WAKE_DEADLINE_S_DEFAULT
+    elif rid.startswith("sched-"):
+        name, default = "GHOST_SCHED_TASK_S", SCHED_TASK_DEADLINE_S_DEFAULT
+    else:
         return 0.0
-    raw = str(os.environ.get("GHOST_JOB_WAKE_S", "") or "").strip()
+    raw = str(os.environ.get(name, "") or "").strip()
     try:
-        v = float(raw) if raw else JOB_WAKE_DEADLINE_S_DEFAULT
+        v = float(raw) if raw else default
     except ValueError:
-        v = JOB_WAKE_DEADLINE_S_DEFAULT
+        v = default
     return v if 0 < v < float("inf") else 0.0
+
+
+#: §5BV: how often a scheduled run looks whether somebody waits behind it (seconds)
+GIVE_WAY_POLL_S = 1.0
+
+
+def _gave_way(content) -> bool:
+    from .core.turns import REASON_GAVE_WAY
+    return f"_(Turn cancelled: {REASON_GAVE_WAY}" in str(content or "")
+
+
+async def _give_way(context, request_id: str) -> None:
+    """§5BV: stop this scheduled run once the owner or a member waits behind it. The busy check only looks before
+    a run starts; a message sent during one stood behind it (4 min 20 s, until its client gave up). Not a probe's
+    request, nor other background work. A project build is not cut (`HARD_LIMIT_SPARED_TOOLS`), nor a turn whose
+    answer is written. Ends with its run (the caller cancels it)."""
+    from .core.agent import _spared_running
+    from .core.turns import REASON_GAVE_WAY, get_turn_registry
+    from .utils.logging import is_probe_request_id
+    reg = get_turn_registry(context.agent)
+    while True:
+        await asyncio.sleep(GIVE_WAY_POLL_S)
+        turns = reg.list()
+        mine = next((t for t in turns if t.running and t.req_id.split("#")[0] == request_id), None)
+        if mine is None or mine.cancelled or mine.finalizing or _spared_running(mine):
+            continue
+        # (a probe with a member's role is registered as a member)
+        if any(not t.running and not t.cancelled and t.kind in ("owner", "member")
+               and not is_probe_request_id(t.req_id) for t in turns):
+            reg.interrupt_tools(mine.req_id)          # before the cancel, as the Stop button
+            reg.cancel(mine.req_id, reason=REASON_GAVE_WAY)
+            return
 
 
 #: what `_handle_chat_foreground` answers when its ``stop_check`` said no (compared by identity)
@@ -858,7 +898,9 @@ async def _handle_chat_foreground(context, body, request_id: str, project_id=Non
         pass
     _clean = [(v, v.set(x)) for v, x in ((requester_role_context, "owner"), (reply_surface_context, ""),
                                          (requester_member_context, ""),            # §4QG
-                                         (client_deadline_context, unattended_turn_deadline_s(request_id)),
+                                         # §5BV: a project's own task may build: its time stays the project's
+                                         (client_deadline_context, 0.0 if project_id and request_id.startswith("sched-")
+                                          else unattended_turn_deadline_s(request_id)),
                                          (_EVENT_PROJECT_OVERRIDE, None),
                                          (reply_tap_context, None),
                                          (screen_turn_context, False),               # §4YN
@@ -2054,11 +2096,13 @@ async def lifespan(app):
             # §5AZ: a one-time task's date job is gone too once it fires
             _one_shot = job_id != _base_id or _tools_tasks.is_one_time(_rec.get("cron_expression"))
             if _sched is not None and _base_id == job_id:
-                # §5AZ: a regular fire takes the place of a pending missed run (an hourly task ran twice)
-                try:
-                    _sched.remove_job(f"{job_id}__catchup")
-                except Exception:  # noqa: BLE001 — none pending
-                    pass
+                # §5AZ: a regular fire takes the place of a pending missed run (an hourly task ran twice);
+                # §5BV: and of one that gave way
+                for _pending in ("__catchup", "__retry"):
+                    try:
+                        _sched.remove_job(job_id + _pending)
+                    except Exception:  # noqa: BLE001 — none pending
+                        pass
             _run = None
             try:
                 # Turns are serialized (agent_semaphore == 1). A scheduled job
@@ -2157,6 +2201,11 @@ async def lifespan(app):
                     f"ran on its own with nobody present; it is not a new request. Do what it "
                     f"says and write the result for the owner, who reads it later. Do not "
                     f"create, change or stop scheduled tasks.]\n\n{prompt}")
+                if _rec.get("gave_way_ts"):           # §5BV
+                    _framed += (
+                        f"\n\n[An earlier run of this, at {_tools_tasks._utc_text(_rec['gave_way_ts'])}, was stopped "
+                        f"part-way to let a message through. It may have done some of this already: before you send, "
+                        f"post, buy, delete or change anything, check whether that is done, and do not do it twice.]")
                 body = {
                     "model": args.model,
                     "messages": [{"role": "user", "content": _framed}],
@@ -2175,10 +2224,15 @@ async def lifespan(app):
                     _owner = ""
                 _alog = getattr(context, "activity_log", None)
                 _ledger_at = _alog.current_offset() if hasattr(_alog, "current_offset") else 0
-                _content, _, _ = await _handle_chat_foreground(
-                    context, body, _run.request_id,
-                    project_id=_owner[len("project:"):] if _owner.startswith("project:") else None,
-                    stop_check=lambda: _run.stopped)
+                from .utils.logging import spawn_bg as _spawn_bg_gw
+                _watcher = _spawn_bg_gw(_give_way(context, _run.request_id), name="give-way", service=True)
+                try:
+                    _content, _, _ = await _handle_chat_foreground(
+                        context, body, _run.request_id,
+                        project_id=_owner[len("project:"):] if _owner.startswith("project:") else None,
+                        stop_check=lambda: _run.stopped)
+                finally:
+                    _watcher.cancel()
                 if _content is _WAKE_STOPPED and not _run.stopped:      # another turn came first
                     _tools_tasks.drop_run(_run)
                     _run = None
@@ -2186,6 +2240,22 @@ async def lifespan(app):
                 if _run.stopped or _content is _WAKE_STOPPED:
                     _book_stopped(_run, task_name, None if _content is _WAKE_STOPPED else _content)
                     return True
+                if _gave_way(_content):               # §5BV: owed, not over; a watch keeps its edge and polls again
+                    _tools_tasks.put_back_run(_run, _time.time())
+                    if not _from_watch and _sched is not None:
+                        from datetime import datetime as _dtg, timedelta as _tdg, timezone as _tzg
+                        _again = _base_id if _run.once else f"{_base_id}__retry"
+                        _sched.add_job(_run_proactive_task, 'date',
+                                       run_date=_dtg.now(_tzg.utc) + _tdg(seconds=_tools_tasks.GAVE_WAY_RETRY_S),
+                                       args=[_again, prompt, False, task_name], id=_again,
+                                       name=task_name + ("" if _run.once else " (retry)"),
+                                       replace_existing=True, misfire_grace_time=300)
+                    pretty_log("Scheduled Task Gave Way",
+                               f"{job_id} — stopped after {_time.time() - started:.0f} s for a message that was "
+                               f"waiting; it runs again " + ("when its condition holds at the next check" if _from_watch
+                                                             else f"in {_tools_tasks.GAVE_WAY_RETRY_S // 60} min"),
+                               icon=Icons.REQ_WAIT)
+                    return False
                 if str(_content or "").startswith(PROJECT_TURN_SKIPPED):
                     if _run.once:                 # §5AZ: it has no next time — said, not lost
                         _tools_tasks._tell_owner(
@@ -2425,6 +2495,8 @@ async def lifespan(app):
                 pretty_log("Watch Reset",
                            f"{job_id} ({task_name}): condition cleared",
                            icon=Icons.SKIP)
+            elif not condition_met and _now_rec.get("gave_way_ts"):
+                _tools_tasks.set_watch_state(job_id, False, _made)  # §5BV: over; the next event is another one
             # else: no edge — silent (a watch that keeps polling is not news)
 
         _WATCH_CHECK_ERRS: dict = {}

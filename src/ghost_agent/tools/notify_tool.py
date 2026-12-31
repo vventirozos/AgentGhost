@@ -178,6 +178,16 @@ def flush_held(req_id=None, *, ended_early: str = "") -> Optional[str]:
     return text
 
 
+def drop_held(req_id=None) -> None:
+    """§5BV: the request is stopped and will run again from its start: what it held is not sent (the owner got it
+    with "ended early", and then the same from the next run)."""
+    rid = _rid(req_id)
+    with _HOLD_LOCK:
+        held = _OPEN.pop(rid, None)
+    if held:
+        logger.info("held notification of %s dropped: the run gave way and runs again", rid[:24])
+
+
 def _reset_holds_for_tests() -> None:
     with _HOLD_LOCK:
         _OPEN.clear()
