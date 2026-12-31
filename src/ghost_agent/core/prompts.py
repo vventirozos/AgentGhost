@@ -1119,6 +1119,24 @@ USER PROFILE: {{PROFILE}}
 from ..utils.image_node import node_words as _node_words  # noqa: E402
 SYSTEM_PROMPT = _node_words(SYSTEM_PROMPT)
 
+#: §5BX: rule 5's opening as SYSTEM_PROMPT has it, and what replaces it with `--multilanguage-replies off`.
+LANGUAGE_RULE_USERS = (
+    "LANGUAGE: Reply in the language the user wrote their message in, whatever language your sources or tool results "
+    "were in (quote a source in its own language only when the quote itself is the point).")
+LANGUAGE_RULE_ENGLISH = (
+    "LANGUAGE: Always reply in English, greetings included, whatever language the user writes in, your sources are in, or earlier replies "
+    "in this conversation were in. You understand the user's language: just answer, in English, without remarking on "
+    "it. The only exception is text the user asks you to produce in another language (a translation, a message to "
+    "send): write that text in that language and everything around it in English. In English sentences write names "
+    "from other scripts in Latin letters (\"Kathimerini\").")
+
+
+def reply_language_wording(text: str) -> str:
+    """§5BX: the system prompt with the language rule this process runs with. Fixed for the life of the process, so
+    the warmed head and every request carry the same bytes."""
+    from .reply_language import multilanguage_replies
+    return text if multilanguage_replies() else text.replace(LANGUAGE_RULE_USERS, LANGUAGE_RULE_ENGLISH)
+
 # ── §4FF: the COMPILED system prompt ─────────────────────────────────
 #
 # SYSTEM_PROMPT above is 129 sentences / ~4.2k tokens with ~39 imperative

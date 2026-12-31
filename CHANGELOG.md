@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-31 — Ghost can always answer in English
+
+- A new start option, `--multilanguage-replies off`: Ghost still understands Greek, spoken and typed, and answers in English, so one voice reads the replies. Greek you ask for, such as a translation or a message to send, is still written in Greek. A Greek reply may slip through now and then. (§5BX)
+- Off on eve only. Without the option nothing changes: Ghost answers in the language you write in.
+
 ## 2026-12-31 — Ghost hears you more accurately
 
 - The speech model on nova is now the larger Cohere Transcribe 2. In tests it got 4.6 % of Greek words wrong instead of 7.8 %, 4.2 % of English words instead of 5.2 %, and about half as many as before in noise. A sentence takes about 0.2 s longer, and several seconds while a picture is being made. (§5BW)

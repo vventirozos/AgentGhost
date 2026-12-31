@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from itertools import zip_longest
 
-from .prompts import SYSTEM_PROMPT, SMART_MEMORY_PROMPT, THINK_BUDGET_TIGHT, THINK_BUDGET_EXTENDED
+from .prompts import SYSTEM_PROMPT, reply_language_wording, SMART_MEMORY_PROMPT, THINK_BUDGET_TIGHT, THINK_BUDGET_EXTENDED
 from ..utils.image_node import node_words as _node_words   # §4ZS: what the texts say about the image node
 # Shared "what did this call operate on" helper — same definition the
 # in-run no-progress loop-breaker and the pre-flight guard agree on what
@@ -19007,7 +19007,7 @@ class GhostAgent:
     def _head_system_text(self, profile_str: str):
         """(base prompt, warmed system text) of a head for ``profile_str`` —
         the system slot exactly as `handle_chat` composes it."""
-        base_prompt = model_wording(SYSTEM_PROMPT).replace("{{PROFILE}}", profile_str)   # §4VP: as _select_system_prompt
+        base_prompt = model_wording(reply_language_wording(SYSTEM_PROMPT)).replace("{{PROFILE}}", profile_str)   # §4VP: as _select_system_prompt
         # Mirror the one config-driven system-slot splice a live request
         # applies (handle_chat's perfect_it block) — byte-exactness.
         if getattr(self.context.args, 'perfect_it', False) is True:
@@ -22011,7 +22011,7 @@ class GhostAgent:
 
         §4VP: in the main model's wording (`model_wording`: Qwen's is the text
         as written)."""
-        return model_wording(SYSTEM_PROMPT)
+        return model_wording(reply_language_wording(SYSTEM_PROMPT))
 
     def _active_project_constraints(self, limit: int = 5, *, project_id=None,
                                     request_text: str) -> List[str]:

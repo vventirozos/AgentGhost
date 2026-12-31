@@ -56,14 +56,14 @@
 
   <h2 id="what">What it does</h2>
   <p>Voice is built into the web console, not a separate app. Hold the mic button and speak; when you let go, the clip is turned into text and sent as an ordinary message. The language is detected per clip, so you can switch between Greek and English freely.</p>
-  <p>Replies can be read aloud. English is spoken by a natural-sounding voice (Phonon) on the Mac mini; Greek is spoken by the macOS Greek voice, because the Phonon voice reads English only.</p>
+  <p>Replies can be read aloud. English is spoken by a natural-sounding voice (Phonon) on the Mac mini; Greek is spoken by the macOS Greek voice, because the Phonon voice reads English only. With <code>--multilanguage-replies off</code> Ghost always answers in English, so one voice speaks nearly everything; the Greek voice is left for Greek text you asked for.</p>
   <p>The interesting part is that nothing here uses a hosted speech API. No account, no key, no recordings sent to a company. That is a hard rule for the agent, and the reason it is built this way.</p>
 
   <h2 id="try">Try it</h2>
   <div class="scroll"><table>
     <thead><tr><th>You do</th><th>What happens</th></tr></thead>
     <tbody>
-      <tr><td>Hold the mic and say “Τι καιρό θα κάνει αύριο στη Θεσσαλονίκη;”</td><td>The speech service writes it down in Greek, Ghost checks the weather, and the answer is spoken in Greek.</td></tr>
+      <tr><td>Hold the mic and say “Τι καιρό θα κάνει αύριο στη Θεσσαλονίκη;”</td><td>The speech service writes it down in Greek, Ghost checks the weather, and the answer is spoken in Greek (in English with <code>--multilanguage-replies off</code>).</td></tr>
       <tr><td>While the answer is being spoken, say “actually, make it Athens”</td><td>The reply pauses, your words are sent to the running turn, and Ghost carries on with the new place.</td></tr>
       <tr><td>Say only “stop” during a reply</td><td>The speech ends and no new turn starts.</td></tr>
       <tr><td>Cough while it talks</td><td>The reply pauses, finds no words, and carries on.</td></tr>

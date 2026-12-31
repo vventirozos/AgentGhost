@@ -54,14 +54,22 @@ non-streaming path, where the draft has not been delivered yet).
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Iterable, List, Optional, Tuple
 
 __all__ = [
     "GREEK", "LATIN", "script_share", "prose_lines", "request_script",
     "reply_language_mismatch", "LANGUAGE_OF", "EN_TO_EL_MIN_SHARE",
-    "EL_TO_EN_MAX_SHARE",
+    "EL_TO_EN_MAX_SHARE", "multilanguage_replies",
 ]
+
+
+def multilanguage_replies() -> bool:
+    """§5BX: `--multilanguage-replies` (main.py writes the flag to this variable). On = reply in the user's language;
+    off = always English, asked for by the prompt alone (operator: an occasional Greek reply is fine)."""
+    return os.getenv("GHOST_MULTILANGUAGE_REPLIES", "on").strip().lower() not in ("off", "0", "false", "no")
+
 
 GREEK = re.compile("[\\u0370-\\u03ff\\u1f00-\\u1fff]")
 LATIN = re.compile(r"[A-Za-z]")
@@ -193,6 +201,8 @@ def reply_language_mismatch(request: str, reply: str,
     None is "nothing to say", never a pass. Never raises.
     """
     try:
+        if not multilanguage_replies():
+            return None  # §5BX: English is the right answer to a Greek message, and nothing is sent back
         want = request_script(request)
         if want is None:
             return None

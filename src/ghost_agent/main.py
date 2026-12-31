@@ -355,6 +355,10 @@ def parse_args():
     parser.add_argument("--notify-ntfy", default=os.getenv("GHOST_NOTIFY_NTFY", ""), help="ntfy topic URL for outbound push (plain-text POST with Title/Priority headers), e.g. http://ghost.lan:8090/ghost-agent. Same egress rules as --notify-webhook. Env fallback: GHOST_NOTIFY_NTFY.")
     parser.add_argument("--no-redact-logs", action="store_true", default=False, help="Disable redaction of the monitored log stream. By default secrets / API keys / .onion addresses / home paths / PII are masked in the live console + file logs (the operator watches the stream, historically the largest cleartext sink). Pass this to see raw content while debugging.")
     parser.add_argument("--enable-preflight-guard", action=argparse.BooleanOptionalAction, default=True, help="Pre-flight repeat-failure guard (DEFAULT ON): before dispatching a tool call, block it if the same (tool, primary target) already failed the same way in the recent window, handing the model the prior error instead of re-running a known failure. The live counterpart to the offline post-mortem repeated-error fingerprint; idempotent setters are exempt. Disable with --no-enable-preflight-guard.")
+    # §5BX: read through the environment by core/reply_language.py (`_export_multilanguage_replies`)
+    parser.add_argument("--multilanguage-replies", "--multilanguage_replies", choices=("on", "off"),
+                        default="off" if os.getenv("GHOST_MULTILANGUAGE_REPLIES", "on").strip().lower() in ("off", "0", "false", "no") else "on",
+                        help="on (default) = reply in the language the user wrote in; off = always reply in English, spoken and typed (other languages are still understood). Env fallback: GHOST_MULTILANGUAGE_REPLIES.")
     parser.add_argument("--perfect-it", action="store_true", help="Enable proactive optimization suggestions after successful heavy tasks")
     parser.add_argument("--native-tools", action=argparse.BooleanOptionalAction, default=True, help="Attach OpenAI-format tools/tool_choice to LLM payload in addition to the XML tool prompt. On by default for Qwen 3.6 35B-A3 and newer models that support native tool-calls natively; use --no-native-tools to disable.")
     # Stage-1 self-improvement pipeline knobs. All default ON in
@@ -401,6 +405,7 @@ def parse_args():
         args.upstream_url = args.upstream_url.replace("http:://", "http://").replace("https:://", "https://")
     _export_labs_key_file(args)
     _export_sentiment_settings(args)
+    _export_multilanguage_replies(args)
     return args
 
 
@@ -411,6 +416,13 @@ def _export_labs_key_file(args) -> None:
     kf = getattr(args, "labs_key_file", "")
     if isinstance(kf, str) and kf.strip():
         os.environ["GHOST_LABS_KEY_FILE"] = os.path.expanduser(kf.strip())
+
+def _export_multilanguage_replies(args) -> None:
+    """§5BX: the flag wins over the variable it defaults to, and every reader agrees."""
+    v = getattr(args, "multilanguage_replies", "")
+    if v in ("on", "off"):
+        os.environ["GHOST_MULTILANGUAGE_REPLIES"] = v
+
 
 def _export_sentiment_settings(args) -> None:
     """§4TW: `selfhood.sentiment` reads its settings from the environment, so the flags (which default to the

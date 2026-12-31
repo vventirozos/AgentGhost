@@ -151,8 +151,8 @@ MUTANTS = [
      "                            last_user_content, final_ai_content)\n"),
 
     ("KNOWN-BAD control: the classifier never fires", RL,
-     "    try:\n        want = request_script(request)",
-     "    return None\n    try:\n        want = request_script(request)"),
+     "        want = request_script(request)\n",
+     "        return None\n"),
 ]
 
 

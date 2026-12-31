@@ -65584,3 +65584,11 @@ Open: formulas stay raw; the text after a landscape page starts a new page.
 - **Cough check** (§4ZK's scripts, recovered from that session, rules unchanged): 15/15 of 232 stop the reading, Nano 15/10; interruptions 79/79 of 80, Nano 79/78. New: a cough is sometimes written "Cough." (7 times); on the operator's word `SOUNDS` in `converse.js` holds it now: 12/12, interruptions still 79/79. The Studio gets that line with its next update, the Mac app with its next build.
 - `start-stt-service.sh` takes the 2B file if present, else Nano. Rollback on nova: move the file out of `model/`, `launchctl kickstart -k system/com.local.stt-service`.
 - Not tested: the operator's voice and room, picture edits with reference photos beside it, a 15-minute held recording during a render (may pass the 180 s limit).
+
+## §5BX — Replies always in English, a start option (operator 12-31: "agent understands greek but it replies in english always (spoken and typed) … a start up option")
+
+- Began with "TTS for greek is really bad" and two voices. ZONOS3-Mini tried on nova again, Greek cloned from Juniper, small and full decoder: words right by transcription, rejected by ear, all files deleted. Its raw-clip mode took nova's swap from 1.7 to 7.8 GB and cut 2 of 3 clips.
+- `--multilanguage-replies on|off` (default on; off on eve). Off swaps the opening of prompt rule 5 (`prompts.reply_language_wording`, the request and the warm-up) and silences the reply-language check, which would have sent an English answer to a Greek message back (so an English message answered in Greek is not caught in this mode either). No other check, on the operator's word: "just prompting it to use english should be enough … greek are rare".
+- Wording tried on the live Muse: six Greek cases three times each, one with a history of Greek replies: all answers English, the message asked for in Greek stayed Greek; greetings opened with "Γεια σου!" until "greetings included" was added.
+- Left as they are: two fixed Greek sentences about pictures, and Melina for Greek text that was asked for.
+- Second reader: no major fault; the changelog claimed it for every install, `mutate_4jr.py`'s control had lost its anchor, two pages called the check unconditional. The suite: 1 of 57,198 failed, a count of the prompt's two call sites by their exact text, now with the new wrapper.

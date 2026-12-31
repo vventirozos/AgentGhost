@@ -510,7 +510,7 @@ def test_the_places_that_send_those_sentences_use_the_wording():
     tree = _agent_tree()
     wrapped = [ast.unparse(c.args[0])[:60] for c in ast.walk(tree) if isinstance(c, ast.Call)
                and ast.unparse(c.func) == "model_wording" and c.args]
-    assert sum(w == "SYSTEM_PROMPT" for w in wrapped) == 2
+    assert sum(w == "reply_language_wording(SYSTEM_PROMPT)" for w in wrapped) == 2      # §5BX: both, or the warm-up misses
     assert any(w.startswith("_loop_steer") for w in wrapped)
     assert sum("PERFECT IT" in w for w in wrapped) == 2
     from ghost_agent.core import final_steers as _FS           # §4XP P4: the filler alert moved there
