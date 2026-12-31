@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-31 — A stopped request stays stopped
+
+- After Stop, the next message could be answered together with the ones you had stopped. The agent now marks them as stopped and leaves them alone, unless you come back to them. (§5CA)
+- The Mac app: "look at my monitor" and "look at my display" take a picture, like "look at my screen".
+
 ## 2026-12-31 — The Mac app points at several things, and aims better
 
 - Ask Ghost AI to "point at the differences" (or at every overdue invoice): the rings come one after another, each while its sentence is read aloud. In the question box you step through them with Next. (§5BZ)

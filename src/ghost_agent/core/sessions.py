@@ -118,7 +118,7 @@ class Session:
     def to_dict(self, times: bool = False) -> dict:
         """What a client gets; ``times``: the file's own copy, with the time of each message (`AT_KEY`)."""
         d = self.summary()
-        d["messages"] = self.messages if times else _without(self.messages, (AT_KEY,))
+        d["messages"] = self.messages if times else _without(self.messages, (AT_KEY, STOPPED_KEY))
         return d
 
 
@@ -151,6 +151,8 @@ def _clean_messages(messages) -> List[dict]:
         _at = m.get(AT_KEY)
         if type(_at) in (int, float) and _at > 0:
             keep[AT_KEY] = _at
+        if role == "user" and m.get(STOPPED_KEY) is True:
+            keep[STOPPED_KEY] = True
         out.append(keep)
     return out
 
@@ -159,6 +161,8 @@ PREFIX_LEN_KEY = "prefixLen"
 #: §5BL: when a message was said (epoch seconds), in the stored file only: never sent to the model or to a client,
 #: never taken from one. Messages stored before 2026-12-30 have none.
 AT_KEY = "at"
+#: §5CA: on a request that was stopped before it had an answer. Like the time: in the stored file only.
+STOPPED_KEY = "stopped"
 
 
 def utf16_len(text: str) -> int:
@@ -171,12 +175,12 @@ def utf16_len(text: str) -> int:
 def model_messages(messages) -> List[dict]:
     """§4KP: the stored conversation as the model sees it — the store's and the
     clients' own keys removed. Messages without one are returned as the same objects."""
-    return _without(messages, (PREFIX_LEN_KEY, AT_KEY))
+    return _without(messages, (PREFIX_LEN_KEY, AT_KEY, STOPPED_KEY))
 
 
 def without_times(messages) -> List[dict]:
-    """What a client sent, without a time of its own."""
-    return _without(messages, (AT_KEY,))
+    """What a client sent, without a time or a stop of its own."""
+    return _without(messages, (AT_KEY, STOPPED_KEY))
 
 
 def _without(messages, keys: tuple) -> List[dict]:
@@ -201,6 +205,8 @@ def derive_title(messages) -> str:
 
 #: §5BL: a pause this long is named to the model
 PAUSE_S = 6 * 3600.0
+#: §5CA: so many stopped requests are named, the newest
+STOPPED_NAMED = 5
 
 
 def pause_note(messages, now: Optional[float] = None) -> str:
@@ -231,6 +237,37 @@ def pause_note(messages, now: Optional[float] = None) -> str:
                 if words else f"The older messages of this conversation are from {said} or earlier.")
     return (f"{what} Prices, versions, schedules and news stated up to then may have changed: look them up again "
             "before you repeat them.\n\n")
+
+
+def stopped_note(messages) -> str:
+    """§5CA: which earlier requests were stopped before an answer, "" without one. They stand in the history as open
+    questions, and "what will the weather be" got an answer to all three. Only a request another one follows, and
+    not one that was sent again later. The line stays when the user came back to it ("go on"): a section that goes is
+    announced as no longer in force. ``messages``: as for `pause_note`."""
+    rows = [m for m in (messages or []) if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
+    said = [_plain_words(m.get("content")) if m["role"] == "user" else "" for m in rows]
+
+    def _again(i: int) -> bool:         # also with another full stop, or a long one with its end corrected
+        return any(w == said[i] or (len(said[i]) > 80 and w.startswith(said[i][:80])) for w in said[i + 1:])
+    heads = [" ".join(_content_words(m.get("content")).split()) for i, m in enumerate(rows[:-1])
+             if m.get(STOPPED_KEY) is True and rows[i + 1]["role"] == "user" and not _again(i)]
+    heads = [h for h in heads if h][-STOPPED_NAMED:]
+    if not heads:
+        return ""
+    named = ", ".join('"' + (h[:80] + "…" if len(h) > 80 else h).replace('"', "'") + '"' for h in heads)
+    # (measured on the recorded request, §5CA: the stopped ones were worked on in 0 of 26; "that is over ... unless a later
+    # message came back to it" gave 2 of 24, no line 6 of 30. Change the words only with a new measurement.)
+    return (f"STOPPED EARLIER, before you answered: {named}. The user cancelled that: no answer, no tool call and no word "
+            "about it, unless the user took it up again after the stop.\n\n")
+
+
+def history_notes(messages, now: Optional[float] = None) -> str:
+    """What the model is told about the conversation above the request."""
+    return pause_note(messages, now) + stopped_note(messages)
+
+
+def _plain_words(content) -> str:
+    return " ".join(re.findall(r"\w+", _content_words(content).casefold()))
 
 
 def _content_words(content) -> str:
@@ -1001,19 +1038,21 @@ class SessionStore:
     def append_turn(self, session_id: str, user_messages: List[dict],
                     assistant_content: str, prefix_len: int = 0, *,
                     kind: str = "", started_at: Optional[float] = None,
-                    base_len: Optional[int] = None) -> bool:
+                    base_len: Optional[int] = None, stopped: int = 0,
+                    resent: Optional[dict] = None) -> bool:
         """Append one turn; see `_append_turn`. Read, change and write happen under the
         store lock: two appends to one session used to keep only the later one."""
         with self._lock:
             ok = self._append_turn(session_id, user_messages, assistant_content, prefix_len,
-                                   kind=kind, started_at=started_at, base_len=base_len)
+                                   kind=kind, started_at=started_at, base_len=base_len, stopped=stopped, resent=resent)
         self._evict(keep=str(session_id))
         return ok
 
     def _append_turn(self, session_id: str, user_messages: List[dict],
                      assistant_content: str, prefix_len: int = 0, *,
                      kind: str = "", started_at: Optional[float] = None,
-                     base_len: Optional[int] = None) -> bool:
+                     base_len: Optional[int] = None, stopped: int = 0,
+                    resent: Optional[dict] = None) -> bool:
         """Append this turn's new user message(s) + the assistant reply.
 
         Called by the chat route AFTER the turn completes, so a failed turn
@@ -1023,7 +1062,9 @@ class SessionStore:
         ``started_at`` (monotonic): when the turn loaded the session. A session deleted
         after that is not written back by the turn's late append. ``base_len``: how many
         stored messages the turn saw; a row another turn stored since is not stored twice.
-        ``kind``: only for a session this append creates.
+        ``kind``: only for a session this append creates. ``stopped``: the request ended without an
+        answer; so many of the last user messages are it (what was added while it ran is part of it).
+        ``resent``: the request, when it was stored before and sent again (nothing new to add): its mark is this end's.
         """
         _deleted = self._deleted_at.get(str(session_id))
         if started_at is not None and _deleted is not None and _deleted >= started_at:
@@ -1046,7 +1087,16 @@ class SessionStore:
             sess = Session(id=str(session_id), kind=_clean_kind(kind))
         elif sess.kind and not _clean_kind(kind):
             sess.kind = ""          # the owner wrote into it: it is the owner's from here on
-        new_msgs = _without(_clean_messages(user_messages), (AT_KEY,))
+        new_msgs = _without(_clean_messages(user_messages), (AT_KEY, STOPPED_KEY))
+        _marked = False
+        if isinstance(resent, dict) and type(base_len) is int and 0 < base_len <= len(sess.messages):
+            _row = sess.messages[base_len - 1]
+            _mark = bool(stopped and not assistant_content)
+            if (_row.get("role") == "user" and _msg_key(_row) == _msg_key(resent)
+                    and bool(_row.get(STOPPED_KEY)) != _mark):
+                _row = _without([_row], (STOPPED_KEY,))[0]
+                sess.messages[base_len - 1] = {**_row, STOPPED_KEY: True} if _mark else _row
+                _marked = True
         if type(base_len) is int and 0 <= base_len < len(sess.messages):
             # stored since this turn loaded the session (a second request in it)
             # Each stored row removes ONE replayed copy, and never this turn's own
@@ -1084,12 +1134,15 @@ class SessionStore:
         if new_msgs and new_msgs[-1].get("role") == "user":
             _asked = _now() - (max(0.0, time.monotonic() - started_at) if started_at is not None else 0.0)
             new_msgs[-1] = {**new_msgs[-1], AT_KEY: _asked}
+        if stopped and not assistant_content:
+            for i in [i for i, m in enumerate(new_msgs) if m.get("role") == "user"][-int(stopped):]:
+                new_msgs[i] = {**new_msgs[i], STOPPED_KEY: True}
         if assistant_content:
             _reply = {"role": "assistant", "content": str(assistant_content), AT_KEY: _now()}
             if type(prefix_len) is int and 0 < prefix_len <= utf16_len(_reply["content"]):
                 _reply[PREFIX_LEN_KEY] = prefix_len       # §4KP
             new_msgs.append(_reply)
-        if not new_msgs:
+        if not new_msgs and not _marked:
             return False
         sess.messages.extend(new_msgs)
         # Bound the stored history: keep leading system messages + the most

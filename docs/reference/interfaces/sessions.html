@@ -330,6 +330,9 @@
   <li><strong>A long pause is named.</strong> When six hours or more (<code>PAUSE_S</code>) lie before a message of the user, <code>pause_note</code> adds one line to the state note at the end of the prompt: from when the messages before it are, and that prices, versions, schedules and news stated up to then may have changed. The newest message always counts as said now, also when an unanswered question is sent again. Without a known time it says nothing. The start of the prompt does not change.</li>
   <li><strong>Recall dates the line itself</strong> (<code>said_at</code>), not the conversation's last activity.</li>
 </ul>
+
+<h2 id="5ca">Requests that were stopped <span class="tag">2026-12-31 &sect;5CA</span></h2>
+<p>A request that is stopped before it has an answer is stored alone, with <code>stopped: true</code> (<code>STOPPED_KEY</code>). Like the time, the mark stays in the file: clients and the model never get it, and one from a client is ignored. While another request follows it, <code>stopped_note</code> names it (the newest five) in the state note at the end of the prompt, as cancelled unless the user took it up again. What was added while it ran is marked with it. Sent again, it is an ordinary request. A request that ran out of time is not marked: it may still be wanted. Requests stopped before this have no mark.</p>
 </main>
 </body>
 </html>

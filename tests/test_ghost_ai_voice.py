@@ -186,9 +186,12 @@ ANSWERED = "await quiet(500); H.working = false; H.wasRead = true; H.lastReply =
 
 def test_only_the_fixed_opening_looks_at_the_screen():
     """Operator 12-30. Fails where another wording takes a picture nobody asked for, or where the opening does not."""
-    for t in ("Look at my screen, what is this error?", "Please look at my screen. What is this?", "Can you look at the screen and tell me what this means?", "Could you please look at this screen: is it right?"):
+    for t in ("Look at my screen, what is this error?", "Please look at my screen. What is this?", "Can you look at the screen and tell me what this means?", "Could you please look at this screen: is it right?",
+              "Look at my monitor, what is this?", "Look at my display and tell me what is wrong.",
+              "Look at my screen, name this font.", "Look at my screen name this font.", "Look at my monitor, name this font.", "Look at my screen: settings are open, what now?"):
         assert run(WAKE + "await say(%r);" % ("Hey Ghost, " + t))["log"] == ["eyes:" + t], t
-    for t in ("What is on my screen?", "Look at my screen time for this week.", "Look at my screenshots folder.", "Why does he look at my screen all day?", "Look at the weather."):
+    for t in ("What is on my screen?", "Look at my screen time for this week.", "Look at my screenshots folder.", "Why does he look at my screen all day?", "Look at the weather.",
+              "Look at this monitor, is it worth the price?", "Look at my monitor settings.", "Look at my display name.", "Look at my monitor's settings.", "Look at my monitor\u2019s settings.", "Look at my display case.", "Look at my monitor script.", "Look at my monitoring setup."):
         assert run(WAKE + "await say(%r);" % ("Hey Ghost, " + t))["log"] == ["send:" + t], t
 
 

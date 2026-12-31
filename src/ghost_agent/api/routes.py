@@ -1610,6 +1610,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
     _sess_store = None
     _new_msgs = []
     _sess_started = time.monotonic()      # a session cleared after this is not written back by this turn
+    _resent = None                      # §5CA: the stored row this request sends again
     _sess_base = None
     _my_write = None                      # §5AU: this request's place in the conversation
     if _session_id:
@@ -1662,10 +1663,11 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             # every turn, and when the lengths matched it produced an empty
             # tail, so `_persist_session` early-returned and the user's
             # message and the reply were SILENTLY NEVER PERSISTED.
-            from ..core.sessions import model_messages, pause_note, without_times
+            from ..core.sessions import history_notes, model_messages, without_times
             _sent = without_times(messages)                          # §5BL: only the store says when
             _merged, _new_msgs = merge_history_detail(_stored, _sent)
-            body["_ghost_pause_note"] = pause_note(_merged)          # §5BL: read before the times go
+            _resent = dict(_merged[-1]) if _merged and not _new_msgs else None      # §5CA: stored before, asked again
+            body["_ghost_pause_note"] = history_notes(_merged)          # §5BL: read before the times go
             # §4KP: client keys never reach the model. §5AU: copies — the turn writes its own
             # system prompt into the message it is given, and that was stored as the client's
             _merged = [dict(m) for m in model_messages(_merged)]
@@ -1680,7 +1682,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                 and merge as on arrival. Nobody in front (the usual case): nothing is touched.
                 Who is in front is asked HERE: two that arrive together both read before
                 either is listed, and the lock decides who was first (r3)."""
-                nonlocal _new_msgs, _sess_base
+                nonlocal _new_msgs, _sess_base, _resent
                 _rows = _session_writes(agent, str(_session_id))
                 _at = _rows.index(_my_write) if _my_write in _rows else len(_rows)
                 # had the lock before this one, or stands before it and only stores its question
@@ -1708,13 +1710,14 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                         return
                     _again, _tail = merge_history_detail(_now.messages, _sent)
                     body["messages"] = [dict(m) for m in model_messages(_again)]
-                    body["_ghost_pause_note"] = pause_note(_again)
+                    body["_ghost_pause_note"] = history_notes(_again)
                 except Exception:  # noqa: BLE001 — the history as it was read on arrival stands
                     _log_internal_error("session re-read")
                     return
                 finally:
                     _t.cancel()
                 _new_msgs, _sess_base = _tail, len(_now.messages)
+                _resent = dict(_again[-1]) if _again and not _tail else None
                 logger.info("session %s: %+d message(s) stored while this request waited",
                             str(_session_id)[:24], len(_now.messages) - len(_stored))
 
@@ -1750,10 +1753,13 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         # (live 10-29 05:36: one was consolidated into smart memory)
         # (§4SD r3: a hard-limit stop's "Files written so far" line is no reply
         # either — the state of work keeps the files)
+        _stopped = 0
         if re.fullmatch(r"_\(Turn cancelled:[^\n]*?\.\)_"
                         r"(?:\s*No output was produced before the cancellation\.)?"
                         r"(?:\s*Files written so far: [^\n]*\.)?",
                         str(assistant_text or "").strip()):
+            if "cancelled by user" in str(assistant_text):          # §5CA: not one that ran out of time, which may still be wanted
+                _stopped = 1 + len(body.get("_queued_delivered") or [])
             assistant_text, prefix_len = "", 0
         # §5BA: what was saved from the owner's file is named, also in a reply that broke off before its end
         from ..utils.provenance import saved_from_file_line
@@ -1763,7 +1769,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         # queued messages the turn READ belong before its reply: [u1, q1, a]
         # (the route pops a client's value; only the agent writes this list)
         _turn_msgs = list(_new_msgs) + list(body.get("_queued_delivered") or [])
-        if not _turn_msgs and not str(assistant_text or "").strip():
+        if not _turn_msgs and not str(assistant_text or "").strip() and _resent is None:
             return
         try:
             if _my_write is not None and not _my_write.ran and _new_msgs:
@@ -1778,7 +1784,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             await _store_call(_sess_store.append_turn, str(_session_id),
                               _turn_msgs, str(assistant_text or ""), prefix_len,
                               kind=("probe" if _caller == _PROBE else ""),
-                              started_at=_sess_started, base_len=_sess_base)
+                              started_at=_sess_started, base_len=_sess_base, stopped=_stopped, resent=_resent)
         except Exception:  # noqa: BLE001 — a persist failure never breaks the reply
             _log_internal_error("session append")
 
