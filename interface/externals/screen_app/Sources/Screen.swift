@@ -180,7 +180,7 @@ final class Watcher {
             let pts = part?.size ?? CGSize(width: d.frame.width, height: d.frame.height)
             let image = try await capture(filter, fit(CGSize(width: pts.width * k, height: pts.height * k)), source: part)
             try await Task.sleep(for: .milliseconds(120))        // a title follows its page a moment later
-            // (our own windows are not asked for here: they are left out by the filter and marked not to be shared)
+            // (our own windows are not asked for here: they are left out by the filter, also while the menu's switch shows them in screenshots)
             if Hidden.pids(windows()).subtracting([mine]).isSubset(of: left) { return (image, out) }
         }
         throw ScreenError.unsettled

@@ -58,6 +58,10 @@ enum SelfTest {
         box.inScreenshots = true; let inside = box.sharingType
         box.inScreenshots = false
         check("the box is in screenshots only while that is switched on", out == .none && inside == .readOnly && box.sharingType == .none)
+        let slim = BarPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: true); slim.isReleasedWhenClosed = false
+        App.share(true, [box, nil, slim]); let both = box.inScreenshots && box.sharingType == .readOnly && slim.sharingType == .readOnly
+        App.share(false, [box, nil, slim])
+        check("the switch covers the reply window's kind too, both ways", both && !box.inScreenshots && box.sharingType == .none && slim.sharingType == .none)
         check("a key held down closes nothing more", {
             let held = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: true, keyCode: 53)!
             box.sendEvent(held); return closes == 2 }())
@@ -365,6 +369,19 @@ enum SelfTest {
                 v.draft = "look at my screen"; v.type()
                 check("the opening alone, typed, switches the eye on and asks what", v.withScreen && v.draft.isEmpty && !v.working && v.note.contains("What do you want to know") && taken == w0 + 2)
                 v.draft = "half"; let u0 = unpoints; v.newConversation(); check("a new conversation forgets the questions about the screen, and the ring", unpoints > u0 && sight.exchanges.isEmpty && !v.seeing && v.draft.isEmpty)
+                // "Clear": what is shown goes, the conversation stays
+                do {
+                    func id(_ a: FakeAgent.Asked?) -> String { ((a.flatMap { try? JSONSerialization.jsonObject(with: Data($0.body.utf8)) }) as? [String: Any])?["session_id"] as? String ?? "?" }
+                    v.open = true
+                    for q in ["Remember the blue door", "And the red one"] { v.draft = q; v.type(); await rest() }
+                    let before = fake.seen("POST /api/chat ").last, had = v.past.count == 1 && !v.answer.isEmpty
+                    v.clearScreen()
+                    check("Clear empties the reply window and leaves it open", had && v.past.isEmpty && v.said.isEmpty && v.answer.isEmpty && v.open)
+                    v.draft = "What now?"; v.type(); let q = v.said; v.clearScreen(); let kept = v.said == q; await rest()
+                    let after = fake.seen("POST /api/chat ").last
+                    check("the conversation goes on with what was said before", id(before) != "?" && id(after) == id(before) && after?.body.contains("blue door") == true && after?.body.contains("What now?") == true && v.past.isEmpty)
+                    check("Clear does nothing while a request runs", kept)
+                }
                 v.wake = false; (Settings.address, Settings.keyForCheck, Settings.dashboard, Settings.speak) = ws
             }
             check("a locked Mac is not looked at", await {

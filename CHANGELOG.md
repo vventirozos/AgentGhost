@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-31 — The Mac app in screenshots, and a Clear button
+
+- "Show Ghost AI in Screenshots" in the app's … menu now also covers the reply window and the panel under the ghost. Settings stays out. It is off again when the app restarts. (§5BY)
+- The reply window has a Clear button. It empties the window only: Ghost still remembers the conversation.
+
 ## 2026-12-31 — Ghost can always answer in English
 
 - A new start option, `--multilanguage-replies off`: Ghost still understands Greek, spoken and typed, and answers in English, so one voice reads the replies. Greek you ask for, such as a translation or a message to send, is still written in Greek. A Greek reply may slip through now and then. (§5BX)

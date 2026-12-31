@@ -65592,3 +65592,9 @@ Open: formulas stay raw; the text after a landscape page starts a new page.
 - Wording tried on the live Muse: six Greek cases three times each, one with a history of Greek replies: all answers English, the message asked for in Greek stayed Greek; greetings opened with "Γεια σου!" until "greetings included" was added.
 - Left as they are: two fixed Greek sentences about pictures, and Melina for Greek text that was asked for.
 - Second reader: no major fault; the changelog claimed it for every install, `mutate_4jr.py`'s control had lost its anchor, two pages called the check unconditional. The suite: 1 of 57,198 failed, a count of the prompt's two call sites by their exact text, now with the new wrapper.
+
+## §5BY — Mac app 0.5: the reply window in screenshots, and Clear (operator 12-31: "it doesn't include the chat window, and in the chat window i want a clear session button", then "just a clear screen, no need to clear history")
+
+- The menu's switch covered the question box, its large picture, the file window and the ring. `App.screenshots` now sets the panel and the voice bar too. Settings stays out; off at each start, as before.
+- `Voice.clearScreen` empties what the window shows and keeps `history` and `session`. Not while a request runs. A version that also deleted the session on the agent was dropped on the operator's word.
+- Second reader: no major fault, five small ones, fixed: a footer note that was untrue without an answer, "No reply yet." after Clear, a ring already drawn did not follow the switch (it goes now), two weak checks. Which windows the menu passes to `App.share`, and a real screenshot, are not covered by a test.

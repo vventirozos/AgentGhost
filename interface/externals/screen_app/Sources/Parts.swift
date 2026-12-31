@@ -191,7 +191,7 @@ struct PopoverView: View {
                         Divider()
                     }
                     Button("Ask About an Area…") { shell.close(); shell.area() }
-                    Button((shell.inScreenshots ? "✓ " : "") + "Show the Question Box in Screenshots") { shell.screenshots() }
+                    Button((shell.inScreenshots ? "✓ " : "") + "Show Ghost AI in Screenshots") { shell.screenshots() }
                     if !shell.allowed { Button("Allow Screen Recording…") { shell.permission() } }
                     Divider()
                     Button("New Voice Conversation") { voice.newConversation() }
@@ -293,7 +293,7 @@ struct VoiceBarView: View {
                                     .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Look.accent))
                                     .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 60)
                             }
-                            if voice.answer.isEmpty { Text(voice.working ? (voice.step.isEmpty ? "Working on it…" : voice.step + "…") : "No reply yet.").font(.system(size: 13)).foregroundStyle(.secondary) }
+                            if voice.answer.isEmpty { if voice.working || !voice.said.isEmpty { Text(voice.working ? (voice.step.isEmpty ? "Working on it…" : voice.step + "…") : "No reply yet.").font(.system(size: 13)).foregroundStyle(.secondary) } }
                             else { Reply(text: voice.answer).font(.system(size: 13)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                             Color.clear.frame(height: 1).id("end")
                         }.padding(16)
@@ -328,10 +328,15 @@ struct VoiceBarView: View {
                 .onChange(of: voice.askFocus) { typing = true }
                 .onAppear { if voice.wantsKeys { typing = true } }
                 .onChange(of: typing) { if typing { voice.wantsKeys = false } }
-                if !voice.answer.isEmpty {
+                if !voice.answer.isEmpty || !voice.said.isEmpty {
                     Divider()
-                    HStack { CopyButton(text: voice.answer, label: "Copy reply"); Spacer(); Text(voice.seeing ? "About your screen: not kept in the conversation" : "Kept in this conversation on the dashboard").font(.system(size: 10)).foregroundStyle(.secondary) }
-                        .padding(.horizontal, 16).padding(.vertical, 8)
+                    HStack(spacing: 14) {
+                        if !voice.answer.isEmpty { CopyButton(text: voice.answer, label: "Copy reply") }
+                        Button { voice.clearScreen() } label: { Label("Clear", systemImage: "eraser").font(.system(size: 11)) }
+                            .buttonStyle(.plain).foregroundStyle(.secondary).disabled(voice.working).opacity(voice.working ? 0.4 : 1)
+                            .help(voice.working ? "Not while Ghost works on a request" : "Clears this window. Ghost still remembers the conversation").accessibilityLabel("Clear the window")
+                        Spacer(); Text(voice.seeing ? "About your screen: not kept in the conversation" : voice.answer.isEmpty ? "" : "Kept in this conversation on the dashboard").font(.system(size: 10)).foregroundStyle(.secondary)
+                    }.padding(.horizontal, 16).padding(.vertical, 8)
                 }
             }
         }

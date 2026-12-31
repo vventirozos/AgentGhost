@@ -140,7 +140,7 @@ final class App: NSObject, NSApplicationDelegate {
         popover = AskPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
         popover.isOpaque = false; popover.backgroundColor = .clear; popover.hasShadow = true
         popover.level = .popUpMenu; popover.hidesOnDeactivate = false; popover.isReleasedWhenClosed = false
-        popover.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; popover.sharingType = .none
+        popover.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; popover.inScreenshots = false
         popover.title = "Ghost AI"
         let host = NSHostingController(rootView: PopoverView(voice: voice, shell: shell))
         host.sizingOptions = .preferredContentSize
@@ -423,7 +423,16 @@ final class App: NSObject, NSApplicationDelegate {
         w.setFrameOrigin(NSPoint(x: v.midX - w.frame.width / 2, y: v.midY - w.frame.height / 2))
         w.makeKeyAndOrderFront(nil)
     }
-    @objc func screenshots() { panel.inScreenshots.toggle(); enlarged?.inScreenshots = panel.inScreenshots; filePanel.inScreenshots = panel.inScreenshots; fillShell() }
+    static func share(_ on: Bool, _ windows: [NSWindow?]) {
+        for w in windows { if let p = w as? AskPanel { p.inScreenshots = on } else { w?.sharingType = on ? .readOnly : .none } }
+    }
+    /// The menu's switch, for every window but the settings (they are where the key is typed). Off again at each start.
+    @objc func screenshots() {
+        let on = !panel.inScreenshots
+        App.share(on, [panel, enlarged, filePanel, popover, bar])
+        pointer.hide()                                  // (a ring takes the setting when it is drawn)
+        fillShell()
+    }
     @objc func permission() {
         CGRequestScreenCaptureAccess()
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)

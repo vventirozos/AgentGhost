@@ -424,6 +424,8 @@ final class Voice: ObservableObject {
         note = ""; refresh()
     }
     func newConversation() { rules?.call("forget"); rules?.call("fresh"); unpoint(); eyes?.restart(); seeing = false; withScreen = false; draft = ""; failTone = false; cancel(); hush(); history = []; session = UUID().uuidString; said = ""; reply = ""; lastReply = ""; answer = ""; past = []; open = false; recent = false }
+    /// "Clear": only what the window shows goes. The conversation goes on, and Ghost still knows it.
+    func clearScreen() { guard !working else { return }; said = ""; answer = ""; past = []; recent = false; askFocus += 1; refresh() }
     /// A typed or dictated request from elsewhere in the app, in the same conversation.
     @Published var draft = ""                           // typed under the written reply
     @Published var withScreen = false                   // and it goes with a picture of the screen, the private way
