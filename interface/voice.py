@@ -3,7 +3,7 @@
 node), TTS via nova's tts-service for English when ``GHOST_TTS_URL`` is set
 (Phonon, interface/tts-service) and the local macOS speech synthesiser otherwise.
 
-**Since 2026-12-22 the speech server is interface/stt-service** (Cohere Transcribe 2 Nano,
+**Since 2026-12-22 the speech server is interface/stt-service** (Cohere Transcribe 2,
 same ``/inference`` call; ~9 s clips in 0.15-0.19 s against 2.7-3.5 s on Whisper).
 
 **§4SL (2026-10-31): Whisper replaces Gemma for speech.** Measured on nova

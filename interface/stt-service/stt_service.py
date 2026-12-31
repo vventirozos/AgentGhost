@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """stt-service: speech to text for the microphone and for audio documents, served over the tailnet.
 
-Cohere Transcribe 2 Nano on transcribe.cpp (Metal). It answers whisper.cpp's ``POST /inference``, which it replaced
+Cohere Transcribe 2 (the 2B model on nova, Nano elsewhere) on transcribe.cpp (Metal). It answers whisper.cpp's ``POST /inference``, which it replaced
 (2026-12-22), so GHOST_STT_URL and both callers stay as they are. The audio and the text go no further than this
 process: the model is a local file, and the log holds routes, lengths, times and exception types, never the words.
 """

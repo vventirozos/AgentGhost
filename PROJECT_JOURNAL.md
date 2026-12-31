@@ -65567,3 +65567,11 @@ Open: formulas stay raw; the text after a landscape page starts a new page.
 - The overview's limit is 4,900 characters (was 4,500), so no other section pays for the days.
 - Not covered: "tonight", "on Friday", and Greek words. The wording was not tried on Qwen4.
 - `test_5bh_mood_reasons::test_every_place_that_prints_a_cause_dates_it` failed every morning from 04:00 to 10:30, without this change too: its failures "6.5 hours ago" were then on the mood's day before. It has its own afternoon clock now.
+
+## §5BW — The 2B speech model replaces Nano on nova (operator 12-31: "yes, run the cough check and switch to the 2B. only on nova")
+
+- Began with "is TinyASR a good replacement?": no (published FLEURS errors 7.8 % English, 10.6 % Greek, one pack per language; not run here).
+- Same clips, seed and scoring as §4ZC; Nano gave its 12-22 numbers again. Table: voice_loop.html#5bw. Greek 7.8 → 4.6 %, English 5.2 → 4.2 %, half the errors in white noise, 0.1-0.15 → 0.3-0.37 s; during a render 2.3 → 4.0 s (slowest 6.8 s), no swap growth.
+- **Cough check** (§4ZK's scripts, recovered from that session, rules unchanged): 15/15 of 232 stop the reading, Nano 15/10; interruptions 79/79 of 80, Nano 79/78. New: a cough is sometimes written "Cough." (7 times); on the operator's word `SOUNDS` in `converse.js` holds it now: 12/12, interruptions still 79/79. The Studio gets that line with its next update, the Mac app with its next build.
+- `start-stt-service.sh` takes the 2B file if present, else Nano. Rollback on nova: move the file out of `model/`, `launchctl kickstart -k system/com.local.stt-service`.
+- Not tested: the operator's voice and room, picture edits with reference photos beside it, a 15-minute held recording during a render (may pass the 180 s limit).

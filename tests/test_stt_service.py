@@ -261,3 +261,17 @@ def test_the_web_server_passes_the_hint_on(monkeypatch, answer, want):
     assert client.post("/api/stt", data={"turn": "1"}, **kw).json() == {"text": "hello", **want}
     assert client.post("/api/stt", **kw).json() == {"text": "hello"}
     assert sent == [True, False]
+
+
+def test_the_start_script_serves_the_2b_only_where_its_file_is(tmp_path):
+    """Operator 12-31: the 2B "only on nova". A host without the file keeps Nano."""
+    import subprocess
+    script = (Path(__file__).resolve().parents[1] / "interface/stt-service/deploy/start-stt-service.sh").read_text()
+    lines = script[script.index('model="$S/model/'):script.index("exec ")]
+    assert '--model "$model"' in script
+    def chosen():
+        return subprocess.run(["bash", "-uc", lines + 'echo "${model##*/}"'], env={"S": str(tmp_path)}, capture_output=True, text=True, check=True).stdout.strip()
+    (tmp_path / "model").mkdir()
+    assert chosen() == "cohere-transcribe-2.0-nano-Q8_0.gguf"
+    (tmp_path / "model" / "cohere-transcribe-2.0-Q8_0.gguf").touch()
+    assert chosen() == "cohere-transcribe-2.0-Q8_0.gguf"

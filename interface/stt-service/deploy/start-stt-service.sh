@@ -19,5 +19,8 @@ fi
 export PYTHONPATH="$S/lib"
 export TRANSCRIBE_LIBRARY="$S/native/transcribe-native-macos-arm64-metal/libtranscribe.dylib"
 cd "$S/app" || exit 1
-exec /opt/homebrew/bin/python3 -u stt_service.py --host "$ip" --port 8090 --model "$S/model/cohere-transcribe-2.0-nano-Q8_0.gguf" \
+# The 2B model where its file is installed (nova), Nano everywhere else. Back to Nano: move the 2B file out of model/.
+model="$S/model/cohere-transcribe-2.0-Q8_0.gguf"
+[ -f "$model" ] || model="$S/model/cohere-transcribe-2.0-nano-Q8_0.gguf"
+exec /opt/homebrew/bin/python3 -u stt_service.py --host "$ip" --port 8090 --model "$model" \
   --turn-model "$S/model/smart-turn-v3.2-Q8_0.gguf"

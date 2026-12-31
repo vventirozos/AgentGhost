@@ -110,7 +110,7 @@
   <h2 id="how">How it works</h2>
   <ol class="flow">
     <li><h4>Record</h4><p>The browser records while you hold the mic. Its face “breathes” with your voice.</p></li>
-    <li><h4>Transcribe</h4><p>The clip goes through the console server to the speech-to-text service (Cohere Transcribe 2 Nano) on the Mac mini, which writes a sentence down in a fraction of a second. Silence and room noise give no text.</p></li>
+    <li><h4>Transcribe</h4><p>The clip goes through the console server to the speech-to-text service (Cohere Transcribe 2, the 2B model) on the Mac mini, which writes a sentence down in a fraction of a second. Silence and room noise give no text.</p></li>
     <li><h4>Answer</h4><p>The text is sent as a normal chat message, so everything Ghost can do in text it can do by voice.</p></li>
     <li><h4>Speak</h4><p>The reply is split into chunks while it streams: the first sentence alone, so the voice starts quickly, then up to three sentences (about 300 characters) at a time, never across a paragraph break. Code blocks, the sources list and markdown marks are not read, and a link is read as its label. Phonon starts a new melody for every chunk it gets, so several sentences in one chunk sound less flat than one sentence at a time. Dashes, "..." and brackets become commas, the pause Phonon does say. Chunks written mostly in Greek letters go to the macOS Greek voice; the rest go to Phonon on the Mac mini. If the Mac mini does not answer, the macOS English voice takes over so the reply is never silent.</p></li>
   </ol>
@@ -122,7 +122,7 @@
   <p>On the classic page, turning it on during a reply starts speech with the next reply. Reloading the page does not read out a reply already running.</p>
 
   <h2 id="where">Where it runs</h2>
-  <p>The web console server on the Mac Studio (eve) receives the audio and passes it on. Speech-to-text (Cohere Transcribe 2 Nano) and English speech (Phonon) run as services on the Mac mini (nova). The macOS <code>say</code> voices used for Greek (Melina) and as the fallback (Ava (Premium)) run on the machine with the console server. Everything travels only over your private network.</p>
+  <p>The web console server on the Mac Studio (eve) receives the audio and passes it on. Speech-to-text (Cohere Transcribe 2) and English speech (Phonon) run as services on the Mac mini (nova). The macOS <code>say</code> voices used for Greek (Melina) and as the fallback (Ava (Premium)) run on the machine with the console server. Everything travels only over your private network.</p>
   <p>The separate sentiment service on the Mac mini reads the tone of what you say (in English) and nudges Ghost's mood a little. It does not change the answer itself.</p>
 
   <h2 id="limits">Limits and switches</h2>

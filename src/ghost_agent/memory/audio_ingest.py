@@ -85,7 +85,7 @@ logger = logging.getLogger("GhostAgent")   # §4NV: __name__ reached neither the
 AUDIO_NODE_URL = os.environ.get("GHOST_AUDIO_NODE_URL", "").strip().rstrip("/")
 AUDIO_NODE_MODEL = os.environ.get("GHOST_AUDIO_NODE_MODEL", "gemma")
 # The speech server on nova (§4SL whisper-server; since 2026-12-22 stt-service with
-# Cohere Transcribe 2 Nano, which answers the same call). When set, every
+# Cohere Transcribe 2, which answers the same call). When set, every
 # window goes to `{STT_URL}/inference` and the Gemma chat path above is not
 # used (measured on nova: Greek WER 60.8 % on Gemma vs 12.2 % on Whisper
 # large-v3 q5_0 + tuned VAD, 9.1 s vs 3.4 s per clip). Whisper decodes long audio itself in 30 s

@@ -80,8 +80,8 @@ export function endsReading(text, reply) {
   for (let i = 1; i < parts.length; i++) { const tail = parts.slice(i).join(''); if (is(tail)) return !own(tail) && isEcho(parts.slice(0, i).join(' '), reply); }
   return false;
 }
-// What the transcriber writes for a cough, a cleared throat or a laugh, over a reading (`isWordless` is the shorter list: what is never sent). "Yeah" is the usual one, and somebody who does say it is listening, not interrupting.
-const SOUNDS = new Set(['mm', 'mmm', 'hm', 'hmm', 'mhm', 'uh', 'um', 'ah', 'eh', 'oh', 'er', 'ha', 'haha', 'huh', 'hah', 'ugh', 'yeah']);
+// What the transcriber writes for a cough, a cleared throat or a laugh, over a reading (`isWordless` is the shorter list: what is never sent). "Yeah" is the usual one, and somebody who does say it is listening, not interrupting. The 2B model also writes "Cough."
+const SOUNDS = new Set(['mm', 'mmm', 'hm', 'hmm', 'mhm', 'uh', 'um', 'ah', 'eh', 'oh', 'er', 'ha', 'haha', 'huh', 'hah', 'ugh', 'yeah', 'cough']);
 // It also writes them in Japanese or Chinese ("はい。", "ハハハ!"): over a reply that is not written in such letters that is a noise too.
 const EAST = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}ー]/gu, eastern = (t) => (t.match(EAST) || []).length > (t.match(/\p{L}/gu) || []).length / 4;      // a name in a reply does not make it one
 const spokenWords = (text, reply) => words(text).filter((x) => !SOUNDS.has(x) && (!eastern(x) || eastern(reply)));
@@ -99,7 +99,7 @@ export function talkedOver(text, reply, stayed = true, apart = false) {
   if (apart) return spokenWords(text, reply).length > 0;      // it cannot be the reply: whatever word was heard, or misheard, is a person's
   if (unlike(text, reply) < (stayed ? .35 : .5)) return false;
   if (!stayed && /\d/.test(reply)) return false;      // "23 degrees" is heard as "twenty three degrees"
-  const own = new Set(words(reply)), w = words(text).filter((x) => x === 'yeah' || !SOUNDS.has(x));      // a "yeah" may be the reply's own: it counts there
+  const own = new Set(words(reply)), w = words(text).filter((x) => x === 'yeah' || x === 'cough' || !SOUNDS.has(x));      // these two may be the reply's own: they count there
   return spokenWords(text, reply).some((x) => x.length > 1) && w.filter((x) => own.has(x)).length < w.length / 2;
 }
 // over a reply the phrase may stand behind a piece of it
