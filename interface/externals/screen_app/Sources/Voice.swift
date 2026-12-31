@@ -5,9 +5,11 @@ import JavaScriptCore
 /// conversation the dashboard shows too. Unlike a screen question, these are remembered by the agent like any other.
 enum VoiceWire {
     private static let net = URLSession(configuration: Wire.plain, delegate: Wire.NoRedirect(), delegateQueue: nil)
+    /// What the web server calls this app's voice among the windows on a conversation.
+    static let client = "app-" + UUID().uuidString
     static func request(_ base: URL, _ path: String, key: String, json: [String: Any]? = nil, timeout: TimeInterval = 30) -> URLRequest {
         var r = URLRequest(url: base.appendingPathComponent(path), timeoutInterval: timeout)
-        r.setValue(key, forHTTPHeaderField: "X-Ghost-Key")
+        r.setValue(key, forHTTPHeaderField: "X-Ghost-Key"); r.setValue(client, forHTTPHeaderField: "X-Ghost-Client")
         if let o = ProcessInfo.processInfo.environment["GHOST_SCREEN_ORIGIN"] { r.setValue(o, forHTTPHeaderField: "X-Ghost-Origin") }
         if let json { r.httpMethod = "POST"; r.setValue("application/json", forHTTPHeaderField: "Content-Type"); r.httpBody = try? JSONSerialization.data(withJSONObject: json) }
         return r
@@ -91,13 +93,26 @@ enum VoiceWire {
     /// Does the interface answer, with this key?
     static func reachable(base: URL, key: String) async -> Bool { (try? await checked(request(base, "api/health", key: key, timeout: 8))) != nil }
     /// The dashboard's address with the key in it, as its first visit needs it.
-    static func dashboard(base: URL, key: String) -> URL? {
+    /// The current conversation: the one every window shows. `own` becomes it when there is none yet, or when it is a
+    /// new one (`move`). nil: the server refused, because a request runs in the current one.
+    static func current(_ own: String, move: Bool, base: URL, key: String) async -> String? {
+        do {
+            let (d, resp) = try await net.data(for: request(base, "api/live/current", key: key, json: ["session_id": own, "only_if_unset": !move], timeout: 10))
+            return told(code: (resp as? HTTPURLResponse)?.statusCode ?? 0, body: d, own: own)
+        } catch { return own }
+    }
+    static func told(code: Int, body: Data, own: String) -> String? {
+        if code == 409 { return nil }
+        let id = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["current"] as? String ?? ""
+        return code == 200 && PageWord.name(id) ? id : own      // a server without the shared conversation: the voice has its own, as before
+    }
+    static func dashboard(base: URL, key: String, view: PageKind) -> URL? {
         var c = URLComponents(url: base.appendingPathComponent("dash"), resolvingAgainstBaseURL: false)
-        c?.queryItems = [URLQueryItem(name: "key", value: key)]
+        c?.queryItems = [URLQueryItem(name: "key", value: key), URLQueryItem(name: "view", value: view.rawValue)]
         return c?.url
     }
 
-    enum Event: Equatable { case task(String), id(String), text(String), retract, step(String), failed(String), finished, unparsed }
+    enum Event: Equatable { case task(String), id(String), text(String), retract, step(String), failed(String), finished, unparsed, taken, stopped }
     /// One line of the interface's reply stream. A line may carry the request's id and a piece of text at once.
     static func parse(_ line: String) -> [Event] {
         guard line.hasPrefix("data:") else { return [] }
@@ -109,6 +124,7 @@ enum VoiceWire {
         if let g = o["ghost"] as? [String: Any] {
             if g["retract"] as? Bool == true { return out + [.retract] }
             if g["reasoning_unparsed"] != nil { return out + [.unparsed] }
+            if g["stopped"] as? Bool == true { return out + [.stopped] }
             if g["usage"] != nil { return out }
             if let p = g["progress"] as? [String: Any] {
                 return out + (p["gone"] as? Bool == true ? [.step("")] : (p["label"] as? String).map { [.step($0)] } ?? [])
@@ -125,23 +141,25 @@ enum VoiceWire {
         do {
             let (bytes, resp) = try await net.bytes(for: r)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 409 { await event(.taken); return }       // another window asked first: nothing was sent
             guard code == 200 else { await event(.failed(code == 401 || code == 403 ? "The agent refused the key. Check it in Settings." : "The agent answered with error \(code).")); return }
             let task = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Task-ID") ?? ""
             if !task.isEmpty { await event(.task(task)) }
-            var buf: [UInt8] = [], failed = false
+            var buf: [UInt8] = [], failed = false, stopped = false
             func line() async -> Bool {                              // true: the stream is over
                 defer { buf.removeAll(keepingCapacity: true) }
                 for e in parse(String(decoding: buf, as: UTF8.self)) {
                     if case .text = e, failed { continue }           // after an error the agent repeats it as text: not a reply
                     await event(e)
                     if case .failed = e { failed = true }
+                    if e == .stopped { stopped = true; return true }      // in another window: no reply was received
                     if e == .finished { return true }
                 }
                 return false
             }
             // only the agent's own end is a reply received: a stream that broke, or was stopped, is not acknowledged
-            for try await b in bytes { if b != 10 { buf.append(b) } else if await line() { ack(task: task, base: base, key: key); return } }
-            if await line() { ack(task: task, base: base, key: key); return }
+            for try await b in bytes { if b != 10 { buf.append(b) } else if await line() { if !stopped { ack(task: task, base: base, key: key) }; return } }
+            if await line() { if !stopped { ack(task: task, base: base, key: key) }; return }
             await event(failed ? .finished : .failed("The reply was cut off."))
         } catch is CancellationError { await event(.finished) }
         catch let e as URLError where e.code == .cancelled { await event(.finished) }
@@ -261,6 +279,7 @@ final class Voice: ObservableObject {
     /// through loudspeakers does Ghost listen afterwards, as before: there Esc is the way to say something else.
     func esc() {
         let busy = working
+        if pageReads { onHush() }
         rules?.call("forget"); failTone = false       // also when nothing listens any more: words may still wait to be written down
         if state == .listening || state == .hearing { dictate = nil; dictating = false; rules?.call("drop") }
         interrupt()
@@ -282,8 +301,17 @@ final class Voice: ObservableObject {
     let speaker = Speaker()
     private var micOpen = false
     private var micOpening = 0
+    /// The conversation of the last request: the one the chat window and the dashboard show too. The agent has it
+    /// stored, so a request carries only what was said now.
     private var session = UUID().uuidString
-    private var history: [[String: String]] = []
+    private var unsent = false                          // the request still waits to go out
+    private var moving: Task<Void, Never>?              // "New" is on its way to the other windows
+    /// The chat window reads a reply aloud: for the listening rules that is Ghost's own voice.
+    /// A reply that has begun is then not read by the app any more. One that has not is read as usual, if the page is done by then.
+    var pageReads = false { didSet { if pageReads, !oldValue { if !text.isEmpty { voiced = false }; hush(page: false) }; if pageReads != oldValue { refresh() } } }
+    /// Esc or a new question in the chat window: what is being read ends. A reply that is not read yet stays wanted.
+    func quiet() { guard speaking else { return }; voiced = false; hush() }
+    var onHush: () -> Void = {}, onStop: () -> Void = {}, onTick: () -> Void = {}
     private var job: Task<Void, Never>?
     private var orphan: (turn: Int, job: Task<Void, Never>)?      // stopped before it had a name
     private var task = "", turnID = ""                  // the running request, as the interface and as the agent name it: to stop it
@@ -328,7 +356,7 @@ final class Voice: ObservableObject {
     private func tick() {
         if failTone, !speaking { failTone = false; speaker.fell() }
         let now = Date(); rules?.call("tick", min(1, now.timeIntervalSince(lastTick))); lastTick = now
-        refresh()
+        refresh(); onTick()
     }
     private func refresh() {
         // with nothing going on, the bar leaves by itself: soon when it is small, later when the reply is open in it
@@ -351,7 +379,7 @@ final class Voice: ObservableObject {
         // deaf and Esc away from every app with nothing in the air
         if speaker.busy || !sp { soundAt = Date() }
         sounds = sp && (speaker.busy || Date().timeIntervalSince(soundAt) < 8)
-        let esc = sounds && loud || working || s == .listening || s == .hearing
+        let esc = (sounds || pageReads) && loud || working || s == .listening || s == .hearing
         if esc != escOn { escOn = esc; onEsc(esc) }
         let line = speaker.current
         if speaking, !line.isEmpty, line != reply { reply = line }
@@ -423,7 +451,20 @@ final class Voice: ObservableObject {
         if speaking { voiced = false; hush() } else if listened { rules?.call("drop") } else if working { cancel() }
         note = ""; refresh()
     }
-    func newConversation() { rules?.call("forget"); rules?.call("fresh"); unpoint(); eyes?.restart(); seeing = false; withScreen = false; draft = ""; failTone = false; cancel(); hush(); history = []; session = UUID().uuidString; said = ""; reply = ""; lastReply = ""; answer = ""; past = []; open = false; recent = false }
+    func newConversation() { rules?.call("forget"); rules?.call("fresh"); unpoint(); eyes?.restart(); seeing = false; withScreen = false; draft = ""; failTone = false; cancel(); hush(); move(); said = ""; reply = ""; lastReply = ""; answer = ""; past = []; open = false; recent = false }
+    /// Every window goes to the new conversation. A request that was just stopped may still be ending there.
+    private func move() {
+        let new = UUID().uuidString
+        session = new
+        guard let base = Settings.interfaceURL, !Settings.key.isEmpty else { return }
+        moving = Task {
+            for _ in 0..<6 {
+                if await VoiceWire.current(new, move: true, base: base, key: Settings.key) != nil { return }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            say("Ghost still works in the current conversation, so no new one was started.")
+        }
+    }
     /// "Clear": only what the window shows goes. The conversation goes on, and Ghost still knows it.
     func clearScreen() { guard !working else { return }; said = ""; answer = ""; past = []; recent = false; askFocus += 1; refresh() }
     /// A typed or dictated request from elsewhere in the app, in the same conversation.
@@ -493,14 +534,16 @@ final class Voice: ObservableObject {
         return [
             "openMic": openMic, "hear": hear,
             "closeMic": on { [weak self] in self?.mic.stop(); self?.micOpen = false },
-            "speaking": flag { [weak self] in self.map { $0.speaker.busy || $0.fetching > 0 } ?? false },
-            "sounding": flag { [weak self] in (self?.speaker.level ?? 0) > 0.02 },
+            "speaking": flag { [weak self] in self.map { $0.speaker.busy || $0.fetching > 0 || $0.pageReads } ?? false },
+            "sounding": flag { [weak self] in self.map { $0.speaker.level > 0.02 || $0.pageReads } ?? false },
             "working": flag { [weak self] in self?.working ?? false },
-            "loud": flag { [weak self] in self.map { $0.loud && ($0.sounds || !$0.speaking) } ?? false },
+            "loud": flag { [weak self] in self.map { $0.loud && ($0.sounds || !$0.speaking || $0.pageReads) } ?? false },
             "wasRead": flag { [weak self] in self?.read ?? false },
             "aloud": word { [weak self] in self?.speaker.aloud.joined(separator: " ") ?? "" },
             "lastReply": word { [weak self] in self?.lastReply ?? "" },
             "began": moment, "send": asked { [weak self] t, eyes in guard let self else { return }; self.send(t, spoken: !self.typing, eyes: eyes) }, "add": asked { [weak self] t, eyes in guard let self else { return }; self.byVoice = !self.typing; self.add(t, eyes: eyes) },
+            // "stop", with nothing of the voice's own: the request another window asked for, unless it is said to this reading
+            "elsewhere": on { [weak self] in guard let self, !self.speaker.busy, self.fetching == 0 else { return }; self.onStop() },
             "note": take { [weak self] t in self?.say(t) },
             "cancel": on { [weak self] in self?.cancel() }, "hush": on { [weak self] in if self?.working == false { self?.voiced = false }; self?.hush() },
             "mute": on { [weak self] in guard let self, self.working, self.speaker.busy || self.fetching > 0 || !self.text.isEmpty else { return }; self.cut = true; self.pending = "" },
@@ -550,15 +593,26 @@ final class Voice: ObservableObject {
         guard let base = Settings.interfaceURL, !Settings.key.isEmpty else { say("Set the dashboard's address and the key in Settings first."); return }
         trace?.append("send: " + t)
         begin(t, follow: follow, spoken: spoken); seeing = false; withScreen = false
-        history.append(["role": "user", "content": t])
-        if history.count > 40 { history.removeFirst(history.count - 40) }
-        let messages = history, id = session, turn = voiceTurn
+        unsent = true
+        let turn = voiceTurn, own = session
         job = Task {
-            var failure = ""
-            await VoiceWire.chat(messages, session: id, base: base, key: Settings.key) { e in
+            var failure = "", taken = false, waited = 0
+            await moving?.value
+            let id = await VoiceWire.current(own, move: false, base: base, key: Settings.key) ?? own
+            guard voiceTurn == turn, !Task.isCancelled else { return }
+            session = id
+            repeat {
+            if taken {                                   // another window asked first: this goes out after its reply
+                step = "Waiting for the reply to another window"; waited += 1
+                try? await Task.sleep(for: .seconds(1))
+                guard voiceTurn == turn, !Task.isCancelled else { return }
+            }
+            taken = false
+            await VoiceWire.chat([["role": "user", "content": t]], session: id, base: base, key: Settings.key) { e in
                 // stopped before the interface had named the request: its name arrives here, and the stop goes out now
                 if case .task(let i) = e, let o = self.orphan, o.turn == turn { self.orphan = nil; o.job.cancel(); Task { await VoiceWire.cancel(task: i, turn: "", base: base, key: Settings.key) }; return }
                 guard self.voiceTurn == turn, self.session == id else { return }
+                if e != .taken { self.unsent = false }
                 switch e {
                 case .task(let i): self.task = i
                 case .id(let i): self.turnID = i
@@ -566,10 +620,14 @@ final class Voice: ObservableObject {
                 case .retract: self.text = ""; self.answer = ""; self.pending = ""; self.first = false; self.held = false; self.cut = false; self.hush()
                 case .step(let s): self.step = s; self.cut = false
                 case .unparsed: self.held = true
+                case .taken: taken = true; self.unsent = true
+                case .stopped: self.dropped(); self.hush(); self.say("Stopped.")      // in another window
                 case .failed(let m): failure = m
                 case .finished: break
                 }
             }
+            } while taken && waited < 900
+            if taken { failure = "Another window is still waiting for its reply, so this was not sent." }
             guard voiceTurn == turn, session == id else { return }
             finish(failure)
         }
@@ -648,12 +706,11 @@ final class Voice: ObservableObject {
             if !(speak && voiced) { open = true }
             recent = true
         }
-        if !seeing { if answer.isEmpty { if history.last?["role"] == "user" { history.removeLast() } } else { history.append(["role": "assistant", "content": answer]) } }
         if !answer.isEmpty { lastReply = answer } else if seeing { lastReply = "" }
         trace?.append(failure.isEmpty ? "answer: " + answer : "failed: " + failure)
         if speak, byVoice, !failure.isEmpty || answer.isEmpty { failTone = true }      // the clock sounds it, when nothing is read any more
         if !failure.isEmpty { say(failure) } else if answer.isEmpty && !Task.isCancelled { say("The agent sent no answer.") }
-        working = false; step = ""; job = nil; task = ""; turnID = ""
+        working = false; unsent = false; step = ""; job = nil; task = ""; turnID = ""
         let unread = added > 0; added = 0
         if let kind = later.first?.eyes {             // in the order it was said; what goes the same way goes together
             let now = later.prefix { $0.eyes == kind }.map(\.text); later.removeFirst(now.count)
@@ -672,7 +729,8 @@ final class Voice: ObservableObject {
     private func add(_ t: String, eyes look: Bool = false) {
         if dictated(t) { return }
         // the agent can not take it into what it does now: a picture belongs to its own question, and a private one takes nothing
-        if look && eyes != nil || seeing { later.append((t, look)); say("Next: “" + (t.count > 80 ? t.prefix(80) + "…" : t) + "”"); return }
+        // and what is not sent yet can not be added to: the agent would put it into another window's request
+        if look && eyes != nil || seeing || unsent { later.append((t, look)); say("Next: “" + (t.count > 80 ? t.prefix(80) + "…" : t) + "”"); return }
         guard let base = Settings.interfaceURL else { return }
         let id = session, turn = voiceTurn
         said = t; voiced = speak; added += 1
@@ -683,21 +741,24 @@ final class Voice: ObservableObject {
             if path == "queue" || path.isEmpty { if working { later.append((t, false)) } else { send(t) } }
         }
     }
+    /// The request is over without a reply, wherever it was stopped: nothing of it, and nothing that waited for it, goes on.
+    private func dropped() {
+        rules?.call("stopped"); unpoint()
+        voiceTurn += 1; job = nil; later = []; unsent = false; added = 0
+        working = false; step = ""; task = ""; turnID = ""
+    }
     private func cancel() {
         guard working else { return }
-        rules?.call("stopped"); unpoint()
         let t = task, id = turnID
         if seeing { job?.cancel() } else
         // without a name yet the stream is kept until the name comes (the interface works on when a client only hangs up)
         if t.isEmpty, id.isEmpty, let j = job { orphan?.job.cancel(); orphan = (voiceTurn, j) } else { job?.cancel() }
         let named = !(t.isEmpty && id.isEmpty)
-        voiceTurn += 1; job = nil; later = []
+        dropped()
         if seeing {
-            working = false; step = ""; hush(); say("Stopped."); eyes?.stop()
+            hush(); say("Stopped."); eyes?.stop()
             return
         }
-        if history.last?["role"] == "user" { history.removeLast() }
-        working = false; step = ""; task = ""; turnID = ""
         hush(); say("Stopped.")
         // said only when it is so: "Stopped." over an agent that works on is what this was
         if named, let base = Settings.interfaceURL { Task { if !(await VoiceWire.cancel(task: t, turn: id, base: base, key: Settings.key)) { say("The agent could not be told to stop: it may work on.") } } }
@@ -706,12 +767,13 @@ final class Voice: ObservableObject {
     // MARK: the voice
 
     private var speechTurn = 0
-    private func hush() { if speaking { trace?.append("hush") }; speechTurn += 1; for l in lines { l.cancel() }; lines = []; line = nil; fetching = 0; pending = ""; speaker.stop(); refresh() }
+    private func hush(page: Bool = true) { if page, pageReads { onHush() }; if speaking { trace?.append("hush") }; speechTurn += 1; for l in lines { l.cancel() }; lines = []; line = nil; fetching = 0; pending = ""; speaker.stop(); refresh() }
     /// Sentences are fetched one at a time and played in order; a stop meanwhile drops what is still on its way.
     private var line: Task<Void, Never>?
     private var lines: [Task<Void, Never>] = []          // all of them since the last stop: the one fetching is the oldest
     private func speakText(_ chunks: [String], always: Bool = false) {
         guard !chunks.isEmpty, speak || always, let base = Settings.interfaceURL else { return }
+        if pageReads { if always { onHush() } else { voiced = false; return } }      // one at a time, and none from the middle on
         let mine = speechTurn, before = line
         fetching += chunks.count; refresh()
         line = Task {

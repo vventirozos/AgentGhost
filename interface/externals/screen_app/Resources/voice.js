@@ -46,7 +46,7 @@ function createVoice(host) {
   // i.at: when it was said. It may have waited: what began after that is none of its business (null: nothing was done)
   function said(t, i) {
     if ((isStopWord(t) || endWord(t) || i.late && wantsNothing(t)) && (i.past || host.began() > i.at)) return null;
-    if (isStopWord(t)) { if (host.working()) host.cancel(); else host.hush(); return false; }
+    if (isStopWord(t)) { if (host.working()) host.cancel(); else { host.elsewhere(); host.hush(); } return false; }
     // nothing is wanted: the listening ends, with its sound, and whatever runs goes on. After the owner cut the reading
     // off Ghost asked nothing; else "nothing" may be the answer to its question, and that is sent
     if (wantsNothing(t) && (cutOff || !asks())) { if (host.speaking()) { host.silence(); host.hush(); } if (C.left() != null) host.chime(false); over = true; return false; }

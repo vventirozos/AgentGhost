@@ -44,7 +44,7 @@
   <section class="hero">
     <span class="eyebrow">Feature</span>
     <h1>Ghost AI (Mac app)</h1>
-    <p class="subtitle">A small app that lives in the Mac's menu bar. Say “Hey Ghost” and talk, ask a question about whatever is on your screen, or open the dashboard in a window of its own. It only looks at the screen: it cannot click or type.</p>
+    <p class="subtitle">A small app that lives in the Mac's menu bar. Say “Hey Ghost” and talk, ask a question about whatever is on your screen, or open the whole conversation in a window of its own. It only looks at the screen: it cannot click or type.</p>
     <div class="hero-meta">
       <span class="badge">Runs on: your own Mac (macOS 15 or later, Apple silicon)</span>
       <span class="badge good">Screen questions are not remembered</span>
@@ -52,24 +52,27 @@
   </section>
 
   <h2 id="what">What it does</h2>
-  <p>Click the ghost in the menu bar and one panel opens with four buttons and the voice settings.</p>
+  <p>Click the ghost in the menu bar and one panel opens with six buttons and the voice settings.</p>
   <div class="scroll"><table>
     <tr><th>Button</th><th>What happens</th><th>Key</th></tr>
     <tr><td>Talk</td><td>Ghost listens at once. A pause sends what you said. The reply is read aloud and shown in a slim bar at the top of the screen.</td><td>⌃⌥Space</td></tr>
     <tr><td>Ask about screen</td><td>A question box opens over your work. The window that was in front goes with your question as a picture.</td><td>⌃⌥S</td></tr>
     <tr><td>Ask about a file</td><td>A box for files opens. Dropping a file on the ghost in the menu bar does the same: it opens its mouth and eats it.</td><td></td></tr>
-    <tr><td>Dashboard</td><td>The dashboard opens in a window of the app, already signed in.</td><td></td></tr>
+    <tr><td>Chat</td><td>The whole conversation opens in a window: the dashboard without the cloud, already signed in. Pictures, charts, files, PDFs, older conversations.</td><td></td></tr>
+    <tr><td>Reply window</td><td>The voice bar opens with the last reply and a field to type in.</td><td></td></tr>
+    <tr><td>Cloud</td><td>Ghost's cloud opens in a small window that stays above the others. Drag its edge for another size.</td><td></td></tr>
   </table></div>
   <p>Below the buttons: <em>Listen for “Hey Ghost”</em>, <em>Read replies aloud</em>, and a choice of microphone and speaker. The microphone line shows a live level, so you can see that the right one is picked.</p>
+  <p id="windows"><strong>One conversation everywhere.</strong> What you say to the app, what you type in its chat window and what you ask on the dashboard are one conversation, live in all of them. <em>New Conversation</em> in the &hellip; menu moves every window, except one where you are typing. If you say something while Ghost still answers another window, it goes out after that reply, and the bar says so. The cloud shows what Ghost works on and its face while it speaks; a click on it opens the chat. Close it any time: a closed cloud draws nothing.</p>
   <p id="point"><strong>Ghost points.</strong> Ask “where do I turn this off?” and Ghost draws a ring on your screen at the place it means, with a short label. The question box moves out of the way. The ring goes when you click or scroll, or after 20 seconds; <em>Show where</em> under the answer brings it back. You do the clicking.</p>
   <p id="look"><strong>By voice, with no window open.</strong> Say “Hey Ghost, look at my screen, what is this error?”. Ghost takes one picture, reads the answer to you, and draws the ring when the answer is a place. “My monitor” and “my display” work like “my screen”. “Hey Ghost, point to the word error” (or “point at …”) does the same. The bar says at once what it looks at. For the next question just talk: “and the one below it?” takes a new picture, as long as Ghost listens for your reply. “Hey Ghost, …” without those words is an ordinary request again. Say only “Hey Ghost, look at my screen” and it asks what you want to know.</p>
   <p id="several"><strong>Several places.</strong> Ask <em>Point at the differences between these two pictures</em>, and Ghost shows them one after another, each while it tells you about it. In the question box, <em>Next</em> goes to the next one.</p>
-  <p id="screenshots"><strong>Screenshots.</strong> Ghost AI keeps itself out of screenshots and shared screens. To show it in one, choose <em>Show Ghost AI in Screenshots</em> in the … menu of the panel; it is off again when the app restarts. The settings window always stays out, and the dashboard window is always shown.</p>
+  <p id="screenshots"><strong>Screenshots.</strong> Ghost AI keeps itself out of screenshots and shared screens. To show it in one, choose <em>Show Ghost AI in Screenshots</em> in the … menu of the panel; it is off again when the app restarts. The settings window always stays out, and the chat and cloud windows are always shown.</p>
   <p id="type"><strong>Type under a reply.</strong> Click the voice bar to open the whole reply, or choose <em>Reply window</em> in the panel under the ghost, which opens it also when there is no reply yet. Type in the field below. The eye beside the field shows where the message goes: lit, it goes with a new picture of your screen and is not remembered; crossed out, it is an ordinary message. It follows the reply you are reading, and a click changes it. Typing “look at my screen, …”, “point to …” or “point at …” always sends a picture.</p>
   <p id="text"><strong>Selected text.</strong> Select text in another app, right-click and choose <em>Services → Ask Ghost</em> (or the app's own menu → Services). The question box opens with the text and four one-click questions: Explain, Translate, Shorten, Draft a reply. You can also type your own. Ghost changes nothing in the other app: copy the answer if you want it.</p>
   <p>Two kinds of conversation live in the app, and they are kept apart on purpose:</p>
   <ul>
-    <li><strong>What you say by voice (except “look at my screen” and “point to …”), and what you ask about a file,</strong> is an ordinary request. Ghost remembers it like anything typed on the dashboard, and the dashboard lists the conversation.</li>
+    <li><strong>What you say by voice (except “look at my screen” and “point to …”), and what you ask about a file,</strong> is an ordinary request. Ghost remembers it like anything typed on the dashboard. What you say joins the conversation the dashboard shows; a file gets a conversation of its own, which the dashboard lists.</li>
     <li><strong>What you ask about the screen, typed or spoken, or about selected text</strong> is private. The question, the pictures or the text, and the answer are not kept in Ghost's memory, diary or recordings. The box carries a green “Private” badge.</li>
   </ul>
 
@@ -131,7 +134,7 @@
     <li>It only looks. It cannot click, type or change anything on the Mac.</li>
     <li>Settings has “Ghost is heard through”: Automatic, Headphones or Speakers. With headphones you stop a reading by talking over it. Through loudspeakers the microphone hears Ghost's own voice, so nothing is listened to while it reads: press Esc (from any app) or the bar's button to stop it, and Ghost then listens. In every mode Esc also ends the listening without sending anything, and stops a request Ghost is still working on. The bar shows a small “esc” while the key is Ghost's; for that time (listening, working, or reading through loudspeakers) other apps do not get Esc. While Ghost only waits for “Hey Ghost”, the key is not touched. Automatic goes by the output in use; the Mac's jack counts as speakers, so with real headphones plugged in there choose Headphones. A wireless headset used as the <em>microphone</em> lowers the sound quality of everything you hear: use another microphone with it.</li>
     <li>The voice bar leaves by itself when nothing is going on: after 12 seconds when small, after 45 with the written reply open, and not while the pointer is on it.</li>
-    <li>The dashboard window stores nothing on disk, so the page's own settings start as new each time it opens. The page's own microphone button does not work there: talk through the app.</li>
+    <li>The chat window stores nothing on disk, so the page's own settings (sound, thinking) start as new each time it opens. Its microphone button starts the app's own listening.</li>
     <li>The app talks to the agent over plain HTTP on port 8000, so use it on a private network or a VPN. The dashboard and voice go over HTTPS.</li>
     <li>Safari's private windows do not say so in their title, so they are not left out by themselves: add Safari to the never-capture list from the panel's … menu.</li>
     <li>A screen question needs a main model that can read pictures.</li>

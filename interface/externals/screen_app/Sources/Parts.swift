@@ -148,7 +148,7 @@ final class Shell: ObservableObject {
     @Published var allowed = true
     @Published var link = ""                           // "Connected to your agent", or what is wrong
     @Published var linked = false
-    var ask: () -> Void = {}, reply: () -> Void = {}, files: () -> Void = {}, area: () -> Void = {}, dashboard: () -> Void = {}, settings: () -> Void = {}
+    var ask: () -> Void = {}, reply: () -> Void = {}, files: () -> Void = {}, area: () -> Void = {}, dashboard: () -> Void = {}, cloud: () -> Void = {}, settings: () -> Void = {}
     var quit: () -> Void = {}, hide: (String, Bool) -> Void = { _, _ in }, screenshots: () -> Void = {}, permission: () -> Void = {}, close: () -> Void = {}
 
     func check() {
@@ -194,7 +194,7 @@ struct PopoverView: View {
                     Button((shell.inScreenshots ? "✓ " : "") + "Show Ghost AI in Screenshots") { shell.screenshots() }
                     if !shell.allowed { Button("Allow Screen Recording…") { shell.permission() } }
                     Divider()
-                    Button("New Voice Conversation") { voice.newConversation() }
+                    Button("New Conversation") { voice.newConversation() }
                     Button("Settings…") { shell.close(); shell.settings() }
                     Button("Quit Ghost AI") { shell.quit() }
                 } label: { Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold)).frame(width: 28, height: 28).contentShape(Rectangle()) }
@@ -206,9 +206,12 @@ struct PopoverView: View {
             }
             HStack(spacing: 8) {
                 Tile(icon: "doc.badge.plus", title: "Ask about a file", sub: "Or drop it on the ghost") { shell.close(); shell.files() }
-                Tile(icon: "square.grid.2x2", title: "Dashboard", sub: "Opens in its own window") { shell.close(); shell.dashboard() }
+                Tile(icon: "bubble.left.and.bubble.right", title: "Chat", sub: "The whole conversation") { shell.close(); shell.dashboard() }
             }
-            Tile(icon: "text.bubble", title: "Reply window", sub: "Read the last reply, or type a message") { shell.close(); shell.reply() }
+            HStack(spacing: 8) {
+                Tile(icon: "text.bubble", title: "Reply window", sub: "The last reply") { shell.close(); shell.reply() }
+                Tile(icon: "sparkles", title: "Cloud", sub: "Ghost at work, small") { shell.close(); shell.cloud() }
+            }
             VStack(spacing: 0) {
                 Line(icon: "waveform", title: "Listen for “Hey Ghost”") { Toggle("Listen for “Hey Ghost”", isOn: $voice.wake).labelsHidden().toggleStyle(.switch).controlSize(.small) }
                 Divider()
@@ -350,55 +353,5 @@ struct VoiceBarView: View {
     static func line(_ t: String) -> String {
         t.replacingOccurrences(of: #"```[^\n]*|[*_`#>|]+|^\s*[-•]\s+"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\s*\n+\s*(?:[-•]\s+)?"#, with: " · ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
-    }
-}
-
-/// The dashboard as a window of its own: the page the browser would show, with the key filled in.
-struct DashboardView: NSViewRepresentable {
-    let url: URL
-    func makeCoordinator() -> Guide { Guide(home: url) }
-    func makeNSView(context: Context) -> WKWebView {
-        // nothing of the page is written to disk: the key stays in the Keychain, and the page's own settings (its
-        // "Hey Ghost" among them, which would answer beside the app's) start as new at every opening
-        let c = WKWebViewConfiguration(); c.websiteDataStore = .nonPersistent()
-        let w = WKWebView(frame: .zero, configuration: c)
-        w.allowsBackForwardNavigationGestures = false
-        w.navigationDelegate = context.coordinator; w.uiDelegate = context.coordinator
-        w.load(URLRequest(url: url))
-        return w
-    }
-    func updateNSView(_ v: WKWebView, context: Context) {}
-
-    /// The window stays on the dashboard: other sites open in the browser, and a page that can't be reached says so.
-    final class Guide: NSObject, WKNavigationDelegate, WKUIDelegate {
-        let home: URL
-        init(home: URL) { self.home = home }
-        static func outside(_ u: URL?, home: URL) -> Bool {
-            guard let u, let s = u.scheme?.lowercased(), s == "http" || s == "https" || s == "mailto" else { return false }
-            return s == "mailto" || u.host != home.host || (u.port ?? -1) != (home.port ?? -1)
-        }
-        func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
-            if a.targetFrame?.isMainFrame != false, Guide.outside(a.request.url, home: home), let u = a.request.url { NSWorkspace.shared.open(u); decisionHandler(.cancel) } else { decisionHandler(.allow) }
-        }
-        func webView(_ w: WKWebView, createWebViewWith c: WKWebViewConfiguration, for a: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-            if let u = a.request.url { if Guide.outside(u, home: home) { NSWorkspace.shared.open(u) } else { w.load(a.request) } }
-            return nil
-        }
-        func webView(_ w: WKWebView, runOpenPanelWith p: WKOpenPanelParameters, initiatedByFrame f: WKFrameInfo, completionHandler: @escaping @MainActor ([URL]?) -> Void) {
-            let o = NSOpenPanel(); o.allowsMultipleSelection = p.allowsMultipleSelection; o.canChooseDirectories = false
-            o.begin { completionHandler($0 == .OK ? o.urls : nil) }
-        }
-        func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) { failed(w, e) }
-        func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { failed(w, e) }
-        private func failed(_ w: WKWebView, _ e: Error) {
-            guard (e as NSError).code != NSURLErrorCancelled else { return }
-            func esc(_ s: String) -> String { s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;") }
-            let host = esc(home.host ?? "the dashboard")
-            w.loadHTMLString("""
-                <body style="background:#120f1c;color:#cfc8e6;font:15px -apple-system;display:flex;height:100vh;margin:0;align-items:center;justify-content:center;text-align:center">
-                <div><p style="font-size:19px;color:#fff">The dashboard at \(host) can’t be opened.</p><p>\(esc(e.localizedDescription))</p>
-                <p style="color:#8f86ad">Check the dashboard’s address in Settings, then close this window and open it again.</p></div></body>
-                """, baseURL: nil)
-        }
     }
 }

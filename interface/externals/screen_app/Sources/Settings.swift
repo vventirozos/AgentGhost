@@ -6,8 +6,10 @@ import Security
 /// What the user chose. The agent's key lives in the Keychain, everything else in the app's defaults.
 enum Settings {
     /// (the self-test has its own: it must never touch what the user chose)
+    /// Self-tests that run side by side need a name each (GHOST_AI_RUN), or they overwrite each other's settings.
+    static let testSuite = "local.ghost.screen.self-test" + (ProcessInfo.processInfo.environment["GHOST_AI_RUN"].map { "." + $0 } ?? "")
     static let testing = CommandLine.arguments.contains("--self-test")
-    static let defaults = testing ? UserDefaults(suiteName: "local.ghost.screen.self-test")! : UserDefaults.standard
+    static let defaults = testing ? UserDefaults(suiteName: testSuite)! : UserDefaults.standard
 
     static var address: String {
         get { defaults.string(forKey: "address") ?? "" }

@@ -69,7 +69,7 @@ final class App: NSObject, NSApplicationDelegate {
     private var popover: AskPanel!
     private var bar: BarPanel!
     private var barTop: NSPoint?                       // the middle of the bar's top edge, on the screen it was shown on
-    private var dash: NSWindow?
+    private lazy var pages = Pages(voice: voice)
     private var talkHotkey: EventHotKeyRef?
     private var talkKeyWorks = false
     private var panel: AskPanel!
@@ -125,6 +125,7 @@ final class App: NSObject, NSApplicationDelegate {
         _ = Words.ready                                 // the system prepares its text reading now, not at the first question
         voice.onActive = { [weak self] in self?.showBar() }
         voice.onState = { [weak self] in self?.icon() }
+        pages.settings = { [weak self] in self?.openSettings() }
         voice.onEsc = { [weak self] on in self?.escKey(on) }
         voice.pointerOnBar = { [weak self] in guard let b = self?.bar, b.isVisible else { return false }; return b.frame.insetBy(dx: VoiceBarView.margin, dy: VoiceBarView.margin).contains(NSEvent.mouseLocation) }
         voice.start()
@@ -152,7 +153,8 @@ final class App: NSObject, NSApplicationDelegate {
         }
         shell.files = { [weak self] in self?.showFiles() }
         shell.area = { [weak self] in self?.selectArea() }
-        shell.dashboard = { [weak self] in self?.openDashboard() }
+        shell.dashboard = { [weak self] in self?.pages.openChat() }
+        shell.cloud = { [weak self] in self?.pages.openCloud() }
         shell.settings = { [weak self] in self?.openSettings() }
         shell.quit = { NSApp.terminate(nil) }
         shell.close = { [weak self] in self?.popover.close() }
@@ -278,24 +280,7 @@ final class App: NSObject, NSApplicationDelegate {
         bar.orderFrontRegardless()
     }
 
-    // MARK: the dashboard
-
-    /// The dashboard in a window of the app's own. While it is open the app has a Dock icon and a place in ⌘Tab.
-    @objc func openDashboard() {
-        if let d = dash { NSApp.activate(ignoringOtherApps: true); d.makeKeyAndOrderFront(nil); return }
-        guard let base = Settings.interfaceURL, !Settings.key.isEmpty, let url = VoiceWire.dashboard(base: base, key: Settings.key) else { openSettings(); return }
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 860), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
-        w.title = "Ghost"; w.titlebarAppearsTransparent = true; w.isReleasedWhenClosed = false; w.isRestorable = false
-        w.appearance = NSAppearance(named: .darkAqua); w.backgroundColor = NSColor(red: 0.07, green: 0.06, blue: 0.11, alpha: 1)
-        w.minSize = NSSize(width: 720, height: 520); w.setFrameAutosaveName("dashboard")
-        w.contentView = NSHostingView(rootView: DashboardView(url: url).ignoresSafeArea())
-        if w.frame.origin == .zero { w.center() }
-        dash = w
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.dash?.contentView = nil; self?.dash = nil; NSApp.setActivationPolicy(.accessory) }
-        }
-        NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true); w.makeKeyAndOrderFront(nil)
-    }
+    // MARK: the chat window and the cloud
 
     /// Never shown (the app has no menu of its own), but ⌘V, ⌘C and ⌘A reach a text field only through one.
     private func editMenu() -> NSMenu {

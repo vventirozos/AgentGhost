@@ -134,6 +134,8 @@ final class FileChat: ObservableObject {
             case .retract: waiting = ""; self.edit(id) { $0.answer = "" }
             case .step(let s): flush(); self.edit(id) { $0.status = s }
             case .failed(let m): self.edit(id) { $0.error = m }
+            case .taken: self.edit(id) { $0.error = "Ghost still works on the last question here. Ask again in a moment." }
+            case .stopped: self.edit(id) { $0.error = "Stopped." }
             case .finished, .unparsed: break
             }
         }

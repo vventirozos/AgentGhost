@@ -2,8 +2,8 @@
 import { api, call, cubesOf, landStep, lastSaid, mindOf, newlySaid, readStream, runSecs, stepHead, taskTitle, thoughtMs } from './live.js?v=26';
 import { openFeed, ME, copyIsAhead, copyHasLast, nthAsked, whichAsked } from './feed.js?v=1';
 import { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _isCleanReply, _holdWordIn, composeUploadRequest } from './shared.js?v=8';
-import { $, h, icon, I, store, uuid, stands, patch, settle as placed } from './dom.js?v=3';
-import { initExtras } from './extras.js?v=23';
+import { app, $, h, icon, I, store, uuid, stands, patch, settle as placed } from './dom.js?v=4';
+import { initExtras } from './extras.js?v=24';
 import { createConversation, endsReading, endWord, isEcho, likeStop, talkedOver, TALK } from './converse.js?v=11';
 import { openMic } from './mic.js?v=2';
 import { isStopWord, isWordless } from '../bargein.js?v=1.6';
@@ -141,7 +141,7 @@ export function initUI(stage){
     const T=turn; mute(); hush(); if(T||settling){ if(T) T.voiced=sound; enqueue(t); } else if(!send(t,true)){ putBack(t,'Not sent yet'); return false; } return true; }
   // the rest of the reply being written is not read aloud; the agent's next step, or a new request, is
   const mute=()=>{ if(turn&&(talking()||turn.answering)){ turn.cut=true; turn.speech=''; if(turn.catch) Object.assign(turn.catch,{cut:true,speech:''}); } };
-  function converse(){ if(C.on()){ C.forget(); C.close(true); buttons(); return; }      /* what is being said still counts, what waited does not */ if(rec||asking) return; misses=0; told=false; audio(); if(stale&&C.asleep()) C.shut(); clearTimeout(retry); stale=false; C.open().then(buttons); buttons(); }
+  function converse(){ if(app){ app({talk:true}); return; }      /* the app listens, for all of its windows */ if(C.on()){ C.forget(); C.close(true); buttons(); return; }      /* what is being said still counts, what waited does not */ if(rec||asking) return; misses=0; told=false; audio(); if(stale&&C.asleep()) C.shut(); clearTimeout(retry); stale=false; C.open().then(buttons); buttons(); }
   snd.onclick=()=>{ sound=!sound; store.set(SOUND,sound?'1':'0'); setSound(); if(sound){ audio(); if(turn&&!turn.answering&&!turn.stopped) turn.voiced=true; }      /* also the reply Ghost is still working on */ else{ hush(); if(turn) turn.voiced=false; } };
   const BAR=new Float32Array(160); let barT=0, lipT=0;
   function drawBars(cv,color){ const r=Math.min(devicePixelRatio||1,2), w=cv.clientWidth, hh=cv.clientHeight; if(!w) return; if(cv.width!==Math.round(w*r)){ cv.width=Math.round(w*r); cv.height=Math.round(hh*r); } const x=cv.getContext('2d'); x.setTransform(r,0,0,r,0,0); x.clearRect(0,0,w,hh); x.fillStyle=color; const n=Math.min(160,Math.floor(w/5)); for(let i=0;i<n;i++){ const v=BAR[i], b=Math.max(2.5,v*hh*.92); x.globalAlpha=.35+.65*(1-i/n); x.beginPath(); x.roundRect(w-(i+1)*5,(hh-b)/2,3,b,1.5); x.fill(); } }
@@ -196,7 +196,7 @@ export function initUI(stage){
       file(path).then(b=>{ if(img.src!==b) img.src=b; },()=>box.replaceWith(h('span','','The picture could not be loaded.'))); }
     for(const a of t.content.querySelectorAll('a[href]')) if(!_ownApiUrl(a.getAttribute('href'),'/api/download/')){ a.target='_blank'; a.rel='noopener noreferrer'; }
     return t.content; }
-  log.addEventListener('click',async e=>{ const a=e.target.closest('a[href]'), u=a&&_ownApiUrl(a.getAttribute('href'),'/api/download/'); if(!u) return; e.preventDefault(); try{ const d=h('a'); d.href=await file(u.pathname+u.search); d.download=fileName(u.pathname); d.click(); }catch(x){ sysMsg('The file could not be downloaded: '+x.message); } });
+  log.addEventListener('click',async e=>{ const a=e.target.closest('a[href]'), u=a&&_ownApiUrl(a.getAttribute('href'),'/api/download/'); if(!u) return; e.preventDefault(); if(/\.pdf$/i.test(u.pathname)&&pdfs()){ openPdf(u); return; } try{ const d=h('a'); d.href=await file(u.pathname+u.search); d.download=fileName(u.pathname); d.click(); }catch(x){ sysMsg('The file could not be downloaded: '+x.message); } });
   // ----- the Mind: the agent's own thinking and its account of the work. It has no shape: the pointer resting on the cloud opens its card -----
   const MIND=stage.id('Mind'), own=i=>i>=0&&i===MIND, ofTurn=()=>turn||all[all.length-1]||null, count=n=>`${n} ${n===1?'step':'steps'}`; let thinkOn=false;
   function mind(T){ thinkOn=mindOf(T).thinking; if(newlySaid(T)) stage.said?.();      // a sentence about a step arrived: the cloud stirs
@@ -265,6 +265,15 @@ export function initUI(stage){
   function view(img,name){ if(!img.src) return; vname=name; vimg.src=img.src; vimg.alt=img.alt; viewer.querySelector('b').textContent=name; viewer.showModal(); }
   viewer.addEventListener('click',e=>{ if(!e.target.closest('img,header')||e.target.closest('[data-close]')) viewer.close(); });
   viewer.querySelector('[data-save]').onclick=()=>{ const a=h('a'); a.href=vimg.src; a.download=vname; a.click(); };
+  // ----- a PDF is shown in the page. Not on a phone: there a frame shows only its first page, and the phone's own viewer opens the download -----
+  const pdf=$('#pdf'), frame=pdf.querySelector('iframe'), pdfNote=pdf.querySelector('p'), pdfs=()=>navigator.pdfViewerEnabled!==false&&!matchMedia('(hover:none)').matches&&!(navigator.maxTouchPoints>1&&/Mac/.test(navigator.platform)/* an iPad with a mouse */); let pdfUrl='', pdfName='', pdfN=0;
+  const pdfGone=()=>{ pdfN++; frame.hidden=true; frame.removeAttribute('src'); if(pdfUrl) URL.revokeObjectURL(pdfUrl); pdfUrl=''; };
+  async function openPdf(u){ pdfGone(); const n=pdfN; pdfName=fileName(u.pathname); pdf.querySelector('b').textContent=pdfName; pdfNote.textContent='Opening the document'; if(!pdf.open) pdf.showModal();
+    try{ const r=await call(u.pathname+u.search,{cache:'no-store',headers:{'X-Ghost-Session':sid}}); if(!r.ok) throw new Error(`HTTP ${r.status}`); const b=await r.blob(), head=new Uint8Array(await b.slice(0,1024).arrayBuffer());
+      if(!String.fromCharCode(...head).includes('%PDF-')) throw new Error('this is not a PDF'); if(n!==pdfN) return; pdfUrl=URL.createObjectURL(new Blob([b],{type:'application/pdf'})); pdfNote.textContent=''; frame.hidden=false; frame.src=pdfUrl; }
+    catch(x){ if(n===pdfN) pdfNote.textContent='The document could not be opened: '+x.message; } }
+  pdf.addEventListener('close',pdfGone); pdf.addEventListener('click',e=>{ if(e.target===pdf||e.target.closest('[data-close]')) pdf.close(); });
+  pdf.querySelector('[data-save]').onclick=()=>{ if(!pdfUrl) return; const a=h('a'); a.href=pdfUrl; a.download=pdfName; a.click(); };
   const zoomable=(img,name)=>{ img.classList.add('zoom'); img.tabIndex=0; img.setAttribute('role','button'); img.title='Open in full size'; img.onclick=()=>{ if(!img.closest('a')) view(img,name); };      /* inside a link the click is the link's; a reply still being written may close that link later */ img.onkeydown=e=>{ if(e.key==='Enter'||e.key===' '){ e.preventDefault(); e.stopPropagation(); view(img,name); } }; };
   const fileName=p=>{ const n=p.split('/').pop(); try{ return decodeURIComponent(n); }catch{ return n; } };      // `growth_50%.png` is a name too
   // what a call returned (core/step_preview.py): shown as text, never as html
@@ -338,7 +347,7 @@ export function initUI(stage){
   const seen=T=>{ if(T.task&&!T.followed&&!T.stopped&&!T.kept&&!document.hidden) api.ack(T.task); };      // the failure is on the screen: no alert about it later
   let spoken=null;                                                   // the reply being read aloud keeps its voice bars until it ends
   function send(text,byVoice=false,q=null,cut_=null){ if(turn||settling){ say('Still working on the last request. Stop it first, or wait.'); return false; } if(clearing){ say('Still clearing. Wait a moment.'); return false; } hush(); if(!q||q.typed) chat=false; cutIn=false; if(C.left()!=null) C.close();      /* the window was for this message, also when it is typed */
-    acted=true; const ask={role:'user',content:text}, live={n:history.length,...(cut_?{cut:cut_}:{})}; userMsg(text,ask); const bubble=log.lastElementChild; history.push(ask); const T=begin(text,byVoice,false); T.ask=ask; T.bubble=bubble; T.q=q; T.byVoice=byVoice||!!q&&!q.typed;
+    acted=true; app?.({quiet:true}); const ask={role:'user',content:text}, live={n:history.length,...(cut_?{cut:cut_}:{})}; userMsg(text,ask); const bubble=log.lastElementChild; history.push(ask); const T=begin(text,byVoice,false); T.ask=ask; T.bubble=bubble; T.q=q; T.byVoice=byVoice||!!q&&!q.typed;
     // the web server takes a request before the agent has it: a waiting message is let go only at the agent's first sign of work
     if(q){ T.took=()=>{ T.took=T.undo=null; dropQ(q); }; T.undo=()=>{ T.took=T.undo=null; if(T.stopped){ setQ(q,'back','You stopped this one'); return; } history=history.filter(m=>m!==ask); bubble.remove(); setQ(q,'back','The request failed before Ghost started on it'); }; }
     // Kept until the web server names the request, for this tab only: a reload before that finds the question (pickUp). A waiting message is still in its list
@@ -433,7 +442,7 @@ export function initUI(stage){
   // nothing of the last conversation stays; pictures too, two conversations can hold one name for different files
   // what stays unsent in a conversation this tab leaves belongs to whichever tab opens it next
   const dropOff=()=>{ if(!Q.length||loaded!==sid) return; saveQ(); const m=queues(), own=m[sid]; if(!own?.[tab_]) return; own.left=[...(own.left||[]),...own[tab_]]; delete own[tab_]; store.set(QUEUE,JSON.stringify(m)); };
-  function leave(id){ endEdit(); if(id!==sid&&input.value.trim()&&(guest()||!history.length)){ putBack(input.value.trim(),'Not sent yet'); input.value=''; }      /* the list of sessions does not have such a conversation: a waiting message is the way back to it */ keepDraft(); box=false; sync({steps:[],ended:1}); dropOff(); hush(); clearTiles(); sid=id; perTab.set(SID,id); pinned=true; wasAt=0; history=[]; trimmed.clear(); all=[]; spoken=null; for(const p of [...pics.values(),...oldPics.splice(0)]) p.then(URL.revokeObjectURL,()=>{}); pics.clear(); log.replaceChildren(); caption.textContent=''; mind(null); clearTiles(true); Q=[]; loaded=null; drawQ(); loadQ(); X.moved(); room++; chat=cutIn=false; C.close(true); mode(); unbox(); buttons(); }
+  function leave(id){ app?.({sid:id}); endEdit(); if(id!==sid&&input.value.trim()&&(guest()||!history.length)){ putBack(input.value.trim(),'Not sent yet'); input.value=''; }      /* the list of sessions does not have such a conversation: a waiting message is the way back to it */ keepDraft(); box=false; sync({steps:[],ended:1}); dropOff(); hush(); clearTiles(); sid=id; perTab.set(SID,id); pinned=true; wasAt=0; history=[]; trimmed.clear(); all=[]; spoken=null; for(const p of [...pics.values(),...oldPics.splice(0)]) p.then(URL.revokeObjectURL,()=>{}); pics.clear(); log.replaceChildren(); caption.textContent=''; mind(null); clearTiles(true); Q=[]; loaded=null; drawQ(); loadQ(); X.moved(); room++; chat=cutIn=false; C.close(true); mode(); unbox(); buttons(); }
   fresh.onclick=()=>{ if(busy()) return; anew(); lead(); drawerTo(false); show(false); input.focus(); };
   who.onchange=()=>{ const g=who.value==='member'; if(g===guest()) return; if(busy()||clearing){ mode(); say('Wait until the current request is finished, or stop it.'); return; }
     leave(uuid()); if(g) setGuest(); else lead(); drawerTo(false); show(false); say(g?'Member conversation: nothing of yours is recalled or kept. Search and pictures only.':'Owner conversation.',8); input.focus(); };
@@ -486,7 +495,7 @@ export function initUI(stage){
   function heldClip(b,name){ let first=true; const at=Date.now(), over=()=>{ if(!first) return; first=false; asking=false; if(!turn) stage.think(0); hold=''; buttons(); }; asking=true; buttons(); stage.think(1); say('Writing down what you said',60);
     C.add({at,quiet:2,info:{tag:{room}},over,hear:async()=>{ try{ return (await api.hear(b,name)).text; } finally{ over(); } },send(t,i){ if(!t||isWordless(t)){ say('I did not hear any words.'); return; }
       if(i.tag.room!==room) later_(t,'',i.tag.room); else if(i.late&&(isStopWord(t)||endWord(t))) said(t,room,i); else if(editing||sending||clearing||booting||X.busy()) later_(t,'You said this while the page was busy, so it was not sent',room); else if(turn||settling) enqueue(t,true); else if(!send(t,true)) putBack(t,'Not sent yet'); buttons(); }}); }
-  async function record(){ if(C.on()||rec||asking||sending||editing||clearing||X.busy()) return; chat=cutIn=false; mute(); hush(); asking=true; audio(); let stream=null;
+  async function record(){ if(app||C.on()||rec||asking||sending||editing||clearing||X.busy()) return; chat=cutIn=false; mute(); hush(); asking=true; audio(); let stream=null;
     try{ if(!navigator.mediaDevices?.getUserMedia) throw new Error('The microphone needs the https address.'); stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
       const type=['audio/mp4','audio/webm;codecs=opus','audio/webm'].find(t=>MediaRecorder.isTypeSupported(t)), r=new MediaRecorder(stream,type?{mimeType:type}:{}), an=audio().createAnalyser(), parts=[]; an.fftSize=1024; const src=audio().createMediaStreamSource(stream); src.connect(an);
       r.ondataavailable=e=>{ if(e.data.size) parts.push(e.data); }; r.onstop=async()=>{ const drop=rec?.drop; stream.getTracks().forEach(t=>t.stop()); src.disconnect(); rec=null; mic.setAttribute('aria-pressed','false'); form.classList.remove('rec'); if(drop){ say('The recording was discarded.'); buttons(); return; }
@@ -501,15 +510,15 @@ export function initUI(stage){
   function step(dt){ C.tick(dt); toneNow(); if(V) play(V);      /* what came while a message was recorded */ let who=null, level=0, bright=null; if(shown!==busy()||heard!==ear()) buttons(); pump(); if(!drawer.hidden&&list&&drawnBusy!==busy()) drawSessions(); if(rec){ who='user'; level=loud(rec); } else if(C.capturing()){ who='user'; level=clamp(C.level()*9); } else if(V?.node){ who='agent'; level=loud(V); bright=tone(V); } if(replies>0){ if((stage.facing?.()??true)||late>LATE_S) replies=Math.max(0,replies-dt); else late+=dt; }
     // a reply is there: being read (also while somebody makes a sound over it) or being written. Without a voice the lips move a little by themselves, until the last second
     const mute_=replies>1&&!talking()&&!((turn?turn.voiced:spoken?.voiced)&&!novoice)&&!stage.calm; lipT+=dt; stage.voice(who,level,mute_?.5+.4*Math.sin(lipT*1.9):bright,!!V?.node||replies>0,mute_?.2+.42*Math.abs(Math.sin(lipT*6.1)*Math.sin(lipT*2.3+1)):0);
-    barT+=dt; while(barT>1/24){ barT-=1/24; BAR.copyWithin(1,0); BAR[0]=level; } if(rec) drawBars(bars,'#e8eef7'); const R=turn||spoken; if(R){ const on=talking()&&R.answering; if(R.cv.hidden===on) R.cv.hidden=!on; if(on) drawBars(R.cv,stage.ink()); }
+    if(app&&told_!==talking()) app({reading:told_=talking()}); barT+=dt; while(barT>1/24){ barT-=1/24; BAR.copyWithin(1,0); BAR[0]=level; } if(rec) drawBars(bars,'#e8eef7'); const R=turn||spoken; if(R){ const on=talking()&&R.answering; if(R.cv.hidden===on) R.cv.hidden=!on; if(on) drawBars(R.cv,stage.ink()); }
     holdT-=dt; if(holdT<=0) hold=''; mic.style.setProperty('--lvl',C.on()?clamp(C.level()*9).toFixed(2):0); { const l=C.left(); if(l!=null) mic.style.setProperty('--left',l.toFixed(3)); } const line=rec?'Listening. Let go to send, Esc to discard.':C.capturing()?'Listening':hold||(turn&&!stage.reading()?status(turn):C.live()&&!turn&&!talking()?`Go ahead, I am listening${C.name()?` (${C.name()})`:''}. Click the microphone to end.`:!turn&&input.value.startsWith('/')?'/clear empties this conversation. Anything else is sent as a message.':''); if(note.textContent!==line) note.textContent=line; if(turn&&!turn.answering){ const w=status(turn); if(turn.wait.textContent!==w) turn.wait.textContent=w; }
     if(turn?.dirty&&performance.now()-turn.drawn>pace(turn)) flush(turn);
     if(over>=0&&over!==quiet&&(rest+=dt)>.12) peekMind(over);
     tipT+=dt; if(tipT>=.5){ tipT=0; if(tip&&!tip.T.ended) tipDraw(); }
     for(const c of [...cards]){ if(turn&&(c.tick+=dt)>=1){ c.tick=0; mindSub(c); } if(over>=0) c.left=.4; if(!c.hover&&(c.left-=dt)<=0) close(c); } }
-  let tipT=0;
+  let tipT=0, told_=false;      // told_: what the app knows about a reply being read aloud here
   function relayout(){ pins(); cards.forEach(place); tipDraw(); }
-  more.onclick=flip; addEventListener('keydown',e=>{ if(e.key!=='Escape'||document.querySelector('dialog[open]')||X.escape()) return; const n=drop_(); if(n) say('What you said was dropped.',5); if(rec){ rec.drop=true; rec.r.stop(); return; } if(talking()||turn?.voiced&&turn.answering){ silence(); return; }      /* only the voice: what is written stays, and so does a conversation by voice */
+  more.onclick=flip; addEventListener('keydown',e=>{ if(e.key!=='Escape'||document.querySelector('dialog[open]')||X.escape()) return; const n=drop_(); if(n) say('What you said was dropped.',5); if(rec){ rec.drop=true; rec.r.stop(); return; } if(talking()||turn?.voiced&&turn.answering){ silence(); return; }      /* only the voice: what is written stays, and so does a conversation by voice */ app?.({quiet:true});
     if(C.on()){ C.close(); mute(); hush(); say('The conversation ended.'); return; } if(!drawer.hidden){ drawerTo(false); tab.focus(); } else if(tip) tipShut(); else if(cards.length){ quiet=over; clearTiles(true); } else endEdit(); });
   new ResizeObserver(()=>bottom()).observe(log);
 
@@ -520,6 +529,7 @@ export function initUI(stage){
   const setCurrent=id=>{ current=id; try{ sessionStorage.setItem(LED,id); }catch{} };
   // "New" here is new everywhere. Refused while a request runs in the current one: then this conversation is this tab's alone
   function lead(first){ if(!first) acted=true; if(guest()) return; const id=sid; api.lead(id,first).then(d=>{ if(typeof d?.current!=='string') return; const was=current; setCurrent(d.current); if(first&&d.current!==id&&sid===id&&!history.length) go_=was===null||was===id; }).catch(()=>{}); }
+  let aim=null;      // the conversation another window of the app shows (`__dash.follow`)
   let feed=null, go_=false;      // to the current conversation, as soon as nothing happens here
   function heard_(e){ if(!e){ pend.splice(0).forEach(freed); greet?.(); return; }      /* no feed: the page starts at once, as one alone */
     if(e.t==='hello'){ for(const [id,at] of Object.entries(e.cleared||{})){ if(met&&id===sid&&clears.get(id)!==at) anew_=true; clears.set(id,at); }
@@ -542,6 +552,7 @@ export function initUI(stage){
   function follow(f){ if(guest()) return; waits([f]); catchUp(); }
   // One thing at a time, when nothing happens here. A page nobody sees reads no stream: a browser allows few open ones per server, and Stop needs one
   function catchUp(){ if(busy()||document.hidden) return;
+    if(aim){ const id=aim; aim=null; if(id!==sid){ reopen(id); return; } }
     if(emptied){ emptied=anew_=false; const edit=changed(); if(editing) endEdit(true); const t=input.value, id=sid; forgetQ(id); Q=[]; flight.drop(l=>l.sid===id); leave(id); if(t&&!input.value){ input.value=t; buttons(); } if(edit) putBack(edit,'Your edit, not sent'); show(false); say('The conversation was cleared in another window.'); return; }
     if(anew_&&!editing){ anew_=false; reopen(sid); say('The conversation was cleared in another window.'); return; }
     if(go_){ go_=false; if(sid===current||guest()) return; if(writing()){ say('A new conversation was started in another window. What you are writing stays in this one.',8); return; } reopen(current); return; }
@@ -569,7 +580,7 @@ export function initUI(stage){
     waits([f]); const p=pend.find(p=>p.task===f.task), rows=Q.filter(q=>q.turn===T); if(p) p.rows=rows; else freed({rows}); buttons(); }
 
   // ----- opening the page: the saved conversation, and a request that was still running -----
-  async function boot(){ booting=true; const greeted=new Promise(r=>{ greet=r; }); feed=openFeed(heard_); if(newTab&&!guest()){ await Promise.race([greeted,nap(1500)]); if(current&&current!==sid) leave(current); } greet=null;
+  async function boot(){ booting=true; const greeted=new Promise(r=>{ greet=r; }); feed=openFeed(heard_); if(newTab&&!guest()){ await Promise.race([greeted,nap(1500)]); if(current&&current!==sid) leave(current); } app?.({sid}); greet=null;
     const mine=sid; booting=true; await loadQ(); let missed=await load(mine);
     if(missed) say(`The conversation could not be loaded: ${missed.message.replace(/\.$/,'')}. The page keeps trying.`,8);
     booting=true; try{ if(!missed) missed=await pickUp(mine); await orphans(mine); } finally{ booting=false; }
@@ -596,5 +607,5 @@ export function initUI(stage){
       if(!(last?.role==='user'&&plain(last.content)===f.text)){ const u={role:'user',content:f.text}; userMsg(f.text,u); history.push(u); }
       begun.add(f.task); const T=begin(f.text,false,true); T.followed=theirs; T.task=f.task; T.ask=history[history.length-1]; T.began=f.at||T.began; run(T,()=>api.resume(f.task)); }catch(e){ say('The running request could not be picked up: '+e.message,8); return e; } }
   X=initExtras({wake:()=>setWake(!wanted),form,input,say,sysMsg,changed:buttons,busy,sid:()=>sid,member:guest,history:()=>history,adopt(messages){ if(guest()) leave(uuid()); else anew(); lead(); fill(messages); show(true); }});
-  show(false); setSound(); mode(); unbox(true); if(store.get(WAKES)==='1') setWake(true,false); buttons(); window.__dashUI=true; return {step:dt=>{ try{ step(dt); }catch(e){ console.error(e); } },hover:i=>{ if(i!==over){ over=i; rest=0; } if(i!==quiet) quiet=-1; },toggle:flip,relayout:()=>{ if(stage.split?.()&&!stage.reading()&&log.childElementCount) show(true); relayout(); buttons(); },boot,lively:()=>!!turn||cards.length>0||talking()||!!rec||asking||C.capturing()};
+  show(false); setSound(); mode(); unbox(true); if(store.get(WAKES)==='1') setWake(true,false); buttons(); window.__dashUI=true; window.__dash={...window.__dash,follow(id){ if(/^[\w-]{1,64}$/.test(id)) aim=id; },hush:silence,stop(){ if(turn) halt(); }}; return {step:dt=>{ try{ step(dt); }catch(e){ console.error(e); } },hover:i=>{ if(i!==over){ over=i; rest=0; } if(i!==quiet) quiet=-1; },toggle:flip,relayout:()=>{ if(stage.split?.()&&!stage.reading()&&log.childElementCount) show(true); relayout(); buttons(); },boot,lively:()=>!!turn||cards.length>0||talking()||!!rec||asking||C.capturing()};
 }

@@ -112,7 +112,8 @@
     <li><strong>Told to nobody:</strong> a member's requests, questions about a screenshot (<code>X-Ghost-Screen</code>), and requests without a valid <code>session_id</code>. Requests marked as a probe's have a feed of their own.</li>
     <li>Without the socket the page works as one window alone.</li>
   </ul>
-  <p>Tests: <code>tests/test_5cb_live.py</code> (two real windows against the real web server), <code>tests/test_5cb_live_server.py</code>.</p>
+  <p><strong>Two views for the Mac app:</strong> <code>?view=chat</code> and <code>?view=cloud</code> (<a href="screen_app.html#windows">Mac app</a>). <strong>A PDF</strong> linked in a reply opens over the page, with a Download button; the frame gets it only when its first bytes say it is one. On a phone it is downloaded.</p>
+  <p>Tests: <code>tests/test_5cb_app_windows.py</code>, <code>tests/test_5cb_live.py</code> (two real windows against the real web server), <code>tests/test_5cb_live_server.py</code>.</p>
   <h2 id="queued">Messages sent while a turn runs (§4RZ)</h2>
   <p>On in production (the agent's <code>GHOST_QUEUED_MESSAGES=1</code>). Enter while this tab's turn streams posts the
   text to <code>/api/turn/inbox</code> instead of <code>/api/chat</code>, and the agent answers with the path it took:

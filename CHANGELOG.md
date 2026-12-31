@@ -8,6 +8,12 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2027-01-01 — Ghost AI 0.7: the whole conversation on the Mac, and the cloud in a small window
+
+- The Mac app has two new windows made from the dashboard itself. "Chat" is the whole conversation with pictures, charts, files and older conversations; "Cloud" is Ghost's cloud alone, small, above the other windows, and it can be closed. The dashboard is not needed on the laptop any more. (§5CB)
+- What you say to the app now belongs to the same conversation as the dashboard, live in both. Before, voice had a conversation of its own.
+- A PDF in a reply opens on the page, also on the dashboard. On a phone it is downloaded as before.
+
 ## 2026-12-31 — The same conversation in every dashboard window, live
 
 - Open the dashboard on the laptop and on the phone: both show the same conversation, and a question asked in one appears in the other with its steps and its reply as it is written. Stop, messages added during a reply, and `/clear` work across windows too. (§5CB)

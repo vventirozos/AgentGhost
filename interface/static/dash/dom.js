@@ -1,5 +1,9 @@
 // Small page helpers for ui.js and extras.js.
 export const $=s=>document.querySelector(s);
+/** The Mac app shows this page in two windows: `?view=chat` is the conversation without the cloud, `?view=cloud` the cloud alone. '' in a browser. */
+export const VIEW=(v=>v==='chat'||v==='cloud'?v:'')(new URLSearchParams(globalThis.location?.search||'').get('view'));
+/** Tells the app something ({sid}, {reading}, {talk}, {chat}); null where no app listens. */
+export const app=(m=>VIEW&&m?o=>{ try{ m.postMessage(o); }catch{ /* the window is closing */ } }:null)(globalThis.webkit?.messageHandlers?.ghost);
 export const h=(tag,cls,text)=>{ const e=document.createElement(tag); if(cls) e.className=cls; if(text!=null) e.textContent=text; return e; };
 export const icon=(d,n=18)=>{ const s=document.createElementNS('http://www.w3.org/2000/svg','svg'); s.setAttribute('viewBox','0 0 24 24'); s.setAttribute('width',n); s.setAttribute('height',n); s.setAttribute('aria-hidden','true'); const p=document.createElementNS(s.namespaceURI,'path'); p.setAttribute('d',d); s.append(p); return s; };
 export const I={ plus:'M12 5v14M5 12h14', copy:'M20 9h-9a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-9a2 2 0 0 0-2-2zM5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1', redo:'M23 4v6h-6M20.490 15a9 9 0 1 1-2.120-9.360L23 10', edit:'M17 3a2.828 2.828 0 1 1 4 4L7.500 20.500 2 22l1.500-5.500z', memory:'M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z', bell:'M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9M13.730 21a2 2 0 0 1-3.460 0',

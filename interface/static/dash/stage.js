@@ -4,7 +4,8 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { createCloud } from './cloud.js?v=7';
-import { initUI } from './ui.js?v=55';
+import { initUI } from './ui.js?v=56';
+import { VIEW, app } from './dom.js?v=4';
 import { plainClick } from './live.js?v=26';
 
 const FAIL = new THREE.Color('#ff4150');
@@ -74,7 +75,8 @@ composer.addPass(new ShaderPass(new THREE.ShaderMaterial({uniforms:{tDiffuse:{va
     float m=max(c.r,max(c.g,c.b)); float k=m>.6?(.6+.4*(1.-exp(-(m-.6)/.4)))/m:1.; c*=k; c=mix(c,vec3(max(c.r,max(c.g,c.b))),smoothstep(1.,3.,m)*.6);   // roll off, keep the hue
     c=mix(c*12.92,1.055*pow(max(c,0.),vec3(1./2.4))-.055,step(.0031308,c));
     c+=(fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))))-.5)/255.; gl_FragColor=vec4(c,1.); }`})));
-const SIDEWAYS=matchMedia('(min-width:480px) and (max-width:1000px) and (max-height:479px) and (hover:none)'), HELD=matchMedia('(max-width:479px),(max-width:759px) and (min-height:480px),'+SIDEWAYS.media);      // a phone, upright or on its side: the same words as in index.html. Safari keeps the notch out of the width of a phone on its side: 667 to 760 are left
+const ONLY=VIEW==='cloud';      // the app's small window: the cloud alone, in the middle, at any size
+const SIDEWAYS=matchMedia('(min-width:480px) and (max-width:1000px) and (max-height:479px) and (hover:none)'), HELD=ONLY?{matches:false}:matchMedia('(max-width:479px),(max-width:759px) and (min-height:480px),'+SIDEWAYS.media);      // a phone, upright or on its side: the same words as in index.html. Safari keeps the notch out of the width of a phone on its side: 667 to 760 are left
  let reading=false, read=0; let W=1,H=1,CY=0,unit=1,cap=2; function resize(){ W=HELD.matches&&document.getElementById('labels').clientWidth||innerWidth; H=HELD.matches&&document.getElementById('labels').clientHeight||innerHeight; const pr=Math.min(devicePixelRatio,cap); renderer.setPixelRatio(pr); renderer.setSize(W,H); composer.setPixelRatio(pr); composer.setSize(W,H); measure(); layout(); }
 let far=.64;      // how far the cloud steps back behind the text
 // ---------- a phone, upright or sideways: no room beside the chat ----------
@@ -94,7 +96,7 @@ let captionH=40;
 const again=()=>{ const was=PHONE; measure(); if(PHONE||was){ moved=performance.now(); layout(); } }; window.visualViewport?.addEventListener('resize',again); window.visualViewport?.addEventListener('scroll',again); { const o=new ResizeObserver(again); for(const e of [composerEl,captionEl,noteEl,...above]) o.observe(e); }
 // a computer: the cloud alone in the middle, what Ghost says on its left, what was asked on its right; a window without room for that has the text over the cloud
 let SPLIT=false; const ROOM=1160;
-function layout(){ SPLIT=!PHONE&&W>=ROOM; document.body.classList.toggle('split',SPLIT); if(PHONE) return phone();
+function layout(){ if(ONLY) return view(Math.max(8,Math.min(W,H)/4.7),H/2); SPLIT=!PHONE&&W>=ROOM; document.body.classList.toggle('split',SPLIT); if(PHONE) return phone();
   const u=Math.max(8,Math.min((H-132)/5.5,W/(SPLIT?10.6:6.5))), st=document.documentElement.style; const gap=Math.round(2.9*u); st.setProperty('--gap',gap+'px'); st.setProperty('--col',(SPLIT?Math.min(900,Math.floor((W-40-36-gap)/2))-34:700)+'px'); st.setProperty('--chat',(SPLIT?W-40:Math.min(W-24,820))+'px'); view(u,(H-132)/2+6); }
 function view(u,cy){ const z=H/u/(2*Math.tan(FOV*Math.PI/360));
   camera.aspect=W/H; camera.setViewOffset(W,H,0,H/2-cy,W,H); camera.position.set(0,0,z); camera.updateProjectionMatrix(); camera.updateMatrixWorld(); U.uPx.value=u*renderer.getPixelRatio(); U.bg.uAsp.value=camera.aspect; U.bg.uCy.value=1-2*cy/H; CY=cy; unit=u; }
@@ -112,7 +114,7 @@ const MIND=TOOLS.length, near=(x,y)=>Math.hypot(x-W/2,y-CY)<1.7*unit;
 const id=n=>n==='Mind'?MIND:TOOLS.findIndex(t=>t[0]===n);
 const ptr=new THREE.Vector2(0,0), ptrE=new THREE.Vector2(0,0); let over=-1;
 addEventListener('pointermove',e=>{ if(e.pointerType==='touch') return;      /* a finger does not hover */ ptr.set(e.clientX/W*2-1,1-(e.clientY-EY)/H*2); const t=e.target, free=!t.closest?.('#sessions,#alerts,#chat,.tile,dialog')||SPLIT&&t.id==='log', on=free&&near(e.clientX,e.clientY-EY);
-  over=on&&(SPLIT||!reading)?MIND:-1; document.body.style.cursor=on&&!SPLIT?'pointer':''; ui?.hover(over); });
+  over=on&&!ONLY&&(SPLIT||!reading)?MIND:-1; document.body.style.cursor=on&&!SPLIT?'pointer':''; ui?.hover(over); });
 document.addEventListener('pointerleave',()=>{ over=-1; ui?.hover(-1); });
 // A click on the cloud shows the conversation. The way back is the same gesture where the cloud now lies under the text (operator 12-19:
 // "clicking on the cloud is going to the reply but the opposite doesn't happen"): beside a reply, a plain click on EMPTY space, the gaps of
@@ -122,7 +124,7 @@ renderer.domElement.addEventListener('click',()=>{});      // Safari on an iPhon
 let down=null; const picked=()=>String(getSelection?.()||'')!=='';
 addEventListener('pointerdown',e=>{ down={x:e.clientX,y:e.clientY,sel:picked()}; },true);
 const emptyOfLog=t=>t.id==='log'||!!t.classList?.contains('msg');      // the conversation's own gaps: its scroller and a message's row, never what is written in it
-addEventListener('click',e=>{ const t=e.target, plain=plainClick(down,e.clientX,e.clientY,picked());
+addEventListener('click',e=>{ if(ONLY) return; const t=e.target, plain=plainClick(down,e.clientX,e.clientY,picked());
   if(reading&&plain&&!(PHONE&&kb)&&emptyOfLog(t)){ ui.toggle(); return; }
   if(e.composedPath().some(n=>n.matches?.('#sessions,#alerts,#chat,.tile,dialog,button,a,input,textarea,select,summary,[role=button]'))) return;      /* the path as it was at the click: a button that draws itself anew has already dropped the icon that was hit */ if(plain) ui.toggle(); });
 
@@ -146,7 +148,11 @@ function step(dt){ clock+=dt;
 let voiceWho=null, voiceLevel=0, bright=.5, aloud=false, lips=0, histT=0;
 const coreBox=()=>{ const r=2.0*U.uPx.value/renderer.getPixelRatio(); return {x:W/2-r,y:CY-r,w:r*2,h:r*2}; };
 ui=initUI({ calm:calm<1, id, name:i=>i===MIND?'Mind':TOOLS[i][0], color:n=>n==='Mind'?INK:TOOLS[id(n)][1], ink:()=>INK, W:()=>W, H:()=>H,
-  facing:cloud.facing, split:()=>SPLIT, reading:()=>reading, read:v=>{ reading=v; document.body.classList.toggle('reading',v); if(PHONE){ measure(); layout(); } }, core:coreBox, said:()=>cloud.speak(calm), start:i=>{ tools[i].until=0; start(i); }, stop, think:v=>thinking=v, voice:(w,l,b,a,m=0)=>{ voiceWho=w; voiceLevel=l; bright=b??bright; aloud=a; lips=m; } });
+  facing:cloud.facing, split:()=>SPLIT, reading:()=>reading, read:v=>{ reading=v&&!ONLY; document.body.classList.toggle('reading',reading); if(PHONE){ measure(); layout(); } }, core:coreBox, said:()=>cloud.speak(calm), start:i=>{ tools[i].until=0; start(i); }, stop, think:v=>thinking=v, voice:(w,l,b,a,m=0)=>{ if(performance.now()<appVoice) return; voiceWho=w; voiceLevel=l; bright=b??bright; aloud=a; lips=m; } });
+let appVoice=0;
+if(ONLY){ addEventListener('click',()=>app?.({chat:true}));
+  // the app's own voice: who makes a sound ('agent', 'user' or ''), and how loud (0 to 1). It tells so several times a second; when it stops, the page's own rules apply again
+  window.__dash={...window.__dash,voice(who,level){ voiceWho=who||null; voiceLevel=Math.max(0,Math.min(1,+level||0)); bright=.5; aloud=who==='agent'; lips=0; appVoice=who?performance.now()+400:0; }}; }
 step(1/60); ui.boot();
 let last=0, slow=0, moved=performance.now(); window.__fps=0;
 for(const t of ['pointermove','pointerdown','keydown','wheel']) addEventListener(t,()=>{ moved=performance.now(); },{passive:true,capture:true});
