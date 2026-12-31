@@ -275,6 +275,7 @@ final class Speaker {
     private(set) var held = false
     private(set) var aloud: [String] = []          // the last sentences played: what the microphone may hear back
     private(set) var current = ""
+    private(set) var clips = 0                     // how many were begun
     /// For the check that runs without a loudspeaker: every clip takes its time and nothing is heard.
     var dry = false
     private var turn = 0                           // a clip that ends after a stop belongs to an older number
@@ -332,7 +333,7 @@ final class Speaker {
             if device != nil { broken = device; device = nil; rebuild(); if ready(clip.format) { onTrouble("The chosen speaker does not work: reading on the Mac's own.") } }
             if !engine.isRunning || wired != clip.format { queue = []; rebuild(); onTrouble("No loudspeaker could be used."); onChange(); return }
         }
-        playing = true; current = text; aloud = Array((aloud + [text]).suffix(3))
+        playing = true; current = text; clips += 1; aloud = Array((aloud + [text]).suffix(3))
         let mine = turn
         if dry {
             meter.take(clip)

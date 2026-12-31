@@ -2,22 +2,25 @@ import AppKit
 import SwiftUI
 
 /// "Where do I click?": the answer may end with a line `[point: x, y, label]`, in thousandths of the picture. The app
-/// takes the line out of the text and draws a ring at that place. It only shows: the click stays the owner's.
+/// takes the line out of the text and draws a ring at that place. Asked for several things, it has one after each sentence. It only shows: the click stays the owner's.
 struct Point: Equatable {
     let x: Double, y: Double            // 0 to 1, from the top left of the picture
     let label: String
     var asked = ""                      // the word the question itself names
     var row = ""                        // the line of text it stands in: tells one "error" in a log from another
+    var told = ""                       // what the reply says before it: while that is read aloud, this place is shown
+    static let most = 10
 
     /// Asked with every question that has a picture (this wording was measured, with the pictures of §5BO and §5BQ: change it only with a new measurement).
     static let request = "\n\n(My app can draw a circle on my screen. If the answer is a place in this picture, end your reply with one line: "
         + "[point: x, y, label] where x and y are the middle of that place, from 0 to 1000 of the picture's width and height, and label is at most four words. "
+        + "Only if I ask you to point at or show several things, write such a line right after the sentence about each of them instead, at most ten. "
         + "If the answer is not a place in the picture, leave that line out. Do not mention the line.)"
     /// And with a screen that had to be made much smaller, where its aim is no use: which text it means, for this Mac to find.
     /// (Not with every picture: on small windows it drew rings nobody asked for, 2 of 12.)
     static let text = "\n(When the place is a word or a line of text, label is that text exactly as written, followed by | and the whole line it stands in.)"
 
-    private static let line = #/[ \t>*`]*\[point:(?<inside>[^\n]*)\][ \t.*`]*(?=\n|$)/#.ignoresCase()
+    private static let line = #/(?:^[ \t>*`]*|[ \t`]*)\[point:(?<inside>(?:(?!\[point:)[^\n])*)\][ \t.*`]*(?=\n|$|[^\n]*\[point:)/#.ignoresCase().anchorsMatchLineEndings()
 
     /// "Point to the word error": which word, when the question says it itself.
     static func word(_ question: String) -> String {
@@ -25,17 +28,36 @@ struct Point: Equatable {
         let w = m.w.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "._-"))
         return ["in", "on", "at", "of", "for", "that", "which", "with", "under", "above", "below", "next", "before", "after", "where", "you", "i", "it", "to", "from"].contains(w) ? "" : w
     }
-    /// The last place named in a reply, if it is one.
-    static func find(_ reply: String) -> Point? {
-        guard let m = reply.matches(of: line).last else { return nil }
-        let p = m.inside.split(separator: ",", maxSplits: 2, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
-        guard p.count >= 2, let x = Double(p[0]), let y = Double(p[1]), (0...1000).contains(x), (0...1000).contains(y) else { return nil }
-        let marks = CharacterSet(charactersIn: "\"“”' "), t = (p.count > 2 ? p[2] : "").split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: marks) }
-        return Point(x: x / 1000, y: y / 1000, label: String((t.first ?? "").prefix(300)), row: t.count > 1 ? String(t[1].prefix(300)) : "")
+    /// The last place named in a reply.
+    static func find(_ reply: String) -> Point? { all(reply).last.map { var p = $0; p.told = ""; return p } }
+    /// All of them, in the reply's order.
+    static func all(_ reply: String) -> [Point] {
+        var from = reply.startIndex, out: [Point] = []
+        for m in reply.matches(of: line) {
+            let p = m.inside.split(separator: ",", maxSplits: 2, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard p.count >= 2, let x = Double(p[0]), let y = Double(p[1]), (0...1000).contains(x), (0...1000).contains(y) else { continue }
+            let marks = CharacterSet(charactersIn: "\"“”' "), t = (p.count > 2 ? p[2] : "").split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: marks) }
+            out.append(Point(x: x / 1000, y: y / 1000, label: String((t.first ?? "").prefix(300)), row: t.count > 1 ? String(t[1].prefix(300)) : "", told: String(reply[from..<m.range.lowerBound])))
+            from = m.range.upperBound
+            if out.count == most { break }
+        }
+        return out
+    }
+    private static func letters(_ s: String) -> String { String(String.UnicodeScalarView(s.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })) }
+    /// The places a piece of the reading is about (it may hold two short sentences), looked for behind `from` letters
+    /// first: two places may be told in the same words. And where it ends.
+    static func during(_ read: String, _ places: [Point], from: Int = 0) -> (ClosedRange<Int>, end: Int)? {
+        let want = letters(read); guard !want.isEmpty else { return nil }
+        var all = "", ends: [Int] = []
+        for p in places { all += letters(p.told); ends.append(all.count) }
+        guard let r = all.range(of: want, range: all.index(all.startIndex, offsetBy: min(from, all.count))..<all.endIndex) ?? all.range(of: want) else { return nil }
+        let a = all.distance(from: all.startIndex, to: r.lowerBound), b = all.distance(from: all.startIndex, to: r.upperBound)
+        guard let i = ends.firstIndex(where: { $0 > a }), let k = ends.firstIndex(where: { $0 >= b }) else { return nil }
+        return (i...max(i, ends.lastIndex { $0 == ends[k] } ?? k), b)       // (two places after one sentence belong to it both)
     }
     /// The reply without the line, also while it is still being written.
     static func without(_ reply: String) -> String {
-        var t = reply.replacing(line, with: "")
+        var t = reply.replacing(line) { m in m.range.upperBound < reply.endIndex && reply[m.range.upperBound] != "\n" ? " " : "" }      // (two on one line: a space stays)
         // (the line of a log it copies may hold brackets of its own)
         if let r = t.range(of: "[point:", options: [.backwards, .caseInsensitive]), !t[r.lowerBound...].contains("\n") { t = String(t[..<r.lowerBound]) }
         if let r = t.range(of: "[", options: .backwards), !t[r.lowerBound...].contains("\n") {
@@ -46,6 +68,40 @@ struct Point: Equatable {
         while let c = t.last, c.isWhitespace { t.removeLast() }
         return t
     }
+    /// The same while it is written, for the voice, which only ever takes what is added: without the marks and spaces at
+    /// the end, which go when a place line turns out to follow them.
+    static func soFar(_ reply: String) -> String {
+        var t = without(reply)
+        while let c = t.last, c.isWhitespace || "*>`".contains(c) { t.removeLast() }
+        return t
+    }
+}
+
+/// Which of several places is shown now.
+struct Tour {
+    static let each: TimeInterval = 4       // when nothing is read
+    static let shared: TimeInterval = 1.5   // when one piece of the reading tells of several
+    let places: [Point]
+    private(set) var at = -1
+    private var since = Date.distantPast
+    private var heard = -1, words = "", end = 0, part: (ClosedRange<Int>, end: Int)?
+    init(_ p: [Point]) { places = p }
+    var over: Bool { at >= places.count - 1 }
+    /// The place to show now, if it is another one. `reading`: what is read aloud; nil when nothing is.
+    /// `clip` counts what was read: the same words again are the next place's.
+    mutating func next(reading: String?, clip: Int = 0, now: Date) -> Int? {
+        guard !over else { return nil }
+        if at < 0, places.count == 1 { at = 0; return 0 }
+        let rested = now.timeIntervalSince(since) >= Tour.each
+        guard let reading else { if at < 0 || rested { at += 1; return at }; return nil }
+        if clip != heard || reading != words { (heard, words) = (clip, reading); part = Point.during(reading, places, from: end); end = part?.end ?? end }
+        guard let r = part?.0 else { return nil }                                // (not begun, or words of its own)
+        if r.lowerBound > at { at = r.lowerBound; return at }
+        if r.upperBound > at, now.timeIntervalSince(since) >= Tour.shared { at += 1; return at }
+        return nil
+    }
+    /// Its ring is drawn: the time it stays counts from here.
+    mutating func shown(_ now: Date) { since = now }
 }
 
 /// Where on the screen a picture was taken, in the window list's points (from the top left of the main display).
@@ -185,13 +241,13 @@ extension Watcher {
 /// The ring on the screen. It takes no clicks, is in no screenshot, and goes at the first click or scroll, or by itself.
 @MainActor
 final class Pointer {
-    static let stays: TimeInterval = 20
+    static let stays: TimeInterval = 20, waits: TimeInterval = 60      // (while the next of several places is still to come)
     private var layer: NSPanel?
     private var gone: Task<Void, Never>?
     private var watch: Any?
     var visible: Bool { layer != nil }
 
-    func show(_ at: CGPoint, label: String, shared: Bool) {
+    func show(_ at: CGPoint, label: String, shared: Bool, more: Bool = false) {
         hide()
         let main = NSScreen.screens.first?.frame.height ?? 0, p = NSPoint(x: at.x, y: main - at.y)
         guard let s = NSScreen.screens.first(where: { NSMouseInRect(p, $0.frame, false) }) else { return }
@@ -206,7 +262,7 @@ final class Pointer {
         AccessibilityNotification.Announcement(label.isEmpty ? "Shown on the screen" : "Shown on the screen: \(label)").post()
         // (what is clicked elsewhere, not what: macOS tells this without a permission; clicks in our own box do not count)
         watch = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .scrollWheel]) { [weak self] _ in MainActor.assumeIsolated { self?.hide() } }
-        gone = Task { [weak self] in try? await Task.sleep(for: .seconds(Pointer.stays)); if !Task.isCancelled { self?.hide() } }
+        gone = Task { [weak self] in try? await Task.sleep(for: .seconds(more ? Pointer.waits : Pointer.stays)); if !Task.isCancelled { self?.hide() } }
     }
     func hide() {
         gone?.cancel(); gone = nil

@@ -232,6 +232,12 @@ final class Chat: ObservableObject {
         }
     }
 
+    /// The next of several places, or the one before.
+    func turn(_ id: UUID, by n: Int) {
+        guard let e = exchanges.first(where: { $0.id == id }), e.places.indices.contains(e.showing + n) else { return }
+        edit(id) { $0.showing += n }
+        if let e = exchanges.first(where: { $0.id == id }) { notice = ""; pointAt(e, false) }
+    }
     private func edit(_ id: UUID, _ change: (inout Exchange) -> Void) {
         guard let i = exchanges.firstIndex(where: { $0.id == id }) else { return }
         change(&exchanges[i])
@@ -290,7 +296,7 @@ final class Chat: ObservableObject {
             var whole = ""
             await Wire.ask(r, named: { [weak self] n in self?.named(id, n) }) { [weak self] ev in
                 switch ev {
-                case .text(let t): whole += t; aloud?(.text(Point.without(whole)))
+                case .text(let t): whole += t; aloud?(.text(Point.soFar(whole)))
                 case .retract: whole = ""; aloud?(.retract)
                 case .step(let s): aloud?(.step(s))
                 default: break
@@ -491,6 +497,7 @@ struct ExchangeView: View {
     var enlarge: (Shot, String) -> Void = { _, _ in }
     var voice: Voice?
     var show: (() -> Void)?             // the place it points at, again
+    var turn: (Int) -> Void = { _ in }  // to another of its places
     var retry: (() -> Void)?            // only for the last one, when it failed
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -517,7 +524,14 @@ struct ExchangeView: View {
             }
             if e.done {
                 HStack(spacing: 14) {
-                    if let show, let p = e.point, e.seen != nil {
+                    let all = e.seen == nil ? 0 : e.places.count
+                    if all > 1 {
+                        HStack(spacing: 4) {
+                            Button { turn(-1) } label: { Image(systemName: "chevron.left").frame(width: 18, height: 18).contentShape(Rectangle()) }.disabled(e.showing == 0).opacity(e.showing == 0 ? 0.35 : 1).help("The place before").accessibilityLabel("The place before")
+                            Button { show?() } label: { Text("\(e.showing + 1) of \(all)").monospacedDigit() }.help("Show this place again: " + (e.point?.label ?? ""))
+                            Button { turn(1) } label: { HStack(spacing: 3) { Text("Next"); Image(systemName: "chevron.right") }.frame(height: 18).contentShape(Rectangle()) }.disabled(e.showing + 1 >= all).opacity(e.showing + 1 >= all ? 0.35 : 1).help("Show the next place")
+                        }.font(.system(size: 11, weight: .semibold)).buttonStyle(.plain).foregroundStyle(Look.accent)
+                    } else if let show, let p = e.point, e.seen != nil {
                         Button { show() } label: { Label("Show where", systemImage: "scope").font(.system(size: 11, weight: .semibold)) }
                             .buttonStyle(.plain).foregroundStyle(Look.accent).help(p.label.isEmpty ? "Show the place on the screen" : "Show it on the screen: " + p.label)
                     }
@@ -606,7 +620,7 @@ struct PanelView: View {
         ScrollViewReader { p in
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    ForEach(chat.exchanges) { e in ExchangeView(e: e, enlarge: chat.enlarge, voice: chat.voice, show: { chat.pointAt(e, false) }, retry: e.id == chat.exchanges.last?.id && !chat.working ? { chat.retry(e.id) } : nil).id(e.id) }
+                    ForEach(chat.exchanges) { e in ExchangeView(e: e, enlarge: chat.enlarge, voice: chat.voice, show: { chat.pointAt(e, false) }, turn: { chat.turn(e.id, by: $0) }, retry: e.id == chat.exchanges.last?.id && !chat.working ? { chat.retry(e.id) } : nil).id(e.id) }
                 }
                 Color.clear.frame(height: 1).id("end")
             }

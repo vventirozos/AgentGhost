@@ -15,12 +15,15 @@ struct Shot: Identifiable {
     var shrunk = false          // the model got it much smaller than it was
 
     let image: NSImage?        // decoded once, for the thumbnails
+    /// What the model gets when the picture is wide: the same with an empty strip below, `tall` times as high.
+    private(set) var sent: Data?, tall = 1.0
+    mutating func extend(_ i: CGImage, quality: Double) { if let t = Pixels.taller(i), let j = Pixels.jpeg(t, quality: quality) { sent = j; tall = Double(t.height) / Double(i.height) } }
 
     init(at: Date, app: String, title: String, jpeg: Data, whole: Bool = false, area: Bool = false, place: Place? = nil) {
         (self.at, self.app, self.title, self.jpeg, self.whole, self.area, self.place) = (at, app, title, jpeg, whole, area, place)
         image = NSImage(data: jpeg)
     }
-    var dataURL: String { "data:image/jpeg;base64," + jpeg.base64EncodedString() }
+    var dataURL: String { "data:image/jpeg;base64," + (sent ?? jpeg).base64EncodedString() }
     func caption(now: Date) -> String {
         let s = Int(now.timeIntervalSince(at))
         let when = s < 4 ? "now" : s < 90 ? "\(s) s ago" : "\(s / 60) min ago"
@@ -43,8 +46,20 @@ enum Pixels {
     }
     /// The picture a question is about: as many pixels as the model reads (4,096 tokens of 28 × 28), never enlarged.
     static let budget: CGFloat = 3_100_000
+    /// In a wide picture the model aims too far to the right, near the middle by up to 4 % of the width. With an empty
+    /// strip below, until it is 16:10, that is gone (§5BZ: eight dots at random places, 29 → 0.2 and 9 → 0.5 thousandths).
+    static let widest: CGFloat = 1.6, narrowest: CGFloat = 3
+    /// How high it is with the strip. (A marked line of text, say 10:1, goes as it is: it would be made far too small.)
+    private static func full(_ s: CGSize) -> CGFloat { s.width > s.height * narrowest ? s.height : max(s.height, s.width / widest) }
+    static func taller(_ i: CGImage) -> CGImage? {
+        let h = Int(full(CGSize(width: i.width, height: i.height)).rounded())
+        guard h > i.height, let c = CGContext(data: nil, width: i.width, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        c.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1)); c.fill(CGRect(x: 0, y: 0, width: i.width, height: h))
+        c.draw(i, in: CGRect(x: 0, y: h - i.height, width: i.width, height: i.height))
+        return c.makeImage()
+    }
     static func fit(_ size: CGSize, pixels: CGFloat = budget) -> CGSize {
-        let k = min(1, (pixels / max(size.width * size.height, 1)).squareRoot())
+        let k = min(1, (pixels / max(size.width * full(size), 1)).squareRoot())
         return CGSize(width: max(2, (size.width * k).rounded(.down)), height: max(2, (size.height * k).rounded(.down)))
     }
 }
@@ -234,8 +249,9 @@ final class Watcher {
     /// `read`: for a question. It is taken in full size, its text is read, and the model gets it smaller.
     func now(wholeScreen: Bool = Settings.wholeScreen, target: Target = .front, read: Bool = false) async throws -> Shot {
         func made(_ i: CGImage, _ s: (Data) -> Shot) throws -> Shot {
-            guard let j = Pixels.jpeg(read ? Pixels.smaller(i) : i, quality: 0.8) else { throw ScreenError.nothing }
-            var x = s(j); if read { let big = CGFloat(i.width * i.height) > Pixels.budget * 1.8; x.shrunk = big; x.lines = Task { await Words.read(i, well: big) } }
+            let m = read ? Pixels.smaller(i) : i
+            guard let j = Pixels.jpeg(m, quality: 0.8) else { throw ScreenError.nothing }
+            var x = s(j); if read { x.extend(m, quality: 0.8); let big = Double(i.width * i.height) > Double(m.width * m.height) * 1.8; x.shrunk = big; x.lines = Task { await Words.read(i, well: big) } }
             return x
         }
         func fit(_ s: CGSize) -> CGSize { read ? s : Pixels.fit(s) }
@@ -294,6 +310,8 @@ final class Watcher {
         let q = try await Watcher.picture(of: { $0.displays.first { $0.displayID == id } }, area: part, fit: { Pixels.fit($0) })
         guard epoch == begun else { throw ScreenError.unsettled }
         guard let j = Pixels.jpeg(q.image, quality: 0.85) else { throw ScreenError.nothing }
-        return Shot(at: Date(), app: "Screen", title: "", jpeg: j, area: true, place: Place(frame: r))
+        var s = Shot(at: Date(), app: "Screen", title: "", jpeg: j, area: true, place: Place(frame: r))
+        s.extend(q.image, quality: 0.85)
+        return s
     }
 }

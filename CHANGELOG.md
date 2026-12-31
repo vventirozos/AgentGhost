@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-31 — The Mac app points at several things, and aims better
+
+- Ask Ghost AI to "point at the differences" (or at every overdue invoice): the rings come one after another, each while its sentence is read aloud. In the question box you step through them with Next. (§5BZ)
+- Rings land closer on wide windows and screens: there the aim was up to 4 % of the width too far to the right.
+
 ## 2026-12-31 — The Mac app in screenshots, and a Clear button
 
 - "Show Ghost AI in Screenshots" in the app's … menu now also covers the reply window and the panel under the ghost. Settings stays out. It is off again when the app restarts. (§5BY)

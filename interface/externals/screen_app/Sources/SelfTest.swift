@@ -177,7 +177,7 @@ enum SelfTest {
 
         let fitted = Pixels.fit(CGSize(width: 5120, height: 2880))
         check("a question's picture is as large as the model reads, never enlarged",
-              fitted.width * fitted.height <= Pixels.budget && fitted.width > 2300 && abs(fitted.width / fitted.height - 16 / 9) < 0.01
+              fitted.width * fitted.width / Pixels.widest <= Pixels.budget && fitted.width > 2200 && abs(fitted.width / fitted.height - 16 / 9) < 0.01
               && Pixels.fit(CGSize(width: 800, height: 600)) == CGSize(width: 800, height: 600))
         check("an area's corners, from the bottom left to the top left", AreaPicker.topLeft(NSRect(x: 10, y: 100, width: 50, height: 20), mainHeight: 1000) == CGRect(x: 10, y: 880, width: 50, height: 20))
         let area = Shot(at: now, app: "Screen", title: "", jpeg: Data([9]), area: true)
@@ -629,8 +629,55 @@ enum SelfTest {
         var sx = shot(0, 1); sx.lines = Task { l0 }; let g0 = Point(x: 0.3, y: 0.12, label: "error")
         let small = await sx.exact(g0)!.0; sx.shrunk = true; let large = await sx.exact(g0)!.0
         check("a picture sent in full size keeps the model's aim, a shrunken one gets the text's place", small == g0 && abs(large.y - 0.105) < 0.001)
+        // several places, each with the sentence it belongs to
+        let tourText = "One cloud is missing in B.\n[point: 330, 100, missing cloud]\nThe **sail** is orange.\n[point: 700, 400, orange sail]\nThe cat moved.\n[point: 900, 960, cat]"
+        let stops = Point.all(tourText)
+        check("several places come in order, each with its sentence", stops.map(\.label) == ["missing cloud", "orange sail", "cat"] && stops[1].told.contains("sail") && !stops[1].told.contains("cloud") && !Point.without(tourText).contains("point"))
+        check("at most ten", Point.all((0..<14).map { "x\n[point: \($0), 5, a]" }.joined(separator: "\n")).count == 10)
+        func on(_ t: String, _ from: Int = 0) -> ClosedRange<Int>? { Point.during(t, stops, from: from)?.0 }
+        check("what is read tells which place", on("The sail is orange.") == 1...1 && on("The sail is orange. The cat moved.") == 1...2 && on("Something else") == nil && on("") == nil)
+        do {
+            // the voice only takes what is added: however the reply comes in pieces, nothing before it may change
+            var bad = 0
+            for t in [tourText, "1. A.\n   [point: 1, 2, a]\n2. B.\n   [point: 3, 4, b]\nEnd.", "**Cloud** [point: 1, 2, a]\n**Sail** `[point: 3, 4, b]`\nEnd.", "A. \n\n> **[point: 1, 2, a]**\n\n\nB.", "x\n\n\ny = a[0]\nThis is Save. [point: 1, 2, a [1]] This is Open. [point: 3, 4, b]\nEnd **now**", "No place:\n\n\n- `a[1]`\n- **b**"] {
+                var given = "", whole = ""
+                for c in t { whole.append(c); let n = Point.soFar(whole); if !n.hasPrefix(given) { bad += 1 }; given = n }
+                if !Point.without(t).hasPrefix(given) || given.contains("[po") { bad += 1 }
+            }
+            check("a place in the middle of a reply takes back nothing that was read", bad == 0)
+            let inLine = "This is Save. [point: 1, 2, cell [A1]] This is Open. [point: 3, 4, b]"
+            check("two places in one line are two", Point.all(inLine).map(\.label) == ["cell [A1]", "b"] && Point.without(inLine) == "This is Save. This is Open.")
+            let pair = Point.all("Save and Open are here.\n[point: 1, 1, a]\n[point: 2, 2, b]\nQuit is there.\n[point: 3, 3, c]"); var pt = Tour(pair); let d0 = Date()
+            let p0 = pt.next(reading: "Save and Open are here.", clip: 1, now: d0); pt.shown(d0)
+            check("two places after one sentence are both shown while it is read", p0 == 0 && pt.next(reading: "Save and Open are here.", clip: 1, now: d0.addingTimeInterval(1)) == nil && pt.next(reading: "Save and Open are here.", clip: 1, now: d0.addingTimeInterval(1.6)) == 1)
+            check("bold text before a place stays bold", Point.without("**Cloud** [point: 1, 2, a]\nB.") == "**Cloud**\nB.")
+            let twin = Point.all("This is off.\n[point: 1, 1, a]\nThis is off.\n[point: 2, 2, b]"); var t = Tour(twin); let d = Date()
+            let a = t.next(reading: "This is off.", clip: 1, now: d); t.shown(d); let same = t.next(reading: "This is off.", clip: 1, now: d.addingTimeInterval(1))
+            check("the same words again are the next place", a == 0 && same == nil && t.next(reading: "This is off.", clip: 2, now: d.addingTimeInterval(2)) == 1)
+        }
+        do {
+            let t0 = Date(); var t = Tour(stops)
+            check("no ring before the first word is read", t.next(reading: "", now: t0) == nil && !t.over)
+            let a = t.next(reading: "One cloud is missing in B.", now: t0); t.shown(t0)
+            let stay = t.next(reading: "One cloud is missing in B.", now: t0.addingTimeInterval(9)), b = t.next(reading: "The sail is orange.", now: t0.addingTimeInterval(1)); t.shown(t0.addingTimeInterval(1))
+            check("the ring follows the reading", a == 0 && stay == nil && b == 1)
+            check("when the reading has ended the rest is shown by time", t.next(reading: nil, now: t0.addingTimeInterval(3)) == nil && t.next(reading: nil, now: t0.addingTimeInterval(5.1)) == 2 && t.over && t.next(reading: nil, now: t0.addingTimeInterval(99)) == nil)
+            var one = Tour([stops[0]]); check("a single place does not wait for the voice", one.next(reading: "", now: t0) == 0 && one.over)
+        }
+        // a wide picture goes to the model with an empty strip below, and its places are counted without it
+        do {
+            func plain(_ w: Int, _ h: Int) -> CGImage { let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!; c.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); c.fill(CGRect(x: 0, y: 0, width: w, height: h)); return c.makeImage()! }
+            let i = plain(1600, 800); var s = Shot(at: Date(), app: "a", title: "", jpeg: Pixels.jpeg(i)!); s.extend(i, quality: 0.8)
+            let out = NSBitmapImageRep(data: s.sent ?? Data())
+            check("the strip lies below the picture, up to 16:10", out?.pixelsWide == 1600 && out?.pixelsHigh == 1000 && (out?.colorAt(x: 800, y: 400)?.redComponent ?? 0) > 0.9 && (out?.colorAt(x: 800, y: 900)?.redComponent ?? 1) < 0.1 && s.pixels?.height == 800 && s.dataURL.hasSuffix(s.sent!.base64EncodedString()))
+            var e = Exchange(question: "q", shots: []); e.points = true; e.seen = s; e.answer = "A.\n[point: 500, 400, a]\nB.\n[point: 500, 900, b]"
+            check("a place is counted in the picture itself, and one in the strip is none", e.places.count == 1 && e.point?.y == 0.5 && e.point?.x == 0.5)
+            var n = Shot(at: Date(), app: "a", title: "", jpeg: Pixels.jpeg(plain(800, 600))!); n.extend(plain(800, 600), quality: 0.8); check("other pictures go as they are", n.sent == nil && n.tall == 1 && Pixels.taller(plain(1500, 100)) == nil)
+            e.answer = tourText; e.done = true; e.shots = []
+            let c = Chat(watcher: Watcher()); check("the box shows the first of them first", e.point?.label == "missing cloud" && { e.showing = 1; return e.point?.label == "orange sail" }()); _ = c
+        }
         let bigOne = CGContext(data: nil, width: 6144, height: 3456, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!, less = Pixels.smaller(bigOne)
-        check("the model's picture is the smaller one", CGFloat(less.width * less.height) <= Pixels.budget && less.width > 2300 && Pixels.smaller(less) === less)
+        check("the model's picture is the smaller one", CGFloat(less.width) * CGFloat(less.width) / Pixels.widest <= Pixels.budget && less.width > 2200 && Pixels.smaller(less) === less)
         var xl = Exchange(question: "q", shots: []); xl.points = true; let usual = xl.asked; xl.large = true
         check("only a large screen is asked for the line of text", !usual.contains("whole line") && xl.asked == usual + Point.text)
         let ring = Pointer(); ring.show(CGPoint(x: 300, y: 300), label: "Here", shared: false); let up = ring.visible; ring.hide()
@@ -707,8 +754,8 @@ enum SelfTest {
         var chat: [Exchange] = [], ok = true
         let session = UUID().uuidString
         for (n, q) in questions.enumerated() {
-            let s = Shot(at: Date(), app: "Editor", title: "report.py", jpeg: d)
-            chat.append(Exchange(question: q, shots: n == 0 ? [(s, s.caption(now: Date()))] : []))
+            var s = Shot(at: Date(), app: "Editor", title: "report.py", jpeg: d); if let i = s.pixels { s.extend(i, quality: 0.8) }
+            chat.append(Exchange(question: q, shots: n == 0 ? [(s, s.caption(now: Date()))] : [])); chat[n].seen = s; chat[n].points = true
             let t = Date(); var first: TimeInterval?
             guard let r = try? Wire.request(url: url, key: key, session: session, chat: chat) else { return false }
             await Wire.ask(r) { e in
@@ -721,7 +768,8 @@ enum SelfTest {
             }
             chat[n].done = true
             if chat[n].answer.isEmpty { ok = false }
-            print(String(format: "\n%@\n  first words %.1f s, all %.1f s %@\n%@", q, first ?? -1, Date().timeIntervalSince(t), chat[n].error, chat[n].answer))
+            print(String(format: "\n%@\n  first words %.1f s, all %.1f s %@\n%@", q, first ?? -1, Date().timeIntervalSince(t), chat[n].error, chat[n].shown))
+            for (i, p) in chat[n].places.enumerated() { print(String(format: "  ring %d: %.0f, %.0f of 1000  %@", i + 1, p.x * 1000, p.y * 1000, p.label)) }
         }
         return ok
     }
@@ -780,7 +828,10 @@ enum SelfTest {
         picture(RingView(at: CGPoint(x: 300, y: 130), label: "Do not ask again", size: CGSize(width: 320, height: 150)), "ring-edge")
         let sp = s(0).0, pv2 = Chat(watcher: Watcher()); pv2.tallest = 420
         pv2.exchanges = [Exchange(question: "Where do I save this?", shots: [(sp, "now · Editor")], answer: "Top right: the **Save** button.\n\n[point: 330, 350, Save button]", done: true, seen: sp, points: true)]
-        picture(PanelView(chat: pv2), "point-chat"); picture(Enlarged(image: sp.image!, mark: Point(x: 0.33, y: 0.35, label: "Save button")).frame(width: 640, height: 360), "point-picture")
+        picture(PanelView(chat: pv2), "point-chat")
+        pv2.exchanges = [Exchange(question: "Point at the differences.", shots: [(sp, "now · Preview")], answer: "One cloud is missing in B.\n[point: 330, 100, missing cloud]\nThe sail is orange in B.\n[point: 700, 200, orange sail]\nThe cat has moved to the right.\n[point: 900, 300, cat]", done: true, seen: sp, points: true, showing: 1)]
+        picture(PanelView(chat: pv2), "point-several")
+        picture(Enlarged(image: sp.image!, mark: Point(x: 0.33, y: 0.35, label: "Save button")).frame(width: 640, height: 360), "point-picture")
         voice.pose(.listening, left: 0.7, level: 0.4)
         picture(VoiceBarView(voice: voice), "bar-listening")
         voice.pose(.waiting, speaking: true, said: "What time does the ferry leave tomorrow?", reply: "The ferry leaves at 9:40 tomorrow, from pier two.")
@@ -857,8 +908,8 @@ final class FakeAgent: @unchecked Sendable {
         let path = line.split(separator: " ").dropFirst().first.map(String.init) ?? ""
         var status = "200 OK", type = "application/json", extra = "", out = #"{"ok":true}"#, sound: Data?
         if path.hasSuffix("/api/turn/cancel") {
-            if body.contains(#""gone""#) { status = "404 Not Found"; out = #"{"cancelled":false,"error":"no active turn"}"# }
-            else if body.contains(#""refuses""#) { out = #"{"cancelled":false,"error":"busy"}"# }
+            if body.contains(#"gone""#) { status = "404 Not Found"; out = #"{"cancelled":false,"error":"no active turn"}"# }
+            else if body.contains(#"refuses""#) { out = #"{"cancelled":false,"error":"busy"}"# }
             else { out = #"{"cancelled":true}"# }
         } else if path.hasSuffix("/api/stt") {
             if full { status = "503 Service Unavailable"; out = #"{"error":"The speech service is down"}"# } else { out = "{\"text\":\"\(heard)\",\"ended\":true}" }

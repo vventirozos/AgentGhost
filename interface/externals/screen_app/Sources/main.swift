@@ -116,7 +116,7 @@ final class App: NSObject, NSApplicationDelegate {
         eyes.worksOn = { [weak self] in self?.voice.say(Chat.notStopped) }
         eyes.unpoint = { [weak self] in self?.pointing += 1; self?.pointer.hide() }
         voice.unpoint = { [weak self] in self?.eyes.unpoint() }
-        chat.unpoint = { [weak self] in self?.pointer.hide() }
+        chat.unpoint = { [weak self] in self?.pointing += 1; self?.pointer.hide() }
         chat.closeEnlarged = { [weak self] in self?.enlarged?.close() }
         NSApp.mainMenu = editMenu()
         NSApp.servicesProvider = self; NSUpdateDynamicServices()
@@ -357,48 +357,68 @@ final class App: NSObject, NSApplicationDelegate {
     /// The ring at the place an answer names, with the box out of its way. When the screen no longer shows it, the
     /// place is marked in the picture instead: at once when it was asked for, with a word about it when not.
     private func point(_ e: Exchange, _ itself: Bool) {
-        guard let p = e.point, let s = e.seen else { return }
-        let begun = watcher.epoch
+        guard let p = e.point, let s = e.seen, panel.isVisible, !(itself && chat.working) else { return }
+        pointing += 1                                           // (an older search, or the voice's round, gives way)
+        let begun = watcher.epoch, mine = pointing
         Task {
             let at = await watcher.find(p, in: s)
-            guard watcher.epoch == begun, panel.isVisible, !(itself && chat.working) else { return }       // closed, or asked on, meanwhile
+            guard watcher.epoch == begun, pointing == mine, panel.isVisible, !(itself && chat.working) else { return }       // closed, or asked on, meanwhile
             if let at {
                 let q = NSPoint(x: at.x, y: (NSScreen.screens.first?.frame.height ?? 0) - at.y), home = NSScreen.screens.first { NSMouseInRect(q, $0.frame, false) }
                 if let v = home?.visibleFrame, let to = Pointer.aside(panel.frame, from: q, in: v) {
                     enlarged?.close()
                     if to != panel.frame.origin { panel.setFrame(NSRect(origin: to, size: panel.frame.size), display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) }
-                    pointer.show(at, label: p.label, shared: panel.inScreenshots)
+                    pointer.show(at, label: e.places.count > 1 ? "\(e.showing + 1) of \(e.places.count)" + (p.label.isEmpty ? "" : ": " + p.label) : p.label, shared: panel.inScreenshots)
                     return
                 }
             }
             let known = await s.exact(p)?.0
-            guard watcher.epoch == begun, panel.isVisible else { return }
+            guard watcher.epoch == begun, pointing == mine, panel.isVisible else { return }
             if itself { chat.notice = known == nil ? App.unread(p) : "The screen has changed since. “Show where” marks the place in the picture." }
             else if known == nil { chat.notice = App.unread(p) } else { enlarge(s, e.shots.first?.caption ?? s.caption(now: Date()), mark: known) }
         }
     }
 
     /// The ring for a question asked by voice: the question box is not needed for it, and the voice bar goes out of its way.
+    /// Several places are shown one after another: each while it is read aloud, or for a few seconds when nothing is.
     private func pointAside(_ e: Exchange) {
-        guard let p = e.point, let s = e.seen else { return }
+        var all = e.places
+        if all.count > 1 { for i in all.indices { all[i].told = voice.spoken(all[i].told) } }
+        guard !all.isEmpty, let s = e.seen else { return }
         let begun = watcher.epoch, mine = pointing
+        let places = all
+        func wanted() -> Bool { watcher.epoch == begun && pointing == mine && !eyes.working }
         Task {
-            let at = await watcher.find(p, in: s)
-            guard watcher.epoch == begun, pointing == mine, !eyes.working else { return }
-            guard let at else {
-                let known = await s.exact(p) != nil
-                guard watcher.epoch == begun, pointing == mine else { return }
-                voice.say(known ? "The screen has changed since, so the place is not marked. Ask again." : App.unread(p)); return
-            }
-            let q = NSPoint(x: at.x, y: (NSScreen.screens.first?.frame.height ?? 0) - at.y)
-            if let v = NSScreen.screens.first(where: { NSMouseInRect(q, $0.frame, false) })?.visibleFrame {
-                if bar.isVisible, let to = Pointer.aside(bar.frame, from: q, in: v), to != bar.frame.origin {
-                    barTop = NSPoint(x: to.x + bar.frame.width / 2, y: to.y + bar.frame.height); bar.setFrameOrigin(to)
+            var tour = Tour(places), up = false, any = false, lost: Point?
+            while wanted() {
+                if up, !pointer.visible { return }                      // a click or a scroll took the ring away
+                if places.count > 1, voice.silenced { pointer.hide(); return }
+                if let i = tour.next(reading: voice.reading, clip: voice.clip, now: Date()) {
+                    let p = places[i], at = await watcher.find(p, in: s)
+                    guard wanted(), !(up && !pointer.visible) else { return }
+                    if let at {
+                        ring(at, places.count > 1 ? "\(i + 1) of \(places.count)" + (p.label.isEmpty ? "" : ": " + p.label) : p.label, more: !tour.over)
+                        up = true; any = true; tour.shown(Date())
+                    } else { lost = p; pointer.hide(); up = false }     // not the last place's ring while this one is told
                 }
-                if panel.isVisible, let to = Pointer.aside(panel.frame, from: q, in: v), to != panel.frame.origin { panel.setFrameOrigin(to) }
+                if tour.over { break }
+                try? await Task.sleep(for: .milliseconds(80))
             }
-            pointer.show(at, label: p.label, shared: panel.inScreenshots)
+            guard wanted(), !any, let lost else { return }
+            let known = await s.exact(lost) != nil
+            guard wanted() else { return }
+            voice.say(known ? "The screen has changed since, so the place is not marked. Ask again." : App.unread(lost))
         }
+    }
+    private func ring(_ at: CGPoint, _ label: String, more: Bool) {
+        let q = NSPoint(x: at.x, y: (NSScreen.screens.first?.frame.height ?? 0) - at.y)
+        if let v = NSScreen.screens.first(where: { NSMouseInRect(q, $0.frame, false) })?.visibleFrame {
+            if bar.isVisible, let to = Pointer.aside(bar.frame, from: q, in: v), to != bar.frame.origin {
+                barTop = NSPoint(x: to.x + bar.frame.width / 2, y: to.y + bar.frame.height); bar.setFrameOrigin(to)
+            }
+            if panel.isVisible, let to = Pointer.aside(panel.frame, from: q, in: v), to != panel.frame.origin { panel.setFrameOrigin(to) }
+        }
+        pointer.show(at, label: label, shared: panel.inScreenshots, more: more)
     }
 
     private static func unread(_ p: Point) -> String { "“\(p.label.prefix(40))” could not be found on the screen, so nothing is marked." }

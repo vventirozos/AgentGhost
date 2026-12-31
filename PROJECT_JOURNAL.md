@@ -65598,3 +65598,14 @@ Open: formulas stay raw; the text after a landscape page starts a new page.
 - The menu's switch covered the question box, its large picture, the file window and the ring. `App.screenshots` now sets the panel and the voice bar too. Settings stays out; off at each start, as before.
 - `Voice.clearScreen` empties what the window shows and keeps `history` and `session`. Not while a request runs. A version that also deleted the session on the agent was dropped on the operator's word.
 - Second reader: no major fault, five small ones, fixed: a footer note that was untrue without an answer, "No reply yet." after Clear, a ring already drawn did not follow the switch (it goes now), two weak checks. Which windows the menu passes to `App.share`, and a real screenshot, are not covered by a test.
+
+## §5BZ — Mac app 0.6: several places, one after another, and the lean to the right (operator 12-31: "ask it to point at the differences", "maybe it's better if it's one at the time in sequence?")
+
+- **Test:** an invented harbour drawn twice, six known changes, 2290 × 1010. Muse named 6 of 6 each time. Rings on the thing: 10 of 18 with all in one answer, 6 of 9 with one question each (5 to 13 s each), 2 of 4 with a second, enlarged look. So asking one at a time is no better aim; showing one at a time is easier to follow.
+- **The cause was the picture's shape.** Dots at random places: 29 and 9 thousandths too far right at 2290 × 1010, 6 and 2 at 2347 × 1320 (16:9), about 0.5 at 1440 × 900, 1000 × 2200 and 1900 × 1000. With an empty strip below up to 16:10: 0.2 to 0.5. The harbour: 16 of 18, then 6 of 6 through the app's own code. Why the model does it is not known.
+- Evenly spaced dots gave an error of exactly 0: it had guessed the pattern. Use random places.
+- **Wording:** a line after each sentence, "only if I ask you to point at or show several things". Rings nobody asked for: the same questions as with the old wording (3 of 4 about a value in a table); "is anything unpaid?" now gives four.
+- `FakeAgent` matched turn names without the probe prefix: one check failed whenever GHOST_SCREEN_ORIGIN was set.
+- **Second reader:** 14 findings, 4 major: a place line in the middle could cut off the reading (marks before it were already handed over: `Point.soFar`), no rings when the speech service is down, an older search drew over a newer ring, the first rings are skipped when the reading is ahead of the end of the answer. The last one is left: the agent hands the text over within about half a second.
+- **The fixes were read again:** two more major ones, both in taking the lines out of the text (blank lines were collapsed, which changed text already read; two places on one line swallowed what stood between them), and four small ones. Fixed, with checks that feed such replies letter by letter.
+- Open: two identical pictures side by side got no answer within 60 s and 40 s; not looked into.

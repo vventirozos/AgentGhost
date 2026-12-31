@@ -419,7 +419,7 @@ final class Voice: ObservableObject {
         let was = idle, listened = state == .listening || state == .hearing
         dictate = nil; dictating = false; failTone = false
         rules?.call("forget")
-        if was { recent = false; note = ""; open = false; refresh(); return }      // only the bar is left: it goes
+        if was { unpoint(); recent = false; note = ""; open = false; refresh(); return }      // only the bar is left: it goes
         if speaking { voiced = false; hush() } else if listened { rules?.call("drop") } else if working { cancel() }
         note = ""; refresh()
     }
@@ -447,6 +447,14 @@ final class Voice: ObservableObject {
         if went { note = "" } else { withScreen = true; say("What do you want to know about your screen?") }
         askFocus += 1; refresh()
     }
+    /// What the loudspeaker says now, for the ring that goes with it: "" before the first word; nil when nothing is read.
+    var reading: String? { speaking ? speaker.current : nil }
+    /// The owner ended the reading.
+    var silenced: Bool { speak && !voiced && !broke }
+    private var broke = false                           // the speech service did not answer
+    var clip: Int { speaker.clips }
+    /// A sentence as the voice says it ("5 → 6" is read "5 to 6").
+    func spoken(_ t: String) -> String { rules?.speech(t, first: false, final: true).chunks.joined(separator: " ") ?? t }
     /// One sentence read aloud on request (an answer about the screen).
     func readAloud(_ t: String) { hush(); reply = ""; aside = true; open = false; speakText(rules?.speech(t, first: false, final: true).chunks ?? [], always: true) }
 
@@ -494,7 +502,7 @@ final class Voice: ObservableObject {
             "lastReply": word { [weak self] in self?.lastReply ?? "" },
             "began": moment, "send": asked { [weak self] t, eyes in guard let self else { return }; self.send(t, spoken: !self.typing, eyes: eyes) }, "add": asked { [weak self] t, eyes in guard let self else { return }; self.byVoice = !self.typing; self.add(t, eyes: eyes) },
             "note": take { [weak self] t in self?.say(t) },
-            "cancel": on { [weak self] in self?.cancel() }, "hush": on { [weak self] in self?.hush() },
+            "cancel": on { [weak self] in self?.cancel() }, "hush": on { [weak self] in if self?.working == false { self?.voiced = false }; self?.hush() },
             "mute": on { [weak self] in guard let self, self.working, self.speaker.busy || self.fetching > 0 || !self.text.isEmpty else { return }; self.cut = true; self.pending = "" },
             "silence": on { [weak self] in self?.voiced = false; self?.pending = "" },
             "dictating": flag { [weak self] in self?.dictate != nil },
@@ -574,7 +582,7 @@ final class Voice: ObservableObject {
         if !said.isEmpty, !answer.isEmpty { past.append(Turn(said: said, answer: answer)); if past.count > 12 { past.removeFirst() } }
         aside = false; byVoice = spoken; failTone = false; began = Date().timeIntervalSince1970
         working = true; said = t; reply = ""; step = ""; text = ""; pending = ""; first = false; read = false; task = ""; turnID = ""; note = ""
-        voiced = speak; cut = false; held = false; added = 0; answer = ""; recent = false
+        voiced = speak; broke = false; cut = false; held = false; added = 0; answer = ""; recent = false
     }
     /// A question about the screen: the question box's way, private, with a picture of now, and the answer read aloud.
     private func see(_ t: String, _ eyes: Chat, follow: Bool, spoken: Bool) {
@@ -719,7 +727,7 @@ final class Voice: ObservableObject {
                 fetching = max(0, fetching - 1)
                 if let wav, speaker.say(wav, text: c) { read = true; trace?.append("read: " + c) } else if wav == nil {
                     // what waits behind this one is not read either (a new number: no line in the queue is the current one)
-                    speechTurn += 1; voiced = false; pending = ""; fetching = 0
+                    speechTurn += 1; voiced = false; broke = true; pending = ""; fetching = 0
                     say("The voice did not work, so the rest is not read."); refresh(); return
                 }
                 refresh()

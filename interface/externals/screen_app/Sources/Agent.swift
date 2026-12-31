@@ -19,7 +19,15 @@ struct Exchange: Identifiable {
     var aloud = false                   // asked by voice: the answer is read to the owner
     static let short = "\n\n(I said this aloud and your answer is read to me: a few short sentences, no lists or tables.)"
 
-    var point: Point? { points ? Point.find(answer).map { var p = $0; p.asked = Point.word(question); return p } : nil }
+    /// The places it names, in its order, as fractions of the picture (without the strip the model got below it).
+    var places: [Point] {
+        guard points else { return [] }
+        var all = Point.all(answer).compactMap { p in let y = p.y * (seen?.tall ?? 1); return y > 1 ? nil : Point(x: p.x, y: y, label: p.label, row: p.row, told: p.told) }
+        if all.count == 1 { all[0].asked = Point.word(question); all[0].told = "" }
+        return all
+    }
+    var showing = 0                     // which of them the question box shows
+    var point: Point? { let p = places; return p.isEmpty ? nil : p[min(max(showing, 0), p.count - 1)] }
     /// The answer as the owner reads it.
     var shown: String {
         guard points else { return answer }
@@ -50,7 +58,7 @@ enum Wire {
         var room = maxPictures, bytes = maxPictureBytes
         var withPictures = Set<UUID>()
         for e in chat.reversed() where !e.shots.isEmpty && !(e.done && e.answer.isEmpty) {
-            let b = e.shots.reduce(0) { $0 + $1.shot.jpeg.count }
+            let b = e.shots.reduce(0) { $0 + ($1.shot.sent ?? $1.shot.jpeg).count }
             if !withPictures.isEmpty && (e.shots.count > room || b > bytes) { break }     // the newest always go
             room -= e.shots.count; bytes -= b
             withPictures.insert(e.id)
