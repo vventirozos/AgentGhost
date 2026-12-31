@@ -746,6 +746,7 @@ def test_the_dashboard_reader_takes_a_stopped_stream_as_not_a_whole_reply():
     src = (_DASH / "live.js").read_text(encoding="utf-8")
     imp = re.search(r"import \{ _httpError \} from '\./shared\.js\?v=\d+';", src).group(0)
     assert src.count(imp) == 1
+    src = re.sub(r"import \{ ME \} from '\./feed\.js\?v=\d+';", "const ME = 'me';", src)
     body = """
 const run = async (s) => { const got = []; const on = {progress(){}, retract(){}, unparsed(){}, text(t){ got.push(t); }, error(e){ got.push('ERR ' + e); }};
   return [await readStream(new Response(s), on), got]; };

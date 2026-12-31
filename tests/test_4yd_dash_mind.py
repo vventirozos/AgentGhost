@@ -27,7 +27,8 @@ needs_node = pytest.mark.skipif(_node is None, reason="node is not installed")
 
 
 def _js(body):
-    src = re.sub(r"import \{ _httpError \} from '\./shared\.js\?v=\d+';", "const _httpError = async (r) => new Error('HTTP ' + r.status);", (DASH / "live.js").read_text())
+    src = re.sub(r"import \{ _httpError \} from '\./shared\.js\?v=\d+';", "const _httpError = async (r) => new Error('HTTP ' + r.status), ME = 'me';", (DASH / "live.js").read_text())
+    src = re.sub(r"import \{ ME \} from '\./feed\.js\?v=\d+';", "", src)
     assert "import {" not in src
     r = subprocess.run([_node, "--input-type=module", "-e", src + "\n" + body], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr[:2000]

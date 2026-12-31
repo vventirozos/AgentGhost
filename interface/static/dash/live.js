@@ -1,6 +1,7 @@
 // The dashboard's line to the agent: which cube a tool belongs to, the steps of a turn, and the reply stream.
 // No page code here; tests/test_interface_dash.py runs this file under node.
-import { _httpError } from './shared.js?v=7';
+import { ME } from './feed.js?v=1';
+import { _httpError } from './shared.js?v=8';
 
 /** Every registered tool -> its cube (a test walks the agent's tool list). */
 export const CUBE = {
@@ -117,7 +118,7 @@ export async function readStream(response, on, quietMs = QUIET_MS) {
     if (g.labelable === false) on.unlabelable?.();      // a system answer: no turn behind it to label
     if (g.reasoning_unparsed === true) on.unparsed();
     if (g.retract === true) return on.retract();
-    if (g.stopped === true) { stopped = true; return; }
+    if (g.stopped === true) { stopped = true; on.stopped?.(); return; }
     if (g.usage) { on.usage?.(g.usage); return; }
     if (g.progress) return on.progress(g.progress);
     const t = j.choices?.[0]?.delta?.content || j.message?.content;
@@ -144,19 +145,22 @@ export async function readStream(response, on, quietMs = QUIET_MS) {
 }
 
 /** Every call carries the key the server put in the page; it goes to this origin only. */
-export const call = (url, init = {}) => fetch(url, { ...init, headers: { ...init.headers, 'X-Ghost-Key': globalThis.GHOST_API_KEY || '' } });
+export const call = (url, init = {}) => fetch(url, { ...init, headers: { ...init.headers, 'X-Ghost-Key': globalThis.GHOST_API_KEY || '', 'X-Ghost-Client': ME } });
 const post = (url, body) => call(url, body === undefined ? { method: 'POST' } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 const ok = async (r) => { if (!r.ok) throw await _httpError(r); return r; };
 /** The marks of a request sent as a channel member, not as the owner: the agent then recalls and keeps nothing of the
  *  owner's for it, and gives it only search and pictures. On the chat request only: the web server's own routes refuse a member. */
 export const MEMBER = { 'X-Ghost-Requester': 'member', 'X-Ghost-Member': 'dash' };
 export const api = {
-  chat: async (messages, session_id, effort, member) => ok(await call('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(member ? MEMBER : {}) }, body: JSON.stringify({ messages, session_id, stream: true, step_results: true, ...(effort ? { reasoning_effort: effort } : {}) }) })),
+  // `live`: for the other windows on this conversation ({n: messages before the question, cut: the question it replaces})
+  chat: async (messages, session_id, effort, member, live) => ok(await call('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(member ? MEMBER : {}) }, body: JSON.stringify({ messages, session_id, live, stream: true, step_results: true, ...(effort ? { reasoning_effort: effort } : {}) }) })),
   resume: async (task) => { const c = new AbortController(), t = setTimeout(() => c.abort(), 20000); try { return await ok(await call(`/api/chat/resume/${encodeURIComponent(task)}?offset=0`, { signal: c.signal })); } finally { clearTimeout(t); } },      // the time is for the answer to begin
   state: async (task) => (await ok(await call(`/api/chat/task/${encodeURIComponent(task)}/state`, { signal: AbortSignal.timeout(15000) }))).json(),
   // 404: the web server no longer has the request, so it has finished ({finished: true})
   stop: async (task) => { const r = await post(`/api/chat/cancel/${encodeURIComponent(task)}`); return r.status === 404 ? { finished: true } : (await ok(r)).json(); },
   ack: (task) => post(`/api/chat/ack/${encodeURIComponent(task)}`).catch(() => {}),
+  // the one current conversation; the answer names it ({current})
+  lead: async (session_id, only_if_unset) => (await ok(await post('/api/live/current', { session_id, only_if_unset }))).json(),
   session: async (id, ms) => { const r = await call(`/api/sessions/${encodeURIComponent(id)}`, ms ? { signal: AbortSignal.timeout(ms) } : {}); return r.status === 404 ? null : (await ok(r)).json(); },
   // a message for the request that is running; the agent answers what it did with it ({path: inject|status|cancel|queue})
   inbox: async (session_id, text) => (await ok(await call('/api/turn/inbox', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session_id, text }), signal: AbortSignal.timeout(35000) }))).json(),

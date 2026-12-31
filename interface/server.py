@@ -69,10 +69,12 @@ def _env_num(name: str, default, cast=float):
 
 try:
     # Runtime: uvicorn runs with cwd=interface/, plain module on sys.path.
+    import live_feed
     import webpush_notify
     import voice
 except ModuleNotFoundError:
     # Tests import this file as `interface.server` from the repo root.
+    from interface import live_feed
     from interface import webpush_notify
     from interface import voice
 
@@ -937,6 +939,7 @@ _CALLER_RULES = {(_m, _p if _p.startswith("/") else "/api/" + _p): _rule for (_m
     ("POST", "chat/ack/{task_id}"): _PROBE_OWN_TASK,
     ("GET", "chat/task/{task_id}/state"): _PROBE_OWN_TASK,
     ("POST", "chat/cancel/{task_id}"): _PROBE_OWN_TASK,
+    ("POST", "live/current"): _PROBE_TOO,         # a probe moves only the probes' own feed
     ("GET", "push/vapid"): _PROBE_TOO,            # a public key
     ("POST", "push/subscribe"): _OWNER_ONLY,
     ("POST", "push/unsubscribe"): _OWNER_ONLY,
@@ -1465,6 +1468,12 @@ async def get_sw():
         _render_sw(), media_type="application/javascript",
         headers={"Cache-Control": "no-cache, must-revalidate"})
 
+@app.websocket("/live")
+async def live_socket(websocket: WebSocket):
+    """The live feed (live_feed.py). The key comes in the first frame, never in the address."""
+    await live_feed.serve(websocket, _key_matches, active_chat_tasks)
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket, key: str | None = None):
     # Gate the live log stream exactly like the `/` UI. The log carries tool
@@ -1571,6 +1580,7 @@ def _enforce_active_task_cap() -> None:
         ev = t.get("new_data_event")
         if ev is not None:
             ev.set()
+        live_feed.ended(t)                  # a worker cancelled before its first step never says so
         active_chat_tasks.pop(tid, None)
         overflow -= 1
     logger.warning("active chat tasks hit the hard cap (%d) — evicted to %d",
@@ -2074,6 +2084,7 @@ async def chat_proxy(request: Request):
             _progress["X-Ghost-Results"] = "1"
         _probe = _probe_headers(request.headers)
         _sid = body.get("session_id")
+        _marks = live_feed.ask_marks(body.pop("live", None))      # §5CB: for the other windows; never the agent's
 
         if is_streaming:
             task_id = str(uuid.uuid4())
@@ -2106,6 +2117,15 @@ async def chat_proxy(request: Request):
                 **_progress,                  # §4UT: the page shows the agent's steps
                 **_effort,
                 "X-Request-ID": request_id})
+            # §5CB: a member's request, one about a screenshot and one outside any conversation are nobody
+            # else's to see. A window that did not know that another one just asked is told so, once: two
+            # requests of one conversation side by side would leave each window with a different order.
+            _by = live_feed.client_name(request.headers.get("X-Ghost-Client"))
+            _shown = (isinstance(_sid, str) and live_feed._SID.fullmatch(_sid)
+                      and _caller_kind(request.headers) != "member" and not _mark(request.headers, "X-Ghost-Screen"))
+            if _shown and _by and (_other := live_feed.busy_with(active_chat_tasks, _sid, bool(_probe))):
+                return JSONResponse({"error": "Another window is asking in this conversation.", "running": _other},
+                                    status_code=409)
             _enforce_active_task_cap()   # BEFORE inserting, not 60s later
             active_chat_tasks[task_id] = {
                 "request_id": request_id,
@@ -2123,6 +2143,8 @@ async def chat_proxy(request: Request):
                 "new_data_event": asyncio.Event(),
                 "background_task": None
             }
+            if _shown:
+                live_feed.began(task_id, active_chat_tasks[task_id], _sid, live_feed.question(body), _marks, _by)
 
             async def background_stream_worker(t_id, payload):
                 client = _get_http_client()  # reuse pooled client
@@ -2228,6 +2250,7 @@ async def chat_proxy(request: Request):
                 finally:
                     t["finished_at"] = time.time()
                     t["new_data_event"].set()
+                    live_feed.ended(t)
                     # Reply-ready push: fires after the grace window unless
                     # live page JS acked delivery (locked phones can't).
                     # The task itself is handed over: an eviction inside the grace must not lose the push.
@@ -2519,6 +2542,7 @@ async def _finish_stopped_task(task: dict, verdict: "dict | None") -> None:
     ev = task.get("new_data_event")
     if ev is not None:
         ev.set()
+    live_feed.ended(task)
 
 
 @app.post("/api/chat/cancel/{task_id}", dependencies=[Depends(verify_interface_key)])
@@ -2998,8 +3022,11 @@ async def sessions_get_proxy(request: Request, session_id: str):
 
 @app.delete("/api/sessions/{session_id}", dependencies=[Depends(verify_interface_key)])
 async def sessions_delete_proxy(request: Request, session_id: str):
-    return await _proxy_agent_api(
+    resp = await _proxy_agent_api(
         request, "DELETE", f"/api/sessions/{quote(_safe_session_id(session_id), safe='')}")
+    if resp.status_code < 300 or resp.status_code == 404:
+        _tell(request, "cleared", sid=session_id)
+    return resp
 
 # ── Interface-local health + TLS expiry (2026-09-11) ──────────────────
 # /api/health is a pure passthrough to the agent, so the UI could not tell
@@ -3179,13 +3206,59 @@ async def _note_inbox_stop(request: Request, resp) -> None:
 async def turn_inbox_proxy(request: Request):
     resp = await _proxy_agent_api(request, "POST", "/api/turn/inbox")
     await _note_inbox_stop(request, resp)
+    asked, answer = await _asked_and_answered(request, resp)
+    if answer.get("path") == "inject" and isinstance(asked.get("text"), str):
+        busy = live_feed.busy_with(active_chat_tasks, asked.get("session_id"), _is_probe(request.headers))
+        if busy:
+            _tell(request, "added", task=busy["task"], sid=busy["sid"], text=asked["text"])
     return resp
+
+
+async def _asked_and_answered(request: Request, resp) -> "tuple[dict, dict]":
+    """The JSON of a proxied request and of the agent's answer to it; {} for what is not an object."""
+    out = []
+    for raw in (await request.body(), bytes(resp.body or b"")):
+        try:
+            d = json.loads(raw or b"{}")
+        except ValueError:
+            d = {}
+        out.append(d if isinstance(d, dict) else {})
+    return out[0], out[1] if resp.status_code < 300 else {}
+
+
+def _tell(request: Request, kind: str, **fields) -> None:
+    """One event to the other windows of whoever asked (§5CB). A member's requests are told to nobody."""
+    who = _caller_kind(request.headers)
+    if who != "member":
+        live_feed.feed(who == "probe").tell(kind, live_feed.client_name(request.headers.get("X-Ghost-Client")), **fields)
+
+
+@app.post("/api/live/current", dependencies=[Depends(verify_interface_key)])
+async def live_current(request: Request):
+    """The one current conversation: "New" in any window moves every window that follows it. Refused while a
+    request runs in it (nobody is pulled away from a reply). `only_if_unset`: the first window ever."""
+    body = await _parse_json_body(request)
+    sid = _safe_session_id(body.get("session_id") if isinstance(body, dict) else "")
+    probe = _is_probe(request.headers)
+    feed = live_feed.feed(probe)
+    if feed.current and body.get("only_if_unset") is True:
+        return {"current": feed.current}
+    if feed.current != sid and live_feed.busy_with(active_chat_tasks, feed.current, probe):
+        return JSONResponse({"error": "Ghost is working in the current conversation.", "current": feed.current}, status_code=409)
+    feed.move(sid, live_feed.client_name(request.headers.get("X-Ghost-Client")))
+    return {"current": sid}
 
 @app.post("/api/turn/inbox/leftovers", dependencies=[Depends(verify_interface_key)])
 async def turn_inbox_leftovers_proxy(request: Request):
     """Messages the turn accepted but never read — the page sends them as
     normal messages after the reply."""
-    return await _proxy_agent_api(request, "POST", "/api/turn/inbox/leftovers")
+    resp = await _proxy_agent_api(request, "POST", "/api/turn/inbox/leftovers")
+    asked, answer = await _asked_and_answered(request, resp)
+    texts = answer.get("messages")
+    texts = [t for t in texts if isinstance(t, str)] if isinstance(texts, list) else []
+    if texts and isinstance(asked.get("session_id"), str):
+        _tell(request, "handed", sid=asked["session_id"], texts=texts)       # one window holds them now
+    return resp
 
 @app.post("/api/turn/interrupt", dependencies=[Depends(verify_interface_key)])
 async def turn_interrupt_proxy(request: Request):

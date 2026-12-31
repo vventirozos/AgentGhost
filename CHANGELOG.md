@@ -8,6 +8,12 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-31 — The same conversation in every dashboard window, live
+
+- Open the dashboard on the laptop and on the phone: both show the same conversation, and a question asked in one appears in the other with its steps and its reply as it is written. Stop, messages added during a reply, and `/clear` work across windows too. (§5CB)
+- "New chat" moves every window to the new conversation, except one where you are typing. Opening an older conversation moves only that window.
+- Only the window you asked in reads the reply aloud. If two windows ask at the same moment, the second message waits and goes out after the first reply.
+
 ## 2026-12-31 — One web page: the dashboard
 
 - The old web page is gone. Its address now opens the dashboard, so old bookmarks, home-screen icons and alerts keep working. A runnable copy is kept outside the project, and its last state is the git tag `classic-web-final`. (§5CB)

@@ -100,6 +100,19 @@
     <li><strong><code>/ws</code> stays</strong>: the ClockworkPi reads the live log from it.</li>
     <li><strong>The animated face</strong> (<code>matrix_graph.js</code>, <code>temperament.js</code>) lives on in the ClockworkPi's <code>webface/</code>; those files are the originals now.</li>
   </ul>
+  <h2 id="live">The live feed <span class="tag">2026-12-31 &sect;5CB</span></h2>
+  <p>Every window of the owner that shows the same conversation shows the same things as they happen: questions, steps, the reply as it is written, added messages, Stop, <code>/clear</code>. Code: <code>interface/live_feed.py</code> (server), <code>dash/feed.js</code> and the section "the other windows" in <code>dash/ui.js</code> (page). The agent is not involved.</p>
+  <ul>
+    <li><strong>The socket</strong> is <code>/live</code>. The first frame is <code>{key, client}</code>; <code>client</code> is a name the page makes at each load and also sends as <code>X-Ghost-Client</code>. The answer is <code>hello</code> (the current conversation, the requests that run), then one event each: <code>turn</code>, <code>ended</code>, <code>added</code>, <code>handed</code>, <code>cleared</code>, <code>current</code>. A window sends <code>ping</code> every 25 s, and <code>look</code> after it opened another conversation (answer: <code>running</code>). Close codes: 4401 wrong key, 4400 no first frame, 4408 more than 64 events behind, 4429 more than 32 windows, or 16 sockets that have not sent a key yet.</li>
+    <li><strong>No event carries a reply.</strong> A window reads it from <code>/api/chat/resume/{task}</code>, as after a reload. It is not read aloud there, sends no acknowledgement and shows no notice: only the window that asked does. A hidden page opens no stream; it catches up when it is seen.</li>
+    <li><strong>Nothing is replayed.</strong> After a gap, or when a request came and went while the window was busy, the page fetches the agent's copy and draws it when that has more. What waits, is being written or is read aloud stays. <code>hello</code> also says when each conversation was last cleared, so a clear is not missed; a conversation the agent no longer has for another reason stays on the screen.</li>
+    <li><strong>The current conversation</strong> is kept in <code>~/Data/AI/.ghost_live.json</code> (<code>GHOST_LIVE_FILE</code>) and moved by <code>POST /api/live/current {session_id, only_if_unset}</code>. New chat moves every window that follows it, except one where somebody is writing. An older conversation opened from the list moves only that window. 409 while a request runs in the current one.</li>
+    <li><strong>Two windows that ask at once:</strong> the second <code>/api/chat</code> with an <code>X-Ghost-Client</code> gets 409 and the running request; its message waits and goes out after the reply. A caller without that header (the CLI, the Mac app's voice) is never refused.</li>
+    <li><strong>The <code>live</code> field</strong> of a chat body (<code>{n, cut}</code>: messages before the question, the question it replaces) is for the other windows. The server removes it.</li>
+    <li><strong>Told to nobody:</strong> a member's requests, questions about a screenshot (<code>X-Ghost-Screen</code>), and requests without a valid <code>session_id</code>. Requests marked as a probe's have a feed of their own.</li>
+    <li>Without the socket the page works as one window alone.</li>
+  </ul>
+  <p>Tests: <code>tests/test_5cb_live.py</code> (two real windows against the real web server), <code>tests/test_5cb_live_server.py</code>.</p>
   <h2 id="queued">Messages sent while a turn runs (§4RZ)</h2>
   <p>On in production (the agent's <code>GHOST_QUEUED_MESSAGES=1</code>). Enter while this tab's turn streams posts the
   text to <code>/api/turn/inbox</code> instead of <code>/api/chat</code>, and the agent answers with the path it took:

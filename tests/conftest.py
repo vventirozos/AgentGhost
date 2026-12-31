@@ -68,6 +68,9 @@ for _live_var, _live_default in (
          os.path.join(_LIVE_ISOLATION_DIR, "push_subs.json")),
         ("GHOST_VAPID_FILE",
          os.path.join(_LIVE_ISOLATION_DIR, "vapid.json")),
+        # §5CB: which conversation is the current one, on every window of the owner
+        ("GHOST_LIVE_FILE",
+         os.path.join(_LIVE_ISOLATION_DIR, "live.json")),
         # §4OM: free-form graph writes are OFF in production (operator "A");
         # the writers' own logic stays pinned by the legacy tests, so the suite
         # turns them on — tests/test_4om_memory.py pins the production default.

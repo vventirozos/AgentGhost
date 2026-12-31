@@ -393,6 +393,7 @@ async function _httpError(response, prefix) {
     if (!msg) msg = `HTTP ${response.status}`;
     const err = new Error(prefix ? `${prefix}: ${msg}` : msg);
     err.status = response.status;
+    if (body && body.running) err.running = body.running;      // another window's request in this conversation (§5CB)
     return err;
 }
 
