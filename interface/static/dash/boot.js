@@ -3,19 +3,20 @@
 const note = (text) => { const n = document.getElementById('nogl'); n.textContent = text; n.className = 'note'; n.hidden = false; };
 // The key first (key.js). A page the server sent without one, in a browser that has none stored, says how to
 // open it and loads nothing else: no module that calls the API is even imported.
-import { VIEW } from './dom.js?v=4';
+import { VIEW } from './dom.js?v=5';
 import { apiKey, ensureManifest, keyMissing, showKeyNeeded } from '../key.js?v=1.1';
+const TEXT = VIEW === 'chat' || VIEW === 'reply';
 apiKey();
 if (keyMissing()) {
   showKeyNeeded(); window.__ready = true;      // the page is as far as it goes: not the "did not start" note
 } else try {
   if (VIEW) document.body.classList.add('only', 'only-' + VIEW); else ensureManifest();
-  if (VIEW === 'chat') await plain();
-  else await import('./stage.js?v=64');
+  if (TEXT) await plain();
+  else await import('./stage.js?v=65');
 } catch (e) {
   console.error(e);
   if (window.__dashUI) note('The 3D scene stopped: ' + (e?.message || e) + '.');      // the chat had started already
-  else if (VIEW === 'chat') note('The page could not start: ' + (e?.message || e) + '.');
+  else if (TEXT) note('The page could not start: ' + (e?.message || e) + '.');
   else try {
     await plain();
     note('The 3D scene could not start (' + (e?.message || e) + '), so the page runs without it.');
@@ -23,10 +24,10 @@ if (keyMissing()) {
 }
 // The page without the scene. In the app's chat window the conversation is always shown.
 async function plain() {
-  const { initUI } = await import('./ui.js?v=56');
+  const { initUI } = await import('./ui.js?v=57');
   const TOOLS = ['Web Search', 'Browser', 'Dark Web', 'Knowledge Base', 'Memory', 'Vision', 'Image Generation', 'Files', 'Projects', 'Tasks', 'System', 'Code Sandbox'];
   const COLOR = ['#3d9bff', '#5b6cff', '#9a5cff', '#d64dff', '#ff4fd2', '#ff4f93', '#ff4a36', '#ff9430', '#ffd52e', '#a6f03a', '#3cea74', '#2cebe8'];
-  const always = VIEW === 'chat'; let reading = false;
+  const always = TEXT; let reading = false;
   const ui = initUI({ calm: true, id: (n) => TOOLS.indexOf(n), name: (i) => TOOLS[i], color: (n) => COLOR[Math.max(0, TOOLS.indexOf(n))], ink: () => '#ff1238', W: () => innerWidth, H: () => innerHeight,
     reading: () => reading, read: (v) => { reading = v || always; document.body.classList.toggle('reading', reading); },
     core: () => ({ x: innerWidth / 2 - 80, y: innerHeight / 2 - 150, w: 160, h: 160 }), start() {}, stop() {}, think() {}, voice() {} });

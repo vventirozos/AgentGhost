@@ -2223,6 +2223,7 @@ async def chat_proxy(request: Request):
                             t["new_data_event"].set()
                         else:
                             t["upstream_ended"] = True
+                    await _stop_first(t)
                     t["done"] = True
                 except asyncio.CancelledError:
                     t["done"] = True
@@ -2246,6 +2247,7 @@ async def chat_proxy(request: Request):
                         # drops while closing is not a failed reply ("Failed" push, error frame)
                         logger.warning("chat relay ended: %s: %s", type(e).__name__, e)
                         t["error"] = _agent_away(e) or str(e) or f"{type(e).__name__} contacting the agent"
+                    await _stop_first(t)
                     t["done"] = True
                 finally:
                     t["finished_at"] = time.time()
@@ -2509,6 +2511,23 @@ async def _cancel_agent_turn(request_id: str, request=None) -> dict:
     data.setdefault("cancelled", False)
     data["status_code"] = resp.status_code
     return data
+
+
+async def _stop_first(task: dict) -> None:
+    """The reply's stream ended while a Stop waits for the agent's answer. The agent ends the stream before
+    it answers, so the answer comes first: without it every other reader was told "cut off"."""
+    asking = task.get("stop_asking")
+    if asking is None or task.get("cancelled"):
+        return
+    try:
+        verdict = await asyncio.wait_for(asyncio.shield(asking), STOP_DRAIN_GRACE_S)
+    except asyncio.CancelledError:
+        task["done"] = True
+        raise
+    except Exception:  # noqa: BLE001: no answer: it ends as it came
+        return
+    if isinstance(verdict, dict) and verdict.get("cancelled") is True:
+        task["cancelled"], task["stop_verdict"] = True, verdict
 
 
 async def _finish_stopped_task(task: dict, verdict: "dict | None") -> None:

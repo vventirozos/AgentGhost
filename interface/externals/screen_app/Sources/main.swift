@@ -111,6 +111,8 @@ final class App: NSObject, NSApplicationDelegate {
         chat.forgotten = { [weak self] in DispatchQueue.main.async { self.map { $0.panel.show(PanelView(chat: $0.chat)); $0.chat.focusTick += 1 } } }
         chat.pointAt = { [weak self] e, itself in self?.point(e, itself) }
         voice.eyes = eyes
+        voice.enlarge = { [weak self] i, c in self?.enlarge(i, c) }
+        files.enlarge = { [weak self] i, c in self?.enlarge(i, c) }
         voice.sight = { Settings.wholeScreen ? "Looking at the screen" : Watcher.front().map { "Looking at \($0.app)" } ?? "Looking at the screen" }
         eyes.pointAt = { [weak self] e, _ in self?.pointAside(e) }
         eyes.worksOn = { [weak self] in self?.voice.say(Chat.notStopped) }
@@ -408,11 +410,12 @@ final class App: NSObject, NSApplicationDelegate {
 
     private static func unread(_ p: Point) -> String { "“\(p.label.prefix(40))” could not be found on the screen, so nothing is marked." }
 
-    private func enlarge(_ s: Shot, _ caption: String, mark: Point? = nil) {
-        guard let img = s.image, let r = img.representations.first, let screen = panel.screen ?? NSScreen.main else { return }
+    private func enlarge(_ s: Shot, _ caption: String, mark: Point? = nil) { if let i = s.image { enlarge(i, caption, mark: mark) } }
+    private func enlarge(_ img: NSImage, _ caption: String, mark: Point? = nil) {
+        guard let r = img.representations.first, let screen = panel.screen ?? NSScreen.main else { return }
         enlarged?.close()
         let v = screen.visibleFrame, k = screen.backingScaleFactor
-        let size = CGSize(width: CGFloat(r.pixelsWide) / k, height: CGFloat(r.pixelsHigh) / k)
+        let size = CGSize(width: CGFloat(max(1, r.pixelsWide)) / k, height: CGFloat(max(1, r.pixelsHigh)) / k)
         let fit = min(1, v.width * 0.9 / size.width, v.height * 0.85 / size.height)
         let w = AskPanel(contentRect: NSRect(x: 0, y: 0, width: max(320, size.width * fit), height: max(200, size.height * fit)),
                          styleMask: [.nonactivatingPanel, .titled, .closable, .resizable], backing: .buffered, defer: false)

@@ -14,6 +14,13 @@ Entries before 2026-12-08 were written afterwards from that journal.
 - What you say to the app now belongs to the same conversation as the dashboard, live in both. Before, voice had a conversation of its own.
 - A PDF in a reply opens on the page, also on the dashboard. On a phone it is downloaded as before.
 
+## 2027-01-01 — Ghost AI 0.7.1: pictures and charts asked for by voice are shown
+
+- Asked by voice, a picture or a chart was made but shown nowhere when the Chat window was closed: the app's reply window could only draw text. It now shows what the dashboard shows: pictures, charts, tables, code and files, and it opens by itself when a reply has one. (§5CB)
+- A click on a picture enlarges it, a PDF opens in the Chat window, other files are saved in Downloads.
+- Dashboard: a window opened right after several quick questions showed them twice, and the same question asked twice could appear once. Both are fixed.
+- Stop pressed in one window could show "The reply was cut off" in the other. It says "Stopped here" now.
+
 ## 2026-12-31 — The same conversation in every dashboard window, live
 
 - Open the dashboard on the laptop and on the phone: both show the same conversation, and a question asked in one appears in the other with its steps and its reply as it is written. Stop, messages added during a reply, and `/clear` work across windows too. (§5CB)

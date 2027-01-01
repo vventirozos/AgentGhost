@@ -2,17 +2,21 @@ import AppKit
 import SwiftUI
 @preconcurrency import WebKit
 
-/// The app's two windows are the dashboard's own page (`/dash?view=…`): the conversation without the cloud, and the
-/// cloud alone. What the page can do, the window can do, with nothing built twice.
-enum PageKind: String { case chat, cloud }
+/// The app shows the dashboard's own page (`/dash?view=…`) in three places: the conversation without the cloud, the
+/// cloud alone, and only what was said, inside the voice window. What the page can show, they show, with nothing built twice.
+enum PageKind: String { case chat, cloud, reply }
 
 /// What the page tells the app (dash/dom.js: `app`).
 enum PageWord: Equatable {
-    case shows(String), reads(Bool), talk, quiet, chat
+    case shows(String), reads(Bool), talk, quiet, chat, tall(Double), picture(Data, String), pdf(String)
+    case gone                                       // (never from the page) it could not be opened
     static func parse(_ body: Any) -> PageWord? {
         guard let o = body as? [String: Any] else { return nil }
         if let s = o["sid"] as? String, PageWord.name(s) { return .shows(s) }
         if let r = o["reading"] as? Bool { return .reads(r) }
+        if let t = o["tall"] as? Double, t.isFinite, t >= 0 { return .tall(t) }
+        if let p = o["pdf"] as? String { return Media.own(p, base: nil).map { .pdf($0) } }
+        if let u = o["picture"] as? String, u.hasPrefix("data:"), u.utf8.count < Media.most * 2, let c = u.firstIndex(of: ","), let d = Data(base64Encoded: String(u[u.index(after: c)...])) { return .picture(d, o["name"] as? String ?? "Picture") }
         if o["talk"] as? Bool == true { return .talk }
         if o["quiet"] as? Bool == true { return .quiet }
         if o["chat"] as? Bool == true { return .chat }
@@ -24,7 +28,8 @@ enum PageWord: Equatable {
 
 /// The two windows, what they tell each other, and the voice part between them.
 @MainActor final class Pages {
-    private(set) var chat: PageWindow?, cloud: PageWindow?
+    private(set) var chat: PageWindow?, cloud: PageWindow?, reply: Page?      // reply: the page inside the voice window
+    private var reading: Set<PageKind> = [], document: String?               // document: a PDF for the chat window that is still opening
     private(set) var shows = ""                         // the conversation in the chat window
     private var sounded = false                         // the cloud was told of a sound
     private let voice: Voice
@@ -33,8 +38,11 @@ enum PageWord: Equatable {
     init(voice: Voice) {
         self.voice = voice; talk = { voice.talk() }
         voice.onTick = { [weak self] in self?.sound() }
-        voice.onHush = { [weak self] in self?.chat?.hush() }
-        voice.onStop = { [weak self] in (self?.chat ?? self?.cloud)?.stop() }
+        voice.onHush = { [weak self] in self?.chat?.hush(); self?.reply?.hush() }
+        voice.onStop = { [weak self] in (self?.chat ?? self?.cloud ?? self?.reply)?.stop() }
+        voice.onOpen = { [weak self] in self?.openReply() }
+        voice.onAsked = { [weak self] id in guard let self else { return }; if self.voice.open { self.openReply() }; self.reply?.follow(id) }
+        voice.onClear = { [weak self] in self?.reply?.wipe() }
     }
     /// The conversation. While it is open the app has a Dock icon and a place in ⌘Tab.
     func openChat() {
@@ -47,12 +55,21 @@ enum PageWord: Equatable {
         if cloud == nil { cloud = page(.cloud) }
         cloud?.window.orderFrontRegardless()
     }
+    /// The written reply is the page too. Made when the voice window is first opened, and kept: a page nobody sees asks for nothing.
+    private func openReply() {
+        guard let base = Settings.interfaceURL, !Settings.key.isEmpty, let url = VoiceWire.dashboard(base: base, key: Settings.key, view: .reply) else { dropReply(); return }
+        if let r = reply, r.url == url { return }
+        dropReply()
+        reply = Page(.reply, url: url, said: { [weak self] w in self?.told(.reply, w) })
+    }
+    private func dropReply() { reply?.end(); reply = nil; voice.page = nil; voice.pageTall = 0; reads(.reply, false) }
+    private func reads(_ kind: PageKind, _ on: Bool) { if on { reading.insert(kind) } else { reading.remove(kind) }; voice.pageReads = !reading.isEmpty }
     private func page(_ kind: PageKind) -> PageWindow? {
         guard let base = Settings.interfaceURL, !Settings.key.isEmpty, let url = VoiceWire.dashboard(base: base, key: Settings.key, view: kind) else { settings(); return nil }
         return PageWindow(kind, url: url, said: { [weak self] w in self?.told(kind, w) }, closed: { [weak self] in
             guard let self else { return }
             if kind == .cloud { self.cloud = nil; return }
-            self.chat = nil; self.shows = ""; self.voice.pageReads = false
+            self.chat = nil; self.shows = ""; self.document = nil; self.reads(.chat, false)
             NSApp.setActivationPolicy(.accessory)
         })
     }
@@ -60,9 +77,16 @@ enum PageWord: Equatable {
     private func told(_ kind: PageKind, _ w: PageWord) {
         heard(kind, w)
         switch (kind, w) {
-        case (.chat, .shows(let id)): shows = id; cloud?.follow(id)
+        case (.chat, .shows(let id)):
+            shows = id; cloud?.follow(id)
+            if let d = document { document = nil; chat?.pdf(d) }
+        case (.reply, .shows): voice.page = reply
+        case (.reply, .tall(let t)): voice.pageTall = t
+        case (.reply, .gone): dropReply()
+        case (.reply, .picture(let d, let n)): if let i = NSImage(data: d), i.isValid { voice.enlarge(i, n) }
+        case (.reply, .pdf(let p)): if let chat, !shows.isEmpty { openChat(); chat.pdf(p) } else { document = p; openChat() }
         case (.cloud, .shows(let id)): if !shows.isEmpty, id != shows { cloud?.follow(shows) }
-        case (.chat, .reads(let on)): voice.pageReads = on
+        case (.chat, .reads(let on)), (.reply, .reads(let on)): reads(kind, on)
         case (.chat, .talk): talk()
         case (.chat, .quiet): voice.quiet()
         case (.cloud, .chat): openChat()
@@ -77,41 +101,26 @@ enum PageWord: Equatable {
     }
 }
 
-/// One window with the page in it.
-@MainActor final class PageWindow: NSObject, NSWindowDelegate {
-    let kind: PageKind, window: NSWindow, web: WKWebView
-    private let guide: Guide, closed: () -> Void
-    init(_ kind: PageKind, url: URL, said: @escaping (PageWord) -> Void, closed: @escaping () -> Void) {
-        self.kind = kind; self.closed = closed
-        let chat = kind == .chat
+/// The page, and the way to talk to it.
+@MainActor class Page: NSObject {
+    let kind: PageKind, web: WKWebView, url: URL
+    private let guide: Guide
+    init(_ kind: PageKind, url: URL, said: @escaping (PageWord) -> Void) {
+        self.kind = kind; self.url = url
         // nothing of the page is written to disk: the key stays in the Keychain, and the page's own settings start as new at every opening
         let c = WKWebViewConfiguration(); c.websiteDataStore = .nonPersistent()
         c.mediaTypesRequiringUserActionForPlayback = []         // a reply is read aloud long after the click that asked for it
         c.preferences.isElementFullscreenEnabled = false
-        guide = Guide(home: url, said: said)
+        guide = Guide(home: url, said: said); guide.quiet = kind == .reply
         c.userContentController.add(guide, name: "ghost")
         // the checks of this app mark every request, also the page's, so that nothing of theirs counts as the owner's
-        if ProcessInfo.processInfo.environment["GHOST_SCREEN_ORIGIN"] == "probe" { c.userContentController.addUserScript(WKUserScript(source: PageWindow.probe, injectionTime: .atDocumentStart, forMainFrameOnly: true)) }
+        if ProcessInfo.processInfo.environment["GHOST_SCREEN_ORIGIN"] == "probe" { c.userContentController.addUserScript(WKUserScript(source: Page.probe, injectionTime: .atDocumentStart, forMainFrameOnly: true)) }
         web = WKWebView(frame: .zero, configuration: c)
+        // on a locked Mac no window counts as visible, and WebKit draws none of them: in a check they are drawn anyway
+        if ProcessInfo.processInfo.environment["GHOST_SCREEN_ORIGIN"] == "probe", web.responds(to: NSSelectorFromString("_setWindowOcclusionDetectionEnabled:")) { web.setValue(false, forKey: "windowOcclusionDetectionEnabled") }
         web.allowsBackForwardNavigationGestures = false; web.underPageBackgroundColor = NSColor(red: 0.05, green: 0.047, blue: 0.06, alpha: 1)
         web.navigationDelegate = guide; web.uiDelegate = guide
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: chat ? 760 : 300, height: chat ? 860 : 300), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         super.init()
-        window.title = chat ? "Ghost" : "Ghost cloud"; window.titleVisibility = chat ? .visible : .hidden; window.titlebarAppearsTransparent = true
-        window.isReleasedWhenClosed = false; window.isRestorable = false; window.tabbingMode = .disallowed
-        window.appearance = NSAppearance(named: .darkAqua); window.backgroundColor = web.underPageBackgroundColor
-        window.minSize = chat ? NSSize(width: 480, height: 480) : NSSize(width: 160, height: 160)
-        if !chat { window.level = .floating; window.standardWindowButton(.miniaturizeButton)?.isHidden = true; window.standardWindowButton(.zoomButton)?.isHidden = true }
-        let box = NSView(); window.contentView = box
-        web.translatesAutoresizingMaskIntoConstraints = false; box.addSubview(web)
-        // the page's own buttons are at its top: they start below the window's
-        NSLayoutConstraint.activate([web.leadingAnchor.constraint(equalTo: box.leadingAnchor), web.trailingAnchor.constraint(equalTo: box.trailingAnchor), web.bottomAnchor.constraint(equalTo: box.bottomAnchor),
-                                     web.topAnchor.constraint(equalTo: box.topAnchor, constant: chat ? 28 : 0)])
-        if !window.setFrameUsingName(kind.rawValue) {
-            if chat { window.center() } else if let v = NSScreen.main?.visibleFrame { window.setFrameTopLeftPoint(NSPoint(x: v.maxX - 320, y: v.maxY - 20)) }
-        }
-        window.setFrameAutosaveName(kind.rawValue)
-        window.delegate = self
         web.load(URLRequest(url: url))
     }
     private static let probe = """
@@ -119,14 +128,15 @@ enum PageWord: Equatable {
           window.fetch = (u, o = {}) => F(u, { ...o, headers: { ...o.headers, 'X-Ghost-Origin': 'probe' } });
           WebSocket.prototype.send = function (d) { try { const o = JSON.parse(d); if (o.key) { o.probe = true; d = JSON.stringify(o); } } catch {} return S.call(this, d); }; }
         """
-    func windowWillClose(_ n: Notification) { window.delegate = nil; end(); closed() }
     /// A closed window draws nothing and holds no line to the server.
-    private func end() {
+    func end() {
         web.configuration.userContentController.removeAllScriptMessageHandlers()
         web.stopLoading(); web.navigationDelegate = nil; web.uiDelegate = nil
         web.loadHTMLString("", baseURL: nil); web.removeFromSuperview()
     }
-    func front() { window.makeKeyAndOrderFront(nil) }
+    /// Clear: hides what it shows now. The conversation goes on.
+    func wipe() { run("wipe?.()") }
+    func pdf(_ path: String) { if let d = try? JSONSerialization.data(withJSONObject: [path]), let s = String(data: d, encoding: .utf8) { run("pdf?.(\(s)[0])") } }
     private func run(_ js: String) { web.evaluateJavaScript("window.__dash?." + js + "; 0", completionHandler: nil) }
     func follow(_ sid: String) { if PageWord.name(sid) { run("follow?.('\(sid)')") } }
     func hush() { run("hush?.()") }
@@ -138,6 +148,7 @@ enum PageWord: Equatable {
     /// The window stays on the dashboard: other sites open in the browser, and a page that can't be reached says so.
     @MainActor final class Guide: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
         let home: URL, said: (PageWord) -> Void
+        var quiet = false                                   // who shows it has something else to show when it can't be opened
         init(home: URL, said: @escaping (PageWord) -> Void = { _ in }) { self.home = home; self.said = said }
         static func outside(_ u: URL?, home: URL) -> Bool {
             guard let u, let s = u.scheme?.lowercased(), s == "http" || s == "https" || s == "mailto" else { return false }
@@ -186,6 +197,7 @@ enum PageWord: Equatable {
         private func failed(_ w: WKWebView, _ e: Error) {
             // 102: the navigation became a download
             guard (e as NSError).code != NSURLErrorCancelled, !((e as NSError).domain == "WebKitErrorDomain" && (e as NSError).code == 102) else { return }
+            if quiet { said(.gone); return }
             func esc(_ s: String) -> String { s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;") }
             let host = esc(home.host ?? "the dashboard")
             w.loadHTMLString("""
@@ -223,4 +235,33 @@ enum PageWord: Equatable {
             if let w = d.webView?.window { a.beginSheetModal(for: w) }
         }
     }
+}
+
+/// One window with the page in it.
+@MainActor final class PageWindow: Page, NSWindowDelegate {
+    let window: NSWindow
+    private let closed: () -> Void
+    init(_ kind: PageKind, url: URL, said: @escaping (PageWord) -> Void, closed: @escaping () -> Void) {
+        self.closed = closed
+        let chat = kind == .chat
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: chat ? 760 : 300, height: chat ? 860 : 300), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        super.init(kind, url: url, said: said)
+        window.title = chat ? "Ghost" : "Ghost cloud"; window.titleVisibility = chat ? .visible : .hidden; window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false; window.isRestorable = false; window.tabbingMode = .disallowed
+        window.appearance = NSAppearance(named: .darkAqua); window.backgroundColor = web.underPageBackgroundColor
+        window.minSize = chat ? NSSize(width: 480, height: 480) : NSSize(width: 160, height: 160)
+        if !chat { window.level = .floating; window.standardWindowButton(.miniaturizeButton)?.isHidden = true; window.standardWindowButton(.zoomButton)?.isHidden = true }
+        let box = NSView(); window.contentView = box
+        web.translatesAutoresizingMaskIntoConstraints = false; box.addSubview(web)
+        // the page's own buttons are at its top: they start below the window's
+        NSLayoutConstraint.activate([web.leadingAnchor.constraint(equalTo: box.leadingAnchor), web.trailingAnchor.constraint(equalTo: box.trailingAnchor), web.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+                                     web.topAnchor.constraint(equalTo: box.topAnchor, constant: chat ? 28 : 0)])
+        if !window.setFrameUsingName(kind.rawValue) {
+            if chat { window.center() } else if let v = NSScreen.main?.visibleFrame { window.setFrameTopLeftPoint(NSPoint(x: v.maxX - 320, y: v.maxY - 20)) }
+        }
+        window.setFrameAutosaveName(kind.rawValue)
+        window.delegate = self
+    }
+    func windowWillClose(_ n: Notification) { window.delegate = nil; end(); closed() }
+    func front() { window.makeKeyAndOrderFront(nil) }
 }

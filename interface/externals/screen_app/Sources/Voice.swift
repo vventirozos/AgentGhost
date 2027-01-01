@@ -303,7 +303,13 @@ final class Voice: ObservableObject {
     private var micOpening = 0
     /// The conversation of the last request: the one the chat window and the dashboard show too. The agent has it
     /// stored, so a request carries only what was said now.
-    private var session = UUID().uuidString
+    private(set) var session = UUID().uuidString
+    var enlarge: (NSImage, String) -> Void = { _, _ in }
+    /// The dashboard's page, once it shows the conversation: the written reply is drawn by it, with everything it can
+    /// show. nil: it is not there (yet), and the app writes the text itself.
+    @Published var page: Page?
+    @Published var pageTall = 0.0
+    var onOpen: () -> Void = {}, onAsked: (String) -> Void = { _ in }, onClear: () -> Void = {}
     private var unsent = false                          // the request still waits to go out
     private var moving: Task<Void, Never>?              // "New" is on its way to the other windows
     /// The chat window reads a reply aloud: for the listening rules that is Ghost's own voice.
@@ -466,7 +472,7 @@ final class Voice: ObservableObject {
         }
     }
     /// "Clear": only what the window shows goes. The conversation goes on, and Ghost still knows it.
-    func clearScreen() { guard !working else { return }; said = ""; answer = ""; past = []; recent = false; askFocus += 1; refresh() }
+    func clearScreen() { guard !working else { return }; said = ""; answer = ""; past = []; recent = false; askFocus += 1; onClear(); refresh() }
     /// A typed or dictated request from elsewhere in the app, in the same conversation.
     @Published var draft = ""                           // typed under the written reply
     @Published var withScreen = false                   // and it goes with a picture of the screen, the private way
@@ -600,7 +606,7 @@ final class Voice: ObservableObject {
             await moving?.value
             let id = await VoiceWire.current(own, move: false, base: base, key: Settings.key) ?? own
             guard voiceTurn == turn, !Task.isCancelled else { return }
-            session = id
+            session = id; onAsked(id)
             repeat {
             if taken {                                   // another window asked first: this goes out after its reply
                 step = "Waiting for the reply to another window"; waited += 1
@@ -635,7 +641,7 @@ final class Voice: ObservableObject {
     }
     /// What every request begins with: the bar and the reading start over.
     private func begin(_ t: String, follow: Bool, spoken: Bool) {
-        unpoint()
+        unpoint(); Remote.forget()
         if !follow { hush() }
         if !said.isEmpty, !answer.isEmpty { past.append(Turn(said: said, answer: answer)); if past.count > 12 { past.removeFirst() } }
         aside = false; byVoice = spoken; failTone = false; began = Date().timeIntervalSince1970
@@ -703,7 +709,7 @@ final class Voice: ObservableObject {
         self.answer = rules?.clean(answer).trimmingCharacters(in: .whitespacesAndNewlines) ?? answer
         // the reply stays to be clicked and read; one that is not read aloud is shown in writing at once
         if !answer.isEmpty {
-            if !(speak && voiced) { open = true }
+            if !(speak && voiced) || Media.toSee(self.answer) { open = true }
             recent = true
         }
         if !answer.isEmpty { lastReply = answer } else if seeing { lastReply = "" }

@@ -8,6 +8,10 @@ import SwiftUI
 @MainActor
 enum SelfTest {
     static func run() async -> Int32 {
+        // alone: a check with real windows is repeated without the minute of everything else
+        if let i = CommandLine.arguments.firstIndex(of: "--only-windows"), CommandLine.arguments.count > i + 1 {
+            let bad = await windows(URL(fileURLWithPath: CommandLine.arguments[i + 1])); print(bad == 0 ? "all passed" : "\(bad) failed"); return bad == 0 ? 0 : 1
+        }
         var bad = 0
         func check(_ name: String, _ ok: Bool) { if !ok { bad += 1 }; print(ok ? "ok   " : "FAIL ", name) }
         func shot(_ ago: Double, _ content: UInt8, app: String = "Editor", title: String = "a.py") -> Shot {
@@ -433,6 +437,9 @@ enum SelfTest {
                     v.trace = []; type("take-it-slowly"); v.quiet(); await rest(); await settle { reads() == 2 }; let kept = reads()
                     v.trace = []; type("take-it-slowly"); await settle { v.speaking }; v.quiet(); let still = !v.speaking; await rest()
                     check("Esc in the chat ends what is read, not what is still to come", kept == 2 && still && !(v.trace ?? []).contains { $0.hasPrefix("read: Then") })
+                    v.open = false; type("take-it-slowly"); await rest(); let shut = !v.open
+                    type("show-me-a-chart"); await rest()
+                    check("read aloud, a reply opens the window only when something in it has to be seen", shut && v.open); v.open = false
                     // a slow refusal: what is said during it does not go to the other window's request
                     let n5 = chats().count; fake.slow = 0.6; fake.taken = 1; type("The first of two"); try? await Task.sleep(for: .milliseconds(300)); type("The second of two"); await settle { chats().count > n5 }; fake.slow = 0
                     for _ in 0..<3 { await settle { chats().last?.body.contains("The second of two") == true } }; await rest()
@@ -559,16 +566,28 @@ enum SelfTest {
         check("a question about the work gives its answer, and only that", status == ("status", "Still checking the second disk.") && queued == ("queue", "") && VoiceWire.taken(Data(#"{"path":"status"}"#.utf8)).reply == "Still working.")
         check("the Mac's devices are listed", !Devices.all().contains { $0.uid.isEmpty } && Devices.chosen("no-such-device", input: true, among: Devices.all()) == nil)
         let dir = URL(fileURLWithPath: "/d")
-        check("a saved file never replaces one", PageWindow.Guide.free("a.pdf", in: dir, taken: { ["/d/a.pdf", "/d/a 2.pdf"].contains($0.path) }).path == "/d/a 3.pdf" && PageWindow.Guide.free("../.x/y", in: dir, taken: { _ in false }).path == "/d/-.x-y" && PageWindow.Guide.free(" .. ", in: dir, taken: { _ in false }).path == "/d/file")
+        check("a saved file never replaces one", Page.Guide.free("a.pdf", in: dir, taken: { ["/d/a.pdf", "/d/a 2.pdf"].contains($0.path) }).path == "/d/a 3.pdf" && Page.Guide.free("../.x/y", in: dir, taken: { _ in false }).path == "/d/-.x-y" && Page.Guide.free(" .. ", in: dir, taken: { _ in false }).path == "/d/file")
+        check("sizes, pictures and documents from the page", PageWord.parse(["tall": 312.5]) == .tall(312.5) && PageWord.parse(["tall": 0.0]) == .tall(0) && PageWord.parse(["tall": -1.0]) == nil && PageWord.parse(["tall": Double.nan]) == nil
+              && PageWord.parse(["picture": "data:image/png;base64,YWI=", "name": "a.png"]) == .picture(Data("ab".utf8), "a.png") && PageWord.parse(["picture": "https://example.com/a.png"]) == nil && PageWord.parse(["picture": "https://example.com/a,YWI="]) == nil
+              && PageWord.parse(["pdf": "/api/download/r.pdf?v=2"]) == .pdf("/api/download/r.pdf?v=2") && PageWord.parse(["pdf": "/api/health"]) == nil && PageWord.parse(["pdf": "https://example.com/api/download/r.pdf"]) == nil)
+        let ours = URL(string: "https://ghost.example:8080")!
+        check("only our own files are loaded for a reply", Media.own("/api/download/a%20b.png", base: ours) == "/api/download/a%20b.png" && Media.own("https://ghost.example:8080/api/download/a.png#x", base: ours) == "/api/download/a.png"
+              && ["https://example.com/api/download/a.png", "https://example.com:8080/api/download/a.png", "/api/sessions/a-long-name-1", "http://ghost.example:8080/api/download/a.png", "https://ghost.example/api/download/a.png", "//example.com/api/download/a.png", "/api/download/", "/api/download/../sessions", "/api/sessions", "file:///api/download/a", "a.png"].allSatisfy { Media.own($0, base: ours) == nil })
+        let mixed = Media.pictures(in: "See ![a](/api/download/a.png) and ![b](/api/download/b_(1).png \"B\") or ![c](https://example.com/c.png)", base: ours)
+        check("pictures are taken out of a line, those of others stay text", mixed.found.map(\.alt) == ["a", "b"] && mixed.found.map(\.path) == ["/api/download/a.png", "/api/download/b_(1).png"] && mixed.rest == "See  and  or ![c](https://example.com/c.png)"
+              && Media.pictures(in: "`![a](/api/download/a.png)`", base: ours).found.isEmpty)
+        check("the app's own text shows a picture where it stood", Reply.blocks("Before\n![dog](/api/download/dog.png)\nafter").map(\.kind) == [.text, .picture("/api/download/dog.png"), .text]
+              && Reply.blocks("- one ![dog](/api/download/dog.png)").map(\.text).joined(separator: "|") .hasSuffix("|dog") && Reply.blocks("- ![dog](/api/download/dog.png)").map(\.kind) == [.picture("/api/download/dog.png")] && Reply.blocks("```\n![dog](/api/download/dog.png)\n```").count == 1)
+        check("what has to be seen opens the window", ["![x](/api/download/x.png)", "[the report](/api/download/r.pdf)", "Here:\n```sql\nselect 1\n```", "| a | b |\n|---|---|\n| 1 | 2 |"].allSatisfy(Media.toSee) && !["It is raining.", "See [the page](https://example.com/api).", "- one\n- two"].contains(where: Media.toSee))
         check("what the page may say to the app", PageWord.parse(["sid": "a-b_1"]) == .shows("a-b_1") && PageWord.parse(["sid": "a');x('"]) == nil && PageWord.parse(["sid": ""]) == nil && PageWord.parse(["reading": true]) == .reads(true)
               && PageWord.parse(["talk": true]) == .talk && PageWord.parse(["quiet": true]) == .quiet && PageWord.parse(["chat": true]) == .chat && PageWord.parse(["chat": false]) == nil && PageWord.parse("talk") == nil)
         let cur = { (c: Int, b: String) in VoiceWire.told(code: c, body: Data(b.utf8), own: "mine") }
         check("the voice joins the current conversation", cur(200, #"{"current":"s1"}"#) == "s1" && cur(409, #"{"current":"s1"}"#) == nil && cur(404, "{}") == "mine" && cur(200, #"{"current":"../x"}"#) == "mine" && cur(200, "") == "mine")
         let home = URL(string: "https://my-agent.example:8080/dash")!
-        let ways = ["https://my-agent.example:8080/dash?view=chat", "about:blank", "https://other.example/dash", "tel:123", "https://my-agent.example:8080/api/download/x.html", "https://my-agent.example:8080/", "javascript:1", "file:///etc/hosts", "data:text/html,x"].map { PageWindow.Guide.way(URL(string: $0), home: home) }
-        check("only the page itself stands in the window", ways == [.stay, .stay, .browser, .browser, .nowhere, .nowhere, .nowhere, .nowhere, .nowhere] && PageWindow.Guide.way(URL(string: "http://my-agent.example:8080/dash"), home: home) == .browser)
-        check("the dashboard window keeps to the dashboard", PageWindow.Guide.outside(URL(string: "https://example.org/x"), home: home) && PageWindow.Guide.outside(URL(string: "https://my-agent.example/x"), home: home)
-              && !PageWindow.Guide.outside(URL(string: "https://my-agent.example:8080/api/x"), home: home) && !PageWindow.Guide.outside(URL(string: "blob:abc"), home: home))
+        let ways = ["https://my-agent.example:8080/dash?view=chat", "about:blank", "https://other.example/dash", "tel:123", "https://my-agent.example:8080/api/download/x.html", "https://my-agent.example:8080/", "javascript:1", "file:///etc/hosts", "data:text/html,x"].map { Page.Guide.way(URL(string: $0), home: home) }
+        check("only the page itself stands in the window", ways == [.stay, .stay, .browser, .browser, .nowhere, .nowhere, .nowhere, .nowhere, .nowhere] && Page.Guide.way(URL(string: "http://my-agent.example:8080/dash"), home: home) == .browser)
+        check("the dashboard window keeps to the dashboard", Page.Guide.outside(URL(string: "https://example.org/x"), home: home) && Page.Guide.outside(URL(string: "https://my-agent.example/x"), home: home)
+              && !Page.Guide.outside(URL(string: "https://my-agent.example:8080/api/x"), home: home) && !Page.Guide.outside(URL(string: "blob:abc"), home: home))
         check("a reply as one line loses its formatting", VoiceBarView.line("The ferry leaves at **9:40**.\n\n- Tickets: `kiosk`\n- No Sundays") == "The ferry leaves at 9:40. · Tickets: kiosk · No Sundays")
         let bar = Voice(); var told: [Bool] = []
         bar.onActive = { told.append(bar.active) }
@@ -820,7 +839,7 @@ enum SelfTest {
         let env = ProcessInfo.processInfo.environment
         guard let dash = env["GHOST_AI_DASH"].flatMap(URL.init), let key = env["GHOST_SCREEN_KEY"], env["GHOST_SCREEN_ORIGIN"] == "probe" else { print("FAIL  --windows needs GHOST_AI_DASH, GHOST_SCREEN_KEY and GHOST_SCREEN_ORIGIN=probe"); return 1 }
         Settings.keyForCheck = key; Settings.dashboard = dash.absoluteString; Settings.wake = false; Settings.speak = false
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true); PageWindow.Guide.folder = dir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true); Page.Guide.folder = dir
         var bad = 0, words: [String] = []
         func check(_ what: String, _ ok: Bool) { print(ok ? "ok    " : "FAIL  ", what); if !ok { bad += 1 } }
         let v = Voice(), pages = Pages(voice: v); v.trace = []; v.start()
@@ -828,15 +847,13 @@ enum SelfTest {
         pages.heard = { k, w in words.append("\(k) \(w)") }
         pages.openChat(); pages.openCloud()
         guard let chat = pages.chat, let small = pages.cloud else { print("FAIL  no windows"); return bad + 1 }
-        // on a locked Mac no window counts as visible, and WebKit draws none of them: these two draw anyway
-        for w in [chat.web, small.web] where w.responds(to: NSSelectorFromString("_setWindowOcclusionDetectionEnabled:")) { w.setValue(false, forKey: "windowOcclusionDetectionEnabled") }
-        func js(_ p: PageWindow, _ s: String) async -> String { ((try? await p.web.evaluateJavaScript(s)) ?? nil).map { "\($0)" } ?? "" }
-        func until(_ p: PageWindow, _ s: String, _ secs: Double = 20) async -> Bool {
+        func js(_ p: Page, _ s: String) async -> String { ((try? await p.web.evaluateJavaScript(s)) ?? nil).map { "\($0)" } ?? "" }
+        func until(_ p: Page, _ s: String, _ secs: Double = 20) async -> Bool {
             let end = Date().addingTimeInterval(secs)
             while Date() < end { if await js(p, "String(!!(\(s)))") == "true" { return true }; try? await Task.sleep(for: .milliseconds(150)) }
             return false
         }
-        func picture(_ p: PageWindow, _ n: String) async {
+        func picture(_ p: Page, _ n: String) async {
             guard let i = try? await p.web.takeSnapshot(configuration: nil), let t = i.tiffRepresentation, let d = NSBitmapImageRep(data: t)?.representation(using: .png, properties: [:]) else { print("       no picture of", n); return }
             try? d.write(to: dir.appendingPathComponent(n + ".png"))
         }
@@ -857,6 +874,28 @@ enum SelfTest {
         let end = Date().addingTimeInterval(20); while v.working, Date() < end { try? await Task.sleep(for: .milliseconds(100)) }
         check("the voice part has the reply too", v.answer.contains("72"))
         if bad > 0 { print("       voice:", v.trace ?? [], v.note, v.answer, "| chat:", await js(chat, talk + ".slice(-300)"), await js(chat, "document.visibilityState")) }
+        // the voice window alone: what is asked there shows there, whatever it is
+        let bar = BarPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        let host = NSHostingController(rootView: VoiceBarView(voice: v)); host.sizingOptions = .preferredContentSize; bar.contentViewController = host; bar.isReleasedWhenClosed = false
+        v.open = true; bar.setFrameOrigin(NSPoint(x: 80, y: 200)); bar.orderFrontRegardless()
+        for _ in 0..<150 where v.page == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        if let reply = pages.reply, v.page != nil {
+            check("the voice window shows the conversation by the page", await until(reply, "/72/.test(\(talk))", 15))
+            var big: [String] = []; v.enlarge = { i, n in big.append("\(n) \(Int(i.size.width))") }
+            v.open = false; v.draft = "Draw a line chart with the chart tool: \(Int.random(in: 100...999)) demo visitors on the first of five days, then rising."; v.type()
+            check("a chart asked for by voice is drawn in the voice window", await until(reply, "[...document.querySelectorAll('#log .cplot svg')].some(e => e.getBoundingClientRect().height > 80)", 40))
+            let t1 = Date().addingTimeInterval(30); while v.working, Date() < t1 { try? await Task.sleep(for: .milliseconds(100)) }
+            check("and the window opened for it by itself", v.open)
+            try? await Task.sleep(for: .seconds(2)); await picture(reply, "reply-chart"); print("       tall:", v.pageTall, "web:", reply.web.frame.size)
+            v.draft = "Use Python in the sandbox to draw a red circle on white, save it as circle_probe.png, and show me the picture in the reply."; v.type()
+            check("and a picture", await until(reply, "[...document.querySelectorAll('#log .msg.bot img')].some(i => i.naturalWidth > 50 && i.offsetHeight > 50)", 180))
+            let t2 = Date().addingTimeInterval(60); while v.working, Date() < t2 { try? await Task.sleep(for: .milliseconds(100)) }
+            try? await Task.sleep(for: .seconds(1)); await picture(reply, "reply-picture")
+            _ = await js(reply, "[...document.querySelectorAll('#log .msg.bot img')].at(-1).click()"); for _ in 0..<50 where big.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
+            check("a click enlarges it in the app", big.count == 1); print("      ", big)
+            v.clearScreen(); check("Clear empties the voice window only", await until(reply, "![...document.querySelectorAll('#log .msg')].some(e => e.offsetHeight)", 5)); check("(the chat keeps it)", await js(chat, "String([...document.querySelectorAll('#log .msg')].some(e => e.offsetHeight))") == "true")
+        } else { check("the voice window has the page", false) }
+        bar.close()
         // the voice's level reaches the face, the page's microphone button reaches the app
         for _ in 0..<12 { small.voice("agent", 0.7); try? await Task.sleep(for: .milliseconds(100)) }
         await picture(small, "speaking"); small.voice("", 0)
@@ -879,7 +918,7 @@ enum SelfTest {
         check("New in the voice part moves the chat window", await until(chat, "!document.querySelector('#log .msg')", 15)); check("to another one", pages.shows != old)
         check("and the cloud", await until(small, "!document.querySelector('#log .msg')", 15))
         for id in [old] where PageWord.name(id) { var r = VoiceWire.request(dash, "api/sessions/\(id)", key: key); r.httpMethod = "DELETE"; _ = try? await VoiceWire.checked(r) }
-        small.window.close(); chat.window.close()
+        small.window.close(); chat.window.close(); pages.reply?.end()
         try? await Task.sleep(for: .milliseconds(500))
         check("a closed window holds no page", chat.web.superview == nil && small.web.superview == nil && pages.chat == nil && pages.cloud == nil)
         return bad
@@ -1080,6 +1119,9 @@ final class FakeAgent: @unchecked Sendable {
         } else if path.hasSuffix("/api/chat"), body.contains("stopped-elsewhere") {
             type = "text/event-stream"; extra = "X-Task-ID: task-8\r\n"
             out = "data: {\"choices\":[{\"delta\":{\"content\":\"The first sentence is here. And the tail of\"}}]}\n\ndata: {\"ghost\":{\"stopped\":true}}\n\ndata: [DONE]\n\n"
+        } else if path.hasSuffix("/api/chat"), body.contains("show-me-a-chart") {
+            type = "text/event-stream"; extra = "X-Task-ID: task-9\r\n"
+            out = "data: {\"choices\":[{\"delta\":{\"content\":\"Here it is. ![v](/api/download/v.chart.png)\"}}]}\n\ndata: [DONE]\n\n"
         } else if path.hasSuffix("/api/chat"), body.contains("take-it-slowly") {
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"First there is one long sentence to read. \"}}]}\n\n"
             _ = Array(head.utf8).withUnsafeBytes { write(c, $0.baseAddress, $0.count) }; Thread.sleep(forTimeInterval: 1)

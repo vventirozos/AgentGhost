@@ -1,7 +1,7 @@
 // The dashboard beside the conversation: files, the buttons of a message, notifications, reasoning effort.
 import { api } from './live.js?v=26';
 import { uploadNameFor, _b64urlToUint8 } from './shared.js?v=8';
-import { $, h, icon, I, store, uuid } from './dom.js?v=4';
+import { $, h, icon, I, store, uuid, VIEW } from './dom.js?v=5';
 import { keyNeededText, showKeyNeeded } from '../key.js?v=1.1';
 import { applyEffortSelector, effortForPayload, pickEffort, effortBars } from '../effort.js?v=1.5';
 
@@ -55,8 +55,8 @@ export function initExtras(c) {
   pick.onchange = () => { attach([...pick.files]); pick.value = ''; };
   const carries = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
   let drag = 0; const mark = (v) => document.body.classList.toggle('drop', v);
-  addEventListener('dragover', (e) => { if (!carries(e)) return; e.preventDefault(); mark(true); clearTimeout(drag); drag = setTimeout(mark, 250, false); });
-  addEventListener('drop', (e) => { if (!carries(e)) return; e.preventDefault(); mark(false); if (!document.querySelector('dialog[open]')) attach([...e.dataTransfer.files]); });
+  addEventListener('dragover', (e) => { if (!carries(e)) return; e.preventDefault(); if (VIEW === 'reply') { e.dataTransfer.dropEffect = 'none'; return; } mark(true); clearTimeout(drag); drag = setTimeout(mark, 250, false); });
+  addEventListener('drop', (e) => { if (!carries(e)) return; e.preventDefault(); mark(false); if (VIEW !== 'reply' && !document.querySelector('dialog[open]')) attach([...e.dataTransfer.files]); });
   addEventListener('paste', (e) => { const d = e.clipboardData; if (!d?.files.length || document.querySelector('dialog[open]') || d.getData('text/plain')) return; e.preventDefault(); attach([...d.files]); });
 
   const open = (v) => { menu.hidden = !v; plus.setAttribute('aria-expanded', v); if (v) { for (const b of menu.children) b.disabled = (b.dataset.do === 'save' || b.dataset.do === 'load') && c.busy() || b.dataset.do === 'save' && !c.history().length; menu.querySelector('button').focus(); } };

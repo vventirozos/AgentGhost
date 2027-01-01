@@ -334,10 +334,15 @@ final class Chat: ObservableObject {
 
 struct Reply: View {
     let text: String
+    @Environment(\.reply) private var world
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(Reply.blocks(text).enumerated()), id: \.offset) { _, b in block(b) }
         }
+        .environment(\.openURL, OpenURLAction { u in
+            if let p = Media.own(u.absoluteString, base: Settings.interfaceURL) { world?.save(p); return .handled }
+            return ["http", "https", "mailto"].contains(u.scheme?.lowercased() ?? "") ? .systemAction : .discarded
+        })
     }
 
     @ViewBuilder private func block(_ b: Block) -> some View {
@@ -379,12 +384,14 @@ struct Reply: View {
                 .padding(.leading, 10).overlay(alignment: .leading) { Rectangle().fill(Look.accent).frame(width: 3) }
         case .rule:
             Divider()
+        case .picture(let path):
+            RemotePicture(alt: b.text, it: Remote.get(path, session: world?.session ?? ""))
         case .text:
             Text(Reply.inline(b.text)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    enum Kind: Equatable { case text, code(String), table([[String]]), item(String, Int), quote, rule }
+    enum Kind: Equatable { case text, code(String), table([[String]]), item(String, Int), quote, rule, picture(String) }
     struct Block: Equatable { var text: String; var kind: Kind
         var code: Bool { if case .code = kind { return true }; return false } }
 
@@ -404,7 +411,7 @@ struct Reply: View {
         let lines = s.components(separatedBy: "\n")
         var i = 0
         while i < lines.count {
-            let l = lines[i], t = l.trimmingCharacters(in: .whitespaces)
+            var l = lines[i], t = l.trimmingCharacters(in: .whitespaces)
             defer { i += 1 }
             if t.hasPrefix("```") {
                 if let c = code { out.append(Block(text: c.joined(separator: "\n"), kind: .code(lang))); code = nil }
@@ -412,6 +419,11 @@ struct Reply: View {
                 continue
             }
             if code != nil { code!.append(l); continue }
+            // our pictures stand on their own, after the line they were in
+            var rest = l, found: [(alt: String, path: String)] = []
+            if !t.hasPrefix("|") { (rest, found) = Media.pictures(in: l, base: Settings.interfaceURL) }
+            defer { if !found.isEmpty { flush(); for f in found { out.append(Block(text: f.alt, kind: .picture(f.path))) } } }
+            if !found.isEmpty { l = rest; t = l.trimmingCharacters(in: .whitespaces); if ["", "-", "*", "+", ">"].contains(t) { continue } }
             // a table: a row of cells, then a line of dashes
             if t.hasPrefix("|"), i + 1 < lines.count,
                lines[i + 1].trimmingCharacters(in: .whitespaces).range(of: #"^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$"#, options: .regularExpression) != nil {

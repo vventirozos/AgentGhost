@@ -247,6 +247,38 @@ struct VoiceBarView: View {
         return ("Listening", voice.dictate != nil ? "Say your question" : voice.left != nil ? "Waiting for you to speak" : "Say what you want", .red)
     }
     private var thinking: Bool { voice.working && !voice.speaking && voice.state != .listening && voice.state != .hearing }
+    /// The written reply as the app draws it: answers about the screen, which no page has, and every reply while the page is not there.
+    private var written: some View {
+        ScrollViewReader { scroll in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(voice.past) { t in
+                        Text(t.said).font(.system(size: 13)).foregroundStyle(.white).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 13).padding(.vertical, 8)
+                            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Look.accent.opacity(0.75)))
+                            .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 60)
+                        Reply(text: t.answer).font(.system(size: 13)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if !voice.said.isEmpty {
+                        Text(voice.said).font(.system(size: 13)).foregroundStyle(.white).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 13).padding(.vertical, 8)
+                            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Look.accent))
+                            .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 60)
+                    }
+                    if voice.answer.isEmpty { if voice.working || !voice.said.isEmpty { Text(voice.working ? (voice.step.isEmpty ? "Working on it…" : voice.step + "…") : "No reply yet.").font(.system(size: 13)).foregroundStyle(.secondary) } }
+                    else { Reply(text: voice.answer).font(.system(size: 13)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                    Color.clear.frame(height: 1).id("end")
+                }.padding(16)
+            }
+            .frame(maxHeight: 380)
+            .onScrollGeometryChange(for: CGPoint.self) { g in
+                CGPoint(x: g.contentOffset.y, y: g.contentSize.height - g.contentOffset.y - g.containerSize.height)
+            } action: { old, new in if new.y < 40 { voice.following = true } else if new.x < old.x - 1 { voice.following = false } }
+            .onChange(of: voice.answer) { if voice.following { scroll.scrollTo("end", anchor: .bottom) } }
+            .onChange(of: voice.said) { voice.following = true; scroll.scrollTo("end", anchor: .bottom) }
+            .onAppear { voice.following = true; scroll.scrollTo("end", anchor: .bottom) }
+        }
+    }
     private var canOpen: Bool { !voice.aside && (!voice.said.isEmpty || !voice.answer.isEmpty) }
     var body: some View {
         let s = show, mic = voice.state == .listening || voice.state == .hearing, radius: CGFloat = voice.open ? 24 : 34
@@ -279,36 +311,8 @@ struct VoiceBarView: View {
             .help(canOpen ? (voice.open ? "Click to close the written reply" : "Click to read the whole reply") : "")
             .accessibilityAddTraits(canOpen ? .isButton : [])
             if voice.open {
-                Divider()
-                ScrollViewReader { scroll in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
-                            ForEach(voice.past) { t in
-                                Text(t.said).font(.system(size: 13)).foregroundStyle(.white).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                    .padding(.horizontal, 13).padding(.vertical, 8)
-                                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Look.accent.opacity(0.75)))
-                                    .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 60)
-                                Reply(text: t.answer).font(.system(size: 13)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            if !voice.said.isEmpty {
-                                Text(voice.said).font(.system(size: 13)).foregroundStyle(.white).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                    .padding(.horizontal, 13).padding(.vertical, 8)
-                                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Look.accent))
-                                    .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 60)
-                            }
-                            if voice.answer.isEmpty { if voice.working || !voice.said.isEmpty { Text(voice.working ? (voice.step.isEmpty ? "Working on it…" : voice.step + "…") : "No reply yet.").font(.system(size: 13)).foregroundStyle(.secondary) } }
-                            else { Reply(text: voice.answer).font(.system(size: 13)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                            Color.clear.frame(height: 1).id("end")
-                        }.padding(16)
-                    }
-                    .frame(maxHeight: 380)
-                    .onScrollGeometryChange(for: CGPoint.self) { g in
-                        CGPoint(x: g.contentOffset.y, y: g.contentSize.height - g.contentOffset.y - g.containerSize.height)
-                    } action: { old, new in if new.y < 40 { voice.following = true } else if new.x < old.x - 1 { voice.following = false } }
-                    .onChange(of: voice.answer) { if voice.following { scroll.scrollTo("end", anchor: .bottom) } }
-                    .onChange(of: voice.said) { voice.following = true; scroll.scrollTo("end", anchor: .bottom) }
-                    .onAppear { voice.following = true; scroll.scrollTo("end", anchor: .bottom) }
-                }
+                Divider().onAppear { voice.onOpen() }
+                if let page = voice.page, !voice.seeing { PageView(page: page).frame(height: min(520, max(60, voice.pageTall))) } else { written }
                 Divider()
                 HStack(alignment: .bottom, spacing: 8) {
                     Button { voice.withScreen.toggle() } label: { Image(systemName: voice.withScreen ? "eye.fill" : "eye.slash") }.buttonStyle(RoundButton(filled: voice.withScreen))
@@ -331,7 +335,7 @@ struct VoiceBarView: View {
                 .onChange(of: voice.askFocus) { typing = true }
                 .onAppear { if voice.wantsKeys { typing = true } }
                 .onChange(of: typing) { if typing { voice.wantsKeys = false } }
-                if !voice.answer.isEmpty || !voice.said.isEmpty {
+                if !voice.answer.isEmpty || !voice.said.isEmpty || voice.page != nil && !voice.seeing && voice.pageTall > 0 {
                     Divider()
                     HStack(spacing: 14) {
                         if !voice.answer.isEmpty { CopyButton(text: voice.answer, label: "Copy reply") }
@@ -343,6 +347,7 @@ struct VoiceBarView: View {
                 }
             }
         }
+        .environment(\.reply, ReplyWorld(session: voice.session, enlarge: { voice.enlarge($0, $1) }, say: { voice.say($0) }))
         .frame(width: 560).surface(radius)
         .overlay { if thinking { Glow(radius: radius) } }
         .padding(VoiceBarView.margin)                         // room for the light around the edge

@@ -1,8 +1,8 @@
 // Small page helpers for ui.js and extras.js.
 export const $=s=>document.querySelector(s);
-/** The Mac app shows this page in two windows: `?view=chat` is the conversation without the cloud, `?view=cloud` the cloud alone. '' in a browser. */
-export const VIEW=(v=>v==='chat'||v==='cloud'?v:'')(new URLSearchParams(globalThis.location?.search||'').get('view'));
-/** Tells the app something ({sid}, {reading}, {talk}, {chat}); null where no app listens. */
+/** The Mac app shows this page in its own windows: `?view=chat` is the conversation without the cloud, `?view=cloud` the cloud alone, `?view=reply` only what was said, inside the voice window. '' in a browser. */
+export const VIEW=(v=>['chat','cloud','reply'].includes(v)?v:'')(new URLSearchParams(globalThis.location?.search||'').get('view'));
+/** Tells the app something ({sid}, {reading}, {talk}, {quiet}, {chat}; the voice window also {tall}, {picture}, {pdf}); null where no app listens. */
 export const app=(m=>VIEW&&m?o=>{ try{ m.postMessage(o); }catch{ /* the window is closing */ } }:null)(globalThis.webkit?.messageHandlers?.ghost);
 export const h=(tag,cls,text)=>{ const e=document.createElement(tag); if(cls) e.className=cls; if(text!=null) e.textContent=text; return e; };
 export const icon=(d,n=18)=>{ const s=document.createElementNS('http://www.w3.org/2000/svg','svg'); s.setAttribute('viewBox','0 0 24 24'); s.setAttribute('width',n); s.setAttribute('height',n); s.setAttribute('aria-hidden','true'); const p=document.createElementNS(s.namespaceURI,'path'); p.setAttribute('d',d); s.append(p); return s; };

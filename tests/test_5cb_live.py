@@ -32,7 +32,7 @@ class Agent:
     """Replies "Re: <question>" once `let(question)` was called; until then the request runs."""
 
     def __init__(self):
-        self.sessions, self.running, self.free, self.asked, self.seen, self.left, self.slow_store = {}, {}, set(), [], [], {}, 0
+        self.sessions, self.running, self.free, self.asked, self.seen, self.left, self.slow_store, self.slow_stop = {}, {}, set(), [], [], {}, 0, 0
 
     def let(self, *texts):
         self.free.update(texts)
@@ -49,6 +49,7 @@ class Agent:
             run = next((r for r in self.running.values() if r["rid"] == body.get("request_id")), None)
             if run:
                 run["stop"] = True
+                await asyncio.sleep(self.slow_stop)
             return httpx.Response(200, json={"cancelled": bool(run)})
         if p == "/api/turn/inbox":
             run = self.running.get(sid)
@@ -187,6 +188,12 @@ def until(pg, want, secs=8):
     assert shown(pg) == want
 
 
+def over(pg):
+    """No request runs in this window any more: the button under an empty box would send, not stop."""
+    pg.wait_for_function("!/stop/i.test(document.querySelector('#go').title + document.querySelector('#go').ariaLabel)")
+    pg.wait_for_timeout(250)                                        # and what follows a reply (messages that were not read) is done
+
+
 def edit(pg, i):
     """Opens the edit of the i-th question. The button does nothing in the moment in which the last request is being put away."""
     pg.wait_for_timeout(50)
@@ -225,7 +232,9 @@ def test_a_question_its_steps_and_its_reply_show_in_both_windows_as_they_happen(
     assert all("live" not in body for body in w.agent.asked)
 
 
-def test_stop_in_the_other_window_stops_both_without_an_error(w):
+@pytest.mark.parametrize("late", [0, .4], ids=["", "the agent ends the reply before it answers the stop"])
+def test_stop_in_the_other_window_stops_both_without_an_error(w, late):
+    w.agent.slow_stop = late
     a, b = w.new(), w.new()
     ask(a, Q[1])
     until(b, [Q, ("bot", "Re:")])
@@ -287,6 +296,7 @@ def test_clear_empties_both(w):
     w.agent.let(Q[1])
     ask(a, Q[1])
     until(b, [Q, R])
+    over(a)          # until its own request is over it refuses, and says so
     ask(a, "/clear")
     for pg in (a, b):
         until(pg, [])
@@ -612,3 +622,120 @@ def test_a_message_typed_before_a_refusal_goes_with_the_request_that_runs(w):
     for pg in (a, b):
         until(pg, [Q, ("user", "and the wind"), R])
     assert b.locator("#queue .q").count() == 1 and "another window asked first" in b.inner_text("#queue")
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["a window asked", "the app asked"])
+def test_a_window_opened_after_several_quick_questions_shows_each_once(w, named):
+    """What ended a moment ago is told to a new window too; all of it is in the agent's copy already (the app sends no place)."""
+    a = w.new()
+    w.agent.let("one", "two", "three")
+    if not named:
+        a.route("**/api/chat", lambda r: r.continue_(post_data=json.dumps({k: v for k, v in r.request.post_data_json.items() if k != "live"})))
+    want = []
+    for t in ("one", "two", "one", "three"):
+        ask(a, t)
+        want += [("user", t), ("bot", "Re: " + t)]
+        until(a, want)
+        a.wait_for_timeout(150)
+    b = w.new()
+    b.wait_for_timeout(2500)
+    assert shown(b) == want
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["a window asked", "the app asked"])
+def test_the_same_words_again_are_shown_although_the_copy_has_only_the_first(w, named):
+    """The reply is stored a moment after it ended: the first one with these words must not be taken for the second."""
+    a = w.new()
+    w.agent.let("one")
+    if not named:
+        a.route("**/api/chat", lambda r: r.continue_(post_data=json.dumps({k: v for k, v in r.request.post_data_json.items() if k != "live"})))
+    pair = [("user", "one"), ("bot", "Re: one")]
+    ask(a, "one")
+    until(a, pair)
+    over(a)
+    a.wait_for_timeout(200)
+    w.agent.slow_store = 1.2
+    ask(a, "one")
+    until(a, pair * 2)
+    b = w.new()
+    until(b, pair * 2)
+    b.wait_for_timeout(1500)
+    assert shown(b) == pair * 2
+
+
+def nameless(pg):
+    """This window asks as the app's voice does: it does not say where in the conversation its request stands."""
+    pg.route("**/api/chat", lambda r: r.continue_(post_data=json.dumps({k: v for k, v in r.request.post_data_json.items() if k != "live"})))
+
+
+def test_the_same_words_twice_in_a_row_from_the_app_show_twice_in_an_open_window(w):
+    a, b = w.new(), w.new()
+    nameless(a)
+    w.agent.let("one")
+    pair = [("user", "one"), ("bot", "Re: one")]
+    ask(a, "one")
+    until(b, pair)
+    over(a)
+    w.agent.free.clear()
+    ask(a, "one")
+    until(b, pair + [("user", "one"), ("bot", "Re:")])          # while it runs already
+    c = w.new()                                                     # opened meanwhile: it can't tell the two apart until the end
+    until(c, pair)
+    c.wait_for_timeout(500)
+    w.agent.let("one")
+    until(b, pair * 2)
+    until(c, pair * 2)
+
+
+def test_the_same_words_again_while_a_window_was_hidden_and_opened_during_the_run(w):
+    a, b = w.new(), w.new()
+    nameless(a)
+    w.agent.let("one")
+    pair = [("user", "one"), ("bot", "Re: one")]
+    b.evaluate("window.__h = true; Object.defineProperty(document, 'hidden', {get: () => window.__h, configurable: true})")
+    ask(a, "one")
+    until(a, pair)
+    over(a)
+    w.agent.free.clear()
+    ask(a, "one")
+    until(a, pair + [("user", "one"), ("bot", "Re:")])
+    b.evaluate("window.__h = false; document.dispatchEvent(new Event('visibilitychange'))")
+    until(b, pair)
+    b.wait_for_timeout(600)
+    w.agent.let("one")
+    until(b, pair * 2)
+
+
+def test_looking_again_in_the_background_keeps_nobody_waiting(w):
+    a = w.new()
+    nameless(a)
+    w.agent.let("one")
+    ask(a, "one")
+    until(a, [("user", "one"), ("bot", "Re: one")])
+    over(a)
+    b = w.new()                                                     # it is told of a request that ended, and can't tell which
+    until(b, [("user", "one"), ("bot", "Re: one")])
+    b.evaluate("""() => { window.__off = 0; const n = document.querySelector('#new'); new MutationObserver(() => { if (n.disabled) window.__off++; }).observe(n, {attributes: true}); }""")
+    w.agent.seen.clear()
+    b.wait_for_timeout(4500)
+    assert sum(p.startswith("/api/sessions/") for _, p in w.agent.seen) >= 2 and b.evaluate("window.__off") == 0
+
+
+def test_a_reply_that_is_stored_late_still_reaches_a_window_that_was_hidden(w):
+    a, b = w.new(), w.new()
+    w.agent.let("one", "two")
+    ask(a, "one")
+    until(b, [("user", "one"), ("bot", "Re: one")])
+    over(a)
+    b.evaluate("window.__h = true; Object.defineProperty(document, 'hidden', {get: () => window.__h, configurable: true})")
+    w.agent.slow_store = 4
+    ask(a, "two")
+    both = [("user", "one"), ("bot", "Re: one"), ("user", "two"), ("bot", "Re: two")]
+    until(a, both)
+    a.wait_for_timeout(300)
+    b.evaluate("window.__h = false; document.dispatchEvent(new Event('visibilitychange'))")
+    b.wait_for_timeout(2300)
+    b.fill("#composer textarea", "three")                                       # nobody has to wait for it
+    assert not b.evaluate("document.querySelector('#go').disabled")
+    b.fill("#composer textarea", "")
+    until(b, both, 10)

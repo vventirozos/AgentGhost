@@ -184,11 +184,97 @@ def test_a_document_closed_before_it_came_does_not_come_back(paper):
     assert not pg.evaluate("document.querySelector('#pdf iframe').hasAttribute('src')")
 
 
+PNG = __import__("base64").b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+CHART = {"v": 1, "type": "line", "kind": "time", "title": "Visitors", "caption": "", "x_label": "", "y_label": "", "source": "demo.csv", "marks": [], "limits": [], "notes": [],
+         "series": [{"name": "visitors", "x": ["2027-01-01 00:00:00", "2027-01-02 00:00:00", "2027-01-03 00:00:00"], "y": [3.0, 5.0, 4.0]}]}
+
+
+def test_the_voice_window_shows_whatever_a_reply_holds(w):  # noqa: F811
+    """Pictures, charts, tables, code, a PDF: drawn by the page, as on the dashboard."""
+    w.agent.sessions["s-1"] = [{"role": "user", "content": "show me"}, {"role": "assistant", "content":
+        "![a dog](/api/download/dog.png)\n\n![v](/api/download/v.chart.png)\n\n| a | b |\n|---|---|\n| x | y |\n\n```sql\nselect 1\n```\n\n[the report](/api/download/r.pdf)"}]
+    c = w.b.new_context(viewport={"width": 560, "height": 520})
+    c.add_init_script(APP)
+    w.open_.append(c)
+    pg = c.new_page()
+    pg.on("pageerror", lambda e: w.errors.append(str(e)))
+    pg.route("**/api/download/**", lambda r: r.fulfill(json=CHART) if ".chart.json" in r.request.url else r.fulfill(body=PNG, content_type="image/png"))
+    pg.goto(f"{w.site}/dash?key={KEY}&view=reply")
+    pg.wait_for_function("window.__ready === true")
+    pg.evaluate("window.__dash.follow('s-1')")
+    pg.wait_for_function("document.querySelector('.made img')?.naturalWidth && document.querySelector('.cslot .cplot svg')?.getBoundingClientRect().height > 60", timeout=10_000)
+    assert pg.evaluate("[!!document.querySelector('.say table'), !!document.querySelector('.say pre code')]") == [True, True]
+    assert pg.evaluate("""['#sessions', '#alerts', '#composer', '#more', '[title^=Edit]'].filter(s => { const e = document.querySelector(s); return e && e.getBoundingClientRect().height > 0; })""") == []
+    pg.wait_for_function("window.told.some(o => o.tall > 200)")
+    pg.click(".made img")
+    pg.wait_for_function("window.told.some(o => o.picture)")
+    got = pg.evaluate("window.told.find(o => o.picture)")
+    assert got["name"] == "dog.png" and got["picture"].startswith("data:image/png;base64,") and not pg.evaluate("document.querySelector('#view').open")
+    pg.evaluate("document.querySelector('a[href$=\"r.pdf\"]').click()")
+    assert told(pg, "pdf") == ["/api/download/r.pdf"] and not pg.evaluate("document.querySelector('#pdf').open")
+
+
+def test_clear_in_the_voice_window_hides_what_was_there_and_only_there(w):  # noqa: F811
+    seen = "[...document.querySelectorAll('#log .msg')].filter(e => e.offsetHeight).map(e => e.textContent)"
+    chat, reply = window(w, "chat"), window(w, "reply")
+    w.agent.let("one", "two")
+    ask(chat, "one")
+    wait_shown(reply, "Re: one")
+    reply.wait_for_timeout(400)
+    reply.evaluate("window.__dash.wipe()")
+    assert reply.evaluate(seen) == [] and len(chat.evaluate(seen)) == 2
+    reply.wait_for_function("window.told.findLast(o => 'tall' in o).tall === 0")
+    # a redraw (the window was hidden meanwhile) does not bring it back
+    reply.evaluate("window.__h = true; Object.defineProperty(document, 'hidden', {get: () => window.__h, configurable: true})")
+    ask(chat, "two")
+    wait_shown(chat, "Re: two")
+    reply.evaluate("window.__h = false; document.dispatchEvent(new Event('visibilitychange'))")
+    wait_shown(reply, "Re: two")
+    assert reply.evaluate(f"({seen}).length") == 2 and "one" not in "".join(reply.evaluate(seen))
+
+
+def test_clear_counts_questions_and_works_while_something_is_written(w):  # noqa: F811
+    seen = "[...document.querySelectorAll('#log .msg')].filter(e => e.offsetHeight).map(e => e.textContent)"
+    chat, reply = window(w, "chat"), window(w, "reply")
+    w.agent.let("one", "three")
+    ask(chat, "one")
+    wait_shown(reply, "Re: one")
+    reply.wait_for_timeout(300)
+    # a note that the agent's copy will not have
+    reply.evaluate("{ const e = document.createElement('div'); e.className = 'msg sys'; e.textContent = 'a note'; document.querySelector('#log').append(e); }")
+    ask(chat, "two")                                                # it is not free: it stays on its way
+    wait_shown(reply, "two")
+    reply.evaluate("window.__dash.wipe()")
+    assert "one" not in "".join(reply.evaluate(seen)) and "two" in "".join(reply.evaluate(seen))
+    w.agent.let("two")
+    wait_shown(reply, "Re: two")
+    reply.evaluate("window.__h = true; Object.defineProperty(document, 'hidden', {get: () => window.__h, configurable: true})")
+    ask(chat, "three")
+    wait_shown(chat, "Re: three")
+    reply.evaluate("window.__h = false; document.dispatchEvent(new Event('visibilitychange'))")
+    wait_shown(reply, "Re: three")
+    left = "|".join(reply.evaluate(seen))
+    assert "one" not in left and left.startswith("two") and "|three" in left
+
+
+def test_nothing_in_the_voice_window_sends_a_request_or_takes_a_file(w):  # noqa: F811
+    reply = window(w, "reply")
+    w.agent.sessions["s-1"] = [{"role": "user", "content": "show"}, {"role": "assistant", "content": "text"}]
+    reply.evaluate("window.__dash.follow('s-1')")
+    wait_shown(reply, "text")
+    assert reply.evaluate("[...document.querySelectorAll('.acts button, .again button')].filter(b => b.offsetHeight && /Answer|Edit|Correct|Try/.test(b.title + b.textContent)).length") == 0
+    assert reply.evaluate("[...document.querySelectorAll('.acts button')].some(b => b.offsetHeight && b.title === 'Copy')")
+    reply.evaluate("{ const d = new DataTransfer(); d.items.add(new File(['x'], 'x.txt')); window.dispatchEvent(new DragEvent('drop', {dataTransfer: d, bubbles: true, cancelable: true})); }")
+    reply.wait_for_timeout(200)
+    assert reply.evaluate("document.querySelector('#chips').childElementCount") == 0
+    assert reply.evaluate("(() => { const s = document.createElement('div'); s.className = 'say'; s.innerHTML = '<div class=made><img></div>'; document.querySelector('.msg.bot').append(s); return getComputedStyle(s.querySelector('img')).maxHeight; })()") == "320px"
+
+
 def test_the_app_and_the_page_name_the_same_messages():
     root = Path(__file__).parents[1] / "interface"
     page = "".join((root / "static/dash" / f).read_text() for f in ("ui.js", "stage.js"))
     swift = (root / "externals/screen_app/Sources/Windows.swift").read_text()
     sent = set(re.findall(r"app\??\.?\(\{(\w+)", page))
-    assert sent == set(re.findall(r'o\["(\w+)"\]', swift)) == {"sid", "reading", "talk", "quiet", "chat"}
+    assert sent == set(re.findall(r'o\["(\w+)"\]', swift)) - {"name"} == {"sid", "reading", "talk", "quiet", "chat", "tall", "picture", "pdf"}
     calls = set(re.findall(r'run\("(\w+)\?\.\(', swift))
-    assert calls == {"follow", "hush", "stop", "voice"}
+    assert calls == {"follow", "hush", "stop", "voice", "wipe", "pdf"}

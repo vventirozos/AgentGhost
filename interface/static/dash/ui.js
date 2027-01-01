@@ -2,8 +2,8 @@
 import { api, call, cubesOf, landStep, lastSaid, mindOf, newlySaid, readStream, runSecs, stepHead, taskTitle, thoughtMs } from './live.js?v=26';
 import { openFeed, ME, copyIsAhead, copyHasLast, nthAsked, whichAsked } from './feed.js?v=1';
 import { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _isCleanReply, _holdWordIn, composeUploadRequest } from './shared.js?v=8';
-import { app, $, h, icon, I, store, uuid, stands, patch, settle as placed } from './dom.js?v=4';
-import { initExtras } from './extras.js?v=24';
+import { VIEW, app, $, h, icon, I, store, uuid, stands, patch, settle as placed } from './dom.js?v=5';
+import { initExtras } from './extras.js?v=25';
 import { createConversation, endsReading, endWord, isEcho, likeStop, talkedOver, TALK } from './converse.js?v=11';
 import { openMic } from './mic.js?v=2';
 import { isStopWord, isWordless } from '../bargein.js?v=1.6';
@@ -196,7 +196,7 @@ export function initUI(stage){
       file(path).then(b=>{ if(img.src!==b) img.src=b; },()=>box.replaceWith(h('span','','The picture could not be loaded.'))); }
     for(const a of t.content.querySelectorAll('a[href]')) if(!_ownApiUrl(a.getAttribute('href'),'/api/download/')){ a.target='_blank'; a.rel='noopener noreferrer'; }
     return t.content; }
-  log.addEventListener('click',async e=>{ const a=e.target.closest('a[href]'), u=a&&_ownApiUrl(a.getAttribute('href'),'/api/download/'); if(!u) return; e.preventDefault(); if(/\.pdf$/i.test(u.pathname)&&pdfs()){ openPdf(u); return; } try{ const d=h('a'); d.href=await file(u.pathname+u.search); d.download=fileName(u.pathname); d.click(); }catch(x){ sysMsg('The file could not be downloaded: '+x.message); } });
+  log.addEventListener('click',async e=>{ const a=e.target.closest('a[href]'), u=a&&_ownApiUrl(a.getAttribute('href'),'/api/download/'); if(!u) return; e.preventDefault(); if(/\.pdf$/i.test(u.pathname)&&(REPLY||pdfs())){ openPdf(u); return; } try{ const d=h('a'); d.href=await file(u.pathname+u.search); d.download=fileName(u.pathname); d.click(); }catch(x){ sysMsg('The file could not be downloaded: '+x.message); } });
   // ----- the Mind: the agent's own thinking and its account of the work. It has no shape: the pointer resting on the cloud opens its card -----
   const MIND=stage.id('Mind'), own=i=>i>=0&&i===MIND, ofTurn=()=>turn||all[all.length-1]||null, count=n=>`${n} ${n===1?'step':'steps'}`; let thinkOn=false;
   function mind(T){ thinkOn=mindOf(T).thinking; if(newlySaid(T)) stage.said?.();      // a sentence about a step arrived: the cloud stirs
@@ -262,13 +262,15 @@ export function initUI(stage){
   function closable(el,name){ const w=h('div','made'), x=h('button','x'), back=h('button','back'), set=v=>{ w.classList.toggle('shut',v); (v?back:x).focus({preventScroll:true}); bottom(); };
     x.type=back.type='button'; x.title='Hide'; x.setAttribute('aria-label',`Hide ${name}`); x.append(icon(I.bad,15)); back.append(h('b','',name),h('span','','Show')); x.onclick=e=>{ e.preventDefault(); e.stopPropagation(); set(true); }; back.onclick=e=>{ e.preventDefault(); e.stopPropagation(); set(false); }; w.append(el,x,back); return w; }
   const viewer=$('#view'), vimg=viewer.querySelector('img'); let vname='';
-  function view(img,name){ if(!img.src) return; vname=name; vimg.src=img.src; vimg.alt=img.alt; viewer.querySelector('b').textContent=name; viewer.showModal(); }
+  const REPLY=VIEW==='reply'&&!!app;      // inside the app's voice window: too small to open something over it, so the app opens it
+  const toApp=async(img,name)=>{ try{ const b=await (await fetch(img.src)).blob(), r=new FileReader(); r.onload=()=>app({picture:r.result,name}); r.readAsDataURL(b); }catch{ say('The picture could not be opened'); } };
+  function view(img,name){ if(!img.src) return; if(REPLY){ toApp(img,name); return; } vname=name; vimg.src=img.src; vimg.alt=img.alt; viewer.querySelector('b').textContent=name; viewer.showModal(); }
   viewer.addEventListener('click',e=>{ if(!e.target.closest('img,header')||e.target.closest('[data-close]')) viewer.close(); });
   viewer.querySelector('[data-save]').onclick=()=>{ const a=h('a'); a.href=vimg.src; a.download=vname; a.click(); };
   // ----- a PDF is shown in the page. Not on a phone: there a frame shows only its first page, and the phone's own viewer opens the download -----
   const pdf=$('#pdf'), frame=pdf.querySelector('iframe'), pdfNote=pdf.querySelector('p'), pdfs=()=>navigator.pdfViewerEnabled!==false&&!matchMedia('(hover:none)').matches&&!(navigator.maxTouchPoints>1&&/Mac/.test(navigator.platform)/* an iPad with a mouse */); let pdfUrl='', pdfName='', pdfN=0;
   const pdfGone=()=>{ pdfN++; frame.hidden=true; frame.removeAttribute('src'); if(pdfUrl) URL.revokeObjectURL(pdfUrl); pdfUrl=''; };
-  async function openPdf(u){ pdfGone(); const n=pdfN; pdfName=fileName(u.pathname); pdf.querySelector('b').textContent=pdfName; pdfNote.textContent='Opening the document'; if(!pdf.open) pdf.showModal();
+  async function openPdf(u){ if(REPLY){ app({pdf:u.pathname+u.search}); return; } pdfGone(); const n=pdfN; pdfName=fileName(u.pathname); pdf.querySelector('b').textContent=pdfName; pdfNote.textContent='Opening the document'; if(!pdf.open) pdf.showModal();
     try{ const r=await call(u.pathname+u.search,{cache:'no-store',headers:{'X-Ghost-Session':sid}}); if(!r.ok) throw new Error(`HTTP ${r.status}`); const b=await r.blob(), head=new Uint8Array(await b.slice(0,1024).arrayBuffer());
       if(!String.fromCharCode(...head).includes('%PDF-')) throw new Error('this is not a PDF'); if(n!==pdfN) return; pdfUrl=URL.createObjectURL(new Blob([b],{type:'application/pdf'})); pdfNote.textContent=''; frame.hidden=false; frame.src=pdfUrl; }
     catch(x){ if(n===pdfN) pdfNote.textContent='The document could not be opened: '+x.message; } }
@@ -442,7 +444,7 @@ export function initUI(stage){
   // nothing of the last conversation stays; pictures too, two conversations can hold one name for different files
   // what stays unsent in a conversation this tab leaves belongs to whichever tab opens it next
   const dropOff=()=>{ if(!Q.length||loaded!==sid) return; saveQ(); const m=queues(), own=m[sid]; if(!own?.[tab_]) return; own.left=[...(own.left||[]),...own[tab_]]; delete own[tab_]; store.set(QUEUE,JSON.stringify(m)); };
-  function leave(id){ app?.({sid:id}); endEdit(); if(id!==sid&&input.value.trim()&&(guest()||!history.length)){ putBack(input.value.trim(),'Not sent yet'); input.value=''; }      /* the list of sessions does not have such a conversation: a waiting message is the way back to it */ keepDraft(); box=false; sync({steps:[],ended:1}); dropOff(); hush(); clearTiles(); sid=id; perTab.set(SID,id); pinned=true; wasAt=0; history=[]; trimmed.clear(); all=[]; spoken=null; for(const p of [...pics.values(),...oldPics.splice(0)]) p.then(URL.revokeObjectURL,()=>{}); pics.clear(); log.replaceChildren(); caption.textContent=''; mind(null); clearTiles(true); Q=[]; loaded=null; drawQ(); loadQ(); X.moved(); room++; chat=cutIn=false; C.close(true); mode(); unbox(); buttons(); }
+  function leave(id){ wiped=0; looks=[]; app?.({sid:id}); endEdit(); if(id!==sid&&input.value.trim()&&(guest()||!history.length)){ putBack(input.value.trim(),'Not sent yet'); input.value=''; }      /* the list of sessions does not have such a conversation: a waiting message is the way back to it */ keepDraft(); box=false; sync({steps:[],ended:1}); dropOff(); hush(); clearTiles(); sid=id; perTab.set(SID,id); pinned=true; wasAt=0; history=[]; trimmed.clear(); all=[]; spoken=null; for(const p of [...pics.values(),...oldPics.splice(0)]) p.then(URL.revokeObjectURL,()=>{}); pics.clear(); log.replaceChildren(); caption.textContent=''; mind(null); clearTiles(true); Q=[]; loaded=null; drawQ(); loadQ(); X.moved(); room++; chat=cutIn=false; C.close(true); mode(); unbox(); buttons(); }
   fresh.onclick=()=>{ if(busy()) return; anew(); lead(); drawerTo(false); show(false); input.focus(); };
   who.onchange=()=>{ const g=who.value==='member'; if(g===guest()) return; if(busy()||clearing){ mode(); say('Wait until the current request is finished, or stop it.'); return; }
     leave(uuid()); if(g) setGuest(); else lead(); drawerTo(false); show(false); say(g?'Member conversation: nothing of yours is recalled or kept. Search and pictures only.':'Owner conversation.',8); input.focus(); };
@@ -510,13 +512,18 @@ export function initUI(stage){
   function step(dt){ C.tick(dt); toneNow(); if(V) play(V);      /* what came while a message was recorded */ let who=null, level=0, bright=null; if(shown!==busy()||heard!==ear()) buttons(); pump(); if(!drawer.hidden&&list&&drawnBusy!==busy()) drawSessions(); if(rec){ who='user'; level=loud(rec); } else if(C.capturing()){ who='user'; level=clamp(C.level()*9); } else if(V?.node){ who='agent'; level=loud(V); bright=tone(V); } if(replies>0){ if((stage.facing?.()??true)||late>LATE_S) replies=Math.max(0,replies-dt); else late+=dt; }
     // a reply is there: being read (also while somebody makes a sound over it) or being written. Without a voice the lips move a little by themselves, until the last second
     const mute_=replies>1&&!talking()&&!((turn?turn.voiced:spoken?.voiced)&&!novoice)&&!stage.calm; lipT+=dt; stage.voice(who,level,mute_?.5+.4*Math.sin(lipT*1.9):bright,!!V?.node||replies>0,mute_?.2+.42*Math.abs(Math.sin(lipT*6.1)*Math.sin(lipT*2.3+1)):0);
-    if(app&&told_!==talking()) app({reading:told_=talking()}); barT+=dt; while(barT>1/24){ barT-=1/24; BAR.copyWithin(1,0); BAR[0]=level; } if(rec) drawBars(bars,'#e8eef7'); const R=turn||spoken; if(R){ const on=talking()&&R.answering; if(R.cv.hidden===on) R.cv.hidden=!on; if(on) drawBars(R.cv,stage.ink()); }
+    if(REPLY&&(tallT+=dt)>.12){ tallT=0; measureTall(); } if(app&&told_!==talking()) app({reading:told_=talking()}); barT+=dt; while(barT>1/24){ barT-=1/24; BAR.copyWithin(1,0); BAR[0]=level; } if(rec) drawBars(bars,'#e8eef7'); const R=turn||spoken; if(R){ const on=talking()&&R.answering; if(R.cv.hidden===on) R.cv.hidden=!on; if(on) drawBars(R.cv,stage.ink()); }
     holdT-=dt; if(holdT<=0) hold=''; mic.style.setProperty('--lvl',C.on()?clamp(C.level()*9).toFixed(2):0); { const l=C.left(); if(l!=null) mic.style.setProperty('--left',l.toFixed(3)); } const line=rec?'Listening. Let go to send, Esc to discard.':C.capturing()?'Listening':hold||(turn&&!stage.reading()?status(turn):C.live()&&!turn&&!talking()?`Go ahead, I am listening${C.name()?` (${C.name()})`:''}. Click the microphone to end.`:!turn&&input.value.startsWith('/')?'/clear empties this conversation. Anything else is sent as a message.':''); if(note.textContent!==line) note.textContent=line; if(turn&&!turn.answering){ const w=status(turn); if(turn.wait.textContent!==w) turn.wait.textContent=w; }
     if(turn?.dirty&&performance.now()-turn.drawn>pace(turn)) flush(turn);
     if(over>=0&&over!==quiet&&(rest+=dt)>.12) peekMind(over);
     tipT+=dt; if(tipT>=.5){ tipT=0; if(tip&&!tip.T.ended) tipDraw(); }
     for(const c of [...cards]){ if(turn&&(c.tick+=dt)>=1){ c.tick=0; mindSub(c); } if(over>=0) c.left=.4; if(!c.hover&&(c.left-=dt)<=0) close(c); } }
   let tipT=0, told_=false;      // told_: what the app knows about a reply being read aloud here
+  // The voice window is as tall as what was said, up to its own limit; Clear hides what is there now, and a redraw does not bring it back
+  let tall=0, tallT=0, wiped=0; const rowsNow=()=>[...log.querySelectorAll(':scope>.msg')];
+  // `wiped`: so many questions. Rows would not do: the agent's copy lacks the notes among them
+  const hideWiped=()=>{ let n=0; rowsNow().forEach(e=>{ if(e.classList.contains('user')) n++; e.classList.toggle('wiped',wiped>0&&n<=wiped); }); };
+  function measureTall(){ const k=[...log.children].filter(e=>e.offsetHeight), t=k.length?Math.ceil(k[k.length-1].getBoundingClientRect().bottom-k[0].getBoundingClientRect().top)+28:0; if(t!==tall) app({tall:tall=t}); }
   function relayout(){ pins(); cards.forEach(place); tipDraw(); }
   more.onclick=flip; addEventListener('keydown',e=>{ if(e.key!=='Escape'||document.querySelector('dialog[open]')||X.escape()) return; const n=drop_(); if(n) say('What you said was dropped.',5); if(rec){ rec.drop=true; rec.r.stop(); return; } if(talking()||turn?.voiced&&turn.answering){ silence(); return; }      /* only the voice: what is written stays, and so does a conversation by voice */ app?.({quiet:true});
     if(C.on()){ C.close(); mute(); hush(); say('The conversation ended.'); return; } if(!drawer.hidden){ drawerTo(false); tab.focus(); } else if(tip) tipShut(); else if(cards.length){ quiet=over; clearTiles(true); } else endEdit(); });
@@ -538,7 +545,7 @@ export function initUI(stage){
     if(e.t==='running'){ waits(e.running); return; }
     if(e.t==='cleared') clears.set(e.sid,e.at);
     if(e.from===ME||e.sid!==sid||guest()) return;
-    if(e.t==='turn') follow(e);
+    if(e.t==='turn'){ if(!booting&&!behind&&!document.hidden) e.least=history.length; follow(e); }      // `least`: it stands there or later; not known while this window is behind. An app that asks does not say its place (`n`)
     else if(e.t==='ended'){ const i=pend.findIndex(p=>p.task===e.task); if(i>=0) freed(pend.splice(i,1)[0]); if(turn?.task!==e.task&&!begun.has(e.task)) behind=MISSED; if(!drawer.hidden) readSessions(); }
     else if(e.t==='added'){ if(turn?.task===e.task){ turn.others.push(String(e.text||'').trim()); drawQ(); } }
     else if(e.t==='handed'){ for(const t of e.texts||[]){ const q=Q.find(q=>q.text===t&&['taken','maybe','back'].includes(q.state)); if(q) dropQ(q); } }
@@ -557,22 +564,28 @@ export function initUI(stage){
     if(anew_&&!editing){ anew_=false; reopen(sid); say('The conversation was cleared in another window.'); return; }
     if(go_){ go_=false; if(sid===current||guest()) return; if(writing()){ say('A new conversation was started in another window. What you are writing stays in this one.',8); return; } reopen(current); return; }
     if(editing) return;
-    if(behind){ const missed=behind===MISSED; behind=false; compare(missed); return; }
+    if(behind){ const b=behind; behind=false; if(b===MISSED) looks=LOOKS.slice(); compare(b!==true,Infinity,b===LOOK?1:4); return; }
     const f=pend[0]; if(!f) return; if(f.sid!==sid||begun.has(f.task)){ freed(pend.shift()); return; }
     if(f.text==null){ freed(pend.shift()); return; }                 // not plain text: it is shown when it has ended
     if(f.n!=null&&history.length<f.n&&!f.read){ f.read=true; compare(true,f.n); return; }      // something before it is missing here
     pend.shift(); begun.add(f.task);
     for(const q of [...Q]) if(!q.turn&&q.state!=='back'&&q.text===f.text.trim()) dropQ(q);
     const u=f.cut&&nthAsked(history,f.cut); if(u) cut(u);
-    let k=history.length-1; if(history[k]?.role==='assistant'){ k--; while(k>=0&&history[k].role==='user'&&plain(history[k].content)!==f.text) k--; if((k>=(f.n??0)||f.over)&&history[k]?.role==='user'){ freed(f); return; } }      // the agent's copy had its reply already
+    // These words have a reply here already: the agent's copy had it, or it is from an earlier time. When that can't be told, nothing is drawn twice, and the copy is looked at again
+    const least=f.n??f.least, at=history.findLastIndex((m,i)=>m.role==='user'&&plain(m.content).trim()===f.text.trim()&&history.slice(i+1).find(x=>x.role!=='user'));
+    if(at>=0&&(f.over||at>=(least??0))){ freed(f); if(least==null||at<least){ if(f.over) lookOn(); else begun.delete(f.task); } return; }
     unasked=true; try{ const last=history[history.length-1]; if(!(last?.role==='user'&&plain(last.content)===f.text)){ const m={role:'user',content:f.text}; userMsg(f.text,m); history.push(m); }
       const T=begin(f.text,false,true); T.followed=true; T.task=f.task; T.ask=history[history.length-1]; T.began=f.at||T.began; for(const q of f.rows||[]) if(Q.includes(q)){ q.turn=T; T.typed.push(q.text); } run(T,()=>api.resume(f.task)); } finally{ unasked=false; } }
   // This window was away, or missed something: the agent's copy is shown when it has more. All of it: `any`
-  async function compare(any,enough=Infinity){ if(guest()) return; const id=sid; booting=true; buttons(); try{ for(let i=0;i<4;i++){ if(i) await nap(500); let s; try{ s=await api.session(id,8000); }catch{ return; } if(sid!==id||turn) return; if(editing){ behind=any?MISSED:true; return; }
-      const copy=(s?.messages||[]).filter(m=>m&&(m.role==='user'||m.role==='assistant')&&plain(m.content)); if(copyIsAhead(copy,history,any)){ refill(s.messages); return; }
-      if(copy.length>=enough||i&&enough<Infinity||!any&&(!s||(copyHasLast(copy,history)&&copy.length>=history.length))) return; } } finally{ booting=false; buttons(); } }
+  // A reply is stored a moment after it ended, and nobody tells when: looked for again a few times, and nothing waits for that
+  const LOOK='look', LOOKS=[1000,2000,4000,8000]; let looks=[], lookT=0;
+  const lookOn=()=>{ looks=LOOKS.slice(); behind=behind||LOOK; };
+  const later=id=>{ clearTimeout(lookT); if(looks.length) lookT=setTimeout(()=>{ if(sid===id) behind=behind||LOOK; },looks.shift()); };
+  async function compare(any,enough=Infinity,times=4){ if(guest()) return; const id=sid, aside=times===1; if(!aside){ booting=true; buttons(); } try{ for(let i=0;i<times;i++){ if(i) await nap(500); let s; try{ s=await api.session(id,8000); }catch{ if(aside) later(id); return; } if(aside&&busy()){ later(id); return; } if(sid!==id||turn) return; if(editing){ behind=any?MISSED:true; return; }
+      const copy=(s?.messages||[]).filter(m=>m&&(m.role==='user'||m.role==='assistant')&&plain(m.content)); if(copyIsAhead(copy,history,any)){ looks=[]; refill(s.messages); return; }
+      if(copy.length>=enough||i&&enough<Infinity||!any&&(!s||(copyHasLast(copy,history)&&copy.length>=history.length))) return; } if(any&&enough===Infinity) later(id); } finally{ if(!aside){ booting=false; buttons(); } } }
   // The same conversation, drawn anew. What waits, what is being written, attached, said or read aloud stays, and so does the place of somebody who reads further up
-  function refill(messages){ const place=pinned?null:log.scrollTop; sync({steps:[],ended:1}); clearTiles(); all=[]; for(const p of [...pics.values(),...oldPics.splice(0)]) p.then(URL.revokeObjectURL,()=>{}); pics.clear(); log.replaceChildren(); mind(null); clearTiles(true); fill(messages); show(true); if(place!=null){ pinned=false; log.scrollTop=place; } }
+  function refill(messages){ const place=pinned?null:log.scrollTop; sync({steps:[],ended:1}); clearTiles(); all=[]; for(const p of [...pics.values(),...oldPics.splice(0)]) p.then(URL.revokeObjectURL,()=>{}); pics.clear(); log.replaceChildren(); mind(null); clearTiles(true); fill(messages); hideWiped(); show(true); if(place!=null){ pinned=false; log.scrollTop=place; } }
   async function reopen(id){ leave(id); booting=true; buttons(); try{ await loadQ(); await load(id); await pickUp(id); await orphans(id); feed?.look(); } finally{ booting=false; buttons(); } if(!history.length) show(false); }
   // another window asked first in this conversation, and this one did not know yet: nothing was sent
   function notFirst(T,f){ T.ended=Date.now(); T.undo=T.took=null; history=history.filter(m=>m!==T.ask); T.bubble?.remove(); T.m.remove(); all=all.filter(x=>x!==T); if(turn===T) turn=null; stage.think(0); mind(null); drafts.set(SENT+sid,null);
@@ -607,5 +620,5 @@ export function initUI(stage){
       if(!(last?.role==='user'&&plain(last.content)===f.text)){ const u={role:'user',content:f.text}; userMsg(f.text,u); history.push(u); }
       begun.add(f.task); const T=begin(f.text,false,true); T.followed=theirs; T.task=f.task; T.ask=history[history.length-1]; T.began=f.at||T.began; run(T,()=>api.resume(f.task)); }catch(e){ say('The running request could not be picked up: '+e.message,8); return e; } }
   X=initExtras({wake:()=>setWake(!wanted),form,input,say,sysMsg,changed:buttons,busy,sid:()=>sid,member:guest,history:()=>history,adopt(messages){ if(guest()) leave(uuid()); else anew(); lead(); fill(messages); show(true); }});
-  show(false); setSound(); mode(); unbox(true); if(store.get(WAKES)==='1') setWake(true,false); buttons(); window.__dashUI=true; window.__dash={...window.__dash,follow(id){ if(/^[\w-]{1,64}$/.test(id)) aim=id; },hush:silence,stop(){ if(turn) halt(); }}; return {step:dt=>{ try{ step(dt); }catch(e){ console.error(e); } },hover:i=>{ if(i!==over){ over=i; rest=0; } if(i!==quiet) quiet=-1; },toggle:flip,relayout:()=>{ if(stage.split?.()&&!stage.reading()&&log.childElementCount) show(true); relayout(); buttons(); },boot,lively:()=>!!turn||cards.length>0||talking()||!!rec||asking||C.capturing()};
+  show(false); setSound(); mode(); unbox(true); if(store.get(WAKES)==='1') setWake(true,false); buttons(); window.__dashUI=true; window.__dash={...window.__dash,follow(id){ if(/^[\w-]{1,64}$/.test(id)) aim=id; },hush:silence,stop(){ if(turn) halt(); },wipe(){ wiped=Math.max(0,rowsNow().filter(e=>e.classList.contains('user')).length-(turn?1:0)); hideWiped(); },pdf(p){ const u=_ownApiUrl(p,'/api/download/'); if(u) openPdf(u); }}; return {step:dt=>{ try{ step(dt); }catch(e){ console.error(e); } },hover:i=>{ if(i!==over){ over=i; rest=0; } if(i!==quiet) quiet=-1; },toggle:flip,relayout:()=>{ if(stage.split?.()&&!stage.reading()&&log.childElementCount) show(true); relayout(); buttons(); },boot,lively:()=>!!turn||cards.length>0||talking()||!!rec||asking||C.capturing()};
 }
