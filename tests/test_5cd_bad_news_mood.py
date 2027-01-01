@@ -1,4 +1,4 @@
-"""§5CD: on the owner's bad news a bright mood steps back for that one reply."""
+"""§5CD, §5CE: on the owner's bad news, or annoyance with the agent, a bright mood steps back for that one reply."""
 import asyncio
 import time
 from types import SimpleNamespace
@@ -29,7 +29,8 @@ def _ctx(tmp_path, label="cheerful", n=2, manner=""):
 
 def _heard(bad=True, rid=RID, key="", audience="owner"):
     with A._MOOD_MEMO_LOCK:
-        A._INTENT_REGISTER_BY_REQ[rid] = ("a line" if key else "", key, audience, time.monotonic(), bad)
+        A._INTENT_REGISTER_BY_REQ[rid] = ("a line" if key else "", key, audience, time.monotonic(),
+                                          M.BACK_NEWS if bad is True else bad or "")
 
 
 @pytest.fixture(autouse=True)
@@ -39,7 +40,7 @@ def _on(monkeypatch):
     yield
     with A._MOOD_MEMO_LOCK:
         for memo in (A._INTENT_REGISTER_BY_REQ, A._MOOD_TONE_BY_REQ, A._MOOD_HEARD_BY_CONV, A._MOOD_SHADE_BY_REQ,
-                     A._BAD_NEWS_BY_CONV, A._INTENT_READ_ONLY_REQ):
+                     A._STEPPED_BACK_BY_CONV, A._INTENT_READ_ONLY_REQ):
             memo.clear()
     C.forget_reading(RID)
 
@@ -81,11 +82,62 @@ async def test_the_request_path_keeps_it_beside_the_pitch(tmp_path, monkeypatch,
         assert (BACK in A._mood_tone_block(ctx)) is back
 
 
+@pytest.mark.parametrize("says,why", [
+    (dict(), M.BACK_NEWS),
+    (dict(intent="venting", badnews="no", toward="displeased", feeling="angry"), M.BACK_ANNOYED),
+    (dict(intent="correcting", badnews="no", toward="displeased", feeling="none"), M.BACK_ANNOYED),
+    (dict(intent="instruction", badnews="no", urgent="yes", toward="displeased", feeling="frustrated"), M.BACK_ANNOYED),
+    (dict(toward="displeased", feeling="sad"), M.BACK_ANNOYED),        # both: the line asks for a word about the trouble
+    (dict(intent="banter", badnews="no", toward="displeased", feeling="amused"), ""),      # teasing
+    (dict(intent="banter", badnews="no", toward="displeased", feeling="happy"), ""),
+    (dict(intent="banter", badnews="no", toward="displeased", feeling="frustrated"), M.BACK_ANNOYED),   # sarcasm
+    (dict(intent="venting", badnews="no", feeling="angry"), M.BACK_NEWS),                  # angry, not at the agent
+    (dict(intent="thanks", badnews="no", toward="pleased", feeling="grateful"), ""),
+    (dict(intent="correcting", badnews="no", feeling="none"), ""),                         # "I meant Tuesday"
+])
+def test_why_a_bright_mood_steps_back(says, why):
+    assert I.step_back(read(**says)) == why
+
+
+def test_no_reading_no_step_back():
+    assert [I.step_back(x) for x in (None, {}, "sad", {"label": "negative"})] == [""] * 4
+
+
+async def test_an_annoyed_message_on_the_request_path(tmp_path, monkeypatch):
+    ctx = _ctx(tmp_path)
+    monkeypatch.setattr(A, "_register_wait_s", lambda *a, **k: 0.5)
+    with _req(rid=RID, conv="c-annoyed"):
+        C.expect_reading(RID)
+        C._note_reading(RID, None, reading=read(intent="correcting", badnews="no", toward="displeased",
+                                                feeling="frustrated"))
+        await A._intent_register_prepare(ctx, "wrong again, I said Lyon")
+        block = A._mood_tone_block(ctx)
+    assert BACK in block and "annoyed with you" in block
+    assert A.mood_tone_heard(RID)["stepped_back"] == M.BACK_ANNOYED
+    # at another level than it left: only the step back itself can keep the remark away
+    ctx.self_model.state.set_owner_mood("cheerful", M.resolve_label("cheerful")[1], 3)
+    with _req(rid=RID + "-2", conv="c-annoyed"):
+        after = A._mood_tone_block(ctx)
+    assert "Speak in that mood" in after and "do not announce it again" in after
+
+
+async def test_a_failure_in_it_never_costs_the_pitch(tmp_path, monkeypatch):
+    def boom(reading):
+        raise RuntimeError("no")
+    monkeypatch.setattr(I, "step_back", boom)
+    monkeypatch.setattr(A, "_register_wait_s", lambda *a, **k: 0.5)
+    with _req(rid=RID):
+        C.expect_reading(RID)
+        C._note_reading(RID, None, reading=read())
+        assert await A._intent_register_prepare(_ctx(tmp_path), "my cat Miro died")
+        assert BACK not in A._mood_tone_block(_ctx(tmp_path))
+
+
 # ── the line ────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("label", ["cheerful", "content", "curious"])
 def test_a_bright_mood_steps_back(label):
-    line = M.tone_line(label, 2, bad_news=True)
+    line = M.tone_line(label, 2, back=M.BACK_NEWS)
     assert line.startswith(f"YOUR MOOD RIGHT NOW: {label}, 2 of 3, {BACK}")
     for said in (f"Do not sound {label}", "do not mention your mood", "no jokes and no pep talk", "warm and gentle",
                  "in proportion", "Then whatever was asked, in full", M.WHY_OWNER, "the same facts, numbers, tool use"):
@@ -94,14 +146,29 @@ def test_a_bright_mood_steps_back(label):
     assert M.tone_line(label, 2).endswith("serious ones included.") and "Speak in that mood" in M.tone_line(label, 2)
 
 
+@pytest.mark.parametrize("label", ["cheerful", "content", "curious"])
+def test_a_bright_mood_steps_back_from_annoyance(label):
+    line = M.tone_line(label, 2, back=M.BACK_ANNOYED)
+    assert line.startswith(f"YOUR MOOD RIGHT NOW: {label}, 2 of 3, {BACK}: the owner sounds annoyed with you")
+    for said in (f"Do not sound {label}", "do not mention your mood", "no jokes and no pep talk", "calm and plain",
+                 "go by the facts", "own a real mistake once", "say exactly what", "keep it and explain it kindly",
+                 "check first", "trouble of their own", "where speed matters",
+                 "Then whatever was asked, in full", M.WHY_OWNER_ANNOYED, "the same facts, numbers, tool use"):
+        assert said in line
+    assert "Speak in that mood" not in line and "remark or two" not in line and "warm and gentle" not in line
+    assert M.WHY_OWNER not in line                     # "why did you delete it?" is not about the mood
+
+
+@pytest.mark.parametrize("back", [M.BACK_NEWS, M.BACK_ANNOYED])
 @pytest.mark.parametrize("label", ["calm", "down", "tired", "irritable", "restless", "bored"])
-def test_the_other_moods_stay(label):
-    assert M.tone_line(label, 2, bad_news=True) == M.tone_line(label, 2)
+def test_the_other_moods_stay(label, back):
+    assert M.tone_line(label, 2, back=back) == M.tone_line(label, 2)
 
 
-def test_a_manner_the_owner_set_stays_and_the_mood_goes():
-    assert M.tone_line("cheerful", 2, "dry", 2, bad_news=True) == M.tone_line("neutral", 0, "dry", 2)
-    assert M.tone_line("neutral", 0, bad_news=True) == ""
+@pytest.mark.parametrize("back", [M.BACK_NEWS, M.BACK_ANNOYED])
+def test_a_manner_the_owner_set_stays_and_the_mood_goes(back):
+    assert M.tone_line("cheerful", 2, "dry", 2, back=back) == M.tone_line("neutral", 0, "dry", 2)
+    assert M.tone_line("neutral", 0, back=back) == ""
 
 
 # ── the reply, and the next one ─────────────────────────────────────────────
@@ -112,7 +179,7 @@ def test_the_reply_to_bad_news_and_the_next_one(tmp_path):
     with _req(rid=RID, conv="c-5cd"):
         block = A._mood_tone_block(ctx)
         assert BACK in block and block == A._mood_tone_block(ctx)          # the same bytes on every step
-    assert A.mood_tone_heard(RID)["stepped_back"] is True
+    assert A.mood_tone_heard(RID)["stepped_back"] == M.BACK_NEWS
     # the mood comes back at another level than it left: still without a cheerful remark, on every step
     ctx.self_model.state.set_owner_mood("cheerful", M.resolve_label("cheerful")[1], 3)
     with _req(rid=RID + "-2", conv="c-5cd"):
@@ -201,7 +268,8 @@ def test_only_with_the_reading_acting(tmp_path, monkeypatch):
         assert BACK not in A._mood_tone_block(ctx)
 
 
-def test_no_pride_beside_bad_news_and_it_is_not_used_up(monkeypatch):
+@pytest.mark.parametrize("why", [M.BACK_NEWS, M.BACK_ANNOYED])
+def test_no_pride_beside_it_and_it_is_not_used_up(monkeypatch, why):
     took = []
     name = ["proud"]
     store = SimpleNamespace(take=lambda: took.append(1) or name[0], taken_at=lambda: "",
@@ -210,14 +278,14 @@ def test_no_pride_beside_bad_news_and_it_is_not_used_up(monkeypatch):
     monkeypatch.setattr(A, "_mood_model", lambda c: SimpleNamespace(shade=store, may_shade_now=lambda: True))
     monkeypatch.setattr(A, "mood_moves_on_this_request", lambda c: True)
     ctx = SimpleNamespace()
-    _heard()
+    _heard(why)
     with _req(rid=RID):
         assert A._mood_shade_block(ctx) == "" and not took
     _heard(False)
     with _req(rid=RID):
         assert A._mood_shade_block(ctx) and took
     name[0] = "chastened"                                                  # the message also corrected a reply
-    _heard(rid=RID + "-2")
+    _heard(why, rid=RID + "-2")
     with _req(rid=RID + "-2"):
         assert A._mood_shade_block(ctx)
 

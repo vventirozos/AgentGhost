@@ -318,6 +318,14 @@ def tells_bad_news(reading) -> bool:
     return _own_bad_news(reading) and not displeased(reading)
 
 
+def step_back(reading) -> str:
+    """Why a bright mood steps back for the reply to this message: ``mood.BACK_NEWS`` (§5CD), ``mood.BACK_ANNOYED``
+    (§5CE: the owner is annoyed with the agent, and not laughing about it), or ""."""
+    if tells_bad_news(reading):
+        return M.BACK_NEWS
+    return M.BACK_ANNOYED if displeased(reading) and not _felt(reading, ("amusement", "joy")) else ""
+
+
 #: COMBINING (module head): the clauses never said beside each other, as pairs — "brief" beside anything is
 #: handled in ``_admits`` itself
 NEVER_BESIDE = frozenset((frozenset((REG_URGENT, REG_ACKNOWLEDGE)),))

@@ -1021,6 +1021,8 @@ _LIMITS_KEPT = ("WHAT you say stays exactly as it would be: the same facts, numb
 _LIMITS = _LIMITS_KEPT + " This applies to every reply, serious ones included."
 #: §4TX: who asks why — the owner is pointed at the real cause, anyone else is told it is not about them
 WHY_OWNER = 'Asked why, call introspect(action="mood") first - never guess a cause.'
+#: §5CE: beside an annoyed "why did you delete it?", a bare "asked why" would send the agent to its mood
+WHY_OWNER_ANNOYED = 'Asked why you are in this mood (not why something went wrong), call introspect(action="mood") first.'
 WHY_OTHERS = "It is not about the person you are talking to; never invent a cause."
 #: §4TX review r2: the owner on a public surface — others read the reply, and the owner may be its cause
 WHY_PUBLIC = "Others read this reply: never explain the mood or invent a cause here."
@@ -1043,16 +1045,26 @@ def _manner_head(man: str, mn: int, gloss: str, audience: str) -> str:
             else f"MANNER: {man}, {mn} of 3.{gloss}")
 
 
-#: §5CD: the moods that step back for the one reply that answers the owner's bad news
+#: §5CD, §5CE: the moods that step back for the one reply to the owner's bad news or annoyance with the agent
 BRIGHT = ("cheerful", "content", CURIOUS)
+#: why they do (``intent.step_back``)
+BACK_NEWS, BACK_ANNOYED = "bad news", "annoyed"
 
 
-def steps_back(label: str, bad_news: bool) -> bool:
-    """§5CD: does this mood step back for a reply to the owner's bad news (``intent.tells_bad_news``)?"""
-    return bad_news is True and label in BRIGHT
+def steps_back(label: str, back: str) -> bool:
+    """Does this mood step back for a reply to such a message (``back``: ``intent.step_back``)?"""
+    return back in (BACK_NEWS, BACK_ANNOYED) and label in BRIGHT
 
 
-def _stepped_back_line(label: str, n: int) -> str:
+def _stepped_back_line(label: str, n: int, back: str) -> str:
+    if back == BACK_ANNOYED:
+        return (f"YOUR MOOD RIGHT NOW: {label}, {n} of 3, but not for this reply: the owner sounds annoyed with you or "
+                f"your work. Do not sound {label} and do not mention your mood; no jokes and no pep talk. Be calm and "
+                "plain, and go by the facts, not by their tone: own a real mistake once in a few words and put it right, "
+                "and if it did damage say exactly what; when your answer was right, keep it and explain it kindly; not "
+                "sure, check first. No long apology, and do not tell them how they feel. If they also tell of trouble of "
+                "their own, a sincere word about that first; where speed matters one short line of it is enough. Then "
+                "whatever was asked, in full. " + WHY_OWNER_ANNOYED + " " + _LIMITS_KEPT)
     return (f"YOUR MOOD RIGHT NOW: {label}, {n} of 3, but not for this reply: the message you are answering tells of "
             f"trouble or worry. Do not sound {label} and do not mention your mood; no jokes and no pep talk. Be warm and "
             "gentle, and meet the trouble in proportion: a few sincere sentences for a loss, an illness or a "
@@ -1061,7 +1073,7 @@ def _stepped_back_line(label: str, n: int) -> str:
 
 
 def tone_line(label: str, intensity: int, manner: str = "", manner_intensity: int = 0, *,
-              remarked: bool = False, audience: str = "owner", bad_news: bool = False) -> str:
+              remarked: bool = False, audience: str = "owner", back: str = "") -> str:
     """The sentence that makes the mood audible in a reply — "" for a neutral
     mood with no manner. A function of its arguments and nothing else.
 
@@ -1069,8 +1081,8 @@ def tone_line(label: str, intensity: int, manner: str = "", manner_intensity: in
     conversation — the tint stays, the remark is not made again.
     ``audience``: "owner", "others" (a member) or "public" (the owner on a
     public channel) — which sentence a "why" gets.
-    ``bad_news``: the message tells of the owner's own trouble (§5CD) — a bright mood steps back for this reply; a
-    manner the owner set stays as it is."""
+    ``back``: why a bright mood steps back for this reply (``intent.step_back``: the owner's own trouble, §5CD, or
+    annoyance with the agent, §5CE), "" when it does not; a manner the owner set stays as it is."""
     try:
         n = int(intensity)
     except (TypeError, ValueError):
@@ -1083,9 +1095,9 @@ def tone_line(label: str, intensity: int, manner: str = "", manner_intensity: in
         mn = 0
     mn = mn if mn in MANNER_LEVEL_SENTENCE else DEFAULT_INTENSITY
     gloss = f" ({MANNER_GLOSS[man]}.)" if man in MANNER_GLOSS else ""
-    if has_mood and steps_back(label, bad_news):
+    if has_mood and steps_back(label, back):
         if not man:
-            return _stepped_back_line(label, n)
+            return _stepped_back_line(label, n, back)
         has_mood = False                             # the manner alone
     if has_mood:
         level = REMARKED_LEVEL_SENTENCE.get(n, LEVEL_SENTENCE[n]) if remarked else LEVEL_SENTENCE[n]

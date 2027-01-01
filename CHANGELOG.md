@@ -8,6 +8,10 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2027-01-01 — No cheerful replies when you are annoyed with Ghost
+
+- When a message of yours sounds annoyed with Ghost or its work, a cheerful, content or curious mood steps back for that one reply: calm and plain, no jokes, no long apology. Ghost owns a real mistake once and puts it right; an answer that was right it keeps, and explains. Teasing does not count as annoyance, though a dry tease can be taken for it. A manner you have set stays as it is. (§5CE)
+
 ## 2027-01-01 — Bad news gets a gentle reply, also when Ghost is cheerful
 
 - When you share bad news, a cheerful, content or curious mood steps back for that one reply: warm and gentle, no jokes and no pep talk. It also works when the same message asks for something, or is urgent. The mood comes back with the next reply, normally without a cheerful remark, and a manner you have set stays. (§5CD)
