@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2027-01-01 — Ghost AI 0.7.2: an enlarged picture opens beside the reply, with zoom and save
+
+- A picture opened from the app's reply window lay over that window. It now opens beside it; the reply window moves aside when the picture needs the room, and goes back when the picture is closed. (§5CB)
+- It can be zoomed (pinch, double-click, buttons, ⌘+ and ⌘−), dragged, and saved in Downloads. Pictures of your screen can be zoomed but not saved.
+
 ## 2027-01-01 — Ghost AI 0.7: the whole conversation on the Mac, and the cloud in a small window
 
 - The Mac app has two new windows made from the dashboard itself. "Chat" is the whole conversation with pictures, charts, files and older conversations; "Cloud" is Ghost's cloud alone, small, above the other windows, and it can be closed. The dashboard is not needed on the laptop any more. (§5CB)

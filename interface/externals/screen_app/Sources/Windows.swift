@@ -83,7 +83,7 @@ enum PageWord: Equatable {
         case (.reply, .shows): voice.page = reply
         case (.reply, .tall(let t)): voice.pageTall = t
         case (.reply, .gone): dropReply()
-        case (.reply, .picture(let d, let n)): if let i = NSImage(data: d), i.isValid { voice.enlarge(i, n) }
+        case (.reply, .picture(let d, let n)): if let i = NSImage(data: d), i.isValid { voice.enlarge(Large(image: i, title: n, data: d)) }
         case (.reply, .pdf(let p)): if let chat, !shows.isEmpty { openChat(); chat.pdf(p) } else { document = p; openChat() }
         case (.cloud, .shows(let id)): if !shows.isEmpty, id != shows { cloud?.follow(shows) }
         case (.chat, .reads(let on)), (.reply, .reads(let on)): reads(kind, on)

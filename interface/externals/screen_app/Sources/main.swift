@@ -73,7 +73,7 @@ final class App: NSObject, NSApplicationDelegate {
     private var talkHotkey: EventHotKeyRef?
     private var talkKeyWorks = false
     private var panel: AskPanel!
-    private var enlarged: AskPanel?
+    private let large = LargeWindow()
     private let pointer = Pointer()
     private var pointing = 0                        // goes up when a ring that is still being placed is not wanted any more
     let files = FileChat()
@@ -106,20 +106,21 @@ final class App: NSObject, NSApplicationDelegate {
         chat.answered = { [weak self] in guard let self, !self.panel.isVisible else { return }; self.unread = true; self.icon() }
         panel.title = "Ghost AI"
         chat.voice = voice
+        large.slide = { [weak self] w, x in self?.slide(w, to: x) }
         chat.enlarge = { [weak self] s, c in self?.enlarge(s, c) }
         // on the next turn: New and the toggles forget from inside the view that is replaced
         chat.forgotten = { [weak self] in DispatchQueue.main.async { self.map { $0.panel.show(PanelView(chat: $0.chat)); $0.chat.focusTick += 1 } } }
         chat.pointAt = { [weak self] e, itself in self?.point(e, itself) }
         voice.eyes = eyes
-        voice.enlarge = { [weak self] i, c in self?.enlarge(i, c) }
-        files.enlarge = { [weak self] i, c in self?.enlarge(i, c) }
+        voice.enlarge = { [weak self] p in self.map { $0.large.show(p, from: $0.bar, inset: VoiceBarView.margin) } }
+        files.enlarge = { [weak self] p in self.map { $0.large.show(p, from: $0.filePanel) } }
         voice.sight = { Settings.wholeScreen ? "Looking at the screen" : Watcher.front().map { "Looking at \($0.app)" } ?? "Looking at the screen" }
         eyes.pointAt = { [weak self] e, _ in self?.pointAside(e) }
         eyes.worksOn = { [weak self] in self?.voice.say(Chat.notStopped) }
         eyes.unpoint = { [weak self] in self?.pointing += 1; self?.pointer.hide() }
         voice.unpoint = { [weak self] in self?.eyes.unpoint() }
         chat.unpoint = { [weak self] in self?.pointing += 1; self?.pointer.hide() }
-        chat.closeEnlarged = { [weak self] in self?.enlarged?.close() }
+        chat.closeEnlarged = { [weak self] in self?.large.putAway() }
         NSApp.mainMenu = editMenu()
         NSApp.servicesProvider = self; NSUpdateDynamicServices()
         registerHotkey()
@@ -232,6 +233,7 @@ final class App: NSObject, NSApplicationDelegate {
             filePanel.show(FilesView(chat: files))
             filePanel.setFrameTopLeftPoint(NSPoint(x: f.midX - filePanel.frame.width / 2, y: f.maxY - f.height * 0.1))
             filePanel.keepOnScreen()
+            if let x = large.aside(filePanel.frame, inset: 0, in: f) { slide(filePanel, to: x) }
         }
         filePanel.makeKeyAndOrderFront(nil)
         files.focusTick += 1
@@ -278,6 +280,7 @@ final class App: NSObject, NSApplicationDelegate {
             let f = s.visibleFrame
             barTop = NSPoint(x: f.midX, y: f.maxY - 10 + VoiceBarView.margin)
             bar.setFrameTopLeftPoint(NSPoint(x: f.midX - bar.frame.width / 2, y: barTop!.y))
+            if let x = large.aside(bar.frame, inset: VoiceBarView.margin, in: f) { slide(bar, to: x) }      // a picture is still open there
         }
         bar.orderFrontRegardless()
     }
@@ -307,7 +310,7 @@ final class App: NSObject, NSApplicationDelegate {
     /// The box steps aside while an area is marked, and comes back with it.
     @objc func selectArea() {
         let was = panel.isVisible
-        panel.orderOut(nil); enlarged?.close()
+        panel.orderOut(nil); large.putAway()
         picker.start { [weak self] r in
             guard let self else { return }
             guard let (rect, id) = r else { if was { self.reopen() }; return }
@@ -353,7 +356,7 @@ final class App: NSObject, NSApplicationDelegate {
             if let at {
                 let q = NSPoint(x: at.x, y: (NSScreen.screens.first?.frame.height ?? 0) - at.y), home = NSScreen.screens.first { NSMouseInRect(q, $0.frame, false) }
                 if let v = home?.visibleFrame, let to = Pointer.aside(panel.frame, from: q, in: v) {
-                    enlarged?.close()
+                    large.putAway()
                     if to != panel.frame.origin { panel.setFrame(NSRect(origin: to, size: panel.frame.size), display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) }
                     pointer.show(at, label: e.places.count > 1 ? "\(e.showing + 1) of \(e.places.count)" + (p.label.isEmpty ? "" : ": " + p.label) : p.label, shared: panel.inScreenshots)
                     return
@@ -410,26 +413,10 @@ final class App: NSObject, NSApplicationDelegate {
 
     private static func unread(_ p: Point) -> String { "“\(p.label.prefix(40))” could not be found on the screen, so nothing is marked." }
 
-    private func enlarge(_ s: Shot, _ caption: String, mark: Point? = nil) { if let i = s.image { enlarge(i, caption, mark: mark) } }
-    private func enlarge(_ img: NSImage, _ caption: String, mark: Point? = nil) {
-        guard let r = img.representations.first, let screen = panel.screen ?? NSScreen.main else { return }
-        enlarged?.close()
-        let v = screen.visibleFrame, k = screen.backingScaleFactor
-        let size = CGSize(width: CGFloat(max(1, r.pixelsWide)) / k, height: CGFloat(max(1, r.pixelsHigh)) / k)
-        let fit = min(1, v.width * 0.9 / size.width, v.height * 0.85 / size.height)
-        let w = AskPanel(contentRect: NSRect(x: 0, y: 0, width: max(320, size.width * fit), height: max(200, size.height * fit)),
-                         styleMask: [.nonactivatingPanel, .titled, .closable, .resizable], backing: .buffered, defer: false)
-        w.title = caption; w.isReleasedWhenClosed = false; w.isRestorable = false; w.inScreenshots = panel.inScreenshots
-        w.level = .floating; w.hidesOnDeactivate = false; w.collectionBehavior = panel.collectionBehavior
-        w.contentView = NSHostingView(rootView: Enlarged(image: img, mark: mark))
-        w.onClose = { [weak self, weak w] in
-            w?.contentView = nil                         // the picture goes with the window
-            if self?.enlarged === w { self?.enlarged = nil }
-            if self?.panel.isVisible == true { self?.panel.makeKey() }
-        }
-        enlarged = w
-        w.setFrameOrigin(NSPoint(x: v.midX - w.frame.width / 2, y: v.midY - w.frame.height / 2))
-        w.makeKeyAndOrderFront(nil)
+    private func enlarge(_ s: Shot, _ caption: String, mark: Point? = nil) { if let i = s.image { large.show(Large(image: i, title: caption, mark: mark), from: panel) } }
+    private func slide(_ w: NSWindow, to x: CGFloat) {
+        if w === bar, let t = barTop { barTop = NSPoint(x: x + w.frame.width / 2, y: t.y) }
+        w.setFrameOrigin(NSPoint(x: x, y: w.frame.minY))
     }
     static func share(_ on: Bool, _ windows: [NSWindow?]) {
         for w in windows { if let p = w as? AskPanel { p.inScreenshots = on } else { w?.sharingType = on ? .readOnly : .none } }
@@ -437,7 +424,7 @@ final class App: NSObject, NSApplicationDelegate {
     /// The menu's switch, for every window but the settings (they are where the key is typed). Off again at each start.
     @objc func screenshots() {
         let on = !panel.inScreenshots
-        App.share(on, [panel, enlarged, filePanel, popover, bar])
+        App.share(on, [panel, large.window, filePanel, popover, bar]); large.inScreenshots = on
         pointer.hide()                                  // (a ring takes the setting when it is drawn)
         fillShell()
     }
@@ -494,7 +481,8 @@ final class App: NSObject, NSApplicationDelegate {
                 let app = Unmanaged<App>.fromOpaque(me!).takeUnretainedValue()
                 var id = EventHotKeyID()
                 GetEventParameter(ev, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
-                MainActor.assumeIsolated { if id.id == 3 { let typing = app.bar.isKeyWindow; app.voice.esc(); if !typing { app.escToOwnWindow() } } else if id.id == 2 { app.voice.talk() } else { app.toggle() } }
+                MainActor.assumeIsolated { if id.id == 3 { let typing = app.bar.isKeyWindow || app.large.window?.isKeyWindow == true      // (a picture beside a reply that is read: the next Esc closes it)
+                    app.voice.esc(); if !typing { app.escToOwnWindow() } } else if id.id == 2 { app.voice.talk() } else { app.toggle() } }
                 return noErr
             }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
         }

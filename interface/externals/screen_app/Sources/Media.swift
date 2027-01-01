@@ -58,6 +58,7 @@ enum Media {
 /// A picture on its way, or here. Kept while the app runs, so that opening the window again does not load it again.
 @MainActor final class Remote: ObservableObject {
     @Published private(set) var image: NSImage?
+    private(set) var data: Data?                        // the file as it came, for Save
     @Published private(set) var problem = ""
     let path: String, session: String
     private init(_ path: String, _ session: String) { self.path = path; self.session = session }
@@ -75,7 +76,7 @@ enum Media {
         Task {
             do {
                 let d = try await Media.load(path, session: session)
-                if let i = NSImage(data: d), i.isValid { image = i } else { problem = "This is not a picture." }
+                if let i = NSImage(data: d), i.isValid { data = d; image = i } else { problem = "This is not a picture." }
             } catch { problem = error.localizedDescription }
         }
     }
@@ -84,7 +85,7 @@ enum Media {
 /// What a reply may do beyond its text. Set by the window that shows it.
 struct ReplyWorld {
     var session = ""
-    var enlarge: (NSImage, String) -> Void = { _, _ in }
+    var enlarge: (Large) -> Void = { _ in }
     var say: (String) -> Void = { _ in }
     @MainActor func save(_ path: String) {
         let s = session, tell = say
@@ -111,7 +112,7 @@ struct RemotePicture: View {
     @Environment(\.reply) private var world
     var body: some View {
         if let i = it.image {
-            Button { world?.enlarge(i, alt.isEmpty ? Media.name(it.path) : alt) } label: {
+            Button { world?.enlarge(Large(image: i, title: alt.isEmpty ? Media.name(it.path) : alt, data: it.data, file: Media.name(it.path))) } label: {
                 Image(nsImage: i).resizable().aspectRatio(contentMode: .fit).frame(maxWidth: min(528, i.size.width), maxHeight: 320)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }.buttonStyle(.plain).help("Click to enlarge").accessibilityLabel("Picture: " + alt + ". Enlarge.")

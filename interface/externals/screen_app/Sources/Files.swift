@@ -29,7 +29,7 @@ final class FileChat: ObservableObject {
     var tallest: CGFloat = 620
     var following = true
     private(set) var session = UUID().uuidString
-    var enlarge: (NSImage, String) -> Void = { _, _ in }
+    var enlarge: (Large) -> Void = { _ in }
     private var sent: [UUID: String] = [:]          // what the agent was asked, by question: with the files' names
     private var job: Task<Void, Never>?
     private var task = "", turnID = ""
@@ -242,7 +242,7 @@ struct FilesView: View {
         }
         .padding(16)
         .frame(width: 600).frame(height: chat.exchanges.isEmpty ? nil : chat.tallest)
-        .environment(\.reply, ReplyWorld(session: chat.session, enlarge: { chat.enlarge($0, $1) }, say: { chat.notice = $0 }))
+        .environment(\.reply, ReplyWorld(session: chat.session, enlarge: { chat.enlarge($0) }, say: { chat.notice = $0 }))
         .panelSurface()
         .overlay { if chat.over { RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Look.accent, lineWidth: 3) } }
         .dropDestination(for: URL.self) { urls, _ in let f = urls.filter(\.isFileURL); chat.add(f); return !f.isEmpty } isTargeted: { chat.over = $0 }

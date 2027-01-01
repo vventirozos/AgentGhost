@@ -347,7 +347,7 @@ struct VoiceBarView: View {
                 }
             }
         }
-        .environment(\.reply, ReplyWorld(session: voice.session, enlarge: { voice.enlarge($0, $1) }, say: { voice.say($0) }))
+        .environment(\.reply, ReplyWorld(session: voice.session, enlarge: { voice.enlarge($0) }, say: { voice.say($0) }))
         .frame(width: 560).surface(radius)
         .overlay { if thinking { Glow(radius: radius) } }
         .padding(VoiceBarView.margin)                         // room for the light around the edge

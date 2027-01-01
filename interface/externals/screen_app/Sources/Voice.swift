@@ -304,7 +304,7 @@ final class Voice: ObservableObject {
     /// The conversation of the last request: the one the chat window and the dashboard show too. The agent has it
     /// stored, so a request carries only what was said now.
     private(set) var session = UUID().uuidString
-    var enlarge: (NSImage, String) -> Void = { _, _ in }
+    var enlarge: (Large) -> Void = { _ in }
     /// The dashboard's page, once it shows the conversation: the written reply is drawn by it, with everything it can
     /// show. nil: it is not there (yet), and the app writes the text itself.
     @Published var page: Page?

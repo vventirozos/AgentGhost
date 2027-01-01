@@ -751,16 +751,6 @@ struct PanelView: View {
     }
 }
 
-/// One picture at the size it is sent, or as large as the window allows.
-struct Enlarged: View {
-    let image: NSImage
-    var mark: Point?
-    var body: some View { Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
-        .overlay { if let m = mark { GeometryReader { g in RingView(at: CGPoint(x: m.x * g.size.width, y: m.y * g.size.height), label: m.label, size: g.size) } } }
-        .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
-        .accessibilityLabel("The picture, enlarged") }
-}
-
 /// (An object, not `@State`: that one is a macro now, and its plugin comes only with the full Xcode.)
 @MainActor
 final class SettingsForm: ObservableObject {

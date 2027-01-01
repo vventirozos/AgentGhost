@@ -12,6 +12,9 @@ enum SelfTest {
         if let i = CommandLine.arguments.firstIndex(of: "--only-windows"), CommandLine.arguments.count > i + 1 {
             let bad = await windows(URL(fileURLWithPath: CommandLine.arguments[i + 1])); print(bad == 0 ? "all passed" : "\(bad) failed"); return bad == 0 ? 0 : 1
         }
+        if CommandLine.arguments.contains("--only-viewer") {
+            var bad = 0; await viewer { n, ok in if !ok { bad += 1 }; print(ok ? "ok   " : "FAIL ", n) }; print(bad == 0 ? "all passed" : "\(bad) failed"); return bad == 0 ? 0 : 1
+        }
         var bad = 0
         func check(_ name: String, _ ok: Bool) { if !ok { bad += 1 }; print(ok ? "ok   " : "FAIL ", name) }
         func shot(_ ago: Double, _ content: UInt8, app: String = "Editor", title: String = "a.py") -> Shot {
@@ -573,6 +576,7 @@ enum SelfTest {
         let ours = URL(string: "https://ghost.example:8080")!
         check("only our own files are loaded for a reply", Media.own("/api/download/a%20b.png", base: ours) == "/api/download/a%20b.png" && Media.own("https://ghost.example:8080/api/download/a.png#x", base: ours) == "/api/download/a.png"
               && ["https://example.com/api/download/a.png", "https://example.com:8080/api/download/a.png", "/api/sessions/a-long-name-1", "http://ghost.example:8080/api/download/a.png", "https://ghost.example/api/download/a.png", "//example.com/api/download/a.png", "/api/download/", "/api/download/../sessions", "/api/sessions", "file:///api/download/a", "a.png"].allSatisfy { Media.own($0, base: ours) == nil })
+        await viewer(check)
         let mixed = Media.pictures(in: "See ![a](/api/download/a.png) and ![b](/api/download/b_(1).png \"B\") or ![c](https://example.com/c.png)", base: ours)
         check("pictures are taken out of a line, those of others stay text", mixed.found.map(\.alt) == ["a", "b"] && mixed.found.map(\.path) == ["/api/download/a.png", "/api/download/b_(1).png"] && mixed.rest == "See  and  or ![c](https://example.com/c.png)"
               && Media.pictures(in: "`![a](/api/download/a.png)`", base: ours).found.isEmpty)
@@ -833,6 +837,73 @@ enum SelfTest {
         return true
     }
 
+    /// The enlarged picture: where its window stands, its zoom, its file, and a double click on the small one. With real windows, far from any text.
+    private static func viewer(_ check: (String, Bool) -> Void) async {
+        let v = NSRect(x: 0, y: 0, width: 1512, height: 945), bar = NSRect(x: 476, y: 500, width: 560, height: 400)
+        func apart(_ w: CGFloat, _ h: CGFloat, _ b: NSRect, _ v: NSRect) -> Bool {
+            let r = Viewer.place(CGSize(width: w, height: h), beside: b, in: v)
+            guard let to = r.box else { return false }
+            return !r.picture.intersects(NSRect(origin: to, size: b.size)) && v.contains(r.picture) && v.contains(NSRect(origin: to, size: b.size))
+        }
+        check("a picture stands beside the window it came from, whatever its shape", [(512, 590), (4000, 3000), (100, 60), (300, 5000), (5000, 300)].allSatisfy { apart($0.0, $0.1, bar, v) })
+        check("also at an edge, and on a second screen", apart(900, 700, NSRect(x: 0, y: 100, width: 560, height: 300), v) && apart(900, 700, NSRect(x: 940, y: 100, width: 560, height: 300), v) && apart(900, 700, bar.offsetBy(dx: -1800, dy: -200), v.offsetBy(dx: -1800, dy: -200)))
+        let small = Viewer.place(CGSize(width: 400, height: 400), beside: bar, in: v), wide = Viewer.place(CGSize(width: 900, height: 900), beside: bar, in: v)
+        check("the window moves only when the picture needs the room", small.box == bar.origin && small.picture.width == 400 && (wide.box?.x ?? 999) < bar.minX && wide.picture.width > 800)
+        let none = Viewer.place(CGSize(width: 900, height: 700), beside: NSRect(x: 100, y: 100, width: 560, height: 400), in: NSRect(x: 0, y: 0, width: 800, height: 600))
+        check("with no room for both it lies in the middle", none.box == nil && abs(none.picture.midX - 400) <= 1 && none.picture.width <= 720)
+
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1600, pixelsHigh: 1000, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let png = rep.representation(using: .png, properties: [:]), let image = NSImage(data: png) else { check("a picture to try", false); return }
+        let c = Viewer(Large(image: image, title: "A harbour", data: png, file: "harbour.png"), scale: 2)
+        c.frame = NSRect(x: 0, y: 0, width: 400, height: 250 + Viewer.strip); c.layoutSubtreeIfNeeded()
+        check("it opens whole", abs(c.level - 0.5) < 0.01 && c.fits)
+        c.setFrameSize(NSSize(width: 800, height: 500 + Viewer.strip)); c.layoutSubtreeIfNeeded()
+        let grown = c.level; c.step(1.25); let larger = c.level
+        c.setFrameSize(NSSize(width: 400, height: 250 + Viewer.strip)); c.layoutSubtreeIfNeeded()
+        check("it grows with the window until it is zoomed", abs(grown - 1) < 0.01 && abs(larger - 1.25) < 0.01 && abs(c.level - 1.25) < 0.01 && !c.fits)
+        for _ in 0..<40 { c.step(1.25) }; let most = c.level; for _ in 0..<80 { c.step(0.8) }; let least = c.level; c.fit()
+        check("the zoom has its limits, and Fit brings it back", abs(most - 8) < 0.01 && least >= 0.09 && abs(c.level - 0.5) < 0.01 && c.fits)
+        func key(_ s: String, _ f: NSEvent.ModifierFlags = .command) -> Bool { NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: f, timestamp: 0, windowNumber: 0, context: nil, characters: s, charactersIgnoringModifiers: s, isARepeat: false, keyCode: 0).map { c.performKeyEquivalent(with: $0) } ?? false }
+        let plus = key("+"), up = c.level, minus = key("-"), down = c.level, one = key("1"), real = c.level, zero = key("0")
+        check("the keys zoom too", plus && minus && one && zero && up > 0.6 && abs(down - 0.5) < 0.01 && abs(real - 1) < 0.01 && c.fits && !key("+", []))
+
+        let m = Viewer(Large(image: image, title: "now", mark: Point(x: 0.25, y: 0.2, label: "Save button")), scale: 2)
+        m.frame = NSRect(x: 0, y: 0, width: 400, height: 250 + Viewer.strip); m.layoutSubtreeIfNeeded(); let whole = m.ringAt
+        m.zoom(1, at: NSPoint(x: 200, y: 400)); let near = m.ringAt, b = m.scroll.contentView.bounds
+        m.zoom(4, at: NSPoint(x: 790, y: 10))
+        check("the ring stays on its place while the picture is zoomed", whole.map { hypot($0.x - 100, $0.y - 50) < 1 } ?? false && near.map { abs($0.x - (200 - b.minX)) < 1 && abs($0.y - (b.maxY - 400)) < 1 } ?? false && m.ringAt == nil)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ghost-viewer-\(UUID().uuidString)"); try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true); defer { try? FileManager.default.removeItem(at: dir) }
+        let first = try? c.it.save(in: dir), second = try? c.it.save(in: dir)
+        check("the file is saved as it came, and never over another", first?.lastPathComponent == "harbour.png" && second?.lastPathComponent == "harbour 2.png" && first.flatMap { try? Data(contentsOf: $0) } == png)
+        check("a name without an ending gets one", Large(image: image, title: "A red circle", data: png).name == "A red circle.png" && Large(image: image, title: "v1.2", data: Data([0xFF, 0xD8, 0xFF])).name == "v1.2.jpg")
+        func named(_ t: String, _ b: [UInt8]) -> String { Large(image: image, title: t, data: Data(b)).name }
+        check("whatever it is called", named("..", []) == "picture.png" && named(String(repeating: "λ", count: 300) + ".png", []).utf8.count <= 204 && named("a", Array("<?xml?><svg ".utf8)) == "a.svg" && named("a", [0, 0, 0, 24] + Array("ftypavif".utf8)) == "a.avif" && named("a", [0, 0, 0, 24] + Array("ftypheic".utf8)) == "a.heic")
+        let icon = Viewer(Large(image: image, title: "i"), scale: 16); icon.frame = NSRect(x: 0, y: 0, width: 400, height: 290); icon.layoutSubtreeIfNeeded()
+        check("a small picture is not blown up", abs(icon.level - 1) < 0.01 && icon.fits)
+        c.scroll.magnification = 1.5; c.needsLayout = true; c.layoutSubtreeIfNeeded(); check("a pinch is a zoom too", !c.fits && abs(c.level - 1.5) < 0.01); c.fit()
+        check("a picture of the screen can't be saved", (try? Large(image: image, title: "now").save(in: dir)) == nil)
+
+        // a double click: two pictures asked for, one window, and nothing moved before the second click was over
+        guard let f = NSScreen.main?.visibleFrame, f.width > 1000 else { print("       no screen for the windows"); return }
+        let box = AskPanel(contentRect: NSRect(x: f.midX - 250, y: f.midY, width: 500, height: 80), styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        box.isReleasedWhenClosed = false; box.level = .statusBar; box.orderFrontRegardless(); defer { box.close() }
+        let big = LargeWindow(), home = box.frame.origin; var clicked = Date(), moves = 0
+        big.click = { Date().timeIntervalSince(clicked) }; big.slide = { w, x in moves += 1; w.setFrameOrigin(NSPoint(x: x, y: w.frame.minY)) }
+        let it = Large(image: image, title: "A harbour", data: png, file: "harbour.png")
+        big.show(it, from: box); try? await Task.sleep(for: .milliseconds(200)); let early = big.window != nil
+        let still = box.frame.origin != home; clicked = Date(); big.show(it, from: box); try? await Task.sleep(for: .milliseconds(150)); let soon = big.window != nil
+        for _ in 0..<30 where big.window == nil { try? await Task.sleep(for: .milliseconds(50)) }
+        let w = big.window
+        check("a double click opens it once, and moves nothing under the second click", !early && !still && soon && w != nil && moves <= 1)
+        check("the two windows do not overlap, and lie at one height", w.map { !$0.frame.intersects(box.frame) && $0.level == box.level && f.contains($0.frame) } ?? false)
+        let over = w.map { NSRect(x: box.frame.midX < $0.frame.midX ? box.frame.minX + 40 : box.frame.minX - 40, y: $0.frame.midY, width: 500, height: 80) } ?? .zero, to = big.aside(over, inset: 0, in: f)
+        check("a window that comes back makes room", w.map { w in over.intersects(w.frame) && to.map { !w.frame.intersects(NSRect(x: $0, y: over.minY, width: 500, height: 80)) } ?? false } ?? false && big.aside(box.frame, inset: 0, in: f) == nil)
+        big.show(it, from: box); try? await Task.sleep(for: .milliseconds(500)); check("asked for again, the same window comes to the front", big.window === w)
+        big.putAway(); check("closed, the other window is back in its place", big.window == nil && box.frame.origin == home && w?.contentView == nil)
+        clicked = Date(); big.show(it, from: box); big.putAway(); try? await Task.sleep(for: .milliseconds(500)); check("put away before it opened, it stays away", big.window == nil)
+    }
+
     /// `--windows FOLDER`: the chat window and the cloud, opened on this screen against a real web server (GHOST_AI_DASH, GHOST_SCREEN_KEY,
     /// GHOST_SCREEN_ORIGIN=probe). Pictures of both go into the folder. Gives the number of failures.
     private static func windows(_ dir: URL) async -> Int {
@@ -881,7 +952,7 @@ enum SelfTest {
         for _ in 0..<150 where v.page == nil { try? await Task.sleep(for: .milliseconds(100)) }
         if let reply = pages.reply, v.page != nil {
             check("the voice window shows the conversation by the page", await until(reply, "/72/.test(\(talk))", 15))
-            var big: [String] = []; v.enlarge = { i, n in big.append("\(n) \(Int(i.size.width))") }
+            let large = LargeWindow(); var big: [String] = []; v.enlarge = { p in big.append("\(p.name) \(Int(p.image.size.width)) \(p.data?.count ?? 0) bytes"); large.show(p, from: bar, inset: VoiceBarView.margin) }
             v.open = false; v.draft = "Draw a line chart with the chart tool: \(Int.random(in: 100...999)) demo visitors on the first of five days, then rising."; v.type()
             check("a chart asked for by voice is drawn in the voice window", await until(reply, "[...document.querySelectorAll('#log .cplot svg')].some(e => e.getBoundingClientRect().height > 80)", 40))
             let t1 = Date().addingTimeInterval(30); while v.working, Date() < t1 { try? await Task.sleep(for: .milliseconds(100)) }
@@ -893,6 +964,10 @@ enum SelfTest {
             try? await Task.sleep(for: .seconds(1)); await picture(reply, "reply-picture")
             _ = await js(reply, "[...document.querySelectorAll('#log .msg.bot img')].at(-1).click()"); for _ in 0..<50 where big.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
             check("a click enlarges it in the app", big.count == 1); print("      ", big)
+            for _ in 0..<30 where large.window == nil { try? await Task.sleep(for: .milliseconds(100)) }
+            check("beside the voice window, not over it", large.window.map { !$0.frame.intersects(bar.frame.insetBy(dx: VoiceBarView.margin, dy: VoiceBarView.margin)) } ?? false); print("      ", large.window?.frame ?? .zero, bar.frame)
+            if let c = large.window?.contentView as? Viewer { c.save(); check("and its file can be saved", c.note.hasPrefix("Saved in Downloads: circle_probe") && FileManager.default.fileExists(atPath: dir.appendingPathComponent(c.note.components(separatedBy: ": ").last ?? "-").path)) }
+            large.putAway()
             v.clearScreen(); check("Clear empties the voice window only", await until(reply, "![...document.querySelectorAll('#log .msg')].some(e => e.offsetHeight)", 5)); check("(the chat keeps it)", await js(chat, "String([...document.querySelectorAll('#log .msg')].some(e => e.offsetHeight))") == "true")
         } else { check("the voice window has the page", false) }
         bar.close()
@@ -1020,7 +1095,9 @@ enum SelfTest {
         picture(PanelView(chat: pv2), "point-chat")
         pv2.exchanges = [Exchange(question: "Point at the differences.", shots: [(sp, "now · Preview")], answer: "One cloud is missing in B.\n[point: 330, 100, missing cloud]\nThe sail is orange in B.\n[point: 700, 200, orange sail]\nThe cat has moved to the right.\n[point: 900, 300, cat]", done: true, seen: sp, points: true, showing: 1)]
         picture(PanelView(chat: pv2), "point-several")
-        picture(Enlarged(image: sp.image!, mark: Point(x: 0.33, y: 0.35, label: "Save button")).frame(width: 640, height: 360), "point-picture")
+        let big = Viewer(Large(image: sp.image!, title: "now", data: Data([1]), mark: Point(x: 0.33, y: 0.35, label: "Save button")), scale: 2)
+        big.frame = NSRect(x: 0, y: 0, width: 640, height: 400); big.layoutSubtreeIfNeeded(); let bw = NSWindow(contentRect: big.frame, styleMask: [.borderless], backing: .buffered, defer: false); bw.isReleasedWhenClosed = false; bw.contentView = big; big.layoutSubtreeIfNeeded()
+        if let r = big.bitmapImageRepForCachingDisplay(in: big.bounds) { big.cacheDisplay(in: big.bounds, to: r); try? r.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: CommandLine.arguments.last!).deletingLastPathComponent().appendingPathComponent("viewer.png")) }
         voice.pose(.listening, left: 0.7, level: 0.4)
         picture(VoiceBarView(voice: voice), "bar-listening")
         voice.pose(.waiting, speaking: true, said: "What time does the ferry leave tomorrow?", reply: "The ferry leaves at 9:40 tomorrow, from pier two.")

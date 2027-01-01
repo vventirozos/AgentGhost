@@ -65661,3 +65661,12 @@ Open: formulas stay raw; the text after a landscape page starts a new page.
 - **Second reader** (a stronger model): first look, two major (the same words twice in a row kept the old answer on an open window; a reply stored later than 1.5 s was never looked for again) and seven small; second look at the fixes, five small, two of them fixed. Those last two fixes had tests and deliberate mistakes, but no reader.
 - **Traps of the checks:** tests waited for a `.live` element that the page does not have, so they waited for nothing; a text-recognition check in the app fails when several copies run at once, so "caught" has to name the right check; windows checks side by side move each other's conversation.
 - **Left:** after an edit or "Answer again", looking at the agent's copy can bring the replaced answer back, as a reload does; Clear can be off by one when a stopped question was never stored; a reply that ends while a Stop is unanswered holds the conversation for up to 5 s; a changed address counts from the next question.
+
+### §5CB, app 0.7.2: the enlarged picture (operator 2027-01-01: "the new window overlaps the main reply window … doesn't have download or zoom")
+
+- **Cause:** the window was made for pictures of the screen: always in the middle of the screen, where the voice window is, below it in level, and with nothing but the picture in it.
+- **Now** (`Viewer.swift`): beside the window it came from, which steps aside and back; zoom, drag, Save. The place is a pure function with its own checks. No Save for pictures of the screen: the app keeps none.
+- **A double click sends two requests.** The window waits until it is over, or the second click would land on whatever has moved there.
+- **Checks:** `--self-test --only-viewer` (seconds), and the windows check now looks that a real picture does not overlap and can be saved. 15 deliberate mistakes, all caught (one only after its check was made stricter).
+- **Second reader:** nothing blocking. Fixed: slow double clicks (the whole system interval is waited, the second click ends the wait), the files window coming back on top of the picture, small pictures blown up, odd file names, one Esc ending both the reading and the picture, zoom state after a pinch. These fixes had no reader.
+- **Left:** the dashboard's own picture view (also in the Chat window) has Download but no zoom.
