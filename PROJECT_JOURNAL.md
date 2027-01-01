@@ -65707,3 +65707,7 @@ Operator: "proceed with 1-3", then "plan is to retire the current sentiment mode
 - **Checks:** 22 deliberate mistakes, 21 caught; the other one only matters when a shade runs out between two reads. Full suite 55,752 passed, 0 failed; lint, 3.10 syntax and home paths OK. **Deployed on eve 2027-01-01 16:14.** Not seen live: the step back itself (the mood was neutral).
 - **A neutral mood is left alone (operator, 2027-01-01: "i like that it replied to rudeness with a somewhat rude answer, leave it").** With no bright mood to step back, the character's humour may answer rudeness with a jab ("Rude — and wrong. 15% of 80 is 12 …"). Do not calm it.
 - **Left:** "useless. do it properly" about a right answer is mostly taken as a mistake. The limits of §5CD hold here too.
+
+## §5CF — "Take control" of the Mac: tried and removed (2027-01-01)
+
+- Ghost clicked and typed on the operator's Mac through an external tool. In the last real try 2 of 7 requests finished: every step took seconds and every app broke in its own way. **Operator: removed completely, and no external tools in the agent.** Do not propose it again, also not with another tool. Nothing of it is in the code.
