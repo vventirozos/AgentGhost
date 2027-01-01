@@ -97,6 +97,9 @@ def as_answer(got: Dict[str, str]) -> Dict[str, object]:
     if toward == "displeased":
         emotions.pop("frustration", None)
         emotions["anger" if feeling == "angry" else "annoyance"] = 1.0
+    if toward == "pleased" and bad:          # warm words beside the owner's own trouble are thanks
+        emotions.pop("admiration", None)
+        emotions["gratitude"] = 1.0
     if bad and not emotions.keys() & {"sadness", "nervousness", "frustration"}:
         emotions["sadness"] = 1.0
     if toward == "displeased" or bad:

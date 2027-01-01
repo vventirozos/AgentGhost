@@ -133,7 +133,7 @@ def test_a_word_of_the_models_own_is_nothing_said():
     (dict(toward="displeased", feeling="frustrated"), "negative", {"annoyance"}),
     (dict(toward="displeased", feeling="angry"), "negative", {"anger"}),
     # bad news told with thanks, or with a laugh: both sides are kept, the tone is the news
-    (dict(badnews="yes", toward="pleased", feeling="sad"), "negative", {"sadness", "admiration"}),
+    (dict(badnews="yes", toward="pleased", feeling="sad"), "negative", {"sadness", "gratitude"}),
     (dict(badnews="yes", feeling="amused"), "negative", {"amusement", "sadness"}),
 ])
 def test_what_a_line_says_about_the_tone(kw, label, emotions):
@@ -767,19 +767,19 @@ def test_a_days_counts(tmp_path):
     """The counts of a fixed table, pinned to the rules' versions: change one without the other and this fails."""
     from ghost_agent.selfhood import days as D
     _rows(tmp_path, dict(intent="thanks", toward="pleased", feeling="grateful"),
-          dict(intent="chat", badnews="yes", toward="pleased", feeling="sad"),       # sad, with thanks unsaid: not warm
+          dict(intent="chat", badnews="yes", toward="pleased", feeling="sad"),       # sad, and warm to the agent: thanks
           dict(intent="chat", badnews="yes", text="thanks, perfect"),                # … said in words: thanks
           dict(intent="chat", toward="displeased"), dict(intent="banter"), dict(intent="confiding"),
           dict(intent="question", urgent="yes"), dict(intent="venting", feeling="frustrated"), dict(intent="instruction"))
     tz = dt.timezone.utc
     got = D.owner_intents(tmp_path, _DAY, tz=tz)
     counts = got.pop("intent")
-    assert got == {"intent_rated": 9, "urgent": 1, "talk_readable": 9, "talk_read": 9, "talk_emotions": 9, "talk_warm": 3,
-                   "talk_thanks": 2, "talk_cold": 1, "talk_banter": 1, "talk_version": 3}
+    assert got == {"intent_rated": 9, "urgent": 1, "talk_readable": 9, "talk_read": 9, "talk_emotions": 9, "talk_warm": 4,
+                   "talk_thanks": 3, "talk_cold": 1, "talk_banter": 1, "talk_version": 3}
     assert {k: v for k, v in counts.items() if v} == {"thanks": 1, "reply": 3, "banter": 1, "confiding": 1, "question": 1,
                                                      "venting": 1, "instruction": 1} and set(counts) == set(I.LABELS)
-    assert D.owner_tones(tmp_path, _DAY, tz=tz) == (9, 1, 1, 1)
-    assert D.owner_said(tmp_path, _DAY, tz=tz) == {"said_read": 9, "said_upbeat": 2, "said_unhappy": 1,
+    assert D.owner_tones(tmp_path, _DAY, tz=tz) == (9, 2, 1, 2)
+    assert D.owner_said(tmp_path, _DAY, tz=tz) == {"said_read": 9, "said_upbeat": 3, "said_unhappy": 1,
                                                   "said_version": D.SAID_COUNT_VERSION}
 
 
@@ -882,3 +882,69 @@ async def test_the_reply_never_waits_for_the_mood_and_survives_a_failing_hook(mo
     await asyncio.sleep(0)
     monkeypatch.setattr(C, "enabled", MagicMock(side_effect=RuntimeError("config read failed")))
     assert "Here you go." in await _chat(agent, "thanks", "web-5cc-boom")
+
+
+# ── what the removed tests of the classifiers also covered (§5CD review) ────
+
+def test_only_a_tone_is_taken_as_the_messages_event(tmp_path):
+    sm = _model(tmp_path)
+    got = sm.note_owner_sentiment("neutral", 0.0, request_id="r1", event=M.Event(0.3, 0.0, "x", M.KIND_THUMB_UP))
+    assert got == (None, 0.0, sm.HELD_NOT_A_TONE) and sm.mood().p == 0.0
+
+
+def test_the_late_marks_go_with_their_slots():
+    C.note_reply_stopped_waiting("never-expected")
+    assert "never-expected" not in C._LATE
+    for i in range(C.READINGS_MAX * 2):
+        C.expect_reading(f"web-leak-{i}")
+        C.note_reply_stopped_waiting(f"web-leak-{i}")
+    assert len(C._LATE) <= C.READINGS_MAX and set(C._LATE) <= set(C._READINGS)
+    for rid in list(C._READINGS):
+        C.forget_reading(rid)
+    assert not C._LATE
+
+
+@pytest.mark.parametrize("nudge,shown", [(0.02, "up +0.02"), (0.004, "up +0.004"), (-0.004, "down −0.004")])
+def test_a_small_step_is_never_said_as_zero(nudge, shown):
+    got = C.rating_line(read(intent="advice"), nudge, "neutral", intent_effect=I.CAUSE_ASKED, intent_held="")
+    assert got.endswith(f" · mood nudged {shown} (asked for my opinion)")
+
+
+def test_the_line_of_journal_mode_says_what_would_have_happened(monkeypatch):
+    monkeypatch.setenv("GHOST_INTENT", "journal")
+    got = C.rating_line(read(intent="advice"), 0.0, "neutral", intent_effect=I.CAUSE_ASKED,
+                        intent_held=C.INTENT_HELD_JOURNAL, register="patient")
+    assert " · pitch: patient (journal only) · " in got
+    assert got.endswith("mood unchanged; intent would nudge up (+0.02 before caps, journal only)")
+
+
+def test_switched_off_the_line_says_nothing_of_the_intent(monkeypatch):
+    monkeypatch.setenv("GHOST_INTENT", "0")
+    got = C.rating_line(read(intent="correcting", urgent="yes"), 0.0, "neutral", intent_effect=I.CAUSE_ASKED,
+                        intent_held=C.INTENT_HELD_JOURNAL, register="urgent")
+    assert got == "neutral · mood unchanged: a neutral message"
+
+
+def test_a_reason_is_said_once():
+    held = SelfStateThread.HELD_OWNER_HOLD
+    got = C.rating_line(read(intent="venting", feeling="sad"), 0.0, held, intent_effect=I.CAUSE_VENTED, intent_held=held)
+    assert got.count(held) == 1
+    other = C.rating_line(read(intent="venting"), 0.0, "neutral", intent_effect=I.CAUSE_VENTED, intent_held=held)
+    assert other.endswith(f"mood unchanged: a neutral message; intent held: {held}")
+
+
+def test_the_intents_reason_is_what_happened_to_the_tone(tmp_path):
+    sm = _model(tmp_path)
+    sm.state.set_owner_mood("calm", M.resolve_label("calm")[1], 1,
+                            now=dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5))
+    got = C._feed(read(intent="venting", badnews="yes", feeling="sad"), sm, False)
+    assert got["held"] == got["intent_held"] == SelfStateThread.HELD_OWNER_HOLD
+
+
+def test_health_says_how_many_had_an_intent(llm):
+    with C.BREAKER.lock:
+        C.BREAKER.intents = 0
+    assert "intent reading" not in C.health_text(llm)
+    with C.BREAKER.lock:
+        C.BREAKER.intents = 2
+    assert ", 2 with an intent reading" in C.health_text(llm)

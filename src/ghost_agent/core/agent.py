@@ -14033,6 +14033,32 @@ def _mood_conversation() -> str:
         return ""
 
 
+#: §5CD: conversation -> [the request that answered bad news, the request after it ("" = none yet)]: that next reply
+#: makes no remark of a bright mood, at any level and on every step. Bounded; in memory.
+_BAD_NEWS_BY_CONV: "collections.OrderedDict[str, List[str]]" = collections.OrderedDict()
+
+
+def _after_bad_news(conv_key: str, req_id: str, bad_news: bool) -> bool:
+    """§5CD: is this the reply right after one that answered bad news? ``bad_news``: this one answers some itself."""
+    if not conv_key or not req_id:
+        return False
+    with _MOOD_MEMO_LOCK:
+        if bad_news:
+            _BAD_NEWS_BY_CONV[conv_key] = [req_id, ""]
+            _BAD_NEWS_BY_CONV.move_to_end(conv_key)
+            while len(_BAD_NEWS_BY_CONV) > _MOOD_MEMO_MAX:
+                _BAD_NEWS_BY_CONV.popitem(last=False)
+            return False
+        was = _BAD_NEWS_BY_CONV.get(conv_key)
+        if was is None or was[0] == req_id:
+            return False
+        was[1] = was[1] or req_id
+        if was[1] == req_id:
+            return True
+        del _BAD_NEWS_BY_CONV[conv_key]
+        return False
+
+
 def _mood_remarked(conv_key: str, signature: str, req_id: str) -> bool:
     """Was this same mood already heard by an EARLIER request of this conversation? Records this one."""
     if not conv_key or not req_id:
@@ -14054,9 +14080,10 @@ def forget_mood_heard(*conv_keys: str) -> None:
     (``member:<id>:<conversation>``, `_mood_conversation`) goes too."""
     keys = {str(k) for k in conv_keys if k}
     with _MOOD_MEMO_LOCK:
-        for held in list(_MOOD_HEARD_BY_CONV):
-            if held in keys or (held.startswith("member:") and any(held.endswith(":" + k) for k in keys)):
-                del _MOOD_HEARD_BY_CONV[held]
+        for memo in (_MOOD_HEARD_BY_CONV, _BAD_NEWS_BY_CONV):
+            for held in list(memo):
+                if held in keys or (held.startswith("member:") and any(held.endswith(":" + k) for k in keys)):
+                    del memo[held]
 
 
 def mood_tone_heard(req_id: str) -> Optional[Dict[str, Any]]:
@@ -14064,6 +14091,32 @@ def mood_tone_heard(req_id: str) -> Optional[Dict[str, Any]]:
     with _MOOD_MEMO_LOCK:
         d = _MOOD_TONE_BY_REQ.get(str(req_id or ""))
         return dict(d) if d else None
+
+
+def _mood_steps_back(label: str, bad_news: bool) -> bool:
+    from ..selfhood.mood import steps_back
+    return steps_back(label, bad_news)
+
+
+def _tells_bad_news(it, reading) -> bool:
+    """§5CD: ``intent.tells_bad_news``; whatever goes wrong in it never costs the reply its pitch."""
+    try:
+        return it.tells_bad_news(reading) is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _reply_to_bad_news(context, req_id: str) -> bool:
+    """§5CD: does this request's own message tell of the owner's trouble (``intent.tells_bad_news``, kept by
+    `_intent_register_prepare` beside the pitch)? The owner on a private surface only, behind the pitch's gate. Never
+    raises."""
+    try:
+        with _MOOD_MEMO_LOCK:
+            got = _INTENT_REGISTER_BY_REQ.get(str(req_id or ""))
+        return (got is not None and got[2] == "owner" and got[4:5] == (True,) and _mood_audience() == "owner"
+                and register_is_heard_on_this_request(context))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _mood_tone_block(context) -> str:
@@ -14097,14 +14150,20 @@ def _mood_tone_block(context) -> str:
             _kind = _rk()
             if _kind in ("background", "job"):
                 conv = "kind:" + _kind
+        bad_news = _reply_to_bad_news(context, req_id)                        # §5CD
+        after = _after_bad_news(conv, req_id, bad_news)
         if view.neutral and not view.manner:
             # §4UB: an earlier step of this request heard a mood that has since gone — the record says what
             # the REPLY heard (the last step), so it goes too
             with _MOOD_MEMO_LOCK:
                 _MOOD_TONE_BY_REQ.pop(req_id, None)
             return ""
-        remarked = _mood_remarked(conv, view.signature(), req_id)
-        line = view.tone(remarked=remarked, audience=audience)
+        # §5CD: the owner's bad news — a bright mood steps back for this one reply, and the next reply makes no
+        # cheerful remark either (a manner beside it keeps its own first remark)
+        back = _mood_steps_back(view.label, bad_news)
+        remarked = (_mood_remarked(conv, view.signature(), req_id)
+                    or (not view.manner and _mood_steps_back(view.label, after)))
+        line = view.tone(remarked=remarked, audience=audience, bad_news=bad_news)
         if isinstance(line, str) and line and req_id:
             with _MOOD_MEMO_LOCK:
                 _MOOD_TONE_BY_REQ[req_id] = {
@@ -14114,7 +14173,7 @@ def _mood_tone_block(context) -> str:
                     # first reader, the daily look's strong-mood filter, is removed, §4UH-noself)
                     "label": view.label, "intensity": int(view.intensity),
                     "manner_name": view.manner, "manner_intensity": int(view.manner_intensity or 0),
-                    "remarked": remarked, "audience": audience}
+                    "remarked": remarked, "audience": audience, **({"stepped_back": True} if back else {})}
                 _MOOD_TONE_BY_REQ.move_to_end(req_id)
                 while len(_MOOD_TONE_BY_REQ) > _MOOD_MEMO_MAX:
                     _MOOD_TONE_BY_REQ.popitem(last=False)
@@ -14298,8 +14357,12 @@ def _mood_shade_block(context) -> str:
         text = name = ""
         sm = _mood_model(context)
         store = getattr(sm, "shade", None) if sm is not None else None
+        bad_news = _reply_to_bad_news(context, req_id)
         if store is not None:
             from ..selfhood import shade as _shade
+            # §5CD: no pride or relief beside the owner's bad news (it is not taken); a correction is still heard
+            if bad_news and (store.current() or {}).get("shade") != _shade.CHASTENED:
+                return ""
             name = store.take()
             text = _shade.line(name)
             if text:
@@ -14307,7 +14370,7 @@ def _mood_shade_block(context) -> str:
                     _MOOD_SHADE_TAKEN[req_id] = (name, str(getattr(store, "taken_at", lambda: "")() or ""))
                     while len(_MOOD_SHADE_TAKEN) > _MOOD_MEMO_MAX:
                         _MOOD_SHADE_TAKEN.popitem(last=False)
-            if not text and mood_tasks_done_so_far(req_id) > 0 and sm.may_shade_now():
+            if not text and not bad_news and mood_tasks_done_so_far(req_id) > 0 and sm.may_shade_now():
                 name = _shade.PROUD
                 text = _shade.line(name)
             if not text:
@@ -14331,10 +14394,11 @@ def _mood_shade_block(context) -> str:
 # section only when its bytes change). GHOST_INTENT=0: nothing here runs. "journal": the line is computed for
 # the log only and nothing reaches the prompt. "1": heard, each audience behind its own switch.
 
-#: per request, the register its replies hear — (line for the prompt, key, audience, last read). Written once,
+#: per request, the register its replies hear — (line for the prompt, key, audience, last read,
+#: §5CD: does the message tell of the owner's own bad news). Written once,
 #: at the start of the request (`_intent_register_prepare`, which drops what an earlier request of the same id
 #: left first); read by the state block and the turn record. Bounded; in memory.
-_INTENT_REGISTER_BY_REQ: "collections.OrderedDict[str, Tuple[str, str, str, float]]" = collections.OrderedDict()
+_INTENT_REGISTER_BY_REQ: "collections.OrderedDict[str, Tuple[Any, ...]]" = collections.OrderedDict()
 
 
 def _intent_mod():
@@ -14658,7 +14722,8 @@ async def _intent_register_prepare(context, content=None) -> str:
         took = time.monotonic() - t0
         key, line = _register_offer(context, content, reading, switch="acts", text=text)
         with _MOOD_MEMO_LOCK:
-            _INTENT_REGISTER_BY_REQ[req_id] = (line, key if line else "", audience, time.monotonic())
+            _INTENT_REGISTER_BY_REQ[req_id] = (line, key if line else "", audience, time.monotonic(),
+                                               _tells_bad_news(it, reading))
             _INTENT_REGISTER_BY_REQ.move_to_end(req_id)
             while len(_INTENT_REGISTER_BY_REQ) > _MOOD_MEMO_MAX:
                 _INTENT_REGISTER_BY_REQ.popitem(last=False)
@@ -33534,6 +33599,8 @@ class GhostAgent:
             if not mood_moves_on_this_request(self.context) or _is_foreign_row(content):
                 return
             if not _mood_queued_read(_mood_conversation(), content, queued=queued):
+                if not queued:                   # its mood is counted already; the pitch and the judge still need it
+                    self._intent_read_for_register(content, counted=True)
                 return
         except Exception:  # noqa: BLE001
             return
@@ -33559,23 +33626,24 @@ class GhostAgent:
                         _sentiment.expect_reading(str(request_id_context.get() or ""))
                     _spawn_bg(_sentiment.score_message(
                         content, sm.root, request_id=str(request_id_context.get() or ""),
-                        llm=llm, self_model=sm, praised=praised,
+                        llm=llm, self_model=sm, praised=praised, **({"own": False} if queued else {}),
                         **_register_journal_kwargs(_sentiment.score_message, self.context)), name="sentiment")
         except Exception as e:  # noqa: BLE001 — never breaks a turn
             logger.debug("sentiment scoring not started: %s: %s", type(e).__name__, e)
 
-    def _intent_read_for_register(self, content) -> bool:
+    def _intent_read_for_register(self, content, *, counted: bool = False) -> bool:
         """§4VE: a request that HEARS the register but whose message is not scored for the mood (a probe; a
         channel member's request, only with ``intent.acts("members")``) has its message read once, read-only
         (``sentiment.read_only``: no journal, no mood), so the register has a reading to wait for. Called right
         after `_mood_read_owner_words` (which dropped any reading an earlier request of this id left). Nothing
         is sent anywhere unless GHOST_INTENT=1 with the register switch on and this audience lets it in —
-        with GHOST_INTENT_MEMBERS off a member's words never leave. True when the read was started. Never
+        with GHOST_INTENT_MEMBERS off a member's words never leave. ``counted``: the owner's message was read for
+        the mood in an earlier request that was cut (§4SB). True when the read was started. Never
         raises."""
         try:
             if not register_is_heard_on_this_request(self.context):
                 return False
-            if mood_moves_on_this_request(self.context):
+            if mood_moves_on_this_request(self.context) and not counted:
                 return False                      # the owner's message is scored already (`_mood_read_owner_words`)
             it = _intent_mod()
             if requester_is_member() and (it is None or it.acts("members") is not True):
@@ -33593,11 +33661,12 @@ class GhostAgent:
             read_only = _sentiment.read_only      # (looked up first: a slot expected and never filled costs a wait)
             _sentiment.forget_reading(rid)
             _sentiment.expect_reading(rid)        # BEFORE the spawn: the register's wait finds the slot
-            with _MOOD_MEMO_LOCK:                 # … and forgotten when the request ends (`intent_register_end`)
-                _INTENT_READ_ONLY_REQ[rid] = time.monotonic()
-                _INTENT_READ_ONLY_REQ.move_to_end(rid)
-                while len(_INTENT_READ_ONLY_REQ) > _MOOD_MEMO_MAX:
-                    _INTENT_READ_ONLY_REQ.popitem(last=False)
+            if not counted:                       # (the owner's own: the correction judge may still wait for it)
+                with _MOOD_MEMO_LOCK:             # … and forgotten when the request ends (`intent_register_end`)
+                    _INTENT_READ_ONLY_REQ[rid] = time.monotonic()
+                    _INTENT_READ_ONLY_REQ.move_to_end(rid)
+                    while len(_INTENT_READ_ONLY_REQ) > _MOOD_MEMO_MAX:
+                        _INTENT_READ_ONLY_REQ.popitem(last=False)
             try:
                 # writes no record (no journal row, no mood; an in-memory reading this request alone reads):
                 # a SERVICE task — cut at shutdown, the register's wait still returns at its bound
@@ -37358,7 +37427,9 @@ class GhostAgent:
             it = _intent_mod()
             if it is None or it.acts("judge") is not True:
                 return False
-            reading = await _sentiment.reading_for(str(request_id_context.get() or ""), part="all")
+            reading = await _sentiment.reading_for(
+                str(request_id_context.get() or ""), part="all",
+                wait_s=_sentiment.TOTAL_TIMEOUT_S + 0.5)       # the judge is off the reply's path: it can wait it out
             return isinstance(reading, dict) and it.may_correct(reading) is True
         except Exception:  # noqa: BLE001 — a gate never breaks the judge's task
             return False

@@ -312,6 +312,12 @@ def _own_bad_news(reading) -> bool:
             and not _felt(reading, ("amusement",)))
 
 
+def tells_bad_news(reading) -> bool:
+    """§5CD: does the message tell of the owner's own trouble or worry — whatever else it asks, and however urgent?
+    Not annoyance with the agent: that is no news."""
+    return _own_bad_news(reading) and not displeased(reading)
+
+
 #: COMBINING (module head): the clauses never said beside each other, as pairs — "brief" beside anything is
 #: handled in ``_admits`` itself
 NEVER_BESIDE = frozenset((frozenset((REG_URGENT, REG_ACKNOWLEDGE)),))

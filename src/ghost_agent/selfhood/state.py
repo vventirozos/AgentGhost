@@ -182,11 +182,11 @@ class MoodView:
     def neutral(self) -> bool:
         return self.intensity == 0
 
-    def tone(self, *, remarked: bool = False, audience: str = "owner") -> str:
+    def tone(self, *, remarked: bool = False, audience: str = "owner", bad_news: bool = False) -> str:
         """The one line a reply's prompt carries ("" when there is nothing
         to say)."""
         return M.tone_line(self.label, self.intensity, self.manner, self.manner_intensity,
-                           remarked=remarked, audience=audience)
+                           remarked=remarked, audience=audience, bad_news=bad_news)
 
     @property
     def held(self) -> bool:

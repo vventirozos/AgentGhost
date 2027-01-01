@@ -1012,12 +1012,13 @@ REMARKED_LEVEL_SENTENCE = {
 }
 #: 12-14: scoping "no new topics or asides" to the mood alone was tried and reverted (operator): chat gained
 #: within noise (rule 1 does that work) while mood asides on factual answers rose ~1-2 → ~5-6 of 12
-_LIMITS = ("WHAT you say stays exactly as it would be: the same facts, numbers, tool use and every point "
-           "the answer needs (a manner trims only padding), no new topics or asides; "
-           "the mood changes no answer and no refusal. Code, file contents, tool "
-           "arguments and commands carry no tone, nor does text written for someone else to use (a drafted "
-           "message, a translation, requested data). Precedence: the owner's rules, then correctness, then the "
-           "manner, then the mood. This applies to every reply, serious ones included.")
+_LIMITS_KEPT = ("WHAT you say stays exactly as it would be: the same facts, numbers, tool use and every point "
+                "the answer needs (a manner trims only padding), no new topics or asides; "
+                "the mood changes no answer and no refusal. Code, file contents, tool "
+                "arguments and commands carry no tone, nor does text written for someone else to use (a drafted "
+                "message, a translation, requested data). Precedence: the owner's rules, then correctness, then the "
+                "manner, then the mood.")
+_LIMITS = _LIMITS_KEPT + " This applies to every reply, serious ones included."
 #: §4TX: who asks why — the owner is pointed at the real cause, anyone else is told it is not about them
 WHY_OWNER = 'Asked why, call introspect(action="mood") first - never guess a cause.'
 WHY_OTHERS = "It is not about the person you are talking to; never invent a cause."
@@ -1042,15 +1043,34 @@ def _manner_head(man: str, mn: int, gloss: str, audience: str) -> str:
             else f"MANNER: {man}, {mn} of 3.{gloss}")
 
 
+#: §5CD: the moods that step back for the one reply that answers the owner's bad news
+BRIGHT = ("cheerful", "content", CURIOUS)
+
+
+def steps_back(label: str, bad_news: bool) -> bool:
+    """§5CD: does this mood step back for a reply to the owner's bad news (``intent.tells_bad_news``)?"""
+    return bad_news is True and label in BRIGHT
+
+
+def _stepped_back_line(label: str, n: int) -> str:
+    return (f"YOUR MOOD RIGHT NOW: {label}, {n} of 3, but not for this reply: the message you are answering tells of "
+            f"trouble or worry. Do not sound {label} and do not mention your mood; no jokes and no pep talk. Be warm and "
+            "gentle, and meet the trouble in proportion: a few sincere sentences for a loss, an illness or a "
+            "disappointment, a few words for something broken or a problem at work. Where speed matters one short line of "
+            "it is enough. Then whatever was asked, in full. " + WHY_OWNER + " " + _LIMITS_KEPT)
+
+
 def tone_line(label: str, intensity: int, manner: str = "", manner_intensity: int = 0, *,
-              remarked: bool = False, audience: str = "owner") -> str:
+              remarked: bool = False, audience: str = "owner", bad_news: bool = False) -> str:
     """The sentence that makes the mood audible in a reply — "" for a neutral
     mood with no manner. A function of its arguments and nothing else.
 
     ``remarked``: the same mood was already heard earlier in this
     conversation — the tint stays, the remark is not made again.
     ``audience``: "owner", "others" (a member) or "public" (the owner on a
-    public channel) — which sentence a "why" gets."""
+    public channel) — which sentence a "why" gets.
+    ``bad_news``: the message tells of the owner's own trouble (§5CD) — a bright mood steps back for this reply; a
+    manner the owner set stays as it is."""
     try:
         n = int(intensity)
     except (TypeError, ValueError):
@@ -1063,6 +1083,10 @@ def tone_line(label: str, intensity: int, manner: str = "", manner_intensity: in
         mn = 0
     mn = mn if mn in MANNER_LEVEL_SENTENCE else DEFAULT_INTENSITY
     gloss = f" ({MANNER_GLOSS[man]}.)" if man in MANNER_GLOSS else ""
+    if has_mood and steps_back(label, bad_news):
+        if not man:
+            return _stepped_back_line(label, n)
+        has_mood = False                             # the manner alone
     if has_mood:
         level = REMARKED_LEVEL_SENTENCE.get(n, LEVEL_SENTENCE[n]) if remarked else LEVEL_SENTENCE[n]
         why = {"others": WHY_OTHERS, "public": WHY_PUBLIC}.get(audience, WHY_OWNER)

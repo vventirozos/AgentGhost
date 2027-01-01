@@ -341,7 +341,7 @@ def owner_intents(home, day: datetime.date, *, tz=None) -> Optional[Dict[str, ob
 #: rules, ``_feels_warm``, ``mood.has_praise``, the emotion sides and their cut in ``sentiment`` / ``mood``.
 #: 1 = shipped 2026-12-12. §5CC left it at 2 on purpose: a raise counts the old days again from the journal, and the
 #: rows of the old classifiers need the doubt rules that went with them. On the same 582 messages the two readers give
-#: 19 % and 15 % warm, less than half of the 10 points that move the dial
+#: 19 % and 15 % warm, under a third of the 13 points that move the dial
 SAID_COUNT_VERSION = 2
 
 

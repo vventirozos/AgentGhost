@@ -169,9 +169,7 @@ def test_nothing_of_the_owners_own_is_nothing_to_score(raw):
     assert C.prepare_text(raw) == ""
 
 
-# ── 4. the agent's recent trouble ───────────────────────────────────────────
-
-# ── 5. the sentiment service's outage is said ───────────────────────────────
+# ── 5. the message reading's outage is said ───────────────────────────────
 
 def test_the_pause_is_said_once_at_warning_and_the_return_at_info(caplog):
     caplog.set_level(logging.INFO, logger="GhostAgent")

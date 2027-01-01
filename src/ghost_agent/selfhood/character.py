@@ -251,8 +251,8 @@ SHIFT_STEP = 2.0
 #: message counts ONCE here (counted twice, the rare annoyed ones were most of the day-to-day spread and drowned
 #: the warm signal).
 #:
-#: §4VE measurement 11-20: confiding is one of the LEAST measured intent labels (1–5 real examples, behind a
-#: provisional 0.90 floor, ``intent.LABEL_MIN``); warmth leans on it little (thanks and praise come from the
+#: §4VE measurement 11-20: confiding is one of the LEAST measured intent labels (1–5 real examples; the
+#: classifiers of that time); warmth leans on it little (thanks and praise come from the
 #: praise check and the emotions, confiding is one of several inputs).
 #:
 #: (History, until §4XN — warmth then read a distance in spreads.) The floor and what ONE message can do. Against the worst norm (identical days: no spread but the floor), on a

@@ -419,7 +419,8 @@ def _owner_humour(self_model) -> Optional[int]:
 # has been read by then. The reading of each request's message is kept here for a moment, in memory.
 
 READINGS_MAX = 128
-#: how long the judge's gate waits for a reading that is on its way (about 0.3 s)
+#: how long a waiter waits for a reading on its way (about 0.3 s) unless it says so; it caps the pitch's wait (the
+#: correction judge, off the reply's path, waits ``TOTAL_TIMEOUT_S`` and a little)
 READING_WAIT_S = 3.0
 _READING_POLL_S = 0.05
 _READINGS: "collections.OrderedDict[str, Optional[dict]]" = collections.OrderedDict()
@@ -583,8 +584,10 @@ async def read_only(content, *, request_id: str, llm=None) -> bool:
 
 async def score_message(content, root, *, request_id: str = "", llm=None,
                         self_model=None, praised: bool = False, register_audience: str = "",
-                        register_humour=REGISTER_HUMOUR_DIAL) -> bool:
+                        register_humour=REGISTER_HUMOUR_DIAL, own: bool = True) -> bool:
     """Score one OWNER message (the caller decides that), feed the mood, write the journal row, log the rating.
+    ``own``: the request's own message — one sent while the turn ran is scored under the same request id, and its
+    reading is not the one the pitch and the correction judge wait for.
     ``praised``: the praise check already counted this message. True when a row was written. Never raises.
 
     §4VE: ``register_audience`` / ``register_humour`` — what the reply to this message hears, for the row's
@@ -597,7 +600,8 @@ async def score_message(content, root, *, request_id: str = "", llm=None,
         text = prepare_text(message_text(content))
         answer = (await classify(text, llm=llm)) if text else None
         # §4UW: whoever waits for this message's reading stops waiting here, on every way out
-        _note_reading(request_id, (answer or {}).get("emotions"), reading=answer)
+        if own:
+            _note_reading(request_id, (answer or {}).get("emotions"), reading=answer)
         if answer is None:
             return False
         got = _feed(answer, self_model, praised, arrived, request_id)
@@ -631,7 +635,8 @@ async def score_message(content, root, *, request_id: str = "", llm=None,
         return True
     except Exception as exc:  # noqa: BLE001
         logger.debug("sentiment scoring skipped: %s", type(exc).__name__)
-        _note_reading(request_id, None)
+        if own:
+            _note_reading(request_id, None)
         return False
 
 
