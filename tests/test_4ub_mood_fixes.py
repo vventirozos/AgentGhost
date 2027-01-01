@@ -169,81 +169,7 @@ def test_nothing_of_the_owners_own_is_nothing_to_score(raw):
     assert C.prepare_text(raw) == ""
 
 
-@pytest.mark.parametrize("label,text,after,why", [
-    ("positive", "great, you broke it again", False, C.HELD_SARCASM),
-    # review r1: "deleted" is a task's result as often as trouble ("Deleted the old ones? perfect") — not a cue
-    ("positive", "wow, it deleted everything. perfect", False, ""),
-    ("positive", "brilliant", True, C.HELD_SARCASM),                  # right after the agent's trouble
-    ("positive", "thanks again!", False, ""),
-    ("positive", "debugging done, great", False, ""),
-    ("positive", "you fixed the bug, awesome", False, ""),                # review r1: a problem gone
-    ("positive", "no errors this time, perfect", False, ""),
-    ("positive", "Deleted the old ones? perfect, thanks", False, ""),
-    ("positive", "great, you broke it again, no surprise", False, C.HELD_SARCASM),
-    ("positive", "Nice try, but that's not what I asked", False, C.HELD_SARCASM),   # corrects the reply
-    ("negative", "Look, this is awful and I hate it", False, ""),          # an interjection, not a task
-    ("negative", "Stop, this is terrible. You keep ignoring me", False, ""),
-    ("negative", "Check the date, it is wrong again, I am fed up", False, ""),     # a task WITH a feeling
-    # review r2
-    ("positive", "Great, you broke it again. Fix it.", False, C.HELD_SARCASM),     # "fix" is no "fixed"
-    ("positive", "Let's try again tomorrow, great day today!", False, ""),
-    ("positive", "no, try again", False, C.HELD_SARCASM),
-    ("positive", "you fixed the bug, awesome", True, ""),                 # good news right after trouble
-    ("negative", "Look at this mess they made of the city", False, ""),
-    ("negative", "Fix this, it sucks", False, ""),
-    ("negative", "Search for flights, I'm so stressed and worried", False, ""),
-    ("negative", "delete the failed jobs", False, C.HELD_TASK),
-    ("negative", "please, can you kill the stuck runs", False, C.HELD_TASK),
-    ("negative", "Fix the broken import", False, C.HELD_TASK),
-    ("negative", "this is awful, I lost the whole evening", False, ""),
-    ("negative", "the fix you wrote is wrong", False, ""),
-    ("neutral", "delete it", False, ""),
-])
-def test_a_doubtful_score_is_named(label, text, after, why):
-    assert C.doubtful(label, text, after_trouble=after) == why
-
-
-def test_a_doubted_score_does_not_move_the_mood_and_the_journal_says_why(tmp_path):
-    sm = _sm(tmp_path)
-    nudge, held = C._feed_mood({"label": "positive", "score": 0.95}, sm, False, None, "m1",
-                               "great, you broke it again")
-    assert (nudge, held) == (0.0, C.HELD_SARCASM) and sm.mood().p == 0.0
-    nudge, held = C._feed_mood({"label": "negative", "score": 0.95}, sm, False, None, "m2",
-                               "delete the failed jobs")
-    assert (nudge, held) == (0.0, C.HELD_TASK) and sm.mood().p == 0.0
-
-
-def test_an_upbeat_message_right_after_trouble_is_doubted(tmp_path):
-    sm = _sm(tmp_path)
-    sm.note_owner_turn(M.TurnSignals(tool_calls=3, failures=3), now=T0)
-    before = sm.mood(now=_at(minutes=5)).p
-    nudge, held = C._feed_mood({"label": "positive", "score": 0.95}, sm, False, _at(minutes=5), "m1", "nice")
-    assert (nudge, held) == (0.0, C.HELD_SARCASM)
-    assert sm.mood(now=_at(minutes=5)).p == pytest.approx(before)
-
-
 # ── 4. the agent's recent trouble ───────────────────────────────────────────
-
-@pytest.mark.parametrize("how", ["turn", "thumb_down", "correction"])
-def test_trouble_the_owner_saw_is_remembered_for_half_an_hour(tmp_path, how):
-    sm = _sm(tmp_path)
-    assert not sm.recent_trouble(T0)
-    if how == "turn":
-        sm.note_owner_turn(M.TurnSignals(tool_calls=2, failures=2), now=T0)
-    else:
-        sm.note_owner_reaction(how, reply_id="r1", now=T0)
-    assert sm.recent_trouble(_at(minutes=29)) and not sm.recent_trouble(_at(minutes=31))
-
-
-@pytest.mark.parametrize("how", ["good turn", "thumb_up", "praise"])
-def test_good_news_is_no_trouble(tmp_path, how):
-    sm = _sm(tmp_path)
-    if how == "good turn":
-        sm.note_owner_turn(M.TurnSignals(tool_calls=4), now=T0)
-    else:
-        sm.note_owner_reaction(how, reply_id="r1", now=T0)
-    assert not sm.recent_trouble(_at(minutes=1))
-
 
 # ── 5. the sentiment service's outage is said ───────────────────────────────
 
@@ -251,7 +177,7 @@ def test_the_pause_is_said_once_at_warning_and_the_return_at_info(caplog):
     caplog.set_level(logging.INFO, logger="GhostAgent")
     for i in range(C.BREAKER_FAILS):
         C._failed("ConnectError", 100.0 + i)
-    warns = [r for r in caplog.records if r.levelno == logging.WARNING and "sentiment service" in r.message]
+    warns = [r for r in caplog.records if r.levelno == logging.WARNING and "message reading" in r.message]
     assert len(warns) == 1 and "ConnectError" in warns[0].message
     for i in range(C.BREAKER_FAILS):                   # the next round after the pause fails too: not said again
         C._failed("ConnectError", 1000.0 + i)
@@ -399,7 +325,7 @@ class _Words:
 
 
 def test_the_owners_words_are_read_for_praise(tmp_path, monkeypatch):
-    monkeypatch.delenv("GHOST_SENTIMENT_URL", raising=False)
+    monkeypatch.setenv("GHOST_MESSAGE_READING", "0")
     w = _Words(_sm(tmp_path))
     with _req(rid="web-elena-2"):
         A.GhostAgent._mood_read_owner_words(w, "thanks, perfect")
@@ -408,7 +334,7 @@ def test_the_owners_words_are_read_for_praise(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("rid,role", [("web-elena-3", "member"), ("probe-4ub", ""), ("sched-4ub", "")])
 def test_not_a_members_probes_or_runs_words(tmp_path, monkeypatch, rid, role):
-    monkeypatch.delenv("GHOST_SENTIMENT_URL", raising=False)
+    monkeypatch.setenv("GHOST_MESSAGE_READING", "0")
     w = _Words(_sm(tmp_path))
     with _req(rid=rid, role=role):
         A.GhostAgent._mood_read_owner_words(w, "thanks, perfect")
@@ -416,7 +342,7 @@ def test_not_a_members_probes_or_runs_words(tmp_path, monkeypatch, rid, role):
 
 
 def test_not_a_labelled_row(tmp_path, monkeypatch):
-    monkeypatch.delenv("GHOST_SENTIMENT_URL", raising=False)
+    monkeypatch.setenv("GHOST_MESSAGE_READING", "0")
     label = FOREIGN_MESSAGE_LABELS[0] if isinstance(FOREIGN_MESSAGE_LABELS, tuple) else FOREIGN_MESSAGE_LABELS
     w = _Words(_sm(tmp_path))
     with _req(rid="web-elena-4"):
@@ -539,7 +465,7 @@ def test_a_tone_a_thumb_replaced_gives_its_room_back(tmp_path):
 
 def test_a_handed_back_queued_message_is_not_read_twice(tmp_path, monkeypatch):
     """r1: read at the drain, handed back after a cancel, re-sent — and read again."""
-    monkeypatch.delenv("GHOST_SENTIMENT_URL", raising=False)
+    monkeypatch.setenv("GHOST_MESSAGE_READING", "0")
     A._MOOD_QUEUED_READ.clear()
     w = _Words(_sm(tmp_path))
     with _req(rid="web-elena-11", conv="conv-elena"):
@@ -555,7 +481,7 @@ def test_a_handed_back_queued_message_is_not_read_twice(tmp_path, monkeypatch):
 
 
 def test_a_queued_message_that_was_answered_does_not_block_the_same_words_later(tmp_path, monkeypatch):
-    monkeypatch.delenv("GHOST_SENTIMENT_URL", raising=False)
+    monkeypatch.setenv("GHOST_MESSAGE_READING", "0")
     A._MOOD_QUEUED_READ.clear()
     w = _Words(_sm(tmp_path))
     with _req(rid="web-elena-13", conv="conv-elena"):
@@ -598,14 +524,6 @@ def test_a_cut_tone_never_moves_the_mood_the_other_way(tmp_path):
     assert dp >= 0.0 and sm.mood(now=T0).p >= before - 1e-9
 
 
-def test_a_small_failure_in_a_good_turn_is_no_trouble(tmp_path):
-    sm = _sm(tmp_path)
-    sm.note_owner_turn(M.TurnSignals(tool_calls=6, failures=1), now=T0)
-    assert not sm.recent_trouble(_at(minutes=1))
-    sm.note_owner_turn(M.TurnSignals(tool_calls=1, failures=1), now=T0)
-    assert sm.recent_trouble(_at(minutes=1))
-
-
 # ── 17. review r3 ───────────────────────────────────────────────────────────
 
 def test_a_steady_tone_does_not_keep_a_level_it_did_not_make_past_its_own_cause(tmp_path):
@@ -619,31 +537,6 @@ def test_a_steady_tone_does_not_keep_a_level_it_did_not_make_past_its_own_cause(
         sm.owner_arrived(request_id=rid, now=_at(minutes=k))
         sm.note_owner_sentiment("positive", 0.97, request_id=rid, now=_at(minutes=k))
     assert sm.mood(now=_at(hours=6)).intensity == 0
-
-
-def test_a_good_turn_or_a_thumbs_up_ends_the_trouble(tmp_path):
-    sm = _sm(tmp_path)
-    sm.note_owner_turn(M.TurnSignals(tool_calls=2, failures=2), now=T0)
-    sm.note_owner_turn(M.TurnSignals(tool_calls=3), now=_at(minutes=5))
-    assert not sm.recent_trouble(_at(minutes=6))
-    sm.note_owner_reaction(M.KIND_THUMB_DOWN, reply_id="r1", now=_at(minutes=7))
-    sm.note_owner_reaction(M.KIND_THUMB_UP, reply_id="r2", now=_at(minutes=8))
-    assert not sm.recent_trouble(_at(minutes=9))
-
-
-@pytest.mark.parametrize("text,why", [
-    ("great, the errors are gone", ""), ("Awesome, it no longer crashes", ""),
-    ("Wow, nothing went wrong this time!", ""), ("cool, try again later then", ""),
-])
-def test_review_r3_upbeat_cases(text, why):
-    assert C.doubtful("positive", text) == why
-
-
-@pytest.mark.parametrize("text", ["please fix this, it's ruining my day",
-                                  "restart the server, it keeps crashing and I'm losing customers",
-                                  "find the bug please, nothing works and I'm desperate"])
-def test_review_r3_a_task_with_a_feeling_is_the_feeling(text):
-    assert C.doubtful("negative", text) == ""
 
 
 def test_a_line_that_names_a_file_is_the_owners():
@@ -668,15 +561,6 @@ def test_a_tone_a_changed_thumb_brings_back_fits_the_room(tmp_path):
     assert tone_net(sm.state, T0)[0] <= M.SENTIMENT_SHARE_MAX + 1e-3
 
 
-@pytest.mark.parametrize("text,trouble", [
-    ("great, you found the error", False), ("great, the error went away", False),
-    ("great work on fixing the crash", False), ("great, it's working", True),
-    ("awesome, everything works", True), ("excellent, the tests pass now", True),
-])
-def test_review_r4_good_news_after_a_fix(text, trouble):
-    assert C.doubtful("positive", text, after_trouble=trouble) == ""
-
-
 @pytest.mark.parametrize("raw", ["rewrite the intro\nI'm really unhappy with how it reads",
                                  "ERROR 404 again, I'm so annoyed", "INFO 3 tests failed and I'm sick of it"])
 def test_review_r4_the_owners_own_line_stays(raw):
@@ -685,25 +569,24 @@ def test_review_r4_the_owners_own_line_stays(raw):
 
 # ── 19. battery pins ────────────────────────────────────────────────────────
 
-from tests.test_4tw_sentiment import client, service  # noqa: E402,F401 — the fake service fixtures
+from tests.test_5cc_message_reading import llm  # noqa: E402,F401 — the fake model
 
 
-async def test_the_service_is_sent_the_prepared_text(client, tmp_path):
-    _url, clf = client
+async def test_the_model_is_sent_the_prepared_text(llm, tmp_path):
     sm = SelfModel(tmp_path / "selfhood")
     raw = "WHY IS THIS STILL BROKEN\n```\nTraceback (most recent call last):\n```"
-    assert await C.score_message(raw, sm.root, self_model=sm) is True
-    assert await C.score_message("summarise this: the war began", sm.root, self_model=sm) is True
-    assert clf.seen == ["why is this still broken", "summarise this"]
+    assert await C.score_message(raw, sm.root, self_model=sm, llm=llm) is True
+    assert await C.score_message("summarise this: the war began", sm.root, self_model=sm, llm=llm) is True
+    assert [c[0]["messages"][1]["content"] for c in llm.calls] == ["MESSAGE:\nwhy is this still broken",
+                                                                  "MESSAGE:\nsummarise this"]
     rows = sentiment_rows(sm.root)
     assert rows[0]["text"] == "why is this still broken" and "war" not in json.dumps(rows)
 
 
-async def test_nothing_of_the_owners_own_is_not_sent(client, tmp_path):
-    _url, clf = client
+async def test_nothing_of_the_owners_own_is_not_sent(llm, tmp_path):
     sm = SelfModel(tmp_path / "selfhood")
-    assert await C.score_message("```\nprint('x')\n```", sm.root, self_model=sm) is False
-    assert clf.seen == []
+    assert await C.score_message("```\nprint('x')\n```", sm.root, self_model=sm, llm=llm) is False
+    assert llm.calls == []
 
 
 # ── 20. review r5: the cap lives where the share is written ─────────────────
@@ -744,14 +627,6 @@ def test_what_the_cap_cuts_leaves_the_pair_too(tmp_path):
 
 # ── 21. battery 2 pins ──────────────────────────────────────────────────────
 
-async def test_sarcasm_is_read_off_the_owners_own_words(client, tmp_path):
-    """Battery: the doubt check must see the message text (an upbeat score on "still broken" is sarcasm)."""
-    sm = SelfModel(tmp_path / "selfhood")
-    assert await C.score_message("great, it's still broken", sm.root, self_model=sm) is True
-    row = sentiment_rows(sm.root)[-1]
-    assert row["label"] == "positive" and row["nudge"] == 0.0 and row["held"] == C.HELD_SARCASM
-
-
 def test_a_labelled_row_is_never_sent_for_scoring(tmp_path, monkeypatch):
     """Battery: has_praise never matches a labelled row, so the praise check alone did not pin the guard —
     the sentiment spawn does."""
@@ -762,7 +637,7 @@ def test_a_labelled_row_is_never_sent_for_scoring(tmp_path, monkeypatch):
         spawned.append(name)
         coro.close()
     monkeypatch.setattr(L, "spawn_bg", _spawn)
-    monkeypatch.setenv("GHOST_SENTIMENT_URL", "http://127.0.0.1:9")
+    monkeypatch.setattr(C, "enabled", lambda llm: True)
     label = FOREIGN_MESSAGE_LABELS[0]
     w = _Words(_sm(tmp_path))
     with _req(rid="web-elena-5"):
@@ -857,15 +732,6 @@ def test_a_queued_read_never_uses_up_the_hand_back_record():
         assert A._mood_queued_read("c-4ub", "thanks, perfect", now=102.0) is False     # the re-send: once
     finally:
         A._MOOD_QUEUED_READ.clear()
-
-
-@pytest.mark.parametrize("text", ["Stop!", "stop! stop!", "Delete!!"])
-def test_an_interjection_is_a_feeling_not_a_task(text):
-    assert C.doubtful("negative", text) == ""
-
-
-def test_a_task_is_still_a_task():
-    assert C.doubtful("negative", "stop the server and restart it") == C.HELD_TASK
 
 
 def test_a_second_tone_a_moment_later_is_already_counted(tmp_path):

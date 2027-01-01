@@ -941,7 +941,7 @@ _EDIT_CHURN_VERIFY_TOOLS = frozenset({
 })
 
 #: Ceiling on the user-correction adjudication (§4EP). Since §4NF it runs beside
-#: the turn, not in front of the reply; it fires on ~0.9% of them; a judge that is slow has not ruled,
+#: the turn, not in front of the reply; since §5CC on most owner messages; a judge that is slow has not ruled,
 #: and `None` restores the pre-§4EP lexical test rather than losing the turn.
 _CORRECTION_JUDGE_TIMEOUT_S = float(
     os.getenv("GHOST_CORRECTION_JUDGE_TIMEOUT", "20") or 20)
@@ -14324,8 +14324,8 @@ def _mood_shade_block(context) -> str:
 
 # ── §4VE: the register — how to pitch THIS reply, read from the message it answers ──────────────────
 #
-# `selfhood.intent` reads the third reading of the sentiment-service (what the message is: advice wanted, an
-# instruction, banter, venting, … and whether it is urgent) and gives ONE line, or none. Computed ONCE per
+# `selfhood.intent` takes the model's reading of the message (what it is: advice wanted, an instruction, banter,
+# venting, … and whether it is urgent) and gives ONE line, or none. Computed ONCE per
 # request, before the turn loop, with a bounded wait for that request's reading; the state block only READS
 # the memo, behind the gate, so every step of the request carries the same bytes (the §4RC anchor re-sends a
 # section only when its bytes change). GHOST_INTENT=0: nothing here runs. "journal": the line is computed for
@@ -14364,7 +14364,7 @@ def _register_audience_ok(context, it, *, switch: str = "acts") -> bool:
     Any reply others read — a channel member's request (a member's probe too), and (coordinator, review r1)
     the owner's reply on a PUBLIC surface, whoever wrote the message — only with the members switch on
     (``intent.acts("members")``; ``switch="would"`` asks ``intent.would`` instead, for journal mode). A
-    member's words are sent to the service only then (the written rule of `selfhood.sentiment`). Never a
+    member's words are read only then (the written rule of `selfhood.sentiment`). Never a
     scheduled task, a job wake, a sub-agent, self-play, a bench or replay run, a coding leaf or a contained
     copy. Fails closed."""
     try:
@@ -14469,15 +14469,15 @@ def _register_humour(context) -> Optional[int]:
         return None
 
 
-def _register_wait_s(it, content, *, text: Optional[str] = None) -> float:
+def _register_wait_s(it, content, *, llm=None, text: Optional[str] = None) -> float:
     """§4VE: how long the request waits for its reading — ``intent.REGISTER_WAIT_S`` (bounded to the judge's
-    own ``READING_WAIT_S``), and 0 when nothing can come: no service URL, the service's breaker paused (the
-    scoring answers nothing at once), or nothing left of the message to read (an empty message, only
+    own ``READING_WAIT_S``), and 0 when nothing can come: no model to ask (``sentiment.enabled``), the reading
+    paused after failures, or nothing left of the message to read (an empty message, only
     pasted code; ``text``: those words already prepared, so they are not read twice; ``content`` None: not
     looked at). A reading already in is returned by a zero wait too. Never raises."""
     try:
         from ..selfhood import sentiment as _s
-        if not _s.settings()[0]:
+        if not _s.enabled(llm):
             return 0.0
         if not _s.BREAKER.may_ask(time.monotonic()):
             return 0.0
@@ -14500,16 +14500,14 @@ _REGISTER_LINE_MAX = 600
 _REGISTER_KEY_MAX = 48
 
 
-def _register_from(it, reading, audience: str, humour, text: str = "",
-                   after_trouble: bool = False) -> Tuple[str, str]:
+def _register_from(it, reading, audience: str, humour, text: str = "") -> Tuple[str, str]:
     """``intent.register`` for one reading → (key, line ending in a blank line); ("", "") for none, an
     answer of the wrong shape or over `_REGISTER_LINE_MAX` / `_REGISTER_KEY_MAX`, or a fault. The line goes
     through `_defuse_rule_text` (no chat-template control tokens), as the probe's rule does. Never raises."""
     if not isinstance(reading, dict) or not reading:
         return "", ""
     try:
-        got = it.register(reading, audience=audience, humour=humour, text=str(text or ""),
-                          after_trouble=bool(after_trouble))
+        got = it.register(reading, audience=audience, humour=humour, text=str(text or ""))
     except Exception as e:  # noqa: BLE001
         logger.debug("intent register skipped: %s: %s", type(e).__name__, e)
         return "", ""
@@ -14548,7 +14546,7 @@ def _register_late_log(waited: float, wait_s: float = 0.0, *, journal: bool = Fa
 
 
 def _register_text(content) -> str:
-    """The message's words as the service read them (the register's second witnesses read them). Never raises."""
+    """The message's words as the reading saw them (the register's second witnesses read them). Never raises."""
     try:
         from ..selfhood import sentiment as _s
         return _s.prepare_text(_s.message_text(content)) if content is not None else ""
@@ -14556,19 +14554,7 @@ def _register_text(content) -> str:
         return ""
 
 
-def _register_after_trouble(context, audience: str) -> bool:
-    """For the owner: had the agent trouble the owner saw just now (joking then may be sarcasm — no joke
-    clause)? Always False for a member's reply: nothing of the owner's side reaches it. Never raises."""
-    try:
-        if audience == "others":
-            return False
-        sm = _mood_model(context)
-        return bool(sm.recent_trouble()) if sm is not None else False
-    except Exception:  # noqa: BLE001
-        return False
-
-
-#: §4VE (review r3): the journal watcher waits this much past the service client's own whole-call cap
+#: §4VE (review r3): the journal watcher waits this much past the reading's own whole-call cap
 #: (``sentiment.TOTAL_TIMEOUT_S``) — by then the scoring has answered or failed; the task always ends
 _JOURNAL_WATCH_SLACK_S = 0.5
 
@@ -14619,8 +14605,7 @@ def _register_offer(context, content, reading, *, switch: str = "acts",
             return "", ""
         audience = _mood_audience()
         return _register_from(it, reading, audience, _register_humour(context),
-                              _register_text(content) if text is None else text,
-                              _register_after_trouble(context, audience))
+                              _register_text(content) if text is None else text)
     except Exception:  # noqa: BLE001
         return "", ""
 
@@ -14653,7 +14638,7 @@ async def _intent_register_prepare(context, content=None) -> str:
         if mode == "journal":
             # review r3: nothing of this costs the reply in journal mode — gate checks only; the message's
             # words are not read here (an empty one is answered at once by the scoring, and the watcher ends)
-            wait_s = _register_wait_s(it, None)
+            wait_s = _register_wait_s(it, None, llm=getattr(context, "llm_client", None))
             if not mood_moves_on_this_request(context):
                 return ""                         # only the owner's message is read in this mode (decisions 3, 4)
             _would = getattr(it, "would", None)
@@ -14666,7 +14651,7 @@ async def _intent_register_prepare(context, content=None) -> str:
             _glog.spawn_bg(_intent_register_journal(req_id, wait_s), name="intent-register-journal", service=True)
             return ""
         text = _register_text(content)                    # read once (the wait and the pitch both need it)
-        wait_s = _register_wait_s(it, content, text=text)
+        wait_s = _register_wait_s(it, content, llm=getattr(context, "llm_client", None), text=text)
         from ..selfhood import sentiment as _s
         t0 = time.monotonic()
         reading = await _s.reading_for(req_id, wait_s=wait_s, part="all")
@@ -33530,7 +33515,7 @@ class GhostAgent:
     def _mood_read_owner_words(self, content, *, queued: bool = False) -> None:
         """§4TC / §4TW / §4UB: what the owner's own words say to the mood —
         thanks or praise (one praise reaction), and their tone, scored by the
-        sentiment service in the background (not when the praise counted it).
+        message reading in the background (not when the praise counted it).
         A real owner request only (`mood_moves_on_this_request`), and never a
         row the bot labelled as another person's. Called for the request's
         message and (§4UB, evaluation: they were never read) for each message
@@ -33564,7 +33549,8 @@ class GhostAgent:
             logger.debug("mood praise skipped: %s: %s", type(e).__name__, e)
         try:
             from ..selfhood import sentiment as _sentiment
-            if _sentiment.settings()[0]:
+            llm = getattr(self.context, "llm_client", None)
+            if _sentiment.enabled(llm):
                 sm = _mood_model(self.context)
                 if sm is not None:
                     from ..utils.logging import spawn_bg as _spawn_bg
@@ -33573,8 +33559,7 @@ class GhostAgent:
                         _sentiment.expect_reading(str(request_id_context.get() or ""))
                     _spawn_bg(_sentiment.score_message(
                         content, sm.root, request_id=str(request_id_context.get() or ""),
-                        tor_proxy=getattr(self.context, "tor_proxy", None),
-                        self_model=sm, praised=praised,
+                        llm=llm, self_model=sm, praised=praised,
                         **_register_journal_kwargs(_sentiment.score_message, self.context)), name="sentiment")
         except Exception as e:  # noqa: BLE001 — never breaks a turn
             logger.debug("sentiment scoring not started: %s: %s", type(e).__name__, e)
@@ -33598,7 +33583,8 @@ class GhostAgent:
             if _is_foreign_row(content):
                 return False
             from ..selfhood import sentiment as _sentiment
-            if not _sentiment.settings()[0] or not _sentiment.prepare_text(_sentiment.message_text(content)):
+            llm = getattr(self.context, "llm_client", None)
+            if not _sentiment.enabled(llm) or not _sentiment.prepare_text(_sentiment.message_text(content)):
                 return False
             rid = str(request_id_context.get() or "")
             if not rid:
@@ -33615,7 +33601,7 @@ class GhostAgent:
             try:
                 # writes no record (no journal row, no mood; an in-memory reading this request alone reads):
                 # a SERVICE task — cut at shutdown, the register's wait still returns at its bound
-                _spawn_bg(read_only(content, request_id=rid, tor_proxy=getattr(self.context, "tor_proxy", None)),
+                _spawn_bg(read_only(content, request_id=rid, llm=llm),
                           name="sentiment-read-only", service=True)
             except Exception:  # noqa: BLE001
                 _sentiment.forget_reading(rid)
@@ -34232,7 +34218,7 @@ class GhostAgent:
                     self._note_defect_on_done_project(lc)
 
                 # §4TC / §4TW: thanks or praise in the owner's message, and its
-                # tone (the sentiment service, in the background) — once per
+                # tone (the message reading, in the background) — once per
                 # request, a real owner request only (`_mood_read_owner_words`).
                 self._mood_read_owner_words(last_user_content)
                 # §4VE: a probe's (or, with GHOST_INTENT_MEMBERS, a member's) message read for the register only
@@ -37265,8 +37251,8 @@ class GhostAgent:
         can never silently remove one. `False` (a judge looked and said no)
         is a different, stronger answer and does suppress.
 
-        Gated on the cheap phrase regex FIRST — measured at 0.9% of live
-        turns — so 99% of turns pay nothing and never wait on a judge. Since
+        Asked about a message with a correcting phrase, and (§5CC, with the
+        reading on) about every one but plain thanks and greetings. Since
         §4NF it runs beside the turn (`_promote_prior_turn_after_judge`); the
         small token ceiling stays.
         """
@@ -37274,37 +37260,17 @@ class GhostAgent:
             ADJUDICATION_MAX_TOKENS, adjudication_prompt, adjudication_ruling,
             is_correction_candidate,
         )
-        # The immediately-prior assistant message and the user request before
-        # it. Walked from the end rather than indexed: the tail of `messages`
-        # is not a fixed shape (tool rows, system notes), and an index that
-        # is right today is the kind of thing that silently starts reading a
-        # tool result as "the answer".
-        prev_assistant = prev_user = ""
-        for m in reversed(messages or []):
-            if not isinstance(m, dict):
-                continue
-            role, content = m.get("role"), m.get("content")
-            if isinstance(content, list):         # §4XN: a request with a picture is a request (its text parts)
-                content = " ".join(i.get("text", "") for i in content
-                                   if isinstance(i, dict) and i.get("type") == "text")
-            if not isinstance(content, str) or not content.strip():
-                continue
-            if role == "assistant" and not prev_assistant:
-                prev_assistant = content
-            elif role == "user" and prev_assistant and not prev_user:
-                prev_user = content
-                break
+        prev_user, prev_assistant = self._prior_exchange(messages)
         if not prev_assistant:
             return None
         # §4IA: the gate is the module's — an anchored phrase OR a rebuttal
         # clause against THIS reply. It runs after the reply is in hand
-        # because the clause test reads it; the ~98% of turns that clear
-        # neither still pay no LLM call.
+        # because the clause test reads it.
         if not is_correction_candidate(current_user_text, prev_assistant):
-            # §4UW: … or the emotion model read displeasure in it (the reading of this request's own
-            # message; None at once when none is on its way) — the judge then decides, for the mood only
+            # §5CC: … or the model read the message and it may be one (the reading of this request's own message;
+            # False at once when none is on its way) — the judge then decides, for the mood only
             if not is_correction_candidate(current_user_text, prev_assistant,
-                                           displeased=await self._mood_message_displeased()):
+                                           read_as_candidate=await self._message_may_correct()):
                 return None
         verifier = getattr(self.context, "verifier", None)
         if verifier is None or getattr(verifier, "llm_client", None) is None:
@@ -37331,29 +37297,70 @@ class GhostAgent:
             logger.warning("user-correction judge: no ruling (no answer, or none that says yes or no)")
         return ruling
 
-    async def _mood_message_displeased(self) -> bool:
-        """§4UW: did the emotion model read displeasure in THIS request's own message
-        (`selfhood.mood.sounds_displeased`)? Waits a moment for a reading that is on its way
-        (`selfhood.sentiment.reading_for`); False when none was expected (not an owner request, the
-        service off) or none came. Never raises."""
+    @staticmethod
+    def _prior_exchange(messages) -> Tuple[str, str]:
+        """(the previous request, the reply to it) before the message being answered; "" for what is not there."""
+        # The immediately-prior assistant message and the user request before
+        # it. Walked from the end rather than indexed: the tail of `messages`
+        # is not a fixed shape (tool rows, system notes), and an index that
+        # is right today is the kind of thing that silently starts reading a
+        # tool result as "the answer".
+        prev_assistant = prev_user = ""
+        for m in reversed(messages or []):
+            if not isinstance(m, dict):
+                continue
+            role, content = m.get("role"), m.get("content")
+            if isinstance(content, list):         # §4XN: a request with a picture is a request (its text parts)
+                content = " ".join(i.get("text", "") for i in content
+                                   if isinstance(i, dict) and i.get("type") == "text")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            if role == "assistant" and not prev_assistant:
+                prev_assistant = content
+            elif role == "user" and prev_assistant and not prev_user:
+                prev_user = content
+                break
+        return prev_user, prev_assistant
+
+    async def _correction_has_a_second_sign(self, messages, text) -> bool:
+        """§5CC: does anything beside the judge's yes say that ``text`` corrects the last reply: a correcting phrase, or
+        its own reading (``intent.second_sign``)? On 582 messages all 5 false yeses had neither. Never raises."""
+        try:
+            from ..distill.user_correction import is_correction_candidate
+            from ..selfhood import sentiment as _sentiment
+            if is_correction_candidate(text, self._prior_exchange(messages)[1]):
+                return True
+            it = _intent_mod()
+            reading = await _sentiment.reading_for(str(request_id_context.get() or ""), part="all")
+            return it is not None and it.second_sign(reading) is True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _mood_maybe_corrected(self) -> None:
+        """§5CC: a correction only the judge saw: one tone of the message (``mood.maybe_corrected_event``), under the
+        tone's caps, so it never makes a mood of its own. An owner request only. Never raises."""
+        try:
+            from ..selfhood.mood import maybe_corrected_event
+            sm = _mood_model(self.context) if mood_moves_on_this_request(self.context) else None
+            if sm is not None:
+                sm.note_owner_sentiment("", 0.0, request_id=str(request_id_context.get() or ""),
+                                        event=maybe_corrected_event())
+        except Exception as e:  # noqa: BLE001
+            logger.debug("mood reaction skipped: %s: %s", type(e).__name__, e)
+
+    async def _message_may_correct(self) -> bool:
+        """§5CC: does the reading of THIS request's own message leave room for a correction
+        (`selfhood.intent.may_correct`: anything but plain thanks and greetings)? Waits a moment for a reading that is
+        on its way; False when none was expected (not an owner request, the reading off), none came, or
+        GHOST_INTENT / GHOST_INTENT_JUDGE is off. Never raises."""
         try:
             from ..selfhood import sentiment as _sentiment
-            from ..selfhood.mood import sounds_displeased as _sd
-            _rid = str(request_id_context.get() or "")
-            if _sd(await _sentiment.reading_for(_rid)):
-                return True
-        except Exception:  # noqa: BLE001 — a gate never breaks the judge's task
-            return False
-        try:
-            # §4VE: … or the intent model read the message as a correction (GHOST_INTENT=1 with the judge
-            # switch on). It only lets the message IN to the judge, which stays mood-only; the reading is in
-            # (or its wait ran out) after the wait above, so no second wait
             it = _intent_mod()
-            if it is None or _intent_mode() != "1" or it.acts("judge") is not True:
+            if it is None or it.acts("judge") is not True:
                 return False
-            _all = await _sentiment.reading_for(_rid, wait_s=0.0, part="all")
-            return isinstance(_all, dict) and it.says_correcting(_all) is True
-        except Exception:  # noqa: BLE001
+            reading = await _sentiment.reading_for(str(request_id_context.get() or ""), part="all")
+            return isinstance(reading, dict) and it.may_correct(reading) is True
+        except Exception:  # noqa: BLE001 — a gate never breaks the judge's task
             return False
 
     async def _promote_prior_turn_after_judge(self, messages, last_user_content) -> None:
@@ -37366,11 +37373,16 @@ class GhostAgent:
             if _contradicts is not None:
                 # §4MI: the judge's verdict was never logged — its yield (~0
                 # promotions on the owner's real push-backs) could not be measured
-                logger.info("user-correction judge: contradicts=%s on %r",
-                            _contradicts, str(last_user_content or "")[:80])
+                # §5CC: most messages reach the judge now; only its yes is worth a line with the owner's words
+                logger.log(logging.INFO if _contradicts else logging.DEBUG,
+                           "user-correction judge: contradicts=%s on %r",
+                           _contradicts, str(last_user_content or "")[:80] if _contradicts else "(not shown)")
             if _contradicts is True:
                 from ..selfhood.mood import KIND_CORRECTION
-                self._mood_owner_reaction(KIND_CORRECTION)        # §4TC: once per turn (one judge per request)
+                if await self._correction_has_a_second_sign(messages, last_user_content):
+                    self._mood_owner_reaction(KIND_CORRECTION)        # §4TC: once per turn (one judge per request)
+                else:
+                    self._mood_maybe_corrected()
             self._maybe_promote_prior_turn_via_user_correction(
                 messages, last_user_content, contradicts=_contradicts)
         except Exception as e:  # noqa: BLE001 — bookkeeping never breaks anything

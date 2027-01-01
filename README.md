@@ -102,7 +102,7 @@ Two tiers. The **guide** is written for a beginner-to-intermediate reader:
 | [Coding & sandbox](https://vventirozos.github.io/AgentGhost/features/coding.html) | Writes and runs code in a Docker sandbox, with services and jobs. |
 | [Projects & autonomy](https://vventirozos.github.io/AgentGhost/features/projects.html) | Multi-step projects, scheduled tasks and an autopilot that works while idle. |
 | [Labs](https://vventirozos.github.io/AgentGhost/features/labs.html) | Throwaway real machines on a separate small computer for experiments. |
-| [Selfhood](https://vventirozos.github.io/AgentGhost/features/selfhood.html) | Mood, tone, the evolving character, the sentiment model and the face. |
+| [Selfhood](https://vventirozos.github.io/AgentGhost/features/selfhood.html) | Mood, tone, the evolving character, how your messages read and the face. |
 | [Performance](https://vventirozos.github.io/AgentGhost/features/performance.html) | Head and slot saves, cache protection, MTP, node offload and time budgets. |
 | [Reliability](https://vventirozos.github.io/AgentGhost/features/reliability.html) | The verifier, guards and breakers, health checks and feedback. |
 | [Personal services](https://vventirozos.github.io/AgentGhost/features/personal.html) | Portfolio, weather and games. |

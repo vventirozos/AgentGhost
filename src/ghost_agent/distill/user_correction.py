@@ -200,27 +200,22 @@ def rebuttal_clause(current_user_text, prev_assistant_response) -> Optional[str]
     return None
 
 
-def is_correction_candidate(current_user_text, prev_assistant_response, *, displeased: bool = False) -> bool:
+def is_correction_candidate(current_user_text, prev_assistant_response, *, read_as_candidate: bool = False) -> bool:
     """THE cheap gate in front of the judge: an anchored correction phrase
     (Signal A) OR a rebuttal clause against the reply (Signal C). One
     authority — the caller must not keep a private copy of either test.
 
-    §4UW (review 11-18: the phrase is anchored to the START of the message —
-    "the dashboard is still empty", "fix index.html, it doesn't work" never
-    reached the judge; on the owner's 93 messages with an emotion reading the
-    one that read displeased was the one real correction among them):
-    ``displeased`` — the emotion model read annoyance or disapproval in the
-    message (``selfhood.mood.sounds_displeased``) — also lets it in front of
-    the judge. JUDGE-ONLY, and for the MOOD only: ``classify_user_correction``
-    still promotes the prior turn on a phrase or a rebuttal clause alone, so a
-    message let in this way can make the agent feel corrected and can never
-    relabel a turn."""
+    ``read_as_candidate`` (§5CC): the model read the message and it is neither plain thanks nor a greeting
+    (``selfhood.intent.may_correct``) — asked about every such message the judge found 9 corrections of 9 (5 false ones in 531), where the
+    phrases found 5 ("the dashboard is still empty" opens like nothing). JUDGE-ONLY, and for the MOOD only:
+    ``classify_user_correction`` still promotes the prior turn on a phrase or a rebuttal clause alone, so a message let
+    in this way can make the agent feel corrected and can never relabel a turn."""
     if not (isinstance(current_user_text, str) and current_user_text.strip()):
         return False
     return (has_correction_phrase(current_user_text)
             or rebuttal_clause(current_user_text, prev_assistant_response) is not None
             or correction_phrase_inside(current_user_text)
-            or bool(displeased))
+            or bool(read_as_candidate))
 
 
 #: the phrases that count INSIDE a message: the lexical list without the ones that are ordinary sentence openers
@@ -237,7 +232,7 @@ _SENTENCE_START_RE = re.compile(r"(?:(?<=[.!?…])|(?<=[.!?…]['\")\]]))[ \t]+|
 
 def correction_phrase_inside(text) -> bool:
     """§4XN: a correction phrase that opens a LATER sentence of the message ("thanks. no, that's wrong — the
-    port is 8080"): it never reached the judge. JUDGE-ONLY like ``displeased`` and the rebuttal clause: it lets the message in front of the judge;
+    port is 8080"): it never reached the judge. JUDGE-ONLY like ``read_as_candidate`` and the rebuttal clause: it lets the message in front of the judge;
     ``classify_user_correction`` still reads only the message's own opening, so this never relabels a turn by
     itself. The pre-§4US phrases only (``_CORRECTION_RE_LEXICAL``: the wide §4US openers — "well", "ok no" —
     are too common mid-message), within ``REBUTTAL_SCAN_CHARS``."""
@@ -395,9 +390,8 @@ this many content tokens. A bare 'no' or 'wrong' has zero content
 tokens and would trivially overlap with anything otherwise."""
 
 
-#: Bounded budget for the adjudication call. It runs on the ~0.9% of turns
-#: that clear Signal A, and it blocks the user's turn while it does — so it
-#: gets a small ceiling and a hard failure mode (see `classify_user_correction`
+#: Bounded budget for the adjudication call. It runs beside the turn, on most owner turns since
+#: §5CC (on the ~0.9% that clear Signal A before) — so it gets a small ceiling and a hard failure mode (see `classify_user_correction`
 #: on `contradicts=None`: every timeout falls back to today's behaviour).
 ADJUDICATION_MAX_TOKENS = 200
 
@@ -441,7 +435,11 @@ def adjudication_prompt(*, prev_user_request: str,
         "- granting permission or agreeing to proceed\n"
         "- adding new information without contradicting anything\n"
         "- asserting a premise about the assistant's own past that the "
-        "assistant did not claim\n\n"
+        "assistant did not claim\n"
+        # §5CC, live 2026-12-31: a mistyped name put right by its owner was ruled a correction twice
+        "- fixing their OWN words: the previous request itself had a mistyped, misheard, garbled or missing word, and "
+        "now they say what they meant (\"I meant Anna, not Hanna\", \"no, I meant Anna's room\"). If the previous "
+        "request was clear and the assistant misread it, it IS a correction\n\n"
         "PREVIOUS USER REQUEST:\n" + (prev_user_request or "")[:800] +
         "\n\nASSISTANT'S ANSWER:\n" + (prev_assistant_response or "")[:2000] +
         "\n\nUSER'S NEXT MESSAGE:\n" + (current_user_text or "")[:800] +

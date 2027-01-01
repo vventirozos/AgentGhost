@@ -137,13 +137,3 @@ def test_a_short_answer_that_was_asked_for_stays_short():
     assert key == I.REG_PATIENT and "unless a short answer was asked for" in line
 
 
-@pytest.mark.parametrize("text,key", [
-    ("I need the train times as soon as possible", I.REG_URGENT), ("It is not needed as soon as possible", ""),
-    ("ha ha that was a good one", I.REG_JOKE)])
-def test_two_ordinary_ways_of_saying_it_are_heard(text, key):
-    """Fails where "asap" is a hurry and "as soon as possible" is not, or "haha" a laugh and "ha ha" not."""
-    top = "banter" if key == I.REG_JOKE else "greeting"
-    reading = {"intent": {top: 0.95}, "urgent": 0.9, "label": "positive" if top == "banter" else "neutral",
-               "emotions": {"approval": 0.9} if top == "banter" else {"neutral": 0.9}}
-    with mock.patch.object(I, "refusal", lambda *a, **k: ""):
-        assert I.register(reading, audience="owner", humour=0, text=text)[0] == key

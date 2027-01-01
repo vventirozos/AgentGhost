@@ -1070,6 +1070,7 @@ def not_configured_here(context) -> str:
     if args is None:
         return ""
     try:
+        from ..selfhood.sentiment import enabled as messages_read
         from ..tools.labs import labs_configured
         from ..tools.portfolio import portfolio_configured
         missing = [what for what, there in (
@@ -1077,7 +1078,7 @@ def not_configured_here(context) -> str:
             ("drawing pictures", str(getattr(args, "image_gen_nodes", None) or "").strip()),
             ("speech to text", (os.environ.get("GHOST_STT_URL") or os.environ.get("GHOST_AUDIO_NODE_URL") or "").strip()),
             ("the portfolio service", portfolio_configured()),
-            ("the tone reading of messages", os.environ.get("GHOST_SENTIMENT_URL", "").strip())) if not there]
+            ("the tone reading of messages", messages_read(getattr(context, "llm_client", None)))) if not there]
     except Exception:  # noqa: BLE001 — not known: nothing is said
         return ""
     if not missing:

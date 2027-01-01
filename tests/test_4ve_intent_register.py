@@ -2,8 +2,8 @@
 
 Pinned here, against fakes of `selfhood.intent` and of the reading store in `selfhood.sentiment` (so nothing
 depends on how they are built): who hears the line in each mode, that it is computed once and the same bytes
-on every step, that a request id sent again never hands one request's line to another, the bounded wait, the
-correction judge's second gate, the turn record, and that GHOST_INTENT=0 and "journal" leave the prompt as it
+on every step, that a request id sent again never hands one request's line to another, the bounded wait,
+the turn record, and that GHOST_INTENT=0 and "journal" leave the prompt as it
 was. With GHOST_INTENT_MEMBERS off, a member's words go nowhere.
 
 All owner data here is fictional (Elena, her dog Bruno; Markos, a channel member)."""
@@ -41,7 +41,7 @@ BANTER = {"label": "positive", "emotions": {"amusement": 0.8}, "intent": {"bante
 # ── the fakes ───────────────────────────────────────────────────────────────
 
 class FakeIntent:
-    """`selfhood.intent` as WP-3 codes against it: mode, acts, register, says_correcting, REGISTER_WAIT_S."""
+    """`selfhood.intent` as WP-3 codes against it: mode, acts, register, REGISTER_WAIT_S."""
 
     def __init__(self, mode="1", *, members=False, register=True, judge=True, wait=0.25):
         self._mode, self.members, self.reg, self.judge = mode, members, register, judge
@@ -59,17 +59,14 @@ class FakeIntent:
     def acts(self, effect):
         return self._mode == "1" and self.would(effect)
 
-    def register(self, reading, *, audience, humour=None, text="", after_trouble=False):
+    def register(self, reading, *, audience, humour=None, text=""):
         self.register_calls.append((dict(reading), audience, humour))
-        self.texts.append((text, after_trouble))
+        self.texts.append(text)
         intents = reading.get("intent") or {}
         if not intents:
             return "", ""
         key = max(intents, key=intents.get)
         return key, f"{MARK}: {key} for {audience}.\n\n"
-
-    def says_correcting(self, reading):
-        return bool((reading.get("intent") or {}).get("correcting", 0) >= 0.6)
 
 
 class FakeStore:
@@ -113,7 +110,7 @@ class FakeStore:
         self.fill(rid, self.reading)
         return True
 
-    def read_only(self, content, *, request_id, tor_proxy=None):
+    def read_only(self, content, *, request_id, llm=None):
         self.read_only_calls.append((content, request_id))          # recorded at the CALL: nothing was sent
         return self._later(request_id)
 
@@ -131,7 +128,7 @@ def store(monkeypatch):
     st = FakeStore()
     for name in ("forget_reading", "expect_reading", "reading_for", "read_only", "score_message", "classify"):
         monkeypatch.setattr(S, name, getattr(st, name), raising=False)
-    monkeypatch.setattr(S, "settings", lambda: ("http://nova.test:8097", "/nonexistent/key"))
+    monkeypatch.setattr(S, "enabled", lambda llm: True)
     S.BREAKER.reset()
     yield st
     S.BREAKER.reset()
@@ -191,7 +188,7 @@ def _ctx(tmp_path, *, humour=None):
         C.set_dial(home, "humour", humour)
     return SimpleNamespace(self_model=SelfModel(root=tmp_path / "self"), turn_origin_label=None,
                            owner_memory_isolated=False, _replay_forbidden_tools=None, memory_dir=str(mem),
-                           tor_proxy=None)
+                           llm=None)
 
 
 async def _request(ctx, content=ASK):
@@ -300,21 +297,14 @@ async def test_the_owner_humour_dial_rides_along_only_where_the_character_is_hea
     assert [h for _r, _a, h in fake.register_calls] == [expect]
 
 
-@pytest.mark.parametrize("who,trouble", [("owner", True), ("member", False)])
-async def test_the_witnesses_get_the_words_and_only_the_owner_gets_the_trouble(tmp_path, monkeypatch, store,
-                                                                               spawned, who, trouble):
-    # catches: no text passed (the joke and brief clauses then have no second witness), pasted code passed as
-    # the words, and the agent's recent trouble with the OWNER leaking into a member's register
-    import datetime as dt
+async def test_the_pitch_gets_the_owners_words(tmp_path, monkeypatch, store, spawned):
+    # catches: no text passed (the brief clause needs it), pasted code passed as the words
     fake = _intent(monkeypatch, members=True)
     ctx = _ctx(tmp_path)
-    ctx.self_model._trouble_at = dt.datetime.now(dt.timezone.utc)
-    with _req(**WHO[who]):
+    with _req(**WHO["owner"]):
         await _request(ctx, "fix the walk planner lol\n```\nTraceback: boom\n```")
-    assert len(fake.texts) == 1
-    text, after = fake.texts[0]
+    text, = fake.texts
     assert "fix the walk planner lol" in text and "Traceback" not in text
-    assert after is trouble
 
 
 # ── the memo: one request's line never reaches another ──────────────────────
@@ -414,14 +404,14 @@ async def test_a_reading_on_its_way_is_waited_for_at_most_the_register_wait(tmp_
     assert got == "" and 0.15 <= took < 1.0, took
 
 
-@pytest.mark.parametrize("why", ["no_url", "breaker_paused", "nothing_to_read", "nothing_expected"])
+@pytest.mark.parametrize("why", ["nobody_to_ask", "breaker_paused", "nothing_to_read", "nothing_expected"])
 async def test_an_absent_reading_costs_no_wait(tmp_path, monkeypatch, store, spawned, why):
     # catches a register that sleeps REGISTER_WAIT_S when nothing can come
     _intent(monkeypatch, wait=2.0)
     store.delay = 10.0
     content = ASK
-    if why == "no_url":
-        monkeypatch.setattr(S, "settings", lambda: ("", "/nonexistent/key"))
+    if why == "nobody_to_ask":
+        monkeypatch.setattr(S, "enabled", lambda llm: False)
     elif why == "breaker_paused":
         for _ in range(S.BREAKER_FAILS):
             S.BREAKER.failed("ConnectError", time.monotonic())
@@ -589,41 +579,6 @@ async def test_in_journal_mode_a_reading_in_time_logs_nothing_here(tmp_path, mon
     assert A.intent_register_heard("web-4ve") == ""
 
 
-# ── the correction judge's gate ─────────────────────────────────────────────
-
-CORRECTING = {"label": "neutral", "emotions": {"neutral": 0.9}, "intent": {"correcting": 0.85}, "urgent": 0.0}
-
-
-@pytest.mark.parametrize("mode,judge,reading,expect", [
-    ("1", True, CORRECTING, True),          # the intent witness lets the message in
-    ("1", False, CORRECTING, False),        # … only with the judge switch on
-    ("journal", True, CORRECTING, False),   # … and never in journal mode
-    ("0", True, CORRECTING, False),
-    ("1", True, ADVICE, False),             # not a correction
-    ("1", True, {"label": "negative", "emotions": {"annoyance": 0.8}, "intent": {"advice": 0.9}}, True),
-    ("0", True, {"label": "negative", "emotions": {"annoyance": 0.8}, "intent": {}}, True),  # as today
-])
-async def test_the_judges_gate_takes_the_intent_reading_only_with_the_switch(monkeypatch, store, mode, judge,
-                                                                            reading, expect):
-    # catches: the intent gate ignoring the switch, or replacing the emotion gate instead of joining it
-    _intent(monkeypatch, mode=mode, judge=judge)
-    store.slots["web-judge"] = dict(reading)
-    with _req(rid="web-judge"):
-        assert await GhostAgent._mood_message_displeased(SimpleNamespace()) is expect
-
-
-async def test_the_judges_gate_survives_a_broken_intent_module(monkeypatch, store):
-    # catches a fault in the new witness turning the emotion gate's True into False
-    fake = _intent(monkeypatch)
-    fake.says_correcting = lambda r: (_ for _ in ()).throw(RuntimeError("model gone"))
-    store.slots["web-judge2"] = {"label": "negative", "emotions": {"annoyance": 0.8}}
-    store.slots["web-judge3"] = dict(CORRECTING)
-    with _req(rid="web-judge2"):
-        assert await GhostAgent._mood_message_displeased(SimpleNamespace()) is True
-    with _req(rid="web-judge3"):
-        assert await GhostAgent._mood_message_displeased(SimpleNamespace()) is False
-
-
 # ── the turn record ─────────────────────────────────────────────────────────
 
 async def test_the_turn_record_carries_the_key_not_the_line(tmp_path, monkeypatch, store, spawned):
@@ -723,7 +678,7 @@ async def test_the_real_store_and_register_give_the_line(tmp_path, monkeypatch, 
     from ghost_agent.selfhood import intent as I
     monkeypatch.setenv("GHOST_INTENT", "1")
     monkeypatch.setenv("GHOST_INTENT_MEMBERS", "1" if who == "member" else "0")
-    monkeypatch.setattr(S, "settings", lambda: ("http://nova.test:8097", "/nonexistent/key"))
+    monkeypatch.setattr(S, "enabled", lambda llm: True)
     S.BREAKER.reset()
     seen = []
 
@@ -807,7 +762,7 @@ async def test_the_request_path_logs_one_line_and_only_for_a_late_reading(tmp_pa
     if case == "no_clause":
         fake.register = lambda *a, **k: ("", "")
     elif case == "none_expected":
-        monkeypatch.setattr(S, "settings", lambda: ("", "/nonexistent/key"))
+        monkeypatch.setattr(S, "enabled", lambda llm: False)
     elif case == "empty_answer":
         store.reading = {}
     elif case.endswith("too_slow"):
@@ -852,7 +807,7 @@ async def test_the_journal_row_is_told_what_this_reply_hears(tmp_path, monkeypat
     _intent(monkeypatch, mode="journal", members=members)
     got = []
 
-    def score_message(content, root, *, request_id="", tor_proxy=None, self_model=None, praised=False,
+    def score_message(content, root, *, request_id="", llm=None, self_model=None, praised=False,
                       register_audience="owner", register_humour=None):
         got.append((register_audience, register_humour))
         return store._later(request_id)
@@ -867,7 +822,7 @@ async def test_mode_0_passes_score_message_nothing_new(tmp_path, monkeypatch, st
     _intent(monkeypatch, mode="0")
     got = []
 
-    def score_message(content, root, *, request_id="", tor_proxy=None, self_model=None, praised=False):
+    def score_message(content, root, *, request_id="", llm=None, self_model=None, praised=False):
         got.append(request_id)
         return store._later(request_id)
     monkeypatch.setattr(S, "score_message", score_message)
@@ -898,7 +853,7 @@ async def test_the_journal_row_and_the_request_path_tell_the_same_story(tmp_path
     monkeypatch.setenv("GHOST_INTENT", mode)
     monkeypatch.setenv("GHOST_INTENT_MEMBERS", "1" if members else "0")
     monkeypatch.setenv("GHOST_INTENT_REGISTER", "1" if register_on else "0")
-    monkeypatch.setattr(S, "settings", lambda: ("http://nova.test:8097", "/nonexistent/key"))
+    monkeypatch.setattr(S, "enabled", lambda llm: True)
     S.BREAKER.reset()
 
     async def classify(text, **kw):
@@ -960,15 +915,6 @@ async def test_the_wait_never_exceeds_the_judges_own(tmp_path, monkeypatch, stor
         t0 = time.monotonic()
         await _request(_ctx(tmp_path))
         assert time.monotonic() - t0 < 0.8
-
-
-async def test_the_judges_second_look_does_not_wait_again(monkeypatch, store):
-    # catches a second wait in the judge's gate (it would wait the full 3 s twice for a reading that never came)
-    _intent(monkeypatch)
-    store.slots["web-judge4"] = dict(ADVICE)
-    with _req(rid="web-judge4"):
-        await GhostAgent._mood_message_displeased(SimpleNamespace())
-    assert [w for _r, w, p in store.waits if p == "all"] == [0.0]
 
 
 async def test_a_running_request_keeps_its_line_while_others_fill_the_memo(tmp_path, monkeypatch, store, spawned):
@@ -1057,7 +1003,7 @@ async def test_a_message_queued_mid_request_changes_nothing_the_first_one_set(tm
     monkeypatch.setenv("GHOST_INTENT", "1")
     monkeypatch.setenv("GHOST_QUEUED_MESSAGES", "1")
     monkeypatch.setenv(A.STATE_ANCHOR_ENV, "0")
-    monkeypatch.setattr(S, "settings", lambda: ("http://nova.test:8097", "/nonexistent/key"))
+    monkeypatch.setattr(S, "enabled", lambda llm: True)
     S.BREAKER.reset()
     classified = []
 
@@ -1091,7 +1037,7 @@ async def test_a_message_queued_mid_request_changes_nothing_the_first_one_set(tm
     assert I.CLAUSES[I.REG_JOKE] not in "".join(blocks).lower()
     assert recorded and recorded[0] == I.REG_PATIENT              # the turn record: the first message's key
     kept = await S.reading_for(rid, wait_s=0.0, part="all")       # the owner's reading is kept, and it is the
-    assert I.top(kept)[0] == "advice"                             # first message's (the slot fills once)
+    assert I.top(kept) == "advice"                             # first message's (the slot fills once)
     S.forget_reading(rid)
     S.BREAKER.reset()
     P._reset_for_tests()
@@ -1121,7 +1067,7 @@ async def test_a_late_reading_is_written_down_as_too_late_and_not_offered(tmp_pa
     from ghost_agent.selfhood import intent as I
     monkeypatch.setenv("GHOST_INTENT", "1")
     monkeypatch.setattr(I, "REGISTER_WAIT_S", 0.15)
-    monkeypatch.setattr(S, "settings", lambda: ("http://nova.test:8097", "/nonexistent/key"))
+    monkeypatch.setattr(S, "enabled", lambda llm: True)
     S.BREAKER.reset()
 
     async def classify(text, **kw):

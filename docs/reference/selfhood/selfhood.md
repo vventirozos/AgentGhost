@@ -7,7 +7,8 @@
 > long quiet is an event; a **character** of dials (warmth, humour, directness)
 > sets the tone with the mood and moves by itself from the day records (§4UA,
 > §4UG, §4UH; character replay §4VF; dial signals §4VU); the owner's messages are
-> read by the sentiment and intent services (§4TW, §4VE); the Mirror and its
+> read by the main model in one short call (§5CC, 2027-01-01; three
+> classifiers until then); the Mirror and its
 > strange loop were **removed** on 2026-11-12 (§4UH-loop); the narrative
 > summariser is off unless `GHOST_SELFHOOD_NARRATIVE=1` (§4UP); and since
 > 2026-12-08 `introspect` reads the agent's own manual, code and changes (§4WU,

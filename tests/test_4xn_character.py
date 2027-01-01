@@ -455,20 +455,7 @@ SAID_TABLE = [
     (_srow("t", "unknown", text="τι ώρα είναι"), None),                                  # the language gate
     (_srow("t", "", text="hm"), None),
     ({"ts": "t", "text": "no label at all"}, None),
-    (_srow("t", "positive", text="run the nice build", held=SE.HELD_TASK), None),       # a task's wording
-    (_srow("t", "negative", text="delete the failed jobs", held=SE.HELD_TASK), None),
-    # review round 1 (MINOR 3): … also when the live path never got as far as asking (the label was under the
-    # mood's gate, or no emotion backed it: ``held`` then says that, and the row was counted unhappy)
-    (_srow("t", "negative", text="delete the failed jobs on Kos", held="below 0.85"), None),
-    (_srow("t", "negative", text="delete the failed jobs", held=SE.HELD_UNBACKED), None),
-    (_srow("t", "negative", text="delete the failed jobs"), None),
-    # … an instruction that carries a feeling of its own is the owner's feeling
     (_srow("t", "negative", text="please check the date, it is wrong again", held="below 0.85"), (False, True)),
-    # … and an upbeat label on words that correct the reply is read, never upbeat
-    (_srow("t", "positive", text="nice try, but that is not what I asked", held="below 0.80"), (False, False)),
-    (_srow("t", "positive", text="lovely, but you missed the second file"), (False, False)),
-    (_srow("t", "positive", text="lovely, but you missed the second file", emotions={"annoyance": HI}),
-     (False, True)),
     # the emotion model's reading
     (_srow("t", "neutral", text="hm", emotions={"annoyance": HI}), (False, True)),
     (_srow("t", "neutral", text="hm", emotions={"annoyance": LO}), (False, False)),
@@ -482,22 +469,12 @@ SAID_TABLE = [
     (_srow("t", "negative", text="so sad and so fed up", emotions={"sadness": HI, "annoyance": HI}), (False, True)),
     (_srow("t", "negative", text="not again", emotions={"sadness": LO}), (False, True)),
     (_srow("t", "negative", text="not again", emotions={}), (False, True)),
-    # sarcasm the live path held: read, never upbeat; its annoyance still counts
-    (_srow("t", "positive", text="great, you broke it again", held=SE.HELD_SARCASM), (False, False)),
-    (_srow("t", "positive", text="great, lovely", iheld=SE.HELD_SARCASM), (False, False)),
-    (_srow("t", "positive", text="oh brilliant, just brilliant", held=SE.HELD_SARCASM), (False, False)),
     (_srow("t", "positive", text="oh brilliant, just brilliant"), (True, False)),
-    (_srow("t", "positive", text="great, you broke it again", held=SE.HELD_SARCASM,
-           emotions={"annoyance": HI}), (False, True)),
-    # the routes of ``_warm_routes``: trouble that is not gone — no upbeat tone, thanks still count
-    (_srow("t", "positive", text="oh wonderful, another error"), (False, False)),
     (_srow("t", "neutral", text="thank you for catching that bug", emotions={"gratitude": HI}), (True, False)),
     (_srow("t", "positive", text="the error is gone, lovely"), (True, False)),
     # a negative label: no warm emotion makes it upbeat, thanks do — and it is on both sides
     (_srow("t", "negative", text="you would make a terrible weatherman", emotions={"amusement": HI}), (False, True)),
     (_srow("t", "negative", text="thanks", emotions={}), (True, True)),
-    # … but not about trouble that is not gone (no route is open there: "great, you broke it again, thanks")
-    (_srow("t", "negative", text="great, you broke it again, thanks", emotions={"gratitude": HI}), (False, True)),
     # a warm feeling under a negative label does not excuse it as the owner's own bad news
     (_srow("t", "negative", text="not what I asked for", emotions={"amusement": HI, "joy": HI}), (False, True)),
     (_srow("t", "neutral", text="thanks!"), (True, False)),                              # the praise check on the words
@@ -536,7 +513,6 @@ def test_the_day_record_counts_how_the_days_messages_sounded(tmp_path):
              _srow(_at(2), "negative", text="this is not what I asked for"),
              _srow(_at(3), "negative", text="thanks", emotions={}),                      # both sides
              _srow(_at(4), "unknown", text="καλημέρα"),                                   # not read
-             _srow(_at(5), "positive", text="run the nice build", held=SE.HELD_TASK),    # not read
              _srow(_at(0, WHEN + datetime.timedelta(days=1)), "positive", text="another day"),
              {"ts": "not a time", "label": "positive", "text": "no day"})
     _journal(home, _srow(_at(30), "positive", text="from the rotated file"), name=SE.JOURNAL_FILENAME + ".1")
@@ -1392,7 +1368,7 @@ def test_days_counted_under_an_older_version_are_counted_again_once(tmp_path, mo
     original = "".join(json.dumps(r) + "\n" for r in recs)
     path.write_text(original)
     _journal(home, _srow(_at(0, d[0]), "neutral", text="morning"),
-             _srow(_at(0, d[1]), "negative", text="delete the failed jobs on Kos", held="below 0.85"),
+             _srow(_at(0, d[1]), "negative", text="Bruno is at the vet again", emotions={"sadness": 0.9}),
              _srow(_at(1, d[1]), "neutral", text="where is the ferry"),
              _srow(_at(0, d[2]), "negative", text="that is wrong again", held="below 0.85"),
              _srow(_at(0, d[3]), "positive", text="lovely"), _srow(_at(0, d[5]), "positive", text="lovely"))
@@ -1406,7 +1382,7 @@ def test_days_counted_under_an_older_version_are_counted_again_once(tmp_path, mo
     said = lambda x: tuple(got[x.isoformat()].get(k) for k in ("said_read", "said_upbeat", "said_unhappy",   # noqa: E731
                                                               "said_version"))
     assert said(d[0]) == (2, 0, 1, 1) and "said_filled_at" not in got[d[0].isoformat()]
-    assert said(d[1]) == (1, 0, 0, 2)                         # the task's wording is no longer an unhappy message
+    assert said(d[1]) == (2, 0, 0, 2)                         # the owner's own bad news is no unhappy message
     assert said(d[2]) == (1, 0, 1, 2) and said(d[3]) == (1, 1, 0, 2) and said(d[5]) == (1, 1, 0, 2)
     assert said(d[4]) == (5, 5, 0, 2) and "said_filled_at" not in got[d[4].isoformat()]    # counted live: as it is
     assert got[d[1].isoformat()]["said_filled_at"] == "2027-03-20T03:00:00Z"

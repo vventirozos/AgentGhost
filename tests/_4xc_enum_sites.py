@@ -384,8 +384,6 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('distill/redact.py', '_profile_rule', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('distill/redact.py', '_sentiment_key_rule', '.read_text'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('eval/baseline.py', 'freeze_baseline', '.mkdir'):
         'evaluation harness: its own temp sandboxes and result files',
     ('eval/baseline.py', 'freeze_baseline', '.replace'):
@@ -817,8 +815,6 @@ SITES = {
     ('selfhood/sentiment.py', '_append_locked', 'os.open'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/sentiment.py', '_append_locked', 'os.replace'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('selfhood/sentiment.py', '_read_key', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/days.py', '_write_synced', 'open'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',

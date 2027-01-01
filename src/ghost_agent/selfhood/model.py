@@ -124,9 +124,6 @@ class SelfModel:
         #: §4UD-b M1: replies whose thumb the owner took back (in memory, bounded) — the ONE case where the
         #: same thumb sent again (its label unchanged) is a new thumb. Cleared when a thumb is booked again
         self._taken_back: "OrderedDict[str, bool]" = OrderedDict()
-        #: §4UB: when the agent last had trouble the owner saw — a turn that lowered the mood, a thumbs-down, a
-        #: correction (in memory). An upbeat tone right after it may be sarcasm (``sentiment.doubtful``)
-        self._trouble_at: Optional[datetime.datetime] = None
         #: §4UG: when a turn of the agent's OWN last went badly (not a thumb, not a correction) — a good
         #: turn soon after it is relief (``shade.for_turn``). In memory: a restart forgets it
         self._own_trouble_at: Optional[datetime.datetime] = None
@@ -368,7 +365,7 @@ class SelfModel:
             return None
         # §4UH: the character leans how hard the turn LANDS (what is booked); whether it was trouble, a
         # relief or a good turn is a fact about the turn and is judged on its own size (review r2: a playful
-        # character no longer registered a failed call as trouble, and the upbeat-doubt check went blind)
+        # character no longer registered a failed call as trouble)
         booked = self._lean(ev)
         own_age = None
         try:
@@ -376,10 +373,6 @@ class SelfModel:
                 own_age = (self._now_of(now) - self._own_trouble_at).total_seconds()
         except Exception:  # noqa: BLE001
             own_age = None
-        if ev is not None and ev.dp <= self.TROUBLE_MIN_DP:
-            self._trouble_at = self._now_of(now)
-        elif ev is not None and ev.dp > 0:
-            self._trouble_at = None          # review r3: a good turn after it — the trouble is over
         after = self._apply(booked, now=now, leaned=True)
         if ev is not None:
             from . import shade as _shade
@@ -438,23 +431,9 @@ class SelfModel:
         except Exception as e:  # noqa: BLE001
             logger.debug("mood shade skipped: %s: %s", type(e).__name__, e)
 
-    #: §4UB: how long after the agent's trouble an upbeat message is doubted
-    TROUBLE_RECENT_S = 1800.0
-    #: review r2: a turn is trouble the owner saw when it lowered the mood this much (one full failure); 1 failed
-    #: call of 6 in a good turn (−0.04 net) is not
+    #: §4UB review r2: a turn is trouble when it lowered the mood this much (one full failure); 1 failed call of 6 in
+    #: a good turn (−0.04 net) is not
     TROUBLE_MIN_DP = -0.10
-
-    def recent_trouble(self, now=None) -> bool:
-        """§4UB: did the agent have trouble the owner saw (a turn that lowered the mood, a thumbs-down, a
-        correction) in the last ``TROUBLE_RECENT_S``? In memory: a restart forgets it."""
-        at = self._trouble_at
-        if at is None:
-            return False
-        try:
-            age = (self._now_of(now) - at).total_seconds()
-        except Exception:  # noqa: BLE001
-            return False
-        return -60.0 <= age <= self.TROUBLE_RECENT_S
 
     def note_job_tasks_done(self, done: int, *, now=None) -> Optional[MoodView]:
         """§4UB (evaluation: project work a background job finished never registered): project tasks a job the
@@ -533,10 +512,6 @@ class SelfModel:
         correction of the last reply or thanks (``request_id``: the owner's
         message that said it) — ``mood.KIND_*``. The caller decides that it
         was the OWNER's. Through the reaction ledger (``_react``)."""
-        if kind in (M.KIND_THUMB_DOWN, M.KIND_CORRECTION):
-            self._trouble_at = self._now_of(now)
-        elif kind in (M.KIND_THUMB_UP, M.KIND_PRAISE):
-            self._trouble_at = None
         after = self._react(M.reaction_event(str(kind or "")), now=now, request_id=request_id,
                             reply_id=reply_id)[0]
         from . import shade as _shade

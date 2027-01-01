@@ -9,7 +9,6 @@ import re
 import shlex
 
 import pytest
-from unittest import mock
 
 from ghost_agent.core import code_claims as C
 from ghost_agent.core import link_grounding as L
@@ -477,8 +476,7 @@ def test_pasted_program_text_is_no_rule_of_the_user(text, want):
 def test_brevity_is_not_asked_of_a_message_that_wants_words(text, brief):
     from ghost_agent.selfhood import intent as I
     assert I._asks_for_words(text) is not brief
-    with mock.patch.object(I, "_past_doubt", lambda *a: True), mock.patch.object(I, "_felt", lambda *a: False):
-        assert (I._clause("instruction", {}, text, False, "owner", None) == I.REG_BRIEF) is brief
+    assert (I._clause("instruction", {}, text, "owner", None) == I.REG_BRIEF) is brief
 
 
 def test_whole_words_open_the_long_thinking_budget():

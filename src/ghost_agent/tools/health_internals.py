@@ -283,8 +283,8 @@ def _models(context, out: _Parts, which: str = "") -> None:
     def _sentiment():
         # §4TW: the mood is secondary, so a paused service is said, never a problem. In-memory state only (no I/O)
         from ..selfhood.sentiment import health_text
-        return health_text()
-    out.read("sentiment service", _sentiment)
+        return health_text(getattr(context, "llm_client", None))
+    out.read("message reading", _sentiment)
     out.parts.append("(from my own recent calls; no live test was run)")
 
 

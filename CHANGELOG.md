@@ -8,6 +8,15 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2027-01-01 — Ghost reads your messages itself; the three small mood models are retired
+
+- How a message of yours sounds (pleased, annoyed, bad news, a joke, in a hurry) is now read by the main model in one short background call. Until now three small models on nova did it, with about twenty word rules to correct them. On 582 old messages every thanks was seen (35 of 35, before 24), and what a message is for was right 106 times of 108 (before 51). (§5CC)
+- Every message except plain thanks and greetings is now checked for "was the last answer wrong?". All 9 real corrections were found, before 5. About one message in a hundred is still taken for a correction wrongly. So when neither your wording nor your tone says so too, it lowers the mood only a little (0.08 instead of 0.27).
+- Putting your own words right ("I meant Anna, not Hanna") no longer counts as a correction.
+- Your own frustration about something else lowers the mood a little, and no longer reads as annoyance with Ghost.
+- Languages other than English are read too. They were not measured.
+- `GHOST_MESSAGE_READING=0` switches it off. The settings `GHOST_SENTIMENT_URL` and `--sentiment-url` are gone.
+
 ## 2027-01-01 — Ghost AI 0.7.2: an enlarged picture opens beside the reply, with zoom and save
 
 - A picture opened from the app's reply window lay over that window. It now opens beside it; the reply window moves aside when the picture needs the room, and goes back when the picture is closed. (§5CB)

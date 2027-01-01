@@ -305,27 +305,17 @@ def test_a_finished_turn_the_record_files_failed_earns_no_reward(tmp_path, monke
 
 # ── the correction judge is also reached by a displeased reading ────────────
 
-def test_which_readings_sound_displeased():
-    assert M.sounds_displeased({"disapproval": 0.77, "annoyance": 0.05}) is True
-    for k in sorted(M.SENTIMENT_COLD):
-        assert M.sounds_displeased({k: M.SENTIMENT_EMOTION_MIN}) and not M.sounds_displeased({k: 0.49})
-    # the owner's own bad news, a warm message, no reading, junk: no
-    for no in ({"sadness": 0.9, "fear": 0.8, "grief": 0.9}, {"gratitude": 0.99}, {}, None, "anger",
-               {"anger": True}, {"anger": "0.9"}, ["anger"]):
-        assert M.sounds_displeased(no) is False
-
-
-def test_a_displeased_reading_lets_a_message_reach_the_judge_and_never_relabels_a_turn():
+def test_a_reading_lets_a_message_reach_the_judge_and_never_relabels_a_turn():
     prev = "I rebuilt the tracker page; the dashboard now lists every vet visit."
     for text in ("the dashboard is still empty", "there is no page at that address", "the numbers are off"):
         assert not U.is_correction_candidate(text, prev)
-        assert U.is_correction_candidate(text, prev, displeased=True)
+        assert U.is_correction_candidate(text, prev, read_as_candidate=True)
         # … for the MOOD only: with the judge's yes, the prior turn is still not promoted
         v = U.classify_user_correction(prev_user_request="rebuild the tracker page", prev_assistant_response=prev,
                                        current_user_text=text, contradicts=True)
         assert v.is_correction is False
-    assert not U.is_correction_candidate("", prev, displeased=True)
-    assert not U.is_correction_candidate(None, prev, displeased=True)
+    assert not U.is_correction_candidate("", prev, read_as_candidate=True)
+    assert not U.is_correction_candidate(None, prev, read_as_candidate=True)
 
 
 def test_the_reading_of_a_requests_message_is_kept_for_whoever_waits():
@@ -399,17 +389,18 @@ def _judged(text, reading, rid="web-4uw-j"):
         with _req(rid):
             if reading is not _Judge:
                 SENT.expect_reading(rid)
-                SENT._note_reading(rid, reading)
+                SENT._note_reading(rid, {}, reading=reading)
             return await a._adjudicate_correction(msgs, text)
     return asyncio.run(go()), judge.calls
 
 
-def test_the_judge_is_asked_about_a_message_that_reads_displeased():
-    assert _judged("the tracker page is still empty", {"disappointment": 0.7}, "web-4uw-j1") == (True, 1)
-    # no reading on its way, a reading that is not displeased, the owner's own bad news: the judge is not asked
+def test_the_judge_is_asked_about_a_message_that_may_correct(monkeypatch):
+    monkeypatch.setenv("GHOST_INTENT", "1")
+    assert _judged("the tracker page is still empty", {"intent": {"reply": 1.0}}, "web-4uw-j1") == (True, 1)
+    # no reading on its way, a greeting, a reading that says nothing: the judge is not asked
     assert _judged("the tracker page is still empty", _Judge, "web-4uw-j2") == (None, 0)
-    assert _judged("the tracker page is still empty", {"curiosity": 0.9}, "web-4uw-j3") == (None, 0)
-    assert _judged("Bruno is limping again, I am worried", {"sadness": 0.9, "fear": 0.7}, "web-4uw-j4") == (None, 0)
+    assert _judged("the tracker page is still empty", {"label": "neutral"}, "web-4uw-j3") == (None, 0)
+    assert _judged("good morning", {"intent": {"greeting": 1.0}}, "web-4uw-j4") == (None, 0)
     # the phrase gate still lets its own in without any reading
     assert _judged("no, that's wrong — the page is empty", _Judge, "web-4uw-j5") == (True, 1)
 
@@ -418,7 +409,7 @@ def test_the_request_asks_for_its_reading_before_the_scoring_starts(tmp_path, mo
     """The judge's task is spawned right after the scoring: the slot must be there already."""
     seen = []
     agent = _agent(tmp_path)
-    monkeypatch.setattr(SENT, "settings", lambda: ("http://nova.example:8097", "", 3.0))
+    monkeypatch.setattr(SENT, "enabled", lambda llm: True)
     import ghost_agent.utils.logging as GL
 
     def spawn(coro, name=""):
@@ -676,7 +667,7 @@ def test_a_turn_recorded_as_finished_and_then_as_cut_is_read_once(tmp_path):
 
 def test_a_request_id_sent_again_starts_with_no_reading(tmp_path, monkeypatch):
     agent = _agent(tmp_path)
-    monkeypatch.setattr(SENT, "settings", lambda: ("", "", 3.0))                 # the service is off
+    monkeypatch.setattr(SENT, "enabled", lambda llm: False)                      # nothing is read
     monkeypatch.setattr(A, "_mood_queued_read", lambda *a, **k: True)
     SENT.expect_reading("web-4uw-re")
     SENT._note_reading("web-4uw-re", {"disapproval": 0.9})
@@ -687,7 +678,8 @@ def test_a_request_id_sent_again_starts_with_no_reading(tmp_path, monkeypatch):
         assert asyncio.run(SENT.reading_for("web-4uw-re")) is None
 
 
-def test_the_judges_gate_waits_for_a_reading_that_is_on_its_way():
+def test_the_judges_gate_waits_for_a_reading_that_is_on_its_way(monkeypatch):
+    monkeypatch.setenv("GHOST_INTENT", "1")
     judge = _Judge()
     a = GhostAgent.__new__(GhostAgent)
     a.context = type("C", (), {"verifier": judge, "trajectory_collector": None})()
@@ -699,7 +691,8 @@ def test_the_judges_gate_waits_for_a_reading_that_is_on_its_way():
     async def go():
         with _req("web-4uw-late"):
             SENT.expect_reading("web-4uw-late")
-            asyncio.get_event_loop().call_later(0.2, SENT._note_reading, "web-4uw-late", {"annoyance": 0.8})
+            asyncio.get_event_loop().call_later(0.2, lambda: SENT._note_reading("web-4uw-late", {}, reading=
+                                                {"intent": {"reply": 1.0}}))
             return await a._adjudicate_correction(msgs, text)
     assert asyncio.run(go()) is True and judge.calls == 1
 

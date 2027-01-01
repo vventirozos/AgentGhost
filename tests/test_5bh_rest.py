@@ -66,8 +66,8 @@ def _settings(monkeypatch, tmp_path, labs, portfolio, images, speech, tone):
     monkeypatch.setattr(P, "portfolio_configured", lambda: portfolio)
     monkeypatch.setenv("GHOST_STT_URL", "http://127.0.0.1:1" if speech else "")
     monkeypatch.delenv("GHOST_AUDIO_NODE_URL", raising=False)
-    monkeypatch.setenv("GHOST_SENTIMENT_URL", "http://127.0.0.1:2" if tone else "")
-    return SimpleNamespace(memory_dir=tmp_path, args=SimpleNamespace(
+    return SimpleNamespace(memory_dir=tmp_path, llm_client=SimpleNamespace(
+        upstream_url="http://127.0.0.1:6", worker_clients=[{"url": "http://127.0.0.1:2"}] if tone else []), args=SimpleNamespace(
         labs_host="127.0.0.1:3" if labs else "", labs_key_file=str(key),
         image_gen_nodes="http://127.0.0.1:4|m" if images else None))
 

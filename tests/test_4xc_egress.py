@@ -813,7 +813,7 @@ def test_a_backslash_in_the_query_is_harmless():
     ("http://svc:8095/", False), ("http://svc.ts.net:8095/", False), ("http://8.8.8.8/", False),
     ("http://10.0.0.5.:1/", False), ("http://169.254.169.254/", False)])
 def test_a_key_goes_only_where_the_credential_rule_allows(url, ok, monkeypatch):
-    """§4XC r2 MINOR-5: every keyed service (portfolio, sentiment, the image
+    """§4XC r2 MINOR-5: every keyed service (portfolio, the image
     node's fleet key) uses the labs rule — never through Tor, never to an
     unlisted bare name."""
     monkeypatch.delenv("GHOST_LAN_HOSTS", raising=False)
@@ -832,11 +832,10 @@ def test_the_image_node_is_sent_no_key_where_the_rule_refuses(monkeypatch, caplo
     assert _fleet_key_headers("http://100.64.0.7:8000", None) is None
 
 
-def test_portfolio_and_sentiment_refuse_to_send_their_key_through_tor(monkeypatch, tmp_path, no_dns):
+def test_the_portfolio_refuses_to_send_its_key_through_tor(monkeypatch, tmp_path, no_dns):
     """The tools never build a client for a refused target (nothing is sent)."""
     import types
     from ghost_agent.tools import portfolio
-    from ghost_agent.selfhood import sentiment
     kf = tmp_path / "k"; kf.write_text("secret")
     built = []
     monkeypatch.setattr(g, "async_client", lambda **kw: built.append(kw) or (_ for _ in ()).throw(AssertionError("client built")))
@@ -844,12 +843,6 @@ def test_portfolio_and_sentiment_refuse_to_send_their_key_through_tor(monkeypatc
     monkeypatch.setattr(portfolio, "_read_key", lambda _f: "secret")
     out = asyncio.run(portfolio.tool_portfolio(action="summary", context=types.SimpleNamespace(tor_proxy=TOR)))
     assert out.startswith("Error:") and "GHOST_LAN_HOSTS" in out and built == []
-    monkeypatch.setattr(sentiment, "settings", lambda: ("http://svc:8097", str(kf)))
-    failed = []
-    monkeypatch.setattr(sentiment, "_failed", lambda why, now: failed.append(why))
-    monkeypatch.setattr(sentiment.BREAKER, "may_ask", lambda now: True)
-    assert asyncio.run(sentiment.classify("hello", tor_proxy=TOR)) is None
-    assert built == [] and failed and "GHOST_LAN_HOSTS" in failed[0]
 
 
 # --- §4XC round 3 ---------------------------------------------------------

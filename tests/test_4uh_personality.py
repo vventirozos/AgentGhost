@@ -323,7 +323,7 @@ def test_trouble_is_judged_on_the_turns_own_size_and_only_the_booking_leans(tmp_
     sm = _sm(home)
     after = sm.note_owner_turn(M.TurnSignals(tool_calls=2, failures=1), now=NOW)
     assert after.moved[0] == pytest.approx(raw * (1 - 0.25 * humour), abs=1e-3)  # leaned once, not twice
-    assert (sm._trouble_at is not None) is trouble and (sm._own_trouble_at is not None) is trouble
+    assert (sm._own_trouble_at is not None) is trouble
 
 
 def test_a_turn_that_moves_only_energy_is_not_leaned():

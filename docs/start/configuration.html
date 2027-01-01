@@ -187,7 +187,7 @@
 
   <h2>Opt-in subsystems</h2>
 
-  <p>These are off (or unset) by default. Production turns on <code>--enable-metacog</code>, sets the labs host and the sentiment service, <code>GHOST_PORTFOLIO_URL</code> and <code>GHOST_INTENT=1</code>; it sets no notification target.</p>
+  <p>These are off (or unset) by default. Production turns on <code>--enable-metacog</code>, sets the labs host, <code>GHOST_PORTFOLIO_URL</code> and <code>GHOST_INTENT=1</code>; it sets no notification target.</p>
 
   <dl class="kv">
     <dt>--enable-metacog <span class="badge good">on in production</span></dt>
@@ -213,14 +213,14 @@
     <dd>Default on. <code>0</code> switches off the character's resting point (&sect;4UA; set by the dials since &sect;4UH-e2e): the mood's numbers settle at 0 again and the face shows no resting tint (which mood is heard never depended on it), and the <code>mirror</code> reply shows no resting line. The name is kept from the removed Mirror so a live config still works. Read at every mood read, so no restart is needed. See <a href="../reference/selfhood/selfhood.html#character">selfhood: character, mood and tone</a>.</dd>
     <dt>--multilanguage-replies on|off <span class="badge good">off in production</span></dt>
     <dd>Default <code>on</code>: Ghost replies in the language you wrote in. <code>off</code>: it always replies in English, spoken and typed, and still understands other languages; text you ask for in another language (a translation, a message to send) is written in that language. Slack members get English too. Env fallback <code>GHOST_MULTILANGUAGE_REPLIES</code>; the flag wins. Read at start (&sect;5BX).</dd>
-    <dt>--sentiment-url<br>--sentiment-key-file <span class="badge good">set in production</span></dt>
-    <dd>The separate sentiment service (<code>http://host:port</code>) and the file holding its key (default <code>~/Data/AI/.sentiment_service_key</code>). When both are set, each owner message is scored in the background and journalled, and a confident score nudges the mood a little (&sect;4TW). Env fallbacks <code>GHOST_SENTIMENT_URL</code> and <code>GHOST_SENTIMENT_KEY_FILE</code>; a flag wins. Unset or empty switches it off. See <a href="../reference/selfhood/selfhood.html#sentiment">selfhood: sentiment</a>.</dd>
+    <dt><code>GHOST_MESSAGE_READING</code></dt>
+    <dd>Default on (&sect;5CC). The main model reads each owner message in one short background call: its tone and feeling nudge the mood a little. <code>0</code> switches it off. It runs only where a small call is answered beside a running reply (a worker on another machine, or Splash). See <a href="../reference/selfhood/selfhood.html#sentiment">selfhood: how messages read</a>.</dd>
     <dt><code>GHOST_INTENT</code></dt>
-    <dd>Default <code>journal</code> (&sect;4VE). The sentiment service's intent reading &mdash; what each owner message is doing, and whether it is urgent. <code>journal</code>: read, journalled and logged with what it would have done; it moves nothing. <code>1</code>: the effects below run. <code>0</code>: not even parsed. Needs the service's intent model (its README). The launcher sets <code>1</code> since 2026-11-21. See <a href="../reference/selfhood/selfhood.html#intent-switches">selfhood: the intent switches</a>.</dd>
+    <dd>Default <code>journal</code> (&sect;4VE). The intent in that reading &mdash; what each owner message is doing, and whether it is urgent. <code>journal</code>: read, journalled and logged with what it would have done; it moves nothing. <code>1</code>: the effects below run. <code>0</code>: dropped. The launcher sets <code>1</code> since 2026-11-21. See <a href="../reference/selfhood/selfhood.html#intent-switches">selfhood: the intent switches</a>.</dd>
     <dt><code>GHOST_INTENT_REGISTER</code>, <code>GHOST_INTENT_MOOD</code>, <code>GHOST_INTENT_JUDGE</code>, <code>GHOST_INTENT_CHARACTER</code></dt>
-    <dd>Default on, effective only with <code>GHOST_INTENT=1</code>; <code>0</code> switches one off. In order: the line that pitches one reply, the small mood events, letting a message read as a correction in to the correction judge, and the character's intent scale for warmth (until 2026-11-30 humour had one too).</dd>
+    <dd>Default on, effective only with <code>GHOST_INTENT=1</code>; <code>0</code> switches one off. In order: the line that pitches one reply, the small mood events, asking the correction judge about every message but plain thanks and greetings, and the character's intent scale for warmth (until 2026-11-30 humour had one too).</dd>
     <dt><code>GHOST_INTENT_MEMBERS</code></dt>
-    <dd>Default <strong>off</strong>. With <code>GHOST_INTENT=1</code>: a channel member's reply, and the owner's reply in a public channel, hear the register line too, and the member's own message is sent to the service for it (nothing of it is kept). Off: a member's words are never sent.</dd>
+    <dd>Default <strong>off</strong>. With <code>GHOST_INTENT=1</code>: a channel member's reply, and the owner's reply in a public channel, hear the register line too, and the member's own message is read for it (nothing of it is kept). Off: a member's words are never read.</dd>
 
     <dt>--notify-webhook<br>--notify-ntfy</dt>
     <dd>Where to push notifications when something needs you. A LAN or tailnet target is reached directly; a public one only over Tor, and skipped if Tor is down.</dd>
@@ -360,7 +360,7 @@
       <tr><td><code>GHOST_REASONING_EFFORT</code></td><td><code>1</code></td><td>The effort selector (table above).</td></tr>
       <tr><td><code>GHOST_QUEUED_MESSAGES</code></td><td><code>1</code></td><td>§4RZ: a message you send while a turn is running is routed by the system: a bare stop word cancels the turn, a status question is answered at once, anything else is read by the model at its next step. Off (the code default): it waits and runs after the turn. Owner and probe turns only; Slack and members are not affected. See <a href="../reference/interfaces/sessions.html">sessions</a>.</td></tr>
       <tr><td><code>GHOST_STT_URL</code></td><td>nova <code>:8090</code></td><td>The speech-to-text service (stt-service), for voice and for audio documents. Unset, speech goes to the worker node's audio model. See <a href="../features/voice.html">Voice</a>.</td></tr>
-      <tr><td><code>GHOST_LABS_HOST</code>, <code>GHOST_PORTFOLIO_URL</code>, <code>GHOST_SENTIMENT_URL</code></td><td>tailnet addresses</td><td>The labs host, the IBKR service and the sentiment service (above); each tool or effect is hidden or off without its address.</td></tr>
+      <tr><td><code>GHOST_LABS_HOST</code>, <code>GHOST_PORTFOLIO_URL</code></td><td>tailnet addresses</td><td>The labs host and the IBKR service (above); each tool or effect is hidden or off without its address.</td></tr>
       <tr><td><code>GHOST_INTENT</code></td><td><code>1</code></td><td>The intent reading's effects (above).</td></tr>
     </tbody>
   </table>

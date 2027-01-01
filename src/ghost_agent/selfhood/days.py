@@ -143,13 +143,14 @@ EVIDENCE_HELD = frozenset({"the owner set the mood (held until the day ends)",
 
 
 def _is_intent_cause(cause: str) -> bool:
-    """§4VE: is this a mood event the INTENT reading made (``intent.EVENT_CAUSES``), not the sentiment's tone?"""
+    """§4VE: is this a mood event the INTENT reading made (``intent.EVENT_CAUSES``), not the sentiment's tone? §5CC: or
+    the judge's "maybe corrected": the message's own tone is counted already."""
     try:
         from .intent import EVENT_CAUSES
     except Exception:  # noqa: BLE001
         return False
     c = str(cause or "").strip()
-    return any(c == x or (c.startswith(x) and c[len(x)] in " ,;:.") for x in EVENT_CAUSES)
+    return any(c == x or (c.startswith(x) and c[len(x)] in " ,;:.") for x in (*EVENT_CAUSES, M.CAUSE_MAYBE_CORRECTED))
 
 
 def _count_evidence(rec: Dict[str, object], kind: str, cause: str, dp: float, ev: dict) -> None:
@@ -184,65 +185,28 @@ def _count_evidence(rec: Dict[str, object], kind: str, cause: str, dp: float, ev
             rec["own"][name] = int(rec["own"].get(name, 0)) + n
 
 
-def _warm_routes(label, text) -> Tuple[bool, bool]:
-    """§4VE functional run 11-21 (the real service: "great, you broke it again" → sentiment NEGATIVE 0.72, emotion
-    admiration 0.93 — the emotion model takes "great" at face value): which routes may make a message WARM, as
-    (a warm emotion, thanks — gratitude felt or the praise check on the words). THE RULE, on both warmth scales:
+#: the classifiers' rows (no ``reader``) whose tone the word rules of their time did not believe
+_OLD_DOUBTS = ("upbeat words about trouble (it may be sarcasm)", "the wording of a task, not a feeling")
 
-    =================  ================  =================
-    tone label         trouble not gone  routes open
-    =================  ================  =================
-    negative           yes               neither
-    negative           no                thanks
-    positive/neutral   yes               thanks
-    positive/neutral   no                both
-    =================  ================  =================
 
-    * words about trouble that is not gone (``sentiment._TROUBLE_WORDS`` without ``sentiment._RESOLVED``: the
-      test ``sentiment.doubtful`` holds an upbeat score by) — no warm emotion, whatever the tone label says
-      ("Oh wonderful, another error. Love that for me." read as admiration): a warm-sounding emotion on a message
-      about trouble may be a complaint the emotion model took at face value;
-    * … and under a NEGATIVE tone label no thanks either ("great, you broke it again" read as negative with
-      admiration: the tone says complaint);
-    * trouble under a positive or neutral tone — thanks still count ("thank you for catching that bug!", "you
-      saved me from a huge mess, thank you!!"): the owner is a programmer talking to a coding agent, bugs and
-      errors are the subject matter, not a sign of sarcasm (independent review 11-21);
-    * a NEGATIVE tone label alone — no warm emotion (the tone and the emotion disagree: "hehe you'd make a
-      terrible weatherman"), but thanks still count ("I'm so sad but thank you for staying with me": gratitude is
-      said to someone, the sadness is the owner's own);
-    * otherwise both.
+def _old_doubt(r) -> bool:
+    """A row of before §5CC that was held as sarcasm or as the wording of a task: no count reads its tone."""
+    return "reader" not in r and (r.get("held") in _OLD_DOUBTS or r.get("intent_held") in _OLD_DOUBTS)
 
-    ACCEPTED COST: praise of the work that mentions trouble and carries admiration but no thanks ("great
-    debugging, the error was subtle", "I love how you handled that error message design") is NOT warm. KNOWN LEAK:
-    sarcastic thanks about trouble under a positive or neutral tone ("thanks for breaking the build again") are
-    open here; they are stopped only where the live path held the row as possible sarcasm (``held`` /
-    ``intent_held``, read by both callers) and, on the intent scale, where ``intent.refusal`` doubts a positive
-    tone label — not on the old scale for a positive score under the mood's gate, nor on either scale for a
-    neutral one.
 
-    Never what makes a message ANNOYED (a cold emotion counts as before), and never a confiding (the owner telling
-    of their own trouble is confiding). Pure."""
-    from .sentiment import _RESOLVED, _TROUBLE_WORDS
-    t = str(text or "")
-    if _TROUBLE_WORDS.search(t) and not _RESOLVED.search(t):
-        return False, label != "negative"
-    return label != "negative", True
+def _feels_warm(label) -> bool:
+    """May a warm emotion make this message warm? Not under a negative tone: the unhappy side is then the message's own
+    (thanks still count there: "I'm so sad but thank you for staying with me")."""
+    return label != "negative"
 
 
 def owner_tones(home, day: datetime.date, *, tz=None) -> Tuple[int, int, int, int]:
     """(rated, warm, cold, thanks): the owner's messages of mood day ``day`` that the emotion model read, how many
     of them sounded warm / annoyed (a label of ``sentiment.WARM_EMOTIONS`` / ``COLD_EMOTIONS`` at
     ``EMOTION_COUNT_MIN`` or more; a message can be both), and how many of the warm ones were thanks (gratitude) —
-    so the thanks the model did NOT read (Greek, a miss) can be told from the ones it did. Rows without emotions
-    (before §4UH-warmth, the service without its emotion model, a message that was not English) are not counted.
-    A rating held as the wording of a task is not counted; one held as possible sarcasm counts as read and for
-    its annoyance only (review: "great, you broke it again" is annoyed, not warm). §4VE functional run 11-21: a
-    message is warm only by the routes ``_warm_routes`` leaves open — the real service read "great, you broke it
-    again" as NEGATIVE with admiration 0.93, which nothing held, and it was counted warm. Days closed from then on
-    count without those false-warm messages; days closed before are not rewritten, so the old scale's norm moves
-    from the old count to the new over its 21 days (it only ever loses warm messages that were not warm). Reads
-    the rotated journal (``.1``) too. (0, 0, 0, 0) when unreadable."""
-    from .sentiment import COLD_EMOTIONS, EMOTION_COUNT_MIN, HELD_SARCASM, HELD_TASK, JOURNAL_FILENAME, WARM_EMOTIONS
+    so the thanks said in words the reading missed can be told from the ones it found. Rows without emotions are not
+    counted. Reads the rotated journal (``.1``) too. (0, 0, 0, 0) when unreadable."""
+    from .sentiment import COLD_EMOTIONS, EMOTION_COUNT_MIN, JOURNAL_FILENAME, WARM_EMOTIONS
     if not home:
         return 0, 0, 0, 0
     path = Path(home) / SELFHOOD_REL / JOURNAL_FILENAME
@@ -251,8 +215,7 @@ def owner_tones(home, day: datetime.date, *, tz=None) -> Tuple[int, int, int, in
     rated = warm = cold = thanks = 0
     for r in rows:
         emo = r.get("emotions")
-        held = str(r.get("held") or "")
-        if not isinstance(emo, dict) or held == HELD_TASK:
+        if not isinstance(emo, dict) or _old_doubt(r):
             continue
         at = _moment(str(r.get("ts") or ""))
         if at is None or M.mood_day(at, tz=tz) != day:
@@ -263,48 +226,26 @@ def owner_tones(home, day: datetime.date, *, tz=None) -> Tuple[int, int, int, in
                        and emo[k] >= EMOTION_COUNT_MIN for k in names)
         rated += 1
         cold += 1 if felt(COLD_EMOTIONS) else 0
-        feeling, thanked = _warm_routes(r.get("label"), r.get("text"))
-        grateful = thanked and felt(("gratitude",))
-        if held != HELD_SARCASM and (grateful or (feeling and felt(WARM_EMOTIONS))):
+        grateful = felt(("gratitude",))
+        if grateful or (_feels_warm(r.get("label")) and felt(WARM_EMOTIONS)):
             warm += 1
             thanks += 1 if grateful else 0
     return rated, warm, cold, thanks
 
 
-#: §4VE: what each intent label counts toward in the day record's ``talk_*`` counts (what the character reads).
-#: Every label of ``intent.LABELS`` counts toward WARM, BANTER or, in neither tuple, NOTHING (a test lists them all:
-#: a label added without a decision fails it):
-#: * WARM — the owner confiding in it: how the owner talks TO it (warmth's intent scale);
-#: * BANTER — joking around. Counted and shown in the day's line; NO dial reads it since §4VU (it was humour's
-#:   scale: none of the 80 messages on the eight days it covered was joking, so every day read 0 and the dial could not move). UNMEASURED
-#:   (§4VE measurement 11-20: 1–5 real examples, behind a provisional 0.90 floor in ``intent.LABEL_MIN``); the
-#:   record keeps the per-label counts (``intent``) to re-check it by;
-#: * NONE — what a message asks for (advice, a question, an instruction), a greeting or small talk, a short reply,
-#:   the owner's own trouble (venting: not how they are with Ghost — the mood hears it, the character does not),
-#:   a correction (the correction judge already books it as a correction, which directness reads: counting the
-#:   label too would count the same message twice), and thanks — never a top label (``intent.counted``): thanks
-#:   and praise are counted from the praise check on the words and the gratitude emotion instead. §4VE: "asked for
-#:   my opinion" as a directness signal was looked at and NOT built: it counts how many opinion questions the
-#:   owner's work brings, not how its answers were judged.
+#: §4VE: which intents count toward the day's warm messages and which toward joking; the others count toward nothing
+#: (a question, a task, a greeting; the owner's own trouble, which the mood hears; a correction, which the judge
+#: books; thanks count by the gratitude). A test lists every intent, so a new one needs a decision here. No dial
+#: reads the jokes since §4VU; they are shown in the day's line.
 TALK_WARM_INTENTS = ("confiding",)
 TALK_BANTER_INTENTS = ("banter",)
 #: §4VE review: the version of the counting rules behind the ``talk_*`` counts, written into every record that has
 #: them (``talk_version``) and part of the character's scale name — so days counted under different rules never
-#: share a norm. BUMP IT whenever what ``owner_intents`` counts changes: these rules, the constants above, or
-#: anything it calls that decides a count — ``intent.counted`` / ``LABELS`` / ``LABEL_MIN`` / ``URGENT_MIN`` / ``refusal`` /
-#: ``mood_event``'s witnesses, ``sentiment``'s emotion sides and cut (``WARM_EMOTIONS``, ``COLD_EMOTIONS``,
-#: ``EMOTION_COUNT_MIN``) and held reasons, ``mood.has_praise``. A test pins the counts of a fixed table of rows
-#: to this number: it fails when they change and the number does not.
-#: 1 = the ten-label rules of the §4VE measurement (independent per-label scores, each label at its own floor —
-#: ``intent.counted``), refusal by ``intent.refusal`` alone plus the live path's doubt, the words-only counts and
-#: ``talk_readable`` (review r2/r3: the messages the service could read for intent) — shipped 2026-11-21;
-#: 2 = §4VE functional run 11-21: warm only by the routes ``_warm_routes`` leaves open (no warm emotion under a
-#: negative tone label or about trouble that is not gone; no thanks about trouble that is not gone under a negative
-#: tone label — thanks about trouble under a positive or neutral one count) — "great, you broke it again" was warm.
-#: The thanks part was refined by the independent review the same day, before version 2 shipped: still 2
-TALK_COUNT_VERSION = 2
-#: §4VE review r3: the sentiment labels of a message the service read (``sentiment.LABELS`` less "unknown": the
-#: language gate's refusal, which never carries an intent reading)
+#: share a norm. BUMP IT whenever what ``owner_intents`` counts changes (these rules, the constants above, what
+#: ``intent.top`` / ``mood_event`` or ``mood.has_praise`` decide). A test pins the counts of a fixed table of rows to
+#: this number. 1, 2 = the classifiers' scores behind word rules (2026-11-21); 3 = §5CC: the model's reading as it is
+TALK_COUNT_VERSION = 3
+#: the tone labels of a message that was read
 _READABLE = ("positive", "negative", "neutral")
 
 
@@ -317,76 +258,45 @@ def owner_intents(home, day: datetime.date, *, tz=None) -> Optional[Dict[str, ob
     set ``GHOST_INTENT=0`` still give their day these keys (the readings were made; the character reads them only
     while ``intent.acts("character")`` — review r2, MINOR 4: kept on purpose, a test pins it).
 
-    * ``intent_rated`` — messages with a valid intent reading (every label in ``intent.LABELS``);
-    * ``intent`` {label: n} — each message under the one label ``intent.counted`` accepts (the top-scoring label
-      at its own floor; never a second-place one, never "reply" or "thanks"), every label listed. What the
-      message was READ as — counted whether or not its effects were then refused;
+    * ``intent_rated`` / ``talk_read`` — messages with an intent reading;
+    * ``intent`` {label: n} — each message under its label (``intent.top``), every label listed;
     * ``urgent`` — messages whose urgency reading ``intent.urgent`` accepts (with or without an intent);
-    * ``talk_readable`` — the day's messages the service COULD read for intent: a rated sentiment label
-      (positive, negative, neutral — not "unknown": the service's language gate refused the message, short English
-      and typos among them, and it never reads an intent for those, by design) and not held as the wording of a
-      task — read for intent or not. What the readings' cover is measured against (review r3): a day the intent
-      model missed falls back to the old scales, a day of short messages the gate refused does not;
-    * ``talk_read`` — of those, the ones with an intent reading;
-    * ``talk_emotions`` — of ``talk_read``, the ones the emotion model read too;
-    * ``talk_warm`` — of ``talk_read``, each message ONCE when it was thanks or praise (the praise check on the
-      words, ``mood.has_praise``, or gratitude felt — the intent model's "thanks" is never accepted), confided in
-      the agent (the confiding mood event: the live path's verdict, ``intent_effect``, on a row that has it), or
-      carried a warm emotion — never on a laugh's emotion alone when the message is counted as a joke, and the
-      thanks and the warm emotion only as ``_warm_routes`` allows (no warm emotion about trouble that is not gone
-      or under a negative tone label; no thanks about such trouble under a negative tone label);
+    * ``talk_readable`` — the day's messages with a tone label;
+    * ``talk_emotions`` — of ``talk_read``, the ones whose emotions were read too;
+    * ``talk_warm`` — of ``talk_read``, each message ONCE when it was thanks or praise (gratitude felt, or the praise
+      check on the words, ``mood.has_praise``), confided in the agent, or carried a warm emotion (``_feels_warm``);
     * ``talk_thanks`` — of the warm ones, those that were thanks or praise;
-    * ``talk_cold`` — of ``talk_read``, the messages that sounded annoyed (a cold emotion felt) — a refused
-      message keeps its annoyance;
-    * ``talk_banter`` — of ``talk_read``, the messages counted as joking around: banter's mood event (the live
-      path's verdict on a row that has it);
-    * ``talk_warm_words`` / ``talk_thanks_words`` / ``talk_banter_words`` — the same three counted WITHOUT the
-      emotion model, for every message (with emotions or not): thanks from the praise check only, a confiding and
-      a joke re-read from the reading and the words alone (``intent.mood_event`` on the reading without its
-      emotions), nothing annoyed. A day not wholly read by the emotion model is read from these (review r2,
-      MINOR 2: one scale name, one computation);
+    * ``talk_cold`` — of ``talk_read``, the messages annoyed with the agent (a cold emotion);
+    * ``talk_banter`` — of ``talk_read``, the messages that were joking around;
     * ``talk_version`` — ``TALK_COUNT_VERSION``.
-
-    Refusal — ONE rule, intent.py's (review r2, MAJOR): a message counts as no warmth and no joke exactly when
-    ``intent.refusal`` refuses its counted label (the doubt on the tone refuses every label; no backing for the
-    tone, a tone of the other sign or annoyance behind an upbeat label refuse only a label that is itself a tone,
-    ``intent.INTENT_TONE``). The sentiment's own ``held`` is not that rule and is not read — except the DOUBT the
-    live path found with the agent's recent trouble in view, which a re-read cannot see: ``held`` or
-    ``intent_held`` being ``sentiment.doubtful``'s answer (possible sarcasm, a task's wording).
 
     Never raises: an unreadable journal or a damaged row counts as no reading."""
     try:
         from . import intent as I
-        from .intent import _LAUGH_EMOTIONS
-        from .sentiment import COLD_EMOTIONS, EMOTION_COUNT_MIN, HELD_SARCASM, HELD_TASK, JOURNAL_FILENAME, \
-            WARM_EMOTIONS
+        from .sentiment import COLD_EMOTIONS, EMOTION_COUNT_MIN, JOURNAL_FILENAME, WARM_EMOTIONS
     except Exception:  # noqa: BLE001 — no intent module: no intent reading
         return None
     if not home:
         return None
     try:
-        #: ``sentiment.doubtful``'s answers: what the live path doubted, the agent's trouble in view
-        doubts = (HELD_SARCASM, HELD_TASK)
         path = Path(home) / SELFHOOD_REL / JOURNAL_FILENAME
         rows = (read_jsonl_rows(path.with_name(path.name + ".1"), what="sentiment journal")
                 + read_jsonl_rows(path, what="sentiment journal"))
         counts = {lab: 0 for lab in I.LABELS}
         out = {"intent_rated": 0, "urgent": 0, "talk_readable": 0, "talk_read": 0, "talk_emotions": 0, "talk_warm": 0,
-               "talk_thanks": 0, "talk_cold": 0, "talk_banter": 0, "talk_warm_words": 0, "talk_thanks_words": 0,
-               "talk_banter_words": 0}
+               "talk_thanks": 0, "talk_cold": 0, "talk_banter": 0}
         seen = False
         for r in rows:
-            if not isinstance(r, dict):
+            if not isinstance(r, dict) or _old_doubt(r):
                 continue
             at = _moment(str(r.get("ts") or ""))
             if at is None or M.mood_day(at, tz=tz) != day:
                 continue
-            held = str(r.get("held") or "")
-            if held != HELD_TASK and r.get("label") in _READABLE:   # not a task's words; past the language gate
+            if r.get("label") in _READABLE:
                 out["talk_readable"] += 1
             if "intent" not in r and "urgent" not in r:
                 continue
-            # the journal is trusted for nothing: the reading is re-checked as the service's answer is
+            # the journal is trusted for nothing: the reading is re-checked
             got = I.parse({"intent": r.get("intent"), "urgent": r.get("urgent")}) or {}
             if not got:
                 continue
@@ -398,45 +308,23 @@ def owner_intents(home, day: datetime.date, *, tz=None) -> Optional[Dict[str, ob
             if "intent" not in got:
                 continue
             out["intent_rated"] += 1
-            lab = I.counted(reading)          # THE rule: the top label at its own floor, never a second one
+            out["talk_read"] += 1
+            lab = I.top(reading)
             if lab in counts:
                 counts[lab] += 1
-            if held == HELD_TASK:                 # read, and nothing else
-                continue
-            out["talk_read"] += 1
             out["talk_emotions"] += 1 if emo is not None else 0
 
             def felt(names) -> bool:
                 return emo is not None and any(
                     isinstance(emo.get(k), (int, float)) and not isinstance(emo.get(k), bool)
                     and emo[k] >= EMOTION_COUNT_MIN for k in names)
-            text = str(r.get("text") or "")
-            if felt(COLD_EMOTIONS):
-                out["talk_cold"] += 1
-            if held in doubts or str(r.get("intent_held") or "") in doubts:
-                continue
-            words = {"label": r.get("label"), **got}           # the reading without the emotion model
-            feeling, thanked = _warm_routes(r.get("label"), text)
-            thanks_w = thanked and M.has_praise(text)
-            joke_w, confided_w = _talk_events(I, words, lab, text)
-            if not I.refusal(words, lab, text):
-                out["talk_warm_words"] += 1 if (thanks_w or confided_w) else 0
-                out["talk_thanks_words"] += 1 if thanks_w else 0
-                out["talk_banter_words"] += 1 if joke_w else 0
-            if I.refusal(reading, lab, text):
-                continue
-            effect = r.get("intent_effect")
-            if isinstance(effect, str) and I.MOOD_OUTCOMES.get(lab):   # the live path's verdict, its trouble read
-                banter = lab in TALK_BANTER_INTENTS and effect == I.CAUSE_BANTER
-                confided = lab in TALK_WARM_INTENTS and effect == I.CAUSE_CONFIDED
-            else:                                  # a row from before the field: its witnesses, read now
-                banter, confided = _talk_events(I, reading, lab, text)
-            thanks = thanks_w or (thanked and felt(("gratitude",)))
-            warm_felt = feeling and (felt(WARM_EMOTIONS - _LAUGH_EMOTIONS) if banter else felt(WARM_EMOTIONS))
-            if warm_felt or thanks or confided:
+            out["talk_cold"] += 1 if felt(COLD_EMOTIONS) else 0
+            cause = getattr(I.mood_event(reading)[0], "cause", "")
+            thanks = felt(("gratitude",)) or M.has_praise(str(r.get("text") or ""))
+            if thanks or cause == I.CAUSE_CONFIDED or (_feels_warm(r.get("label")) and felt(WARM_EMOTIONS)):
                 out["talk_warm"] += 1
                 out["talk_thanks"] += 1 if thanks else 0
-            out["talk_banter"] += 1 if banter else 0
+            out["talk_banter"] += 1 if cause == I.CAUSE_BANTER else 0
         if not seen:
             return None
         out["intent"] = counts
@@ -450,52 +338,33 @@ def owner_intents(home, day: datetime.date, *, tz=None) -> Optional[Dict[str, ob
 #: §4XN: the version of the counting rules behind the ``said_*`` counts (``owner_said``), written into every record
 #: that has them (``said_version``) and part of the name of warmth's scale (``character.signal_scales``), so days
 #: counted under different rules never share a usual. BUMP IT whenever what ``owner_said`` counts changes: these
-#: rules, ``_warm_routes``, ``mood.has_praise``, the emotion sides and their cut in ``sentiment`` / ``mood``.
-#: 1 = shipped 2026-12-12
+#: rules, ``_feels_warm``, ``mood.has_praise``, the emotion sides and their cut in ``sentiment`` / ``mood``.
+#: 1 = shipped 2026-12-12. §5CC left it at 2 on purpose: a raise counts the old days again from the journal, and the
+#: rows of the old classifiers need the doubt rules that went with them. On the same 582 messages the two readers give
+#: 19 % and 15 % warm, less than half of the 10 points that move the dial
 SAID_COUNT_VERSION = 2
 
 
 def _said_row(r) -> Optional[Tuple[bool, bool]]:
-    """§4XN: how ONE journal row sounded, as (upbeat, unhappy) — None when the service could not read the message
-    (the language gate's "unknown", a row without a tone label) or it was held as the wording of a task. Pure.
+    """§4XN: how ONE journal row sounded, as (upbeat, unhappy) — None for a row without a tone label. Pure.
 
-    * UNHAPPY — an annoyed emotion felt (``sentiment.COLD_EMOTIONS``), or a NEGATIVE tone label that is not the
-      owner's own bad news: a negative label beside sadness, grief, fear and their kin (``mood.SENTIMENT_UNHAPPY``
-      less the cold ones) and no annoyance is the owner telling of trouble, not how they are with the agent
-      (the principle warmth has had since §4UP);
-    * UPBEAT — a POSITIVE tone label, a warm emotion felt, or thanks (gratitude felt, or the praise check on the
-      words) — each only by the routes ``_warm_routes`` leaves open (nothing warm about trouble that is not gone
-      but thanks; under a negative label thanks only), and never on a row the live path held as possible sarcasm.
+    * UNHAPPY — annoyed with the agent (``sentiment.COLD_EMOTIONS``), or a negative tone that is not the owner's own
+      bad news (an unhappy emotion without annoyance is the owner telling of trouble, not how they are with the agent);
+    * UPBEAT — a positive tone, a warm emotion (``_feels_warm``), or thanks.
 
     A message can be both (thanks beside annoyance): it then counts on both sides and nets to nothing."""
-    from .sentiment import COLD_EMOTIONS, EMOTION_COUNT_MIN, HELD_SARCASM, HELD_TASK, WARM_EMOTIONS, doubtful
-    if not isinstance(r, dict) or r.get("label") not in _READABLE:
+    from .sentiment import COLD_EMOTIONS, EMOTION_COUNT_MIN, WARM_EMOTIONS
+    if not isinstance(r, dict) or r.get("label") not in _READABLE or _old_doubt(r):
         return None
-    held = str(r.get("held") or "")
     emo = r.get("emotions") if isinstance(r.get("emotions"), dict) else None
-    label, text = r.get("label"), r.get("text")
-    # Review round 1 (MINOR 3): the live path writes "the wording of a task" / "possible sarcasm" into ``held``
-    # only for a label that passed the mood's confidence gate with an emotion behind it — below the gate it
-    # returns earlier and ``held`` says "below 0.85". The counts here read EVERY label, so the doubt is asked
-    # here too (``sentiment.doubtful`` on the words; what the agent was doing just before is not known at day
-    # close and not asked). Measured on the live journal: 7 of 32 negative labels were a task's wording and 1
-    # carried the mark
-    doubt = doubtful(label, text if isinstance(text, str) else "")
-    if HELD_TASK in (held, doubt):
-        return None
-    if doubt == HELD_SARCASM:
-        held = HELD_SARCASM
+    label = r.get("label")
 
     def felt(names) -> bool:
         return emo is not None and any(isinstance(emo.get(k), (int, float)) and not isinstance(emo.get(k), bool)
                                        and emo[k] >= EMOTION_COUNT_MIN for k in names)
-    cold = felt(COLD_EMOTIONS)
-    # (with nothing annoyed felt, an emotion of ``mood.SENTIMENT_UNHAPPY`` felt is one of the sad ones)
-    unhappy = cold or (label == "negative" and not felt(M.SENTIMENT_UNHAPPY))
-    feeling, thanked = _warm_routes(label, text)
-    upbeat = held != HELD_SARCASM and str(r.get("intent_held") or "") != HELD_SARCASM and (
-        (feeling and (label == "positive" or felt(WARM_EMOTIONS)))
-        or (thanked and (felt(("gratitude",)) or M.has_praise(text))))
+    unhappy = felt(COLD_EMOTIONS) or (label == "negative" and not felt(M.SENTIMENT_UNHAPPY))
+    upbeat = (label == "positive" or (_feels_warm(label) and felt(WARM_EMOTIONS)) or felt(("gratitude",))
+              or M.has_praise(r.get("text")))
     return bool(upbeat), bool(unhappy)
 
 
@@ -504,8 +373,8 @@ def owner_said(home, day: datetime.date, *, tz=None, rows: Optional[List[dict]] 
     (measured 2026-12-12 on 21 real days: the share of warm messages it read before was 0 on most days and could
     not move it; the tone of the messages is non-zero on 17 days of 19).
 
-    * ``said_read`` — the messages the sentiment service read (a tone label of positive, negative or neutral) and
-      did not hold as the wording of a task. A day the service was down has none: it is UNREAD, never cold;
+    * ``said_read`` — the messages that were read (a tone label of positive, negative or neutral). A day
+      without the reading has none: it is UNREAD, never cold;
     * ``said_upbeat`` / ``said_unhappy`` — of those, how many sounded each way (``_said_row``);
     * ``said_version`` — ``SAID_COUNT_VERSION``.
 
@@ -609,17 +478,6 @@ def _date_of(value) -> Optional[datetime.date]:
         return d if d.isoformat() == s else None
     except (TypeError, ValueError):
         return None
-
-
-def _talk_events(I, reading, lab: str, text: str) -> Tuple[bool, bool]:
-    """(a joke, a confiding): the mood event ``intent.mood_event`` makes of this reading — read now, without the
-    agent's recent trouble (only the live path saw it)."""
-    if lab not in TALK_BANTER_INTENTS + TALK_WARM_INTENTS:
-        return False, False
-    ev = I.mood_event(reading, text)[0]
-    cause = ev.cause if ev is not None else ""
-    return (lab in TALK_BANTER_INTENTS and cause == I.CAUSE_BANTER,
-            lab in TALK_WARM_INTENTS and cause == I.CAUSE_CONFIDED)
 
 
 def build_day(home, day: datetime.date, *, tz=None, now: Optional[datetime.datetime] = None) -> Dict[str, object]:

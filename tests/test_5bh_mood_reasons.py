@@ -588,7 +588,7 @@ def test_a_members_own_memo_of_the_conversation_goes_too():
 ])
 def test_thanks_sent_with_a_picture_counts(tmp_path, monkeypatch, content, praised):
     """Fails where the praise check gets the raw parts of a message: it reads plain text only."""
-    monkeypatch.delenv("GHOST_SENTIMENT_URL", raising=False)
+    monkeypatch.setenv("GHOST_MESSAGE_READING", "0")
     got = []
     w = SimpleNamespace(context=SimpleNamespace(self_model=_sm(tmp_path), tor_proxy=None),
                         _mood_owner_reaction=got.append)

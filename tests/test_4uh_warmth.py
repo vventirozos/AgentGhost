@@ -1,10 +1,7 @@
 """§4UH-warmth / §4UH-lean (2026-11-12, operator: "separate them", "make it stronger", "proceed" on the emotion model).
 
-* the sentiment service answers ``emotions`` from a second, optional model (GoEmotions, sigmoid per label);
-  without it, the answer is exactly as before;
-* the agent keeps ``emotions`` from a valid answer only, journals it, and names the felt ones in the log line;
 * the day record counts the owner's rated messages, the warm ones and the annoyed ones (``owner_tones``) —
-  never a word; sarcasm and the wording of a task are not counted as felt;
+  never a word;
 * warmth reads those counts (thanks and tone on days before them); thumbs and corrections are directness only;
 * the lean is 0.25 a step.
 """
@@ -12,159 +9,15 @@ from __future__ import annotations
 
 import datetime
 import json
-import sys
-import threading
-from http.server import ThreadingHTTPServer
-from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "interface" / "sentiment-service"))
-
-import sentiment_service as S  # noqa: E402
-from tests.helpers import sentiment_rows
 from ghost_agent.selfhood import character as C  # noqa: E402
 from ghost_agent.selfhood import days as D  # noqa: E402
 from ghost_agent.selfhood import mood as M  # noqa: E402
 from ghost_agent.selfhood import sentiment as SE  # noqa: E402
 
 UTC = datetime.timezone.utc
-KEY = "k"
-
-
-class _Clf:
-    def __init__(self, labels, probs):
-        self.labels, self._p, self.seen = labels, probs, []
-
-    def probs(self, text):
-        self.seen.append(text)
-        return list(self._p)
-
-
-class _Lid:
-    def top(self, text):
-        return ("el", 0.9) if text.startswith("γ") else ("en", 0.95)
-
-
-SENT = _Clf(["negative", "neutral", "positive"], [0.02, 0.08, 0.90])
-EMO_LABELS = ["gratitude", "admiration", "annoyance", "neutral"]
-
-
-# ── the service ─────────────────────────────────────────────────────────────
-
-def test_the_answer_carries_emotions_at_or_above_the_floor():
-    emo = _Clf(EMO_LABELS, [0.987, 0.15, 0.049, 0.05])
-    got = S.classify(SENT, _Lid(), "thanks, that worked perfectly", emo)
-    assert got["label"] == "positive" and got["probs"]["positive"] == 0.9
-    assert got["emotions"] == {"gratitude": 0.987, "admiration": 0.15, "neutral": 0.05}   # 0.049 < EMOTION_MIN
-
-
-def test_without_the_emotion_model_the_answer_is_as_before():
-    got = S.classify(SENT, _Lid(), "thanks", None)
-    assert "emotions" not in got and set(got) == {"ok", "label", "score", "probs", "reason"}
-
-
-def test_an_unknown_text_reaches_neither_model():
-    emo = _Clf(EMO_LABELS, [0.9, 0, 0, 0])
-    got = S.classify(SENT, _Lid(), "γεια σου", emo)
-    assert got["label"] == S.UNKNOWN and "emotions" not in got and emo.seen == []
-
-
-def test_the_handler_passes_the_emotion_model_through():
-    import urllib.request
-    emo = _Clf(EMO_LABELS, [0.99, 0.0, 0.0, 0.0])
-    server = ThreadingHTTPServer(("127.0.0.1", 0), S.make_handler(SENT, _Lid(), KEY, emo))
-    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-    try:
-        req = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/classify",
-                                     data=json.dumps({"text": "thank you"}).encode(),
-                                     headers={"X-Sentiment-Service-Key": KEY})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            body = json.loads(r.read())
-    finally:
-        server.shutdown()
-        server.server_close()
-    assert body["emotions"] == {"gratitude": 0.99}
-
-
-def test_the_sigmoid_classifier_and_its_parity_activation(tmp_path):
-    """A sigmoid model's parity file must say so; a softmax file refuses a sigmoid model and the other way round."""
-    pytest.importorskip("numpy")
-    c = S.Classifier.__new__(S.Classifier)
-    import numpy as np
-    c._np, c.activation, c.labels = np, "sigmoid", ["x"]
-    c.probs = lambda text: [0.5]
-    (tmp_path / "parity.json").write_text(json.dumps({"samples": ["x"], "probs": [[0.5]], "activation": "sigmoid"}))
-    c._check_parity(tmp_path / "parity.json")
-    (tmp_path / "parity.json").write_text(json.dumps({"samples": ["x"], "probs": [[0.5]]}))
-    with pytest.raises(SystemExit):
-        c._check_parity(tmp_path / "parity.json")
-    c.activation = "softmax"
-    c._check_parity(tmp_path / "parity.json")                         # the sentiment model's file: no key
-
-
-# ── the agent: the answer, the journal, the log line ───────────────────────
-
-def _body(**extra):
-    return {"ok": True, "label": "positive", "score": 0.9,
-            "probs": {"negative": 0.02, "neutral": 0.08, "positive": 0.9}, "reason": "", **extra}
-
-
-def test_a_valid_emotions_field_is_kept():
-    got = SE._answer(_body(emotions={"gratitude": 0.99, "neutral": 0.06}))
-    assert got["emotions"] == {"gratitude": 0.99, "neutral": 0.06}
-
-
-@pytest.mark.parametrize("emo", [{"gratitude": "high"}, {"not_an_emotion": 0.9}, {"gratitude": True},
-                                 {"gratitude": 1.5}, {"gratitude": -0.1}, "gratitude", [0.9]])
-def test_a_bad_emotions_field_is_dropped_and_the_answer_kept(emo):
-    got = SE._answer(_body(emotions=emo))
-    assert got is not None and got["label"] == "positive" and "emotions" not in got
-
-
-def test_an_unknown_answer_keeps_no_emotions():
-    got = SE._answer({"ok": True, "label": "unknown", "score": 0.0, "probs": {}, "reason": "not English",
-                      "emotions": {"gratitude": 0.9}})
-    assert got is not None and "emotions" not in got
-
-
-def test_the_emotion_labels_are_the_models_28():
-    assert len(SE.EMOTION_LABELS) == 28 and "neutral" in SE.EMOTION_LABELS
-    assert SE.WARM_EMOTIONS <= SE.EMOTION_LABELS and SE.COLD_EMOTIONS <= SE.EMOTION_LABELS
-    assert not (SE.WARM_EMOTIONS & SE.COLD_EMOTIONS)
-    # questions and the owner's own news are not how the owner is with Ghost
-    for k in ("curiosity", "confusion", "sadness", "fear", "grief", "nervousness", "neutral"):
-        assert k not in SE.WARM_EMOTIONS | SE.COLD_EMOTIONS
-
-
-def test_the_log_line_names_the_felt_emotions_never_the_words():
-    ans = SE._answer(_body(emotions={"gratitude": 0.99, "admiration": 0.6, "joy": 0.3, "neutral": 0.7}))
-    line = SE.rating_line(ans, 0.08, "")
-    assert "emotion: gratitude 99% (counts as warm), admiration 60% (counts as warm)" in line and "joy" not in line and "neutral 70%" not in line
-
-
-def test_the_log_line_shows_a_weaker_emotion_and_says_what_is_counted():
-    """req 9cbdf9aa: a question read curiosity 0.44 and the line said nothing."""
-    line = SE.rating_line(SE._answer(_body(emotions={"curiosity": 0.44, "neutral": 0.19, "caring": 0.08})), 0.0, "")
-    assert "· emotion: curiosity 44% ·" in line and "caring" not in line and "counts as" not in line
-    line = SE.rating_line(SE._answer(_body(emotions={"annoyance": 0.7, "joy": 0.3})), 0.0, "")
-    assert "emotion: annoyance 70% (counts as annoyed), joy 30% ·" in line
-    assert "curiosity 60% ·" in SE.rating_line(SE._answer(_body(emotions={"curiosity": 0.6})), 0.0, "")
-    assert "· emotion: none clear ·" in SE.rating_line(SE._answer(_body(emotions={"neutral": 0.9})), 0.0, "")
-    assert SE.rating_line(SE._answer(_body()), 0.08, "") == "positive 90% (neutral 8%, negative 2%) · mood nudged up +0.08"
-
-
-@pytest.mark.asyncio
-async def test_the_journal_row_holds_the_emotions(tmp_path, monkeypatch):
-    async def fake(text, **k):
-        return SE._answer(_body(emotions={"gratitude": 0.99}))
-    monkeypatch.setattr(SE, "classify", fake)
-    assert await SE.score_message("thank you so much, that worked", tmp_path, request_id="r1")
-    row = sentiment_rows(tmp_path)[-1]
-    assert row["emotions"] == {"gratitude": 0.99} and row["label"] == "positive"
-
-
 # ── the day record: how the owner talked ───────────────────────────────────
 
 def _journal(home, *rows):
@@ -191,22 +44,12 @@ def test_owner_tones_counts_rated_warm_and_cold_messages_of_the_mood_day(tmp_pat
              _row("2026-11-13T12:00:00+00:00", {"gratitude": 0.49}),                    # under the line
              _row("2026-11-14T03:30:00+00:00", {"gratitude": 0.9}),                     # before 04:00: still the 13th
              _row("2026-11-14T04:30:00+00:00", {"gratitude": 0.9}),                     # the next mood day
-             _row("2026-11-13T13:00:00+00:00", {"gratitude": 0.9}, held=SE.HELD_SARCASM),
-             _row("2026-11-13T13:30:00+00:00", {"anger": 0.9}, held=SE.HELD_TASK),
              _row("2026-11-13T14:00:00+00:00", None, label="unknown"),                    # not read by the model
              {"ts": "2026-11-13T15:00:00+00:00", "label": "positive"},                    # before §4UH-warmth
              _row("2026-11-13T16:00:00+00:00", {"gratitude": "x"}),                       # a damaged number
              _row("not a time", {"gratitude": 0.9}))
-    # rated: 09, 10, 11, 12, 03:30, sarcasm (13:00), damaged (16:00) = 7; warm: 09, 10, 03:30 = 3 (sarcasm's
-    # gratitude is not warmth); cold: 10 = 1; thanks: 09, 03:30 = 2
-    assert D.owner_tones(home, DAY, tz=UTC) == (7, 3, 1, 2)
-
-
-def test_sarcasm_keeps_its_annoyance_and_a_task_counts_for_nothing(tmp_path):
-    _journal(tmp_path,
-             _row("2026-11-13T09:00:00+00:00", {"gratitude": 0.9, "annoyance": 0.6}, held=SE.HELD_SARCASM),
-             _row("2026-11-13T09:05:00+00:00", {"anger": 0.9}, held=SE.HELD_TASK))
-    assert D.owner_tones(tmp_path, DAY, tz=UTC) == (1, 0, 1, 0)
+    # rated: 09, 10, 11, 12, 03:30, damaged (16:00) = 6; warm: 09, 10, 03:30 = 3; cold: 10 = 1; thanks: 09, 03:30 = 2
+    assert D.owner_tones(home, DAY, tz=UTC) == (6, 3, 1, 2)
 
 
 def test_the_rotated_journal_is_read_too(tmp_path):
@@ -329,25 +172,6 @@ def test_thanks_the_model_did_not_read_still_count():
     assert C.day_signals(greek_day)["warmth"] == 0.75
     english_day = _rec(praise=2, msgs_rated=3, msgs_warm=2, msgs_thanks=2)     # the same thanks, read: once
     assert C.day_signals(english_day)["warmth"] == pytest.approx(2 / 3)
-
-
-# ── review: the emotions never cost the sentiment ──────────────────────────
-
-class _Boom:
-    labels = EMO_LABELS
-
-    def probs(self, text):
-        raise RuntimeError("onnx went away")
-
-
-def test_an_emotion_failure_keeps_the_sentiment_answer():
-    got = S.classify(SENT, _Lid(), "thanks", _Boom())
-    assert got["label"] == "positive" and "emotions" not in got
-
-
-def test_an_emotion_model_whose_outputs_do_not_match_its_labels_answers_none():
-    got = S.classify(SENT, _Lid(), "thanks", _Clf(EMO_LABELS, [0.9, 0.1]))
-    assert got["label"] == "positive" and "emotions" not in got
 
 
 # ── the logs (operator: "would be nice to have it") ──────────────────────────

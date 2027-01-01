@@ -351,7 +351,7 @@ KIND_THUMB_DOWN = "thumb_down"
 KIND_CORRECTION = "correction"
 KIND_PRAISE = "praise"
 KIND_THUMB_OFF = "thumb_off"  # §4UD (G1): the owner took a thumb back
-KIND_SENTIMENT = "sentiment"  # §4TW: the tone of the owner's message (the sentiment service)
+KIND_SENTIMENT = "sentiment"  # §4TW: the tone of the owner's message (``sentiment.py``)
 KIND_OWNER = "owner"          # the owner said so in chat (set_mood)
 KIND_QUIET = "quiet"          # a reader first saw the boredom of a long quiet
 KIND_QUIET_END = "quiet_end"  # the owner came back
@@ -443,8 +443,8 @@ SENTIMENT_MIN_SCORE = 0.85
 #: ``SENTIMENT_EMOTION_MIN`` or more (warm for upbeat — the set the day record counts — and, for unhappy,
 #: ``SENTIMENT_UNHAPPY``: annoyance or the owner's own bad news). With that second witness an unhappy tone needs ``SENTIMENT_MIN_SCORE_BACKED``; an upbeat one keeps
 #: ``SENTIMENT_MIN_SCORE``. Rejected on the same data: the tone against the owner's own usual (z > 1) — all 10 of
-#: its "down" messages were portfolio questions, deletes and a bug report. With no emotion reading (the model is
-#: optional on the service) the old rule stands
+#: its "down" messages were portfolio questions, deletes and a bug report. With no emotion reading the old rule
+#: stands (§5CC: the model's reading always names the feeling behind a tone)
 SENTIMENT_MIN_SCORE_BACKED = 0.60
 SENTIMENT_EMOTION_MIN = 0.5
 SENTIMENT_WARM = frozenset(("gratitude", "admiration", "approval", "joy", "caring", "love", "amusement",
@@ -454,8 +454,9 @@ SENTIMENT_COLD = frozenset(("annoyance", "anger", "disapproval", "disappointment
 #: own bad news (sadness, grief, fear, nervousness, remorse, embarrassment): the mood feels WITH the owner (§4TW
 #: "option 1": "my flight got cancelled" lowers it). The warmth dial reads only ``SENTIMENT_COLD`` (how the owner is
 #: with Ghost, not the owner's news)
+#: §5CC: "frustration" is the owner's trouble with their own things (``reading``); with the agent it is annoyance
 SENTIMENT_UNHAPPY = SENTIMENT_COLD | frozenset(("sadness", "grief", "fear", "nervousness", "remorse",
-                                                "embarrassment"))
+                                                "embarrassment", "frustration"))
 #: §4UB (evaluation 11-10: sarcasm read +0.94, "delete the failed jobs" −0.87, three bad-news messages made the
 #: agent "down"): what the sentiment of the owner's messages has put in the pair, decayed, never exceeds this on
 #: either side — clearly under the first bound and its hold-down (0.20 − 0.04 = 0.16; review r3: at exactly 0.16
@@ -615,6 +616,14 @@ def reaction_event(kind: str) -> Optional[Event]:
     return None
 
 
+CAUSE_MAYBE_CORRECTED = "the owner may have corrected one of my replies"
+
+
+def maybe_corrected_event() -> Event:
+    """§5CC: the judge alone read a correction (no correcting phrase, no displeasure): one TONE, a third of a correction."""
+    return Event(EV_SENTIMENT_NEGATIVE[0], EV_SENTIMENT_NEGATIVE[1], CAUSE_MAYBE_CORRECTED, KIND_SENTIMENT)
+
+
 def return_event(quiet_s) -> Optional[Event]:
     """§4US: the lift of the owner coming back after ``quiet_s`` seconds of quiet, or None when the quiet was
     shorter than ``RETURN_AFTER_S`` (or unknown). The cause names the quiet in whole hours."""
@@ -638,17 +647,6 @@ def sentiment_backing(label, emotions) -> Optional[bool]:
         if k in side and isinstance(v, (int, float)) and not isinstance(v, bool) and v >= SENTIMENT_EMOTION_MIN:
             return True
     return False
-
-
-def sounds_displeased(emotions) -> bool:
-    """§4UW: does the emotion reading of a message say the owner is displeased WITH SOMETHING — an emotion of
-    ``SENTIMENT_COLD`` (annoyance, anger, disapproval, disappointment, disgust; not sadness or fear: the owner's
-    own bad news is no correction) at ``SENTIMENT_EMOTION_MIN`` or more? False without a reading. This only lets
-    a message in front of the correction judge; it decides nothing. Pure."""
-    if not isinstance(emotions, dict):
-        return False
-    return any(k in SENTIMENT_COLD and isinstance(v, (int, float)) and not isinstance(v, bool)
-               and v >= SENTIMENT_EMOTION_MIN for k, v in emotions.items())
 
 
 def sentiment_gate(label, emotions=None) -> float:

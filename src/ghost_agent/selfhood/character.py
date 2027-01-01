@@ -270,9 +270,8 @@ INTENT_FULL_MSGS = 6
 #: (§4XN: the one-message bound of the intent scale, ``INTENT_ONE_MESSAGE``, went with its spread floor: a standing
 #: has no floor one message could beat — a day stands at most 1, and a step needs ``SHIFT_STEP``.)
 #: §4VE review r2 (MINOR 1): a day reads the intent scales only when the readings COVER it — at least
-#: ``WARMTH_MIN_MSGS`` messages read for intent AND at least this share of the day's messages the service could
-#: read for intent (``talk_readable``: past its language gate, not a task's wording — review r3: a short "ok
-#: thanks" the gate refuses never has an intent and is outside both numbers). Otherwise it reads the old scales under their
+#: ``WARMTH_MIN_MSGS`` messages read for intent AND at least this share of the messages read for tone
+#: (``talk_readable``). Otherwise it reads the old scales under their
 #: old names, as a day before §4VE did. (§4XN: a day with the ``said_*`` counts reads the tone scale instead,
 #: whatever the switch says; the intent scale is what a day recorded before them reads.) The journal row carries the intent whenever the intent model answered
 #: (the reply's wait does not decide it), so a missing reading is the model down or failing — not a random
@@ -382,7 +381,7 @@ def _sub(rec, key) -> dict:
 
 def _has_intent(rec) -> bool:
     """A day the intent readings cover (``INTENT_COVER_SHARE``): at least ``WARMTH_MIN_MSGS`` messages read for
-    intent, and at least that share of the day's messages the service could read (``talk_readable``). A count that
+    intent, and at least that share of the day's messages that were read for tone (``talk_readable``). A count that
     is not a whole number (a hand edit, a damaged row), or a record without ``talk_readable``, is no reading."""
     if not (_count(rec, "intent_rated") > 0 and _whole(rec, "intent_rated")):
         return False
@@ -396,7 +395,7 @@ def _has_said(rec) -> bool:
     """§4XN: does this day carry a count of how the owner's messages SOUNDED (``days.owner_said``: written into
     every record since rule 4, and filled into the older ones the sentiment journal still covered)? Its
     ``said_version`` must be a whole number above 0 and ``said_read`` a whole number above 0: a day on which the
-    sentiment service read NOTHING (it was down, or is not set up at all) is not a day of no warmth — it reads
+    message reading read NOTHING (it was off, or the model was down) is not a day of no warmth — it reads
     what such a day read before, the thanks and tones the mood counted from the words, on its own scale."""
     return (_whole(rec, "said_version") and _count(rec, "said_version") > 0
             and _whole(rec, "said_read") and _count(rec, "said_read") > 0)
@@ -443,7 +442,7 @@ def day_signals(rec: Dict[str, object], *, intent: Optional[bool] = None) -> Dic
     ``intent.acts("character")``). Every count is read through ``_count``.
 
     * WARMTH — §4XN: on a day with the ``said_*`` counts, (upbeat − unhappy) / the messages whose tone was read,
-      −1 to 1, None under ``WARMTH_MIN_MSGS`` (a day the sentiment service was down has nothing read: it is
+      −1 to 1, None under ``WARMTH_MIN_MSGS`` (a day the message reading was off has nothing read: it is
       unread, never cold). A day recorded before those counts reads what it read before: the intent scale when
       the switch is on and the readings cover it, else the emotion counts, else thanks and tones.
     * HUMOUR — §4XN: the share of the day's turns that did something which went through clean, 0 to 1, None

@@ -68,7 +68,7 @@ the patch is on ``socket.socket`` (the CPython layer). It is BLIND to:
     uvicorn, which picks uvloop when it is installed (it is). uvloop opens
     its sockets in C, so NOTHING on the event loop — every
     ``httpx.AsyncClient`` (LLM/worker/vision/image nodes, notify, portfolio,
-    sentiment, labs) — ever reaches this patch. Before §4XC this docstring
+    labs) — ever reaches this patch. Before §4XC this docstring
     named "the notify webhook" as covered; it never was.
 
 So this patch is a real backstop ONLY for SYNCHRONOUS stdlib-socket egress
@@ -104,7 +104,7 @@ class MandatoryTorError(RuntimeError):
 # ---------------------------------------------------------------------------
 # One rule, one implementation. Every routing decision in the agent — the
 # socket guard below, `resolve_egress_proxy`, `core.llm.compute_tor_proxy`
-# (LLM/worker/vision/image nodes, portfolio, sentiment), `utils.notify`,
+# (LLM/worker/vision/image nodes, portfolio), `utils.notify`,
 # the labs key check and the SSRF helper's internal test — asks THIS
 # function. Before §4XC each kept its own copy, and they disagreed:
 # `compute_tor_proxy`/`url_needs_tor` sent `http://134744072/` (8.8.8.8 to

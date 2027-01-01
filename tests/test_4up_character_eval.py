@@ -152,7 +152,7 @@ def _model(tmp_path):
 def test_a_greeting_is_held_as_politeness_and_says_so(tmp_path):
     sm = _model(tmp_path)
     nudge, held = S._feed_mood({"label": "positive", "score": 0.93, "emotions": {"neutral": 0.9}}, sm, False,
-                               None, "m1", "good morning ghost!")
+                               None, "m1")
     assert (nudge, held) == (0.0, S.HELD_UNBACKED)
     assert sm.mood().p == 0.0
     line = S.rating_line({"label": "positive", "score": 0.93, "probs": {"positive": 0.93}, "emotions": {}},
@@ -165,15 +165,15 @@ def test_an_annoyed_message_under_the_old_bar_moves_the_mood_down(tmp_path):
     only, and the model's own rebuild at the 0.85 bar dropped the move as "no mood to move")."""
     sm = _model(tmp_path)
     nudge, held = S._feed_mood({"label": "negative", "score": 0.66, "emotions": {"annoyance": 0.8}}, sm, False,
-                               None, "m1", "this keeps happening, I am fed up")
+                               None, "m1")
     assert held == "" and nudge == pytest.approx(M.EV_SENTIMENT_NEGATIVE[0])
     assert sm.mood().p == pytest.approx(M.EV_SENTIMENT_NEGATIVE[0])
 
 
-def test_an_unhappy_score_without_annoyance_is_below_its_bar(tmp_path):
+def test_an_unhappy_tone_with_nothing_behind_it_is_held(tmp_path):
     sm = _model(tmp_path)
-    assert S._feed_mood({"label": "negative", "score": 0.66, "emotions": {}}, sm, False, None, "m1",
-                        "the problem is that most") == (0.0, "below 0.85")
+    assert S._feed_mood({"label": "negative", "score": 0.66, "emotions": {}}, sm, False, None, "m1") == (
+        0.0, S.HELD_UNBACKED)
 
 
 # ── 4. warmth is a share ─────────────────────────────────────────────────────
