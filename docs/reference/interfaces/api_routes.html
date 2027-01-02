@@ -67,6 +67,7 @@
       <tr><td>Member</td><td>The key plus <code>X-Ghost-Requester</code> with any value that is not the word <code>owner</code> (the Slack bot sends <code>member</code> for people who are not the owner). A misspelled mark is a member, never the owner.</td><td>Chat (<code>/api/chat</code>, <code>/v1/chat/completions</code>, <code>/chat</code>), <code>/api/upload</code>, <code>/api/download</code>, <code>/api/turn/inbox</code>, <code>/api/turn/interrupt</code>. Every other route: 403.</td></tr>
       <tr><td>Probe</td><td>The key plus <code>X-Ghost-Origin: probe</code>, or an <code>X-Request-ID</code> that starts with <code>probe-</code> (test traffic).</td><td>Every route except three that change the owner's own data: <code>POST /api/workspace/load</code>, <code>POST /api/notifications/ack</code>, <code>POST /api/memory/correct</code>. On the routes it may use, a probe touches only what a probe made (below).</td></tr>
       <tr><td>Sandbox app</td><td><code>X-Ghost-Service-Token</code> of a running service.</td><td><code>/api/game/*</code> only.</td></tr>
+      <tr><td>Lab app</td><td><code>X-Ghost-Service-Token</code> listed in the file <code>GHOST_GAME_TOKENS_FILE</code> names.</td><td><code>/api/game/*</code> only.</td></tr>
     </tbody>
   </table></div>
   <p>The table of routes is <code>POLICY</code> in that file. A route with no row is the owner's alone, and a test walks the app and fails when a route has no row. When one header is sent twice, the first value counts (the same value the route reads).</p>

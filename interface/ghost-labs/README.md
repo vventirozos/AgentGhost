@@ -53,7 +53,8 @@ The agent side needs `GHOST_LABS_HOST=http://<tailnet IP>:8700` and the key from
 - Secret values are never returned. exec/logs/files/http output replaces every stored secret (raw, base64, url, hex,
   JSON-escaped, across line breaks) with `<secret:NAME>`. This is transcript hygiene, **not** a security boundary.
 - The agent-API sidecar (kept labs with `agent_api_url`) forwards only `GET|POST /api/game/*` to one tailnet IP:port,
-  strips all but `Content-Type, Content-Length, Accept, X-Ghost-Service-Token`, follows no redirects, 64 KB / 1 MB caps.
+  strips all but `Content-Type, Content-Length, Accept, X-Ghost-Service-Token`, follows no redirects, 64 KB / 1 MB caps,
+  waits 150 s for the answer (a model chooses the move; 30 s until 2027-01-02).
 
 ## API (prefix `/v1`)
 

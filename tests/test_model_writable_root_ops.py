@@ -45,6 +45,8 @@ _REVIEWED_EXEMPTIONS = {
     # RELATIVE to the dir fd that utils.host_paths.pinned_parent walked without following a link — the
     # same pinned-walk pattern §4XC requires; a link at the last component fails ELOOP (→ fail closed).
     'os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd': "pinned_parent dir fd + O_NOFOLLOW (§4XD)",
+    # §5CK: the operator's token file, named by the launcher's GHOST_GAME_TOKENS_FILE; outside the sandbox mount
+    'Path(os.path.expanduser(path)).read_text(encoding="utf-8")': "operator's file, never a sandbox path (§5CK)",
 }
 
 

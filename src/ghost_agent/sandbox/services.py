@@ -4451,6 +4451,23 @@ def age_dead_services(sandbox_manager, max_age_s: float = DEAD_ROW_MAX_AGE_S) ->
         return []
 
 
+def _lab_game_token(token) -> bool:
+    """§5CK: a token of an app on the labs host (it reaches only ``/api/game/*``, through the lab's agent-api
+    proxy). One per line in the file ``GHOST_GAME_TOKENS_FILE`` names; text after the token is a note. Read at
+    every use, so taking a line out revokes it. No variable or no file → none."""
+    path = os.environ.get("GHOST_GAME_TOKENS_FILE", "").strip()
+    if not path:
+        return False
+    tok_b = str(token).encode("utf-8", "ignore")
+    hit = False
+    for line in Path(os.path.expanduser(path)).read_text(encoding="utf-8").splitlines():
+        known = (line.split() or [""])[0]
+        # a short word or a line of dashes is a typo or a comment, not a credential
+        if re.fullmatch(r"(?=.*[A-Za-z0-9])[A-Za-z0-9_-]{32,}", known) and secrets.compare_digest(known.encode("utf-8", "ignore"), tok_b):
+            hit = True
+    return hit
+
+
 def valid_service_token(sandbox_manager, token) -> bool:
     """True when ``token`` matches a REGISTERED service's minted
     ``$GHOST_SERVICE_TOKEN`` (2026-07-30). The registry is the root of
@@ -4465,6 +4482,11 @@ def valid_service_token(sandbox_manager, token) -> bool:
     try:
         if not token:
             return False
+        try:
+            if _lab_game_token(token):
+                return True
+        except (OSError, ValueError) as e:  # an unreadable file opens nothing, and closes nothing else
+            logger.warning("game tokens file not read: %s", type(e).__name__)
         sup = get_service_supervisor(sandbox_manager)
         if sup is None:
             return False

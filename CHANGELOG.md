@@ -8,6 +8,13 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2027-01-02 — Chess Coach is back
+
+- You can play chess against Ghost again, or against Stockfish (8 levels) with Ghost as the coach. It is a project of its own, and the board runs as a kept app on the labs host, so every device shows the same game.
+- Ghost chooses its moves itself; there is no engine behind it. When it cannot answer, the page says so.
+- The old app's code was gone, so this one is newly written. Old games are not in it.
+- For this, an app on the labs host can hold a token that opens the game routes of the agent and nothing else. (§5CK)
+
 ## 2027-01-02 — Ghost AI 0.9.1: much less power while it waits
 
 - The app used 15 to 23% of a processor core while nothing happened. It drew its windows again ten times a second: with "Hey Ghost" on at every change of the room's noise, and also whenever the reply window was simply open. Now only the small meter and the sound wave are drawn, and only while you can see them.

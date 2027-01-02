@@ -12,6 +12,7 @@ PATH_RE = re.compile(r"^/api/game/[A-Za-z0-9/_-]*$")
 BAD = re.compile(r"\.\.|//|%2e|%2f|%5c", re.I)
 PASS = ("content-type", "content-length", "accept", "x-ghost-service-token")
 REQ_MAX, RESP_MAX = 64 * 1024, 1024 * 1024
+UP_TIMEOUT_S = 150     # one chess move took the model 28 s, and the agent may ask it three times (§5CK)
 
 
 class H(BaseHTTPRequestHandler):
@@ -50,7 +51,7 @@ class H(BaseHTTPRequestHandler):
         hdrs["Content-Length"] = str(len(body))
         hdrs["Host"] = UP.netloc
         try:
-            c = http.client.HTTPConnection(UP.hostname, UP.port or 80, timeout=30)
+            c = http.client.HTTPConnection(UP.hostname, UP.port or 80, timeout=UP_TIMEOUT_S)
             c.request(self.command, raw, body=body, headers=hdrs)
             r = c.getresponse()
             data = r.read(RESP_MAX + 1)

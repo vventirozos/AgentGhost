@@ -986,6 +986,8 @@ SITES = {
         "lab transcripts under GHOST_HOME / the operator's key file",
     ('tools/labs.py', '_read_deployignore', 'os.open'):
         'dir_fd-relative to the walked folder; the by-path branch runs only when no fd was given (leaf O_NOFOLLOW)',
+    ('sandbox/services.py', '_lab_game_token', '.read_text'):
+        "the operator's token file (GHOST_GAME_TOKENS_FILE, set by the launcher), not in the sandbox",
     ('tools/labs.py', '_read_key', '.read_text'):
         "lab transcripts under GHOST_HOME / the operator's key file",
     ('tools/labs.py', '_tar_walk', '.open'):

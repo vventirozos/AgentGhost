@@ -201,6 +201,8 @@
 
     <dt>--labs-host<br>--labs-key-file <span class="badge good">set in production</span></dt>
     <dd>The labs host (<code>host:port</code>, env <code>GHOST_LABS_HOST</code>) and the file holding its API key (env <code>GHOST_LABS_KEY_FILE</code>, default <code>~/Data/AI/.ghost_labs_key</code>, mode 0600). With both, the <code>lab</code> tool is available; without them it is hidden. See <a href="../reference/labs/labs_tool.html">tools / labs</a>.</dd>
+    <dt><code>GHOST_GAME_TOKENS_FILE</code></dt>
+    <dd>A file (mode 0600) with the tokens of lab apps that may play against the agent, one per line. They open <code>/api/game/*</code> and nothing else. Unset: no such token is accepted.</dd>
     <dt><code>GHOST_PORTFOLIO_URL</code>, <code>GHOST_PORTFOLIO_KEY_FILE</code></dt>
     <dd>The separate IBKR service (<code>http://host:port</code>) and the file holding its key (default <code>~/Data/AI/.ibkr_service_key</code>). Unset or empty hides the <code>portfolio</code> tool. See <a href="../reference/personal/portfolio.html">tools / portfolio.py</a>.</dd>
     <dt><code>GHOST_CHARACTER</code></dt>
