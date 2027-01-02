@@ -10,7 +10,7 @@ Entries before 2026-12-08 were written afterwards from that journal.
 
 ## 2027-01-02 — Chess Coach is back
 
-- You can play chess against Ghost again, or against Stockfish (8 levels) with Ghost as the coach. It is a project of its own, and the board runs as a kept app on the labs host, so every device shows the same game.
+- You can play chess against Ghost again, or against Stockfish (8 levels), where Ghost gives a hint when you ask for one. It is a project of its own, and the board runs as a kept app on the labs host, so every device shows the same game.
 - Ghost chooses its moves itself; there is no engine behind it. When it cannot answer, the page says so.
 - The old app's code was gone, so this one is newly written. Old games are not in it.
 - For this, an app on the labs host can hold a token that opens the game routes of the agent and nothing else. (§5CK)
