@@ -8,6 +8,12 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2027-01-02 — Ghost AI 0.8: the cloud is part of the reply window
+
+- The cloud has no window of its own any more: it is the top part of the app's reply window and hides with it. Drag the cloud or the line under it and the whole window moves; it opens there next time.
+- "Cloud" in the app's panel is now an on/off switch, remembered. Off, the cloud is not loaded at all and its graphics memory is given back.
+- Opened from the panel, the reply window stays until you close it. Opened by your voice, it still leaves by itself after a while. (§5CH)
+
 ## 2027-01-02 — Ghost reads whole conversations for its notes, and finds them again
 
 - Notes about you are now taken from a whole conversation, about 45 minutes after it ends, and no longer from each message alone. Read alone, "he likes chess more now" became a note about you; now it is one about your son. On 31 old conversations with something worth keeping, every fact was found in three out of three tries, and of 157 with nothing in them two gave a note.

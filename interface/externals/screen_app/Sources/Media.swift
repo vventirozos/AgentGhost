@@ -98,7 +98,12 @@ extension EnvironmentValues { var reply: ReplyWorld? { get { self[ReplyWorldKey.
 /// The dashboard's page inside the voice window.
 struct PageView: NSViewRepresentable {
     let page: Page
-    func makeNSView(context: Context) -> NSView { NSView() }
+    var top: CGFloat = 0                                // the radius of its upper corners, where it is the window's upper edge
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView()
+        if top > 0 { v.wantsLayer = true; v.layer?.cornerRadius = top; v.layer?.cornerCurve = .continuous; v.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]; v.layer?.masksToBounds = true }
+        return v
+    }
     func updateNSView(_ v: NSView, context: Context) {
         guard page.web.superview !== v else { return }
         v.subviews.forEach { $0.removeFromSuperview() }

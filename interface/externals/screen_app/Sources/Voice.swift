@@ -227,7 +227,8 @@ final class Voice: ObservableObject {
     @Published var note = ""
     @Published private(set) var answer = ""             // the whole reply so far, for reading it in writing
     /// The bar is opened to the whole reply. It stays until it is closed.
-    @Published var open = false { didSet { if open != oldValue { idleSince = nil; refresh() } } }
+    @Published var open = false { didSet { if open != oldValue { if !open { kept = false }; idleSince = nil; refresh() } } }
+    private var kept = false                            // opened from the panel: it stays until it is closed, however quiet it is
     @Published private(set) var recent = false          // a reply just ended: the bar stays a while, to be clicked
     /// Is the pointer on the bar? It does not go away under it. (Asked each time: a bar that appears under a resting
     /// pointer gets no hover event.)
@@ -309,6 +310,13 @@ final class Voice: ObservableObject {
     /// show. nil: it is not there (yet), and the app writes the text itself.
     @Published var page: Page?
     @Published var pageTall = 0.0
+    /// The cloud on top of it, while it is wanted and there.
+    @Published var cloud: Page?
+    @Published var cloudOn = Settings.cloud { didSet { Settings.cloud = cloudOn } }
+    @Published var room: CGFloat = 900                  // the height of the screen it stands on
+    var onCloud: () -> Void = {}                        // a click on the cloud
+    /// What the window is dragged by, from its top left: the cloud and the line under it.
+    var gripAt = CGRect.zero
     var onOpen: () -> Void = {}, onAsked: (String) -> Void = { _ in }, onClear: () -> Void = {}
     private var unsent = false                          // the request still waits to go out
     private var moving: Task<Void, Never>?              // "New" is on its way to the other windows
@@ -366,7 +374,7 @@ final class Voice: ObservableObject {
     }
     private func refresh() {
         // with nothing going on, the bar leaves by itself: soon when it is small, later when the reply is open in it
-        if idle, open || recent {
+        if idle, open || recent, !kept {
             let now = Date()
             if idleSince == nil || pointerOnBar() || open && (!draft.isEmpty || typingNow()) { idleSince = now }
             if let t = idleSince, now.timeIntervalSince(t) > (open ? Voice.staysOpen : Voice.stays) { idleSince = nil; recent = false; open = false }
@@ -480,7 +488,7 @@ final class Voice: ObservableObject {
     var wantsKeys = false                               // also when it only appears now
     var typingNow: () -> Bool = { false }               // the bar has the keyboard
     /// The panel's button: the written view, also with nothing in it yet, ready to be typed in.
-    func show() { note = ""; wantsKeys = true; open = true; askFocus += 1; refresh() }
+    func show() { note = ""; wantsKeys = true; open = true; kept = true; askFocus += 1; refresh() }
     var fieldAt = CGRect.zero                           // where it is in the bar, from the top left
     private var typing = false
     func type() {

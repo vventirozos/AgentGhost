@@ -12,8 +12,8 @@ enum SelfTest {
         if let i = CommandLine.arguments.firstIndex(of: "--only-windows"), CommandLine.arguments.count > i + 1 {
             let bad = await windows(URL(fileURLWithPath: CommandLine.arguments[i + 1])); print(bad == 0 ? "all passed" : "\(bad) failed"); return bad == 0 ? 0 : 1
         }
-        if CommandLine.arguments.contains("--only-viewer") {
-            var bad = 0; await viewer { n, ok in if !ok { bad += 1 }; print(ok ? "ok   " : "FAIL ", n) }; print(bad == 0 ? "all passed" : "\(bad) failed"); return bad == 0 ? 0 : 1
+        if let only = CommandLine.arguments.contains("--only-viewer") ? viewer : CommandLine.arguments.contains("--only-drag") ? dragging : nil {
+            var bad = 0; await only { n, ok in if !ok { bad += 1 }; print(ok ? "ok   " : "FAIL ", n) }; print(bad == 0 ? "all passed" : "\(bad) failed"); return bad == 0 ? 0 : 1
         }
         var bad = 0
         func check(_ name: String, _ ok: Bool) { if !ok { bad += 1 }; print(ok ? "ok   " : "FAIL ", name) }
@@ -356,11 +356,12 @@ enum SelfTest {
                     tap("h", 4); tap("i", 34); await wait(150); let written = v.draft
                     v.withScreen = false; tap("\r", 36); await wait(100); let gone = v.said; await rest()
                     check("what is typed there is sent with Return", written == "hi" && gone == "hi" && v.draft.isEmpty)
-                    tap("\u{1b}", 53); check("Esc in it is the bar's", escs == 1); kb.close()
+                    tap("\u{1b}", 53); check("Esc in it is the bar's", escs == 1)
+                    kb.close()
                 }
                 // opened from the panel, with nothing in it
                 do {
-                    let e = Voice(); e.show()
+                    let e = Voice(); e.show(); try? await Task.sleep(for: .milliseconds(50))
                     let empty = e.open && e.active && e.wantsKeys && e.answer.isEmpty; e.stopNow()
                     check("the reply window opens empty from the panel, and closes", empty && !e.open && !e.active)
                 }
@@ -455,11 +456,16 @@ enum SelfTest {
                     check("stopped in another window: nothing more is read, it says so, and no reply is acknowledged", !v.working && note == "Stopped." && !(v.trace ?? []).contains { $0.hasPrefix("read: ") || $0.contains("tail") } && fake.seen("/api/chat/ack/").count == k0 && !v.speaking)
                     // the windows
                     var heard: [String] = []; let pages = Pages(voice: v); pages.heard = { heard.append("\($0) \($1)") }
-                    pages.openCloud(); pages.openChat(); v.pageReads = true
+                    Settings.cloud = true; v.cloudOn = true; v.open = true; v.onOpen(); let with = pages.cloud != nil && v.cloud === pages.cloud
+                    weak var gone = pages.cloud?.web; pages.toggleCloud(); let off = pages.cloud == nil && v.cloud == nil && !Settings.cloud
+                    v.onOpen(); let stayed = pages.cloud == nil; await settle { gone == nil }
+                    check("the cloud comes with the voice window; switched off it is given back and not loaded again", with && off && stayed && gone == nil)
+                    v.open = false; pages.toggleCloud(); check("switched on, it shows in the voice window", v.open && v.cloud != nil && Settings.cloud); v.open = false
+                    pages.openChat(); v.pageReads = true
                     await settle { heard.contains("chat reads(false)") }
                     check("a page that begins anew reads nothing aloud", !v.pageReads)
                     v.pageReads = true; pages.chat?.web.navigationDelegate?.webViewWebContentProcessDidTerminate?(pages.chat!.web); check("nor one that macOS ended", !v.pageReads)
-                    pages.cloud?.window.close(); check("closing the cloud leaves the chat", pages.cloud == nil && pages.chat != nil)
+                    pages.toggleCloud(); check("without the cloud the chat stays", pages.cloud == nil && pages.chat != nil)
                     v.pageReads = true; pages.chat?.window.close(); check("a closed chat reads nothing", pages.chat == nil && !v.pageReads)
                 }
                 v.wake = false; (Settings.address, Settings.keyForCheck, Settings.dashboard, Settings.speak) = ws
@@ -577,6 +583,7 @@ enum SelfTest {
         check("only our own files are loaded for a reply", Media.own("/api/download/a%20b.png", base: ours) == "/api/download/a%20b.png" && Media.own("https://ghost.example:8080/api/download/a.png#x", base: ours) == "/api/download/a.png"
               && ["https://example.com/api/download/a.png", "https://example.com:8080/api/download/a.png", "/api/sessions/a-long-name-1", "http://ghost.example:8080/api/download/a.png", "https://ghost.example/api/download/a.png", "//example.com/api/download/a.png", "/api/download/", "/api/download/../sessions", "/api/sessions", "file:///api/download/a", "a.png"].allSatisfy { Media.own($0, base: ours) == nil })
         await viewer(check)
+        await dragging(check)
         let mixed = Media.pictures(in: "See ![a](/api/download/a.png) and ![b](/api/download/b_(1).png \"B\") or ![c](https://example.com/c.png)", base: ours)
         check("pictures are taken out of a line, those of others stay text", mixed.found.map(\.alt) == ["a", "b"] && mixed.found.map(\.path) == ["/api/download/a.png", "/api/download/b_(1).png"] && mixed.rest == "See  and  or ![c](https://example.com/c.png)"
               && Media.pictures(in: "`![a](/api/download/a.png)`", base: ours).found.isEmpty)
@@ -904,7 +911,45 @@ enum SelfTest {
         clicked = Date(); big.show(it, from: box); big.putAway(); try? await Task.sleep(for: .milliseconds(500)); check("put away before it opened, it stays away", big.window == nil)
     }
 
-    /// `--windows FOLDER`: the chat window and the cloud, opened on this screen against a real web server (GHOST_AI_DASH, GHOST_SCREEN_KEY,
+    /// The voice window in the hand: `--only-drag`.
+    /// (A window that could take the keyboard swallows the first click on its line, and this program is never given the keyboard.)
+    private final class FirstClick: NSHostingView<VoiceBarView> { override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true } }
+    private static func dragging(_ check: (String, Bool) -> Void) async {
+        func wait(_ ms: Int) async { try? await Task.sleep(for: .milliseconds(ms)) }
+        let v = Voice(), kb = BarPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        v.pose(.off, said: "When?", reply: "At nine."); v.open = true
+        kb.isReleasedWhenClosed = false; kb.becomesKeyOnlyIfNeeded = true; kb.alphaValue = 0.02; kb.field = { v.fieldAt }
+        kb.contentView = FirstClick(rootView: VoiceBarView(voice: v))
+        kb.layoutIfNeeded(); kb.setFrameTopLeftPoint(NSPoint(x: 100, y: (NSScreen.main?.visibleFrame.maxY ?? 800) - 50)); kb.orderFrontRegardless(); await wait(400)
+        // dragged by its line and by the cloud; a click is still a click
+        var at = NSPoint(x: 500, y: 500), ends = 0, clouds = 0, n = 0
+        kb.mouse = { at }; kb.hold(v); kb.onMoved = { if $0 { ends += 1 } }; kb.onCloud = { clouds += 1 }
+        func drag(_ x: CGFloat, _ y: CGFloat, by d: CGSize) async -> CGSize {
+            let o = kb.frame.origin, p = NSPoint(x: x, y: kb.frame.height - y)
+            func send(_ t: NSEvent.EventType) { n += 1; kb.sendEvent(NSEvent.mouseEvent(with: t, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: kb.windowNumber, context: nil, eventNumber: n, clickCount: 1, pressure: t == .leftMouseUp ? 0 : 1)!) }
+            send(.leftMouseDown); await wait(60); at.x += d.width; at.y += d.height; if d != .zero { send(.leftMouseDragged); await wait(30) }; send(.leftMouseUp); await wait(250)
+            return CGSize(width: kb.frame.minX - o.x, height: kb.frame.minY - o.y)
+        }
+        v.open = true; await wait(200); let far = CGSize(width: 60, height: -45)
+        _ = await drag(v.gripAt.midX, v.gripAt.maxY - 30, by: .zero); let shut = !v.open; v.open = true; await wait(200)
+        check("a click on the line closes it", shut)
+        let line = await drag(v.gripAt.midX, v.gripAt.midY, by: far)
+        _ = await drag(v.gripAt.midX, v.gripAt.maxY - 30, by: .zero); check("and after it a click is a click again", !v.open); v.open = true; await wait(200)
+        check("the voice window is dragged by its line, and that is no click on it", line == far && ends == 1 && v.open)
+        let typed = await drag(v.fieldAt.midX, v.fieldAt.midY, by: far); check("the field does not drag it", typed == .zero && ends == 1)
+        let small = kb.frame.height
+        v.cloud = Page(.cloud, url: URL(string: "about:blank")!, said: { _ in }); await wait(300)
+        check("the cloud is part of the window", abs(kb.frame.height - small - VoiceBarView.cloudTall(v.room)) < 3 && v.cloud?.web.window === kb)
+        let sky = await drag(v.gripAt.midX, v.gripAt.minY + 60, by: far); check("the cloud drags the whole window, without a click", sky == far && clouds == 0 && v.cloud?.web.window === kb)
+        let still = await drag(v.gripAt.midX, v.gripAt.minY + 60, by: .zero); check("a click on the cloud is one", still == .zero && clouds == 1 && v.open)
+        _ = await drag(v.gripAt.midX, v.gripAt.maxY - 30, by: .zero); let hid = !v.open && v.cloud?.web.window == nil; check("closed by a click on the line, the cloud is hidden too", hid); if !hid { print("       open:", v.open, "in a window:", v.cloud?.web.window != nil, v.gripAt) }
+        v.cloud?.end(); v.cloud = nil; kb.close()
+        let one = [NSRect(x: 0, y: 0, width: 1500, height: 900)], big = NSSize(width: 592, height: 700)
+        check("a place on a screen that is gone is not used", BarPanel.home(NSPoint(x: 700, y: 916), in: one) != nil && BarPanel.home(NSPoint(x: 2400, y: 500), in: one) == nil)
+        check("a window that grows stays on the screen", BarPanel.corner(NSPoint(x: 700, y: 300), size: big, in: one).y == 684 && BarPanel.corner(NSPoint(x: 700, y: 300), size: NSSize(width: 592, height: 100), in: one).y == 300)
+    }
+
+    /// `--windows FOLDER`: the chat window and the voice window with its cloud, opened on this screen against a real web server (GHOST_AI_DASH, GHOST_SCREEN_KEY,
     /// GHOST_SCREEN_ORIGIN=probe). Pictures of both go into the folder. Gives the number of failures.
     private static func windows(_ dir: URL) async -> Int {
         let env = ProcessInfo.processInfo.environment
@@ -916,7 +961,10 @@ enum SelfTest {
         let v = Voice(), pages = Pages(voice: v); v.trace = []; v.start()
         pages.talk = { words.append("asked for the microphone") }
         pages.heard = { k, w in words.append("\(k) \(w)") }
-        pages.openChat(); pages.openCloud()
+        let bar = BarPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        let host = NSHostingController(rootView: VoiceBarView(voice: v)); host.sizingOptions = .preferredContentSize; bar.contentViewController = host; bar.isReleasedWhenClosed = false
+        v.cloudOn = true; pages.openChat(); v.show(); bar.setFrameOrigin(NSPoint(x: 80, y: 200)); bar.orderFrontRegardless()
+        for _ in 0..<50 where pages.cloud == nil { try? await Task.sleep(for: .milliseconds(100)) }
         guard let chat = pages.chat, let small = pages.cloud else { print("FAIL  no windows"); return bad + 1 }
         func js(_ p: Page, _ s: String) async -> String { ((try? await p.web.evaluateJavaScript(s)) ?? nil).map { "\($0)" } ?? "" }
         func until(_ p: Page, _ s: String, _ secs: Double = 20) async -> Bool {
@@ -936,8 +984,8 @@ enum SelfTest {
         try? await Task.sleep(for: .seconds(2))
         _ = await js(chat, put + "('What is 6 times 7? Only the number.')")
         check("a question in the chat window is answered", await until(chat, "[...document.querySelectorAll('.msg.bot .say')].some(e => /42/.test(e.textContent))", 90))
-        check("the cloud window follows it", await until(small, "/42/.test(\(talk))", 15))
-        await picture(chat, "chat"); await picture(small, "cloud")
+        check("the cloud follows it", await until(small, "/42/.test(\(talk))", 15))
+        await picture(chat, "chat"); await picture(small, "cloud"); print("       cloud:", small.web.frame.size, "window:", bar.frame.size); print("WINDOW", bar.windowNumber); fflush(stdout); try? await Task.sleep(for: .seconds(3))
         // the voice part, typed: the same conversation
         v.draft = "And 8 times 9? Only the number."; v.type()
         check("what is asked by voice shows in the chat window", await until(chat, "/8 times 9/.test(\(talk))", 20))
@@ -946,8 +994,6 @@ enum SelfTest {
         check("the voice part has the reply too", v.answer.contains("72"))
         if bad > 0 { print("       voice:", v.trace ?? [], v.note, v.answer, "| chat:", await js(chat, talk + ".slice(-300)"), await js(chat, "document.visibilityState")) }
         // the voice window alone: what is asked there shows there, whatever it is
-        let bar = BarPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
-        let host = NSHostingController(rootView: VoiceBarView(voice: v)); host.sizingOptions = .preferredContentSize; bar.contentViewController = host; bar.isReleasedWhenClosed = false
         v.open = true; bar.setFrameOrigin(NSPoint(x: 80, y: 200)); bar.orderFrontRegardless()
         for _ in 0..<150 where v.page == nil { try? await Task.sleep(for: .milliseconds(100)) }
         if let reply = pages.reply, v.page != nil {
@@ -976,8 +1022,6 @@ enum SelfTest {
         await picture(small, "speaking"); small.voice("", 0)
         _ = await js(chat, "document.querySelector('#mic').click()"); try? await Task.sleep(for: .milliseconds(300))
         check("the microphone button asks the app", words.contains("asked for the microphone"))
-        _ = await js(small, "document.body.click()"); try? await Task.sleep(for: .milliseconds(300))
-        check("a click on the cloud asks for the chat window", words.contains("cloud chat"))
         // a document
         let page = NSTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 400)); page.string = "Harbour report\n\nFerries to Naxos: 3 a day."; page.font = .systemFont(ofSize: 28)
         let b64 = page.dataWithPDF(inside: page.bounds).base64EncodedString()
@@ -991,9 +1035,11 @@ enum SelfTest {
         let old = pages.shows
         v.newConversation()
         check("New in the voice part moves the chat window", await until(chat, "!document.querySelector('#log .msg')", 15)); check("to another one", pages.shows != old)
-        check("and the cloud", await until(small, "!document.querySelector('#log .msg')", 15))
+        let away = !v.open; bar.setFrameOrigin(NSPoint(x: 80, y: 200)); bar.orderFrontRegardless(); v.show()
+        check("New closes the voice window; opened again, its cloud has moved too", await until(small, "!document.querySelector('#log .msg')", 15) && away)
+        try? await Task.sleep(for: .seconds(1)); print("       again:", await js(small, "sessionStorage.getItem('ghost_dash_session')") == pages.shows, small.web.window === bar); bar.close()
         for id in [old] where PageWord.name(id) { var r = VoiceWire.request(dash, "api/sessions/\(id)", key: key); r.httpMethod = "DELETE"; _ = try? await VoiceWire.checked(r) }
-        small.window.close(); chat.window.close(); pages.reply?.end()
+        pages.toggleCloud(); chat.window.close(); pages.reply?.end()
         try? await Task.sleep(for: .milliseconds(500))
         check("a closed window holds no page", chat.web.superview == nil && small.web.superview == nil && pages.chat == nil && pages.cloud == nil)
         return bad

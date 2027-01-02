@@ -210,7 +210,7 @@ struct PopoverView: View {
             }
             HStack(spacing: 8) {
                 Tile(icon: "text.bubble", title: "Reply window", sub: "The last reply") { shell.close(); shell.reply() }
-                Tile(icon: "sparkles", title: "Cloud", sub: "Ghost at work, small") { shell.close(); shell.cloud() }
+                Tile(icon: "sparkles", title: "Cloud", sub: voice.cloudOn ? "On, in the reply window" : "Off, not loaded", on: voice.cloudOn) { shell.close(); shell.cloud() }
             }
             VStack(spacing: 0) {
                 Line(icon: "waveform", title: "Listen for “Hey Ghost”") { Toggle("Listen for “Hey Ghost”", isOn: $voice.wake).labelsHidden().toggleStyle(.switch).controlSize(.small) }
@@ -283,6 +283,12 @@ struct VoiceBarView: View {
     var body: some View {
         let s = show, mic = voice.state == .listening || voice.state == .hearing, radius: CGFloat = voice.open ? 24 : 34
         VStack(spacing: 0) {
+          VStack(spacing: 0) {
+            if voice.open, let cloud = voice.cloud {
+                PageView(page: cloud, top: radius).frame(height: VoiceBarView.cloudTall(voice.room)).help("Click for the whole conversation, drag to move the window")
+                    .accessibilityElement().accessibilityLabel("Ghost's cloud").accessibilityAddTraits(.isButton).accessibilityAction { voice.onCloud() }
+                Divider()
+            }
             HStack(spacing: 14) {
                 Orb(size: 44, ring: .red, progress: mic && !voice.speaking ? voice.left : nil)
                 VStack(alignment: .leading, spacing: 3) {
@@ -310,9 +316,11 @@ struct VoiceBarView: View {
             .contentShape(Rectangle()).onTapGesture { if canOpen { voice.open.toggle() } }
             .help(canOpen ? (voice.open ? "Click to close the written reply" : "Click to read the whole reply") : "")
             .accessibilityAddTraits(canOpen ? .isButton : [])
+          }
+          .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { voice.gripAt = $0 }
             if voice.open {
                 Divider().onAppear { voice.onOpen() }
-                if let page = voice.page, !voice.seeing { PageView(page: page).frame(height: min(520, max(60, voice.pageTall))) } else { written }
+                if let page = voice.page, !voice.seeing { PageView(page: page).frame(height: min(VoiceBarView.pageMost(voice.room, cloud: voice.cloud != nil), max(60, voice.pageTall))) } else { written }
                 Divider()
                 HStack(alignment: .bottom, spacing: 8) {
                     Button { voice.withScreen.toggle() } label: { Image(systemName: voice.withScreen ? "eye.fill" : "eye.slash") }.buttonStyle(RoundButton(filled: voice.withScreen))
@@ -354,6 +362,9 @@ struct VoiceBarView: View {
         .accessibilityElement(children: .contain).accessibilityLabel("Ghost AI voice")
     }
     static let margin: CGFloat = 16
+    /// The cloud takes what a full reply leaves free of the screen, and the reply gives way where that is too little for both.
+    static func cloudTall(_ room: CGFloat) -> CGFloat { min(300, max(160, room - 720)) }
+    static func pageMost(_ room: CGFloat, cloud: Bool) -> CGFloat { min(520, max(160, room - 200 - (cloud ? cloudTall(room) : 0))) }
     /// A reply as one line: without the marks of its formatting.
     static func line(_ t: String) -> String {
         t.replacingOccurrences(of: #"```[^\n]*|[*_`#>|]+|^\s*[-•]\s+"#, with: "", options: .regularExpression)

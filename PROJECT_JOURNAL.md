@@ -65770,3 +65770,11 @@ Operator: "proceed with 1-3", then "plan is to retire the current sentiment mode
 **Battery**: `scripts/mutate_5cg.py`, 198 mutants: all die but the no-op control. The last survivor showed that a deletion can go by the conversation's key now that forgets are ordered by queueing, so the set of messages and `_which` were removed again.
 
 **Suite and deploy (2027-01-02).** Full suite: 56045 passed, 5 failed, none from the agent's code: two need a longer `GHOST_API_KEY` than "test", the new bench was missing from the list of scripts that ask the model directly (added), `test_5az_autopilot` used this very day as "another day" (fixed), one scroll test of the page fails only beside 8 workers (4 of 4 alone). All five pass now; the suite was not run a second time. Lint OK. Throwaway agent 9 of 9. Deployed on eve with `GHOST_CONVERSATION_NOTES=1`; off = remove the line from the start script and restart. Not on g: one slot, another model, not measured there.
+
+## §5CH — Mac app 0.8: the cloud inside the reply window (operator 2027-01-02: "start integrated to the reply box, not separate", "hide when i hide the window", "the whole window … movable", "the option to disable altogether and free the gpu resources remains")
+
+- **Now:** the cloud page is the top part of `VoiceBarView` while it is open; `PageWindow` is only the chat. It follows the conversation of the reply under it, not of the chat window. The slim bar has no cloud.
+- **Off is off:** the panel's switch ends the page and releases the web view (a check waits until it is gone). Hidden with the switch on, the page is kept, without drawing, so that it is there at once next time.
+- **Dragging** is the panel's own (`BarPanel.drags`): a web view and SwiftUI's buttons swallow the press. After a drag the pressed view gets its release far away, or the drag would also count as a click.
+- **Opened from the panel it stays** until it is closed: the old cloud did, and 45 seconds would have taken it away.
+- **Trap of the checks:** in a program without the keyboard, a window that could take it and holds a text field swallows a synthetic click on a tap area. "The drag is no click" passed for that reason alone; the check's host accepts the first click now, and the deliberate mistake (release where it was pressed) fails.

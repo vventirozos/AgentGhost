@@ -54,6 +54,16 @@ enum Settings {
         get { defaults.bool(forKey: "wake") }
         set { defaults.set(newValue, forKey: "wake") }
     }
+    /// The cloud on top of the voice window.
+    static var cloud: Bool {
+        get { defaults.object(forKey: "cloud") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "cloud") }
+    }
+    /// Where the voice window was dragged to: the middle of its top edge. nil: the top of the screen the pointer is on.
+    static var barPlace: NSPoint? {
+        get { (defaults.array(forKey: "barPlace") as? [Double]).flatMap { $0.count == 2 ? NSPoint(x: $0[0], y: $0[1]) : nil } }
+        set { defaults.set(newValue.map { [Double($0.x), Double($0.y)] }, forKey: "barPlace") }
+    }
     static var speak: Bool {
         get { defaults.object(forKey: "speak") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "speak") }

@@ -3,20 +3,66 @@ import AppKit
 import Carbon.HIToolbox
 import SwiftUI
 
-/// Takes the keyboard without bringing the app to the front: the window being asked about stays in front.
 /// The voice bar: it may take the keyboard, and does only when text in it is selected.
 class BarPanel: NSPanel {
     var field: () -> CGRect = { .zero }                 // the place to type, from the top left
     var onEsc: () -> Void = {}
+    /// It is dragged by the cloud and the line under it. Done here and not by macOS: a web page and a button swallow the press that would move a window.
+    var grip: () -> CGRect = { .zero }, cloud: () -> CGFloat = { 0 }        // cloud: how far down from the grip's top it goes
+    var onCloud: () -> Void = {}, onMoved: (_ done: Bool) -> Void = { _ in }
+    var mouse: () -> NSPoint = { NSEvent.mouseLocation }
+    private var held: (mouse: NSPoint, origin: NSPoint, cloud: Bool)?, moving = false
     override var canBecomeKey: Bool { true }
+    /// True: the event is the dragging's own, and nothing in the window gets it.
+    private func drags(_ e: NSEvent) -> Bool {
+        switch e.type {
+        case .leftMouseDown:
+            let p = CGPoint(x: e.locationInWindow.x, y: frame.height - e.locationInWindow.y), g = grip()
+            moving = false; held = g.contains(p) ? (mouse(), frame.origin, p.y < g.minY + cloud()) : nil
+            return held?.cloud == true
+        case .leftMouseDragged:
+            guard let h = held else { return false }
+            let m = mouse(), d = CGPoint(x: m.x - h.mouse.x, y: m.y - h.mouse.y)
+            if !moving, hypot(d.x, d.y) < 4 { return true }
+            moving = true; setFrameOrigin(NSPoint(x: h.origin.x + d.x, y: h.origin.y + d.y)); onMoved(false)
+            return true
+        case .leftMouseUp:
+            guard let h = held else { return false }
+            held = nil
+            if moving {
+                moving = false; onMoved(true)
+                // the button or the line that got the press is let go far away from it: no click
+                if !h.cloud, let far = NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: -9999, y: -9999), modifierFlags: [], timestamp: e.timestamp, windowNumber: windowNumber, context: nil, eventNumber: e.eventNumber, clickCount: 1, pressure: 0) { super.sendEvent(far) }
+                return true
+            }
+            if h.cloud { onCloud() }
+            return h.cloud
+        default: return false
+        }
+    }
     /// A click where one types takes the keyboard; a click anywhere else in the bar leaves it where it is.
     override func sendEvent(_ e: NSEvent) {
+        if drags(e) { return }
         if e.type == .leftMouseDown, field().contains(CGPoint(x: e.locationInWindow.x, y: frame.height - e.locationInWindow.y)) { makeKey() }
         if e.type == .keyDown, e.keyCode == UInt16(kVK_Escape), (firstResponder as? NSTextInputClient)?.hasMarkedText() != true { if !e.isARepeat { onEsc() }; return }
         super.sendEvent(e)
     }
+    /// What it takes from the voice part to be dragged and clicked.
+    func hold(_ v: Voice) {
+        grip = { [weak v] in v?.gripAt ?? .zero }; onCloud = { [weak v] in v?.onCloud() }
+        cloud = { [weak v] in v.map { $0.open && $0.cloud != nil ? VoiceBarView.cloudTall($0.room) : 0 } ?? 0 }
+    }
+    /// The screen a place (the middle of the top edge) is on; nil when that screen is not there any more.
+    static func home(_ top: NSPoint, in screens: [NSRect]) -> NSRect? { screens.first { $0.insetBy(dx: -1, dy: -1).contains(NSPoint(x: top.x, y: top.y - VoiceBarView.margin - 20)) } }
+    /// The upper left corner for that place. A window that grew too long for it goes up, as far as the screen allows, and comes back when it is small again.
+    static func corner(_ top: NSPoint, size: NSSize, in screens: [NSRect]) -> NSPoint {
+        var y = top.y; let m = VoiceBarView.margin
+        if let v = home(top, in: screens), y - size.height + m < v.minY { y = max(y, min(v.maxY + m, v.minY + size.height - m)) }
+        return NSPoint(x: top.x - size.width / 2, y: y)
+    }
 }
 
+/// Takes the keyboard without bringing the app to the front: the window being asked about stays in front.
 final class AskPanel: NSPanel {
     var onClose: () -> Void = {}
     /// Off: macOS leaves the window out of screenshots, recordings and calls. Our own pictures never hold it either way
@@ -157,7 +203,7 @@ final class App: NSObject, NSApplicationDelegate {
         shell.files = { [weak self] in self?.showFiles() }
         shell.area = { [weak self] in self?.selectArea() }
         shell.dashboard = { [weak self] in self?.pages.openChat() }
-        shell.cloud = { [weak self] in self?.pages.openCloud() }
+        shell.cloud = { [weak self] in self?.pages.toggleCloud() }
         shell.settings = { [weak self] in self?.openSettings() }
         shell.quit = { NSApp.terminate(nil) }
         shell.close = { [weak self] in self?.popover.close() }
@@ -255,6 +301,12 @@ final class App: NSObject, NSApplicationDelegate {
     private func buildBar() {
         bar = BarPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
         bar.field = { [weak self] in self?.voice.fieldAt ?? .zero }
+        bar.hold(voice)
+        bar.onMoved = { [weak self] done in
+            guard let self else { return }
+            self.barTop = NSPoint(x: self.bar.frame.midX, y: self.bar.frame.maxY)
+            if done { Settings.barPlace = self.barTop; if let v = self.bar.screen?.visibleFrame { self.voice.room = v.height } }
+        }
         voice.typingNow = { [weak self] in self?.bar.isKeyWindow ?? false }
         bar.onEsc = { [weak self] in self?.voice.stopNow() }
         bar.becomesKeyOnlyIfNeeded = true                   // only to select text of the written reply
@@ -267,25 +319,25 @@ final class App: NSObject, NSApplicationDelegate {
         bar.contentViewController = host
         // it grows downwards when it is opened to the whole reply: the top stays where it is
         NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: bar, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { guard let self, let top = self.barTop else { return }; self.bar.setFrameTopLeftPoint(NSPoint(x: top.x - self.bar.frame.width / 2, y: top.y)) }
+            MainActor.assumeIsolated { guard let self, let top = self.barTop else { return }; self.bar.setFrameTopLeftPoint(BarPanel.corner(top, size: self.bar.frame.size, in: NSScreen.screens.map(\.visibleFrame))) }
         }
     }
-    /// Shown while there is something to see, on the screen the pointer is on; it never takes the keyboard.
+    /// Shown while there is something to see, where it was dragged to, or else on the screen the pointer is on; it never takes the keyboard.
     private func showBar() {
         icon()
         guard voice.active else { bar.orderOut(nil); return }
         guard !bar.isVisible else { return }
-        bar.layoutIfNeeded()
-        if let s = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
-            let f = s.visibleFrame
-            barTop = NSPoint(x: f.midX, y: f.maxY - 10 + VoiceBarView.margin)
-            bar.setFrameTopLeftPoint(NSPoint(x: f.midX - bar.frame.width / 2, y: barTop!.y))
+        let all = NSScreen.screens.map(\.visibleFrame), put = Settings.barPlace.flatMap { p in BarPanel.home(p, in: all).map { (p, $0) } }
+        if let f = put?.1 ?? (NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main)?.visibleFrame {
+            voice.room = f.height; bar.layoutIfNeeded()
+            barTop = put?.0 ?? NSPoint(x: f.midX, y: f.maxY - 10 + VoiceBarView.margin)
+            bar.setFrameTopLeftPoint(BarPanel.corner(barTop!, size: bar.frame.size, in: all))
             if let x = large.aside(bar.frame, inset: VoiceBarView.margin, in: f) { slide(bar, to: x) }      // a picture is still open there
         }
         bar.orderFrontRegardless()
     }
 
-    // MARK: the chat window and the cloud
+    // MARK: the chat window
 
     /// Never shown (the app has no menu of its own), but ⌘V, ⌘C and ⌘A reach a text field only through one.
     private func editMenu() -> NSMenu {
