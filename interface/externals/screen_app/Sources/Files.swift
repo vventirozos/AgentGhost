@@ -53,6 +53,13 @@ final class FileChat: ObservableObject {
         }
         if !bad.isEmpty { notice = bad.prefix(3).joined(separator: " ") + (bad.count > 3 ? " And \(bad.count - 3) more." : "") }
     }
+    /// The system's window for files, above ours (the reply window lies over ordinary ones). None chosen: an empty list.
+    static func choose(_ done: @escaping @MainActor ([URL]) -> Void) {
+        let p = NSOpenPanel()
+        p.canChooseDirectories = false; p.allowsMultipleSelection = true; p.level = NSWindow.Level(NSWindow.Level.statusBar.rawValue + 1)
+        NSApp.activate(ignoringOtherApps: true)
+        p.begin { r in MainActor.assumeIsolated { done(r == .OK ? p.urls : []) } }
+    }
     func remove(_ id: UUID) { guard !working else { return }; files.filter { $0.id == id }.forEach(FileChat.done); files.removeAll { $0.id == id } }
     private static func done(_ f: Item) { if f.temporary { discard(f.url) } }
     /// (each copy has a folder of its own, made by `DropView`)
@@ -101,25 +108,34 @@ final class FileChat: ObservableObject {
     private func edit(_ id: UUID, _ change: (inout Exchange) -> Void) {
         if let i = exchanges.firstIndex(where: { $0.id == id }) { change(&exchanges[i]) }
     }
-    private func run(_ id: UUID, words: String, again: String?, base: URL, key: String, session mine: String) async {
+    /// What is not in the workspace yet goes up. Gives what went wrong, or "".
+    func upload(session: String, base: URL, key: String, each: (String) -> Void) async -> String {
         for f in files where f.stored.isEmpty {
-            edit(id) { $0.status = "Sending \(f.name)…" }
+            each(f.name)
             do {
-                let name = try await VoiceWire.upload(f.url, name: f.name, session: mine, base: base, key: key)
+                let name = try await VoiceWire.upload(f.url, name: f.name, session: session, base: base, key: key)
                 if let i = files.firstIndex(where: { $0.id == f.id }) { files[i].stored = name; files[i].error = "" }
             } catch {
                 let stopped = Task.isCancelled || (error as? URLError)?.code == .cancelled
                 if let i = files.firstIndex(where: { $0.id == f.id }) { files[i].error = stopped ? "Not sent" : error.localizedDescription }
-                edit(id) { $0.error = stopped ? "Stopped. Nothing was asked." : "\(f.name) could not be sent: \(error.localizedDescription)"; $0.status = ""; $0.done = true }
-                return
+                return stopped ? "Stopped. Nothing was asked." : "\(f.name) could not be sent: \(error.localizedDescription)"
             }
         }
+        return ""
+    }
+    /// The names of the files that are there now. They go with this question and leave the list.
+    func taken() -> [String] {
+        let up = files.filter { !$0.stored.isEmpty }
+        up.forEach(FileChat.done); files.removeAll { !$0.stored.isEmpty }
+        return up.map(\.stored)
+    }
+    private func run(_ id: UUID, words: String, again: String?, base: URL, key: String, session mine: String) async {
+        let wrong = await upload(session: mine, base: base, key: key) { n in self.edit(id) { $0.status = "Sending \(n)…" } }
+        if !wrong.isEmpty { edit(id) { $0.error = wrong; $0.status = ""; $0.done = true }; return }
         if Task.isCancelled || session != mine { edit(id) { $0.error = "Stopped. Nothing was asked."; $0.status = ""; $0.done = true }; return }
         // (a question asked again after its files went up names them again; new files are added to it)
         // (one dropped while these went up is not there yet: it waits for the next question)
-        let up = files.filter { !$0.stored.isEmpty }
-        sent[id] = FileChat.compose(again ?? words, up.map(\.stored))
-        up.forEach(FileChat.done); files.removeAll { !$0.stored.isEmpty }
+        sent[id] = FileChat.compose(again ?? words, taken())
         edit(id) { $0.status = "Thinking…" }
         let r = messages()
         var waiting = "", shown = Date.distantPast
@@ -279,12 +295,7 @@ struct FilesView: View {
         .frame(maxWidth: .infinity).padding(.vertical, 18)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.primary.opacity(0.2), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5])))
     }
-    private func choose() {
-        let p = NSOpenPanel()
-        p.canChooseDirectories = false; p.allowsMultipleSelection = true; p.level = .modalPanel
-        NSApp.activate(ignoringOtherApps: true)
-        p.begin { r in MainActor.assumeIsolated { if r == .OK { chat.add(p.urls) }; chat.focusTick += 1 } }
-    }
+    private func choose() { FileChat.choose { chat.add($0); chat.focusTick += 1 } }
     private var chips: some View {
         VStack(alignment: .leading, spacing: 10) {
             ScrollView {

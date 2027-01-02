@@ -8,6 +8,14 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2027-01-02 — Ghost AI 0.9: everything you need is in the reply window
+
+- ⌃⌥G opens the reply window ready to type. It now has New, a microphone, a + for files, Open in Chat, and a pin that keeps it open. The small window has a field too, and a click on its cloud brings the replies back.
+- Closing the window no longer stops a request: a separate red button does. When the reply comes, the ghost in the menu bar gets a red dot, and the panel shows which window has it.
+- An answer about your screen can go on in the remembered conversation: "Continue in chat" adds it to your next message. Until you send that, nothing is kept.
+- A failed request stays in the window with "Try again". A long reply stays open for as long as it takes to read. "Read aloud" in another box no longer closes the window.
+- The lit eye means "goes with a picture" in every box. The window is always dark. With the chat window open, the menu bar has Settings, Hide, Minimize and Quit. (§5CI)
+
 ## 2027-01-02 — Ghost AI 0.8.1: the reply window can be made small
 
 - The order in the reply window is now: the controls, the cloud, the replies.

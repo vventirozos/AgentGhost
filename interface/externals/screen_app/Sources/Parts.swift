@@ -95,17 +95,18 @@ struct TileStyle: ButtonStyle {
 /// One of the large buttons of the menu-bar panel.
 struct Tile: View {
     let icon: String, title: String, sub: String
-    var on = false
+    var on = false, news = false                     // news: an answer waits behind it
     let action: () -> Void
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 6) {
                 Image(systemName: icon).font(.system(size: 14, weight: .semibold)).foregroundStyle(on ? Color.white : Color.accentColor).frame(width: 30, height: 30)
                     .background(Circle().fill(on ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.primary.opacity(0.08))))
+                    .overlay(alignment: .topTrailing) { if news { Circle().fill(.red).frame(width: 9, height: 9) } }
                 Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(.primary).lineLimit(1)
-                Text(sub).font(.system(size: 10)).foregroundStyle(Ink.dim).lineLimit(1)
+                Text(news ? "A new answer" : sub).font(.system(size: 10)).foregroundStyle(news ? Color.red : Ink.dim).lineLimit(1)
             }.frame(maxWidth: .infinity, alignment: .leading).padding(11).card()
-        }.buttonStyle(TileStyle()).accessibilityLabel(title + ", " + sub)
+        }.buttonStyle(TileStyle()).accessibilityLabel(title + ", " + (news ? "a new answer" : sub))
     }
 }
 
@@ -143,6 +144,8 @@ struct DevicePick: View {
 final class Shell: ObservableObject {
     @Published var askKey = ""
     @Published var talkKey = ""
+    @Published var replyKey = ""
+    @Published var unread: Set<App.Box> = []
     @Published var front: (app: String, bundle: String, hidden: Bool)?
     @Published var inScreenshots = false
     @Published var allowed = true
@@ -202,14 +205,14 @@ struct PopoverView: View {
             }
             HStack(spacing: 8) {
                 Tile(icon: talking ? "stop.fill" : "mic.fill", title: talking ? "Stop listening" : "Talk", sub: shell.talkKey.isEmpty ? "Say it out loud" : shell.talkKey, on: talking) { voice.talk() }
-                Tile(icon: "viewfinder", title: "Ask about screen", sub: shell.askKey.isEmpty ? "Opens the question box" : shell.askKey) { shell.close(); shell.ask() }
+                Tile(icon: "viewfinder", title: "Ask about screen", sub: shell.askKey.isEmpty ? "Opens the question box" : shell.askKey, news: shell.unread.contains(.screen)) { shell.close(); shell.ask() }
             }
             HStack(spacing: 8) {
-                Tile(icon: "doc.badge.plus", title: "Ask about a file", sub: "Or drop it on the ghost") { shell.close(); shell.files() }
+                Tile(icon: "doc.badge.plus", title: "Ask about a file", sub: "Or drop it on the ghost", news: shell.unread.contains(.file)) { shell.close(); shell.files() }
                 Tile(icon: "bubble.left.and.bubble.right", title: "Chat", sub: "The whole conversation") { shell.close(); shell.dashboard() }
             }
             HStack(spacing: 8) {
-                Tile(icon: "text.bubble", title: "Reply window", sub: "The last reply") { shell.close(); shell.reply() }
+                Tile(icon: "text.bubble", title: "Reply window", sub: shell.replyKey.isEmpty ? "Type or read" : shell.replyKey, news: shell.unread.contains(.reply)) { shell.close(); shell.reply() }
                 Tile(icon: "sparkles", title: "Cloud", sub: voice.cloudOn ? "On, in the reply window" : "Off, not loaded", on: voice.cloudOn) { shell.close(); shell.cloud() }
             }
             VStack(spacing: 0) {
@@ -232,18 +235,31 @@ struct PopoverView: View {
     }
 }
 
+/// Whether Ghost keeps what is asked: the same sign in every box.
+struct Kept: View {
+    let secret: Bool
+    var body: some View {
+        HStack(spacing: 5) { Image(systemName: secret ? "lock.fill" : "tray.full.fill").font(.system(size: 9, weight: .semibold)); Text(secret ? "Private" : "Remembered").font(.system(size: 10, weight: .medium)) }
+            .foregroundStyle(secret ? Color.green.opacity(0.9) : .orange).padding(.horizontal, 9).frame(height: 22).background(Capsule().fill((secret ? Color.green : .orange).opacity(0.12))).fixedSize()
+            .help(secret ? "What you ask now goes with a picture of your screen and is not kept in the agent's memory or diary." : "What you write now is an ordinary message: Ghost keeps it in the conversation and may remember it.")
+            .accessibilityElement(children: .ignore).accessibilityLabel(secret ? "Private: not kept in the agent's memory" : "Remembered: Ghost keeps the conversation")
+    }
+}
+
 /// The slim bar at the top of the screen while someone talks, Ghost works on it, or reads the reply. A click opens it
 /// to the whole reply in writing.
 struct VoiceBarView: View {
     @ObservedObject var voice: Voice
     @FocusState private var typing: Bool
     private var show: (label: String, text: String, color: Color) {
-        if !voice.note.isEmpty { return ("Ghost AI", voice.note, .orange) }
+        if !voice.note.isEmpty, voice.note != voice.failed { return ("Ghost AI", voice.note, .orange) }
         if voice.state == .hearing { return (voice.dictate != nil ? "Hearing your question" : "Hearing you", "…", .red) }
-        if voice.speaking { return ("Ghost", voice.reply.isEmpty ? "…" : voice.reply, Look.accent) }
-        if voice.working { return (voice.step.isEmpty ? "Working on it" : voice.step, voice.said, Look.accent) }
-        if voice.idle, voice.said.isEmpty, voice.answer.isEmpty { return ("Ghost", "What can I do for you?", Look.accent) }
-        if voice.idle, !voice.aside { return ("Ghost", voice.answer.isEmpty ? voice.said : VoiceBarView.line(voice.answer), Look.accent) }
+        if voice.speaking { return ("Ghost", voice.reply.isEmpty ? "…" : voice.reply, Look.light) }
+        if voice.uploading { return ("Sending the file", voice.draft, Look.light) }
+        if voice.idle, !voice.failed.isEmpty { return ("That did not work", voice.failed, .orange) }
+        if voice.working { return (voice.step.isEmpty ? "Working on it" : voice.step, voice.said, Look.light) }
+        if voice.idle, voice.said.isEmpty, voice.answer.isEmpty { return ("Ghost", "What can I do for you?", Look.light) }
+        if voice.idle, !voice.aside { return ("Ghost", voice.answer.isEmpty ? voice.said : VoiceBarView.line(voice.answer), Look.light) }
         return ("Listening", voice.dictate != nil ? "Say your question" : voice.left != nil ? "Waiting for you to speak" : "Say what you want", .red)
     }
     private var thinking: Bool { voice.working && !voice.speaking && voice.state != .listening && voice.state != .hearing }
@@ -258,6 +274,7 @@ struct VoiceBarView: View {
                             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Look.accent.opacity(0.75)))
                             .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 60)
                         Reply(text: t.answer).font(.system(size: 13)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        CopyButton(text: t.answer)
                     }
                     if !voice.said.isEmpty {
                         Text(voice.said).font(.system(size: 13)).foregroundStyle(.white).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
@@ -265,8 +282,11 @@ struct VoiceBarView: View {
                             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Look.accent))
                             .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 60)
                     }
-                    if voice.answer.isEmpty { if voice.working || !voice.said.isEmpty { Text(voice.working ? (voice.step.isEmpty ? "Working on it…" : voice.step + "…") : "No reply yet.").font(.system(size: 13)).foregroundStyle(.secondary) } }
-                    else { Reply(text: voice.answer).font(.system(size: 13)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                    if voice.answer.isEmpty { if voice.working || !voice.said.isEmpty { Text(voice.working ? (voice.step.isEmpty ? "Working on it…" : voice.step + "…") : voice.failed.isEmpty ? "No reply yet." : "No reply.").font(.system(size: 13)).foregroundStyle(.secondary) } }
+                    else {
+                        Reply(text: voice.answer).font(.system(size: 13)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        if !voice.working { CopyButton(text: voice.answer) }
+                    }
                     Color.clear.frame(height: 1).id("end")
                 }.padding(16)
             }
@@ -281,14 +301,20 @@ struct VoiceBarView: View {
     }
     private var canOpen: Bool { !voice.aside && (!voice.said.isEmpty || !voice.answer.isEmpty) }
     private var mic: Bool { voice.state == .listening || voice.state == .hearing }
-    private func stop(_ size: CGFloat) -> some View {
-        Button { voice.stopNow() } label: { Image(systemName: voice.idle ? "xmark" : voice.speaking || voice.working && !mic ? "stop.fill" : "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(.primary).frame(width: size, height: size).background(Circle().fill(Color.primary.opacity(0.1))) }
-            .buttonStyle(.plain).help(voice.idle ? "Close" : voice.speaking ? "Stop reading" : mic ? "Stop listening (Esc)" : "Stop the request (Esc)").accessibilityLabel(voice.idle ? "Close" : "Stop")
+    private func tool(_ icon: String, _ help: String, size: CGFloat = 28, on: Bool = false, red: Bool = false, _ act: @escaping () -> Void) -> some View {
+        Button(action: act) { Image(systemName: icon).font(.system(size: size * 0.4, weight: .semibold)).foregroundStyle(on || red ? Color.white : .primary).frame(width: size, height: size)
+            .background(Circle().fill(red ? AnyShapeStyle(Color.red.opacity(0.75)) : on ? AnyShapeStyle(Look.accent.gradient) : AnyShapeStyle(Color.primary.opacity(0.1)))).contentShape(Circle()) }
+            .buttonStyle(.plain).help(help).accessibilityLabel(help)
+    }
+    /// What runs is ended by this one; the cross only puts the window away.
+    @ViewBuilder private func stop(_ size: CGFloat) -> some View {
+        if voice.working || voice.speaking || voice.uploading { tool("stop.fill", voice.speaking ? "Stop reading" : voice.uploading ? "Stop sending the file" : "Stop the request (Esc)", size: size, red: true) { voice.stopRun() } }
+    }
+    private func close(_ size: CGFloat) -> some View {
+        tool("xmark", voice.working ? "Close: Ghost goes on, and the ghost in the menu bar tells when the reply is there" : mic ? "Close, and stop listening" : "Close", size: size) { voice.putAway() }
     }
     private var sizeButton: some View {
-        Button { voice.mini.toggle() } label: { Image(systemName: voice.mini ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left").font(.system(size: voice.mini ? 9 : 11, weight: .semibold)).foregroundStyle(.primary)
-            .frame(width: voice.mini ? 22 : 28, height: voice.mini ? 22 : 28).background(Circle().fill(Color.primary.opacity(0.1))) }
-            .buttonStyle(.plain).help(voice.mini ? "Show the replies again" : "Make it small, without the replies").accessibilityLabel(voice.mini ? "Show the replies" : "Minimize")
+        tool(voice.mini ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left", voice.mini ? "Show the replies again" : "Make it small, without the replies", size: voice.mini ? 22 : 28) { voice.mini.toggle() }
     }
     /// The controls while it is minimized.
     private var small: some View {
@@ -300,10 +326,11 @@ struct VoiceBarView: View {
                 Text(s.text).font(.system(size: 11)).foregroundStyle(.primary).lineLimit(1).truncationMode(voice.speaking || voice.idle || !voice.note.isEmpty ? .tail : .head)
             }
             Spacer(minLength: 2)
-            sizeButton; stop(22)
+            if voice.idle, !voice.failed.isEmpty { tool("arrow.clockwise", "Try again", size: 22) { voice.again() } }
+            stop(22); sizeButton; close(22)
         }
         .padding(.horizontal, 9).frame(height: VoiceBarView.miniLine)
-        .contentShape(Rectangle()).onTapGesture { voice.mini = false }.help(voice.note.isEmpty ? "Click to show the replies again" : voice.note)
+        .contentShape(Rectangle()).onTapGesture { voice.mini = false }.help(!voice.note.isEmpty ? voice.note : !voice.failed.isEmpty ? voice.failed : "Click to show the replies again")
     }
     /// The controls: what Ghost does now, and the buttons.
     private var line: some View {
@@ -312,7 +339,7 @@ struct VoiceBarView: View {
             Orb(size: 44, ring: .red, progress: mic && !voice.speaking ? voice.left : nil)
             VStack(alignment: .leading, spacing: 3) {
                 Text(s.label).font(.system(size: 10, weight: .semibold)).foregroundStyle(s.color).lineLimit(1)
-                if voice.note.isEmpty {
+                if voice.note.isEmpty || voice.note == voice.failed && !voice.note.contains("System Settings") {
                     Text(s.text).font(.system(size: 14)).foregroundStyle(.primary).lineLimit(1).truncationMode(voice.speaking || voice.idle ? .tail : .head)
                 } else {                                              // a note is read whole: two lines, and smaller
                     Text(s.text).font(.system(size: 12)).foregroundStyle(.primary).lineLimit(2).minimumScaleFactor(0.8).fixedSize(horizontal: false, vertical: true)
@@ -324,17 +351,90 @@ struct VoiceBarView: View {
                 }
             }
             Spacer(minLength: 8)
-            if thinking { Thinking() } else if !voice.idle { Wave(levels: voice.trail, color: voice.speaking ? Look.accent : .primary) }
-            if canOpen { Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary).rotationEffect(.degrees(voice.open ? 180 : 0)).accessibilityHidden(true) }
+            if thinking { if !voice.open { Thinking() } } else if !voice.idle { Wave(levels: voice.trail, color: voice.speaking ? Look.accent : .primary) }
+            if canOpen, !voice.open { Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary).accessibilityHidden(true) }
             if voice.escOn { Text("esc").font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.secondary).padding(.horizontal, 5).padding(.vertical, 2)
                 .background(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Color.primary.opacity(0.25))).help("Esc stops this, from any app").accessibilityLabel("Escape stops this") }
-            if voice.open { sizeButton }
-            stop(28)
+            HStack(spacing: 8) {
+                stop(28)
+                if voice.open { tool(voice.pinned ? "pin.fill" : "pin", voice.pinned ? "It stays until you close it. Click to let it leave by itself" : "Keep it open until you close it", on: voice.pinned) { voice.pinned.toggle() }; sizeButton }
+                close(28)
+            }
         }
         .padding(.horizontal, 14).frame(minHeight: 68).padding(.vertical, voice.note.isEmpty ? 0 : 8)
         .contentShape(Rectangle()).onTapGesture { if canOpen { voice.open.toggle() } }
         .help(canOpen ? (voice.open ? "Click to close the written reply" : "Click to read the whole reply") : "")
         .accessibilityAddTraits(canOpen ? .isButton : [])
+    }
+    /// The last request has no whole reply. It stays until something else is asked.
+    private var broken: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Text(voice.failed).font(.system(size: 12)).lineLimit(3).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Spacer(minLength: 8)
+            Button { voice.again() } label: { Label("Try again", systemImage: "arrow.clockwise").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white).padding(.horizontal, 12).frame(height: 28).background(Capsule().fill(Look.accent)) }
+                .buttonStyle(.plain).help("Ask this again")
+        }.padding(.horizontal, 16).padding(.vertical, 8)
+    }
+    /// What goes along with the next message besides its words.
+    @ViewBuilder private var goes: some View {
+        if voice.along {
+            VStack(alignment: .leading, spacing: 4) {
+                if voice.carried != nil { along("viewfinder", "Your screen question and its answer", "") { voice.leaveOut() } }
+                ForEach(voice.tray.files.prefix(4)) { f in along("doc", f.name, f.error) { voice.tray.remove(f.id) } }
+                if voice.tray.files.count > 4 { Text("and \(voice.tray.files.count - 4) more").font(.system(size: 11)).foregroundStyle(.secondary) }
+            }.padding(.horizontal, voice.mini ? 10 : 16).padding(.top, 8).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+    private func along(_ icon: String, _ name: String, _ problem: String, _ out: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon).foregroundStyle(.secondary)
+            Text(name).lineLimit(1).truncationMode(.middle)
+            if !problem.isEmpty { Text(problem).foregroundStyle(.orange).lineLimit(1) }
+            Button(action: out) { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).foregroundStyle(.secondary).disabled(voice.uploading).help("Leave it out").accessibilityLabel("Leave out " + name)
+        }.font(.system(size: 11)).padding(.horizontal, 9).frame(height: 24).background(Capsule().fill(Color.primary.opacity(0.08)))
+    }
+    /// The place to type, large and small.
+    private var field: some View {
+        let empty = voice.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, mini = voice.mini, size: CGFloat = mini ? 22 : 28
+        return HStack(alignment: .bottom, spacing: mini ? 6 : 8) {
+            if !mini { tool("plus", "Add a file to the next message") { FileChat.choose { voice.attach($0); voice.focus() } }.disabled(voice.uploading) }
+            // (small, the eye is there only while it is lit: a picture never goes without a sign of it)
+            if !mini || voice.withScreen {
+                let fixed = voice.along
+                tool(voice.withScreen ? "eye.fill" : "eye.slash", fixed ? "A picture of the screen can not go with a file or an earlier answer" : voice.withScreen ? "Goes with a picture of your screen, and is not remembered. Click for an ordinary message" : "An ordinary message. Click to send a picture of your screen with it",
+                     size: size, on: voice.withScreen) { voice.look(!voice.withScreen) }.disabled(fixed).opacity(fixed ? 0.4 : 1)
+            }
+            TextField(voice.withScreen ? "Ask about your screen" : voice.working ? "Add something, or ask the next question" : "Type a message", text: $voice.draft, axis: .vertical)
+                .textFieldStyle(.plain).font(.system(size: mini ? 12 : 14)).lineLimit(1...(mini ? 3 : 5)).focused($typing).padding(.vertical, mini ? 3 : 5).disabled(voice.uploading).accessibilityLabel("Message")
+                .onKeyPress(keys: [.return], phases: .down) { k in
+                    guard k.modifiers.contains(.shift) else { return .ignored }
+                    NSApp.sendAction(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), to: nil, from: nil)
+                    return .handled
+                }
+                .onSubmit { voice.type() }
+            tool(mic ? "stop.fill" : "mic.fill", mic ? "Stop listening" : voice.withScreen ? "Say your question about the screen" : "Say it: a pause sends it", size: size, red: mic) { voice.speakHere() }
+            tool("arrow.up", "Send (Return)", size: size, on: !empty) { voice.type() }.disabled(empty || voice.uploading)
+        }
+        .padding(.leading, mini ? 12 : 14).padding(.trailing, mini ? 9 : 14).padding(.vertical, mini ? 7 : 8).contentShape(Rectangle())
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { voice.fieldAt = $0 }
+        .onDisappear { voice.fieldAt = .zero }
+        .onChange(of: voice.askFocus) { typing = true }
+        .onAppear { if voice.wantsKeys { typing = true } }
+        .onChange(of: typing) { if typing { voice.wantsKeys = false } }
+    }
+    private var footer: some View {
+        func word(_ t: String, _ icon: String, _ help: String, hot: Bool = false, _ act: @escaping () -> Void) -> some View {
+            Button(action: act) { Label(t, systemImage: icon).font(.system(size: 11, weight: hot ? .semibold : .regular)).contentShape(Rectangle()) }.buttonStyle(.plain).foregroundStyle(hot ? Look.light : .secondary).help(help)
+        }
+        return HStack(spacing: 16) {
+            word("New", "square.and.pencil", "Start a new conversation, here and on the dashboard. The old one is kept") { voice.newConversation(); voice.focus() }
+            word("Clear", "eraser", voice.working ? "Not while Ghost works on a request" : "Clears this window. Ghost still remembers the conversation") { voice.clearScreen() }.disabled(voice.working).opacity(voice.working ? 0.4 : 1)
+            if voice.seeing, !voice.working, !voice.answer.isEmpty, voice.carried == nil { word("Continue in chat", "arrow.turn.down.right", "Your next message takes this question and its answer along, and Ghost remembers them from then on", hot: true) { voice.carry() } }
+            else { word("Open in Chat", "bubble.left.and.bubble.right", "The whole conversation, in its own window") { voice.onCloud() } }
+            Spacer()
+            Kept(secret: voice.withScreen)
+        }.padding(.horizontal, 16).padding(.vertical, 7)
     }
     var body: some View {
         let radius: CGFloat = voice.mini ? 16 : voice.open ? 24 : 34
@@ -343,48 +443,24 @@ struct VoiceBarView: View {
             if voice.mini { small } else { line }
             if voice.open, let cloud = voice.cloud {
                 Divider()
-                PageView(page: cloud, bottom: voice.mini ? radius : 0).frame(height: VoiceBarView.cloudTall(voice)).help("Click for the whole conversation, drag to move the window")
-                    .accessibilityElement().accessibilityLabel("Ghost's cloud").accessibilityAddTraits(.isButton).accessibilityAction { voice.onCloud() }
+                PageView(page: cloud, bottom: 0).frame(height: VoiceBarView.cloudTall(voice)).help(voice.mini ? "Click to show the replies again, drag to move the window" : "Click for the whole conversation, drag to move the window")
+                    .accessibilityElement().accessibilityLabel("Ghost's cloud").accessibilityAddTraits(.isButton).accessibilityAction { voice.cloudClicked() }
             }
           }
           .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { voice.gripAt = $0 }
             if voice.open, !voice.mini {
                 Divider().onAppear { voice.onOpen() }
                 if let page = voice.page, !voice.seeing { PageView(page: page).frame(height: min(VoiceBarView.pageMost(voice.room, cloud: voice.cloud != nil), max(60, voice.pageTall))) } else { written }
-                Divider()
-                HStack(alignment: .bottom, spacing: 8) {
-                    Button { voice.withScreen.toggle() } label: { Image(systemName: voice.withScreen ? "eye.fill" : "eye.slash") }.buttonStyle(RoundButton(filled: voice.withScreen))
-                        .help(voice.withScreen ? "Goes with a picture of your screen, and is not remembered. Click for an ordinary message" : "An ordinary message. Click to send a picture of your screen with it")
-                        .accessibilityLabel(voice.withScreen ? "With a picture of the screen" : "Without a picture of the screen")
-                    TextField(voice.withScreen ? "Ask about your screen" : "Type a message", text: $voice.draft, axis: .vertical)
-                        .textFieldStyle(.plain).font(.system(size: 14)).lineLimit(1...5).focused($typing).padding(.vertical, 5).accessibilityLabel("Message")
-                        .onKeyPress(keys: [.return], phases: .down) { k in
-                            guard k.modifiers.contains(.shift) else { return .ignored }
-                            NSApp.sendAction(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), to: nil, from: nil)
-                            return .handled
-                        }
-                        .onSubmit { voice.type() }
-                    let empty = voice.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    Button { voice.type() } label: { Image(systemName: "arrow.up") }.buttonStyle(RoundButton(filled: !empty)).disabled(empty).help("Send (Return)").accessibilityLabel("Send")
-                }
-                .padding(.horizontal, 14).padding(.vertical, 8).contentShape(Rectangle())
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { voice.fieldAt = $0 }
-                .onDisappear { voice.fieldAt = .zero }
-                .onChange(of: voice.askFocus) { typing = true }
-                .onAppear { if voice.wantsKeys { typing = true } }
-                .onChange(of: typing) { if typing { voice.wantsKeys = false } }
-                if !voice.answer.isEmpty || !voice.said.isEmpty || voice.page != nil && !voice.seeing && voice.pageTall > 0 {
-                    Divider()
-                    HStack(spacing: 14) {
-                        if !voice.answer.isEmpty { CopyButton(text: voice.answer, label: "Copy reply") }
-                        Button { voice.clearScreen() } label: { Label("Clear", systemImage: "eraser").font(.system(size: 11)) }
-                            .buttonStyle(.plain).foregroundStyle(.secondary).disabled(voice.working).opacity(voice.working ? 0.4 : 1)
-                            .help(voice.working ? "Not while Ghost works on a request" : "Clears this window. Ghost still remembers the conversation").accessibilityLabel("Clear the window")
-                        Spacer(); Text(voice.seeing ? "About your screen: not kept in the conversation" : voice.answer.isEmpty ? "" : "Kept in this conversation on the dashboard").font(.system(size: 10)).foregroundStyle(.secondary)
-                    }.padding(.horizontal, 16).padding(.vertical, 8)
-                }
+                if voice.idle, !voice.failed.isEmpty { broken }
             }
+            if voice.open {
+                Divider()
+                goes
+                field
+            }
+            if voice.open, !voice.mini { Divider(); footer }
         }
+        .dropDestination(for: URL.self) { urls, _ in let f = urls.filter(\.isFileURL); if voice.open, !f.isEmpty { voice.attach(f) }; return voice.open && !f.isEmpty }
         .environment(\.reply, ReplyWorld(session: voice.session, enlarge: { voice.enlarge($0) }, say: { voice.say($0) }))
         .frame(width: voice.mini ? VoiceBarView.miniWide : 560).surface(radius)
         .overlay { if thinking { Glow(radius: radius) } }
@@ -394,7 +470,7 @@ struct VoiceBarView: View {
     static let margin: CGFloat = 16
     /// The cloud takes what a full reply leaves free of the screen, and the reply gives way where that is too little for both.
     static func cloudTall(_ room: CGFloat) -> CGFloat { min(300, max(160, room - 720)) }
-    static let miniWide: CGFloat = 230, miniLine: CGFloat = 42, miniCloud: CGFloat = 140
+    static let miniWide: CGFloat = 250, miniField: CGFloat = 36, miniLine: CGFloat = 42, miniCloud: CGFloat = 140
     /// As it is now; 0 without it.
     static func cloudTall(_ v: Voice) -> CGFloat { !v.open || v.cloud == nil ? 0 : v.mini ? miniCloud : cloudTall(v.room) }
     static func pageMost(_ room: CGFloat, cloud: Bool) -> CGFloat { min(520, max(160, room - 200 - (cloud ? cloudTall(room) : 0))) }

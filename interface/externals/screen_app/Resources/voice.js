@@ -143,12 +143,12 @@ function createVoice(host) {
      *  wanted instead, as after "stop" said over it. Whatever the agent works on goes on. */
     interrupt() { if (!host.speaking()) return; if (C.asleep()) cutIn = true; chat = false; host.silence(); host.hush(); host.changed(); },
     /** Typed under the reply. eyes: with a picture of the screen, as the button beside the field says; the opening always
-     *  is. Nothing is listened to after it: who types does not talk. False: only the opening was typed, the question is missing. */
-    typed(t, eyes) {
+     *  is. plain: something goes along that is no matter for a picture (a file, an earlier answer), so never with one. Nothing is listened to after it: who types does not talk. False: only the opening was typed, the question is missing. */
+    typed(t, eyes, plain) {
       const own = afterWake(t); if (own !== null && looksAt(own)) t = own;
-      if (onlyLooks(t)) return false;
+      if (!plain && onlyLooks(t)) return false;
       if (C.left() != null) C.close(false);      // the time to answer by voice is over
-      eyes = !!eyes || looksAt(t); look = eyes; phrase = wants = chat = false; armed = 0;
+      eyes = !plain && (!!eyes || looksAt(t)); look = eyes; phrase = wants = chat = false; armed = 0;
       const working = host.working(); host.mute(); host.hush();
       if (working) host.add(t, eyes); else host.send(t, eyes);
       return true;

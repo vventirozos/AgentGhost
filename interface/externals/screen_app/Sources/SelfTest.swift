@@ -390,6 +390,46 @@ enum SelfTest {
                     check("the conversation goes on, and only what is said now is sent: the agent has the rest", id(before) != "?" && id(after) == id(before) && after?.body.contains("blue door") == false && after?.body.contains("What now?") == true && v.past.isEmpty)
                     check("Clear does nothing while a request runs", kept)
                 }
+                // the window put away, a request that failed, files and a screen answer that go along
+                do {
+                    func chats() -> [FakeAgent.Asked] { fake.seen("POST /api/chat ").filter { !$0.head.lowercased().contains("x-ghost-screen: 1") } }
+                    func type(_ q: String) { v.withScreen = false; v.draft = q; v.type() }
+                    var news = 0; v.onUnread = { news += 1 }
+                    v.show(); let pinned = v.pinned; let c0 = fake.seen("cancel").count
+                    type("take-it-slowly"); await settle { v.answer.contains("First") }; v.putAway()
+                    let gone = !v.open && !v.active && v.working && !v.escOn; await rest(); try? await Task.sleep(for: .milliseconds(200))
+                    check("closed while Ghost works, the request goes on and Esc is given back", pinned && gone && v.answer.contains("Then there is") && fake.seen("cancel").count == c0)
+                    check("its reply marks the ghost and opens nothing", news == 1 && !v.active && !v.open && !v.away)
+                    v.show(); check("opened again, the reply is there", v.open && v.answer.contains("Then there is") && v.pinned)
+                    type("take-it-slowly"); await settle { v.answer.contains("First") }; v.stopNow(); if v.working { v.stopNow() }; check("Stop ends the reading, then the request, and leaves the window", !v.working && v.open)
+                    v.open = false; type("cut-me-off now"); await rest()
+                    let n = chats().count; check("a request that failed stays in the window, to be asked again", !v.failed.isEmpty && v.open && v.said == "cut-me-off now")
+                    v.again(); let cleared = v.failed.isEmpty; await rest(); check("asked again, it is the same question", cleared && chats().count == n + 1 && chats().last?.body.contains("\"cut-me-off now\"") == true && v.past.allSatisfy { $0.said != "cut-me-off now" || !$0.answer.isEmpty })
+                    type("All is well"); await rest(); check("and the next one that works takes the sign away", v.failed.isEmpty); let m = chats().count; v.again(); check("a request that worked is not asked again", chats().count == m && !v.working)
+                    // files
+                    let f = FileManager.default.temporaryDirectory.appendingPathComponent("ghost-attach-\(UUID().uuidString).txt"); try? Data("berth 7".utf8).write(to: f); defer { try? FileManager.default.removeItem(at: f) }
+                    v.withScreen = true; v.attach([f]); let eye = v.withScreen; fake.full = true; v.draft = "What is in it?"; v.type(); await settle { !v.uploading }
+                    check("a file that can not be sent: nothing is asked, and the words stay", !eye && chats().count == m && v.draft == "What is in it?" && v.tray.files.first?.error.isEmpty == false && !v.working)
+                    fake.full = false; v.type(); await settle { chats().count > m }; await rest()
+                    check("a file goes up first, and the question names it", chats().last?.body.contains("File just uploaded to the sandbox: stored-2.txt") == true && chats().last?.body.contains("What is in it?") == true && v.tray.files.isEmpty && v.draft.isEmpty)
+                    // a picture never goes with a file, however it came about
+                    v.attach([f]); let w1 = taken; v.look(true); let refused = !v.withScreen
+                    v.draft = "look at my screen, and compare"; v.type(); await settle { chats().last?.body.contains("and compare") == true }; await rest()
+                    check("with a file no picture is taken, whatever is typed", refused && taken == w1 && !v.seeing && chats().last?.body.contains("stored-2.txt") == true)
+                    // closed, then something else
+                    type("take-it-slowly"); await settle { v.answer.contains("First") }; v.putAway(); type("and this"); check("something new after closing shows the window part again", !v.away && v.active); await rest()
+                    type("take-it-slowly"); await settle { v.answer.contains("First") }; v.putAway(); v.esc(); let on = v.working; v.show(); check("Esc does not stop what a closed window hides, and opening shows it", on && !v.away && v.active); await rest(); v.open = false
+                    var seen = 0; v.onSeen = { seen += 1 }; v.open = true; check("opening is what takes the mark away", seen == 1); v.onSeen = {}
+                    // the private answer, continued
+                    let m2 = chats().count; v.withScreen = true; v.draft = "what is this error"; v.type(); await rest(); let t = chats().count, a = v.answer
+                    check("an answer about the screen was not sent to the conversation", v.seeing && !a.isEmpty && t == m2)
+                    v.carry(); check("continuing it sends nothing by itself", chats().count == t && v.carried?.answer == a && !v.withScreen)
+                    v.draft = "How do I fix it?"; v.type(); await rest(); let b = chats().last?.body ?? ""
+                    check("the next message takes the question and the answer along, once", chats().count == t + 1 && b.contains("what is this error") && b.contains(a) && b.contains("How do I fix it?") && v.carried == nil)
+                    v.open = true; v.readAloud("One."); check("reading something else aloud leaves the window open", v.open); v.stopNow()
+                    v.attach([f]); v.newConversation(); check("New leaves the window open, and nothing waits in it", v.open && v.tray.files.isEmpty && v.carried == nil && v.failed.isEmpty); await rest()
+                    v.onUnread = {}; v.open = false; fake.forget("/api/upload"); try? await Task.sleep(for: .milliseconds(400))      // (New is on its way to the others)
+                }
                 // one conversation for all windows
                 do {
                     func id(_ a: FakeAgent.Asked?) -> String { ((a.flatMap { try? JSONSerialization.jsonObject(with: Data($0.body.utf8)) }) as? [String: Any])?["session_id"] as? String ?? "?" }
@@ -627,6 +667,13 @@ enum SelfTest {
         check("Esc is Ghost's while it listens, ends the listening, and nothing is sent", listening && heldThen == [true] && el.state == .waiting && held == [true, false]
               && el.trace?.contains { $0.hasPrefix("send") } == false)
         Settings.keyForCheck = was.0; Settings.dashboard = was.1
+        check("the keys for the reply window are all different", Set(Settings.replyKeys.map { "\($0.code)/\($0.mods)" }).count == Settings.replyKeys.count && !Settings.talkKeys.contains { t in Settings.replyKeys.contains { $0.code == t.code && $0.mods == t.mods } })
+        check("a long reply stays as long as it takes to read", Voice.stays("Short") == 45 && Voice.stays(String(repeating: "a", count: 3000)) == 300 && Voice.stays(String(repeating: "a", count: 99_999)) == 600)
+        do {
+            let a = App(), m = a.mainMenu(), all = m.items.flatMap { $0.submenu?.items ?? [] }; func key(_ k: String) -> String { all.first { $0.keyEquivalent == k }?.title ?? "-" }
+            check("the menu bar has what every app has", m.items.map { $0.submenu?.title } == ["Ghost AI", "File", "Edit", "Window"] && key("q") == "Quit Ghost AI" && key(",") == "Settings…" && key("h") == "Hide Ghost AI" && key("m") == "Minimize" && key("w") == "Close" && key("v") == "Paste" && NSApp.windowsMenu === m.items.last?.submenu)
+            check("⌘Q from a box without the menu bar does not quit", all.first { $0.keyEquivalent == "q" }.map { !a.validateMenuItem($0) } == true && all.first { $0.keyEquivalent == "," }.map { a.validateMenuItem($0) } == true)
+        }
         check("the keys to talk are all different", Set(Settings.talkKeys.map { "\($0.code)/\($0.mods)" }).count == Settings.talkKeys.count)
         // the dashboard's listening rules, in this app: frames in, a request out
         var asked: [String] = [], notes: [String] = []
@@ -945,16 +992,16 @@ enum SelfTest {
         check("the order: controls, cloud, replies", { let c = v.cloud!.web.convert(v.cloud!.web.bounds, to: nil), top = kb.frame.height - c.maxY; return top > v.gripAt.minY + 60 && kb.frame.height - c.minY < v.fieldAt.minY }())
         // small
         v.mini = true; await wait(300); let web = v.cloud?.web
-        check("minimized, only the controls and the cloud are left", kb.frame.width == VoiceBarView.miniWide + 32 && abs(kb.frame.height - VoiceBarView.miniLine - VoiceBarView.miniCloud - 33) < 2 && v.fieldAt == .zero && web?.window === kb && web?.frame.height == VoiceBarView.miniCloud)
+        check("minimized, only the controls, the cloud and the field are left", kb.frame.width == VoiceBarView.miniWide + 32 && abs(kb.frame.height - VoiceBarView.miniLine - VoiceBarView.miniCloud - VoiceBarView.miniField - 34) < 2 && abs(v.fieldAt.height - VoiceBarView.miniField) < 1 && web?.window === kb && web?.frame.height == VoiceBarView.miniCloud)
         let tiny = await drag(v.gripAt.midX, v.gripAt.maxY - 40, by: far), head = await drag(v.gripAt.minX + 60, v.gripAt.minY + 20, by: far)
         check("it is dragged too, by both", tiny == far && head == far && v.mini && clouds == 1)
         v.newConversation(); check("a new conversation leaves it in its corner", v.open && v.mini); v.pose(.off, said: "When?", reply: "At nine.")
         _ = await drag(v.gripAt.maxX - 9 - 22 - 7 - 11, v.gripAt.minY + 21, by: .zero); await wait(200); check("its button brings the replies back", v.open && !v.mini && kb.frame.width == 592 && v.fieldAt != .zero)
-        _ = await drag(v.gripAt.maxX - 14 - 28 - 14 - 14, v.gripAt.minY + 34, by: .zero); await wait(200); check("and the other one makes it small", v.open && v.mini)
+        _ = await drag(v.gripAt.maxX - 14 - 28 - 8 - 14, v.gripAt.minY + 34, by: .zero); await wait(200); check("and the other one makes it small", v.open && v.mini)
         v.open = false; let shutMini = !v.mini; v.mini = true; check("closed, it is not minimized any more, and a closed one can't be", shutMini && !v.mini)
         v.open = true; await wait(300)
-        let desk = NSRect(x: 0, y: 40, width: 1500, height: 860), nook = BarPanel.nook(desk, cloud: true), lower = BarPanel.corner(nook, size: NSSize(width: 262, height: 215), in: [desk])
-        check("its first place is the lower right corner", lower.x + 262 - 16 == desk.maxX - 12 && lower.y - 215 + 16 == desk.minY + 12)
+        let desk = NSRect(x: 0, y: 40, width: 1500, height: 860), nook = BarPanel.nook(desk, cloud: true), lower = BarPanel.corner(nook, size: NSSize(width: 282, height: 252), in: [desk])
+        check("its first place is the lower right corner", lower.x + 282 - 16 == desk.maxX - 12 && lower.y - 252 + 16 == desk.minY + 12)
         _ = await drag(v.gripAt.midX, v.gripAt.minY + 30, by: .zero); let hid = !v.open && v.cloud?.web.window == nil; check("closed by a click on the line, the cloud is hidden too", hid); if !hid { print("       open:", v.open, "in a window:", v.cloud?.web.window != nil, v.gripAt) }
         v.cloud?.end(); v.cloud = nil; kb.close()
         let one = [NSRect(x: 0, y: 0, width: 1500, height: 900)], big = NSSize(width: 592, height: 700)
@@ -1048,8 +1095,8 @@ enum SelfTest {
         let old = pages.shows
         v.newConversation()
         check("New in the voice part moves the chat window", await until(chat, "!document.querySelector('#log .msg')", 15)); check("to another one", pages.shows != old)
-        let away = !v.open; bar.setFrameOrigin(NSPoint(x: 80, y: 200)); bar.orderFrontRegardless(); v.show()
-        check("New closes the voice window; opened again, its cloud has moved too", await until(small, "!document.querySelector('#log .msg')", 15) && away)
+        let stayed = v.open; bar.setFrameOrigin(NSPoint(x: 80, y: 200)); bar.orderFrontRegardless(); v.show()
+        check("New leaves the voice window open, and its cloud has moved too", await until(small, "!document.querySelector('#log .msg')", 15) && stayed)
         try? await Task.sleep(for: .seconds(1)); print("       again:", await js(small, "sessionStorage.getItem('ghost_dash_session')") == pages.shows, small.web.window === bar)
         // minimized, the reply's page is hidden and behind: it must not hold the cloud back
         v.mini = true; try? await Task.sleep(for: .seconds(1)); await picture(small, "cloud-mini"); let one = pages.shows; v.newConversation()
@@ -1172,10 +1219,12 @@ enum SelfTest {
         voice.pose(.waiting, working: true, said: "Look at my screen, what is this error?", looks: "Looking at Safari")
         picture(VoiceBarView(voice: voice), "bar-looking")
         voice.pose(.off, said: "Look at my screen, what is this error?", reply: "The certificate of this page ran out yesterday.", looks: ""); voice.open = true
-        picture(VoiceBarView(voice: voice), "bar-looked"); voice.open = false
+        picture(VoiceBarView(voice: voice), "bar-looked"); voice.carry(); picture(VoiceBarView(voice: voice), "bar-carry"); voice.leaveOut()
+        voice.pose(.off, said: "What time does the ferry leave tomorrow?"); voice.break_("The agent did not answer."); picture(VoiceBarView(voice: voice), "bar-failed"); voice.break_("")
+        voice.pose(.waiting, working: true, said: "What time does the ferry leave tomorrow?"); picture(VoiceBarView(voice: voice), "bar-open-working"); voice.open = false
         voice.pose(.off, said: "What time does the ferry leave tomorrow?", reply: "The ferry leaves at **9:40** tomorrow, from pier two.\n\n- Tickets: at the kiosk, from 8:30\n- The 11:15 does not run on Sundays\n\nShall I set a reminder?")
         voice.open = true
-        picture(VoiceBarView(voice: voice), "bar-open"); voice.mini = true; picture(VoiceBarView(voice: voice), "bar-mini")
+        voice.pinned = true; picture(VoiceBarView(voice: voice), "bar-open"); voice.carry(); voice.mini = true; picture(VoiceBarView(voice: voice), "bar-mini")
         voice.open = false
         voice.pose(.off); voice.note = "Ghost AI may not use the microphone. Switch it on in System Settings → Privacy & Security → Microphone."
         picture(VoiceBarView(voice: voice), "bar-note")
@@ -1216,6 +1265,8 @@ final class FakeAgent: @unchecked Sendable {
     func stop() { close(fd) }
     /// The requests whose first line contains this.
     func seen(_ part: String) -> [Asked] { lock.lock(); defer { lock.unlock() }; return asked.filter { $0.line.contains(part) } }
+
+    func forget(_ part: String) { lock.lock(); asked.removeAll { $0.line.contains(part) }; lock.unlock() }
 
     /// A tenth of a second of nothing, as the speech service sends it.
     static let wav: Data = {

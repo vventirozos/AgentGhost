@@ -65784,3 +65784,15 @@ Operator: "proceed with 1-3", then "plan is to retire the current sentiment mode
 - **Order:** controls, cloud, replies. **Minimized:** controls and cloud, 230 × 183 points, with a place of its own (first the lower right corner); New leaves it there, closing ends it.
 - **The cloud follows the live conversation by itself while minimized:** the reply's page is hidden then, and its old conversation would have pulled the cloud back after New.
 - A reply with a picture does not open the small window: its first line shows in the controls.
+
+## §5CI — Mac app 0.9: the reply window as the main place to ask (operator 2027-01-02: "evaluate all the UI/UX … look for missing controls, usecase gaps, UI optimizations, uniformity, and application flow", then "show me the pictures of the new reply window first", then "proceed")
+
+- **The evaluation:** five places to ask, each with its own controls, memory rules and window behaviour. Six faults: no real menu bar while the chat window is open; "Read aloud" in a box closed the reply window; no Try again in the reply window; a long reply left after 45 s; the red dot did not say where the answer waits; a dark page in a light window. All six are fixed here.
+- **The reply window:** own key (⌃⌥G), New, microphone, files, Open in Chat, pin, Close apart from Stop, a field in the small window too. Pictures were shown before building, drawn with the app's own views.
+- **Close is not Stop** (`putAway`, `away`): while a request runs unseen, Esc goes back to the other apps; a hidden window must not take a key and cancel something nobody sees.
+- **Continue in chat** quotes the private question and answer inside the next message. Sending them as earlier messages does not work: the agent's merge drops assistant messages it did not write. So nothing is kept until the owner sends something.
+- **The reader who did not write it** found 13 faults, all by reading; 12 fixed. The worst were about what goes where: a file beside a lit eye went out with a picture of the screen, and words spoken while the eye was switched went the way the old sign said. Now `typed(…, plain)` in `voice.js` can never take a picture, and switching the eye ends the listening. Also: Esc cancelled a request behind a closed window; things were read aloud after Close; a queued message could be taken for a dictated one.
+- **Left:** when a request fails while another message waits, the waiting one goes out at once, and the failed one has its note but no Try again.
+- **Checks:** self-test, real windows, and deliberate mistakes in the new rules (each has to fail the check written for it). The fixes after the reader had tests, but no second look by a reader.
+- **Trap:** two shell loops that wait with `pgrep -f NAME` see each other's command line and wait for ever.
+- **Open, from the evaluation:** one set of colours and badges in all boxes, the panel's layout (Cloud is a switch, Mark an area is hidden in the … menu), Settings in groups, Reduce Motion for the glow, pasted pictures, files from the Finder's menu, a macOS notification for long requests, the boxes' fixed height and place.

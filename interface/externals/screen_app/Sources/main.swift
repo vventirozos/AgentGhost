@@ -49,7 +49,7 @@ class BarPanel: NSPanel {
     }
     /// What it takes from the voice part to be dragged and clicked.
     func hold(_ v: Voice) {
-        grip = { [weak v] in v?.gripAt ?? .zero }; onCloud = { [weak v] in v?.onCloud() }
+        grip = { [weak v] in v?.gripAt ?? .zero }; onCloud = { [weak v] in v?.cloudClicked() }
         cloud = { [weak v] in v.map { VoiceBarView.cloudTall($0) } ?? 0 }
     }
     /// The screen a place (the middle of the top edge) is on; nil when that screen is not there any more.
@@ -57,7 +57,7 @@ class BarPanel: NSPanel {
     /// The upper left corner for that place. A window that grew too long for it goes up, as far as the screen allows, and comes back when it is small again.
     /// Where a minimized window goes that was never dragged: the lower right corner.
     static func nook(_ v: NSRect, cloud: Bool) -> NSPoint {
-        NSPoint(x: v.maxX - 12 - VoiceBarView.miniWide / 2, y: v.minY + 12 + VoiceBarView.miniLine + (cloud ? VoiceBarView.miniCloud + 1 : 0) + VoiceBarView.margin)
+        NSPoint(x: v.maxX - 12 - VoiceBarView.miniWide / 2, y: v.minY + 12 + VoiceBarView.miniLine + VoiceBarView.miniField + 1 + (cloud ? VoiceBarView.miniCloud + 1 : 0) + VoiceBarView.margin)
     }
     static func corner(_ top: NSPoint, size: NSSize, in screens: [NSRect]) -> NSPoint {
         var y = top.y; let m = VoiceBarView.margin
@@ -109,7 +109,7 @@ final class AskPanel: NSPanel {
 }
 
 @MainActor
-final class App: NSObject, NSApplicationDelegate {
+final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     let watcher = Watcher()
     lazy var chat = Chat(watcher: watcher)
     lazy var eyes = Chat(watcher: watcher)          // what is asked about the screen by voice: a conversation of its own
@@ -122,6 +122,8 @@ final class App: NSObject, NSApplicationDelegate {
     private lazy var pages = Pages(voice: voice)
     private var talkHotkey: EventHotKeyRef?
     private var talkKeyWorks = false
+    private var replyHotkey: EventHotKeyRef?
+    private var replyKeyWorks = false
     private var panel: AskPanel!
     private let large = LargeWindow()
     private let pointer = Pointer()
@@ -133,7 +135,8 @@ final class App: NSObject, NSApplicationDelegate {
     private var hotkey: EventHotKeyRef?
     private var hotkeyWorks = false
     private let picker = AreaPicker()
-    private var unread = false                      // an answer came while the box was closed
+    private var unread: Set<Box> = []               // where an answer came while its window was closed
+    enum Box { case screen, file, reply }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         Importer.run()
@@ -153,7 +156,7 @@ final class App: NSObject, NSApplicationDelegate {
         chat.settings = { [weak self] in self?.openSettings() }
         chat.permission = { [weak self] in self?.permission() }
         chat.selectArea = { [weak self] in self?.selectArea() }
-        chat.answered = { [weak self] in guard let self, !self.panel.isVisible else { return }; self.unread = true; self.icon() }
+        chat.answered = { [weak self] in guard let self, !self.panel.isVisible else { return }; self.unread.insert(.screen); self.icon() }
         panel.title = "Ghost AI"
         chat.voice = voice
         large.slide = { [weak self] w, x in self?.slide(w, to: x) }
@@ -165,13 +168,17 @@ final class App: NSObject, NSApplicationDelegate {
         voice.enlarge = { [weak self] p in self.map { $0.large.show(p, from: $0.bar, inset: VoiceBarView.margin) } }
         files.enlarge = { [weak self] p in self.map { $0.large.show(p, from: $0.filePanel) } }
         voice.sight = { Settings.wholeScreen ? "Looking at the screen" : Watcher.front().map { "Looking at \($0.app)" } ?? "Looking at the screen" }
-        eyes.pointAt = { [weak self] e, _ in self?.pointAside(e) }
+        eyes.pointAt = { [weak self] e, _ in if let self, !self.voice.away { self.pointAside(e) } }
         eyes.worksOn = { [weak self] in self?.voice.say(Chat.notStopped) }
         eyes.unpoint = { [weak self] in self?.pointing += 1; self?.pointer.hide() }
         voice.unpoint = { [weak self] in self?.eyes.unpoint() }
         chat.unpoint = { [weak self] in self?.pointing += 1; self?.pointer.hide() }
         chat.closeEnlarged = { [weak self] in self?.large.putAway() }
-        NSApp.mainMenu = editMenu()
+        voice.onSeen = { [weak self] in guard let self, self.unread.remove(.reply) != nil else { return }; self.icon() }
+        voice.onFocus = { [weak self] in if let b = self?.bar, b.isVisible { b.makeKey() } }
+        for p in [panel, filePanel, popover, bar] as [NSPanel] { p.canHide = false }      // ⌘H is for the chat window: Ghost stays within reach
+        voice.onUnread = { [weak self] in self?.unread.insert(.reply); self?.icon() }
+        NSApp.mainMenu = mainMenu()
         NSApp.servicesProvider = self; NSUpdateDynamicServices()
         registerHotkey()
         watcher.start()
@@ -200,10 +207,7 @@ final class App: NSObject, NSApplicationDelegate {
         host.sizingOptions = .preferredContentSize
         popover.contentViewController = host
         shell.ask = { [weak self] in self?.toggle() }
-        shell.reply = { [weak self] in
-            self?.voice.show()
-            DispatchQueue.main.async { if let b = self?.bar, b.isVisible { b.makeKey() } }      // (after the panel is gone: it had the keyboard)
-        }
+        shell.reply = { [weak self] in self?.openReply() }
         shell.files = { [weak self] in self?.showFiles() }
         shell.area = { [weak self] in self?.selectArea() }
         shell.dashboard = { [weak self] in self?.pages.openChat() }
@@ -225,6 +229,8 @@ final class App: NSObject, NSApplicationDelegate {
     private func fillShell() {
         shell.askKey = hotkeyWorks ? Settings.hotKeys[Settings.hotKey].name : ""
         shell.talkKey = talkKeyWorks ? Settings.talkKeys[Settings.talkKey].name : ""
+        shell.replyKey = replyKeyWorks ? Settings.replyKeys[Settings.replyKey].name : ""
+        shell.unread = unread
         shell.inScreenshots = panel.inScreenshots
         shell.allowed = CGPreflightScreenCaptureAccess()
         shell.front = Watcher.front().flatMap { f in Settings.builtInHidden.contains(f.bundle) ? nil : (f.app, f.bundle, Settings.userHidden.contains(f.bundle)) }
@@ -252,7 +258,7 @@ final class App: NSObject, NSApplicationDelegate {
         files.voice = voice
         files.close = { [weak self] in self?.filePanel.close() }
         files.settings = { [weak self] in self?.openSettings() }
-        files.answered = { [weak self] in guard let self, !self.filePanel.isVisible else { return }; self.unread = true; self.icon() }
+        files.answered = { [weak self] in guard let self, !self.filePanel.isVisible else { return }; self.unread.insert(.file); self.icon() }
         guard let b = item.button else { return }
         let mouthful = DropView(frame: b.bounds)
         mouthful.autoresizingMask = [.width, .height]
@@ -276,7 +282,7 @@ final class App: NSObject, NSApplicationDelegate {
         showFiles()
     }
     func showFiles() {
-        unread = false; icon()
+        unread.remove(.file); icon()
         if !filePanel.isVisible, let s = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
             let f = s.visibleFrame
             files.tallest = min(760, (f.height * 0.8).rounded())
@@ -317,7 +323,7 @@ final class App: NSObject, NSApplicationDelegate {
         bar.isOpaque = false; bar.backgroundColor = .clear; bar.hasShadow = true
         bar.level = .statusBar; bar.hidesOnDeactivate = false; bar.isReleasedWhenClosed = false
         bar.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]; bar.sharingType = .none
-        bar.title = "Ghost AI voice"
+        bar.title = "Ghost AI voice"; bar.appearance = NSAppearance(named: .darkAqua)       // as the page in it, which is always dark
         let host = NSHostingController(rootView: VoiceBarView(voice: voice))
         host.sizingOptions = .preferredContentSize
         bar.contentViewController = host
@@ -350,23 +356,40 @@ final class App: NSObject, NSApplicationDelegate {
 
     // MARK: the chat window
 
-    /// Never shown (the app has no menu of its own), but ⌘V, ⌘C and ⌘A reach a text field only through one.
-    private func editMenu() -> NSMenu {
+    /// The reply window, ready to be typed in. Its key again, from inside it, closes it.
+    private func openReply(byKey: Bool = false) {
+        if byKey, voice.open, bar.isKeyWindow { voice.putAway(); return }
+        if byKey, voice.open, bar.isVisible { voice.focus() } else { voice.show() }
+        DispatchQueue.main.async { [weak self] in if let b = self?.bar, b.isVisible { b.makeKey() } }      // (after the panel is gone: it had the keyboard)
+    }
+
+    /// Shown while the chat window is open: only then the app has a Dock icon and a menu bar. ⌘V, ⌘C and ⌘A reach a text field only through it, always.
+    func mainMenu() -> NSMenu {
+        func menu(_ t: String, _ items: [NSMenuItem]) -> NSMenuItem { let m = NSMenu(title: t), i = NSMenuItem(); items.forEach(m.addItem); i.submenu = m; return i }
+        func item(_ t: String, _ a: Selector, _ k: String = "", mine: Bool = false) -> NSMenuItem { let i = NSMenuItem(title: t, action: a, keyEquivalent: k); if mine { i.target = self }; return i }
+        let window = menu("Window", [item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"), item("Zoom", #selector(NSWindow.performZoom(_:)))]), bar = NSMenu()
+        [menu("Ghost AI", [item("About Ghost AI", #selector(about), mine: true), .separator(), item("Settings…", #selector(openSettings), ",", mine: true), .separator(),
+                           item("Hide Ghost AI", #selector(hideApp), "h", mine: true), .separator(), item("Quit Ghost AI", #selector(quit), "q", mine: true)]),
+         menu("File", [item("Close", #selector(NSWindow.performClose(_:)), "w")]), editMenu(), window].forEach(bar.addItem)
+        NSApp.windowsMenu = window.submenu
+        return bar
+    }
+    /// From a box that only borrows the keyboard, ⌘Q and ⌘H are meant for the app in front, not for this one.
+    func validateMenuItem(_ i: NSMenuItem) -> Bool { i.action == #selector(quit) || i.action == #selector(hideApp) ? NSApp.activationPolicy() == .regular && NSApp.isActive : true }
+    @objc func hideApp() { NSApp.hide(nil) }
+    @objc func about() { NSApp.activate(ignoringOtherApps: true); NSApp.orderFrontStandardAboutPanel(nil) }
+    private func editMenu() -> NSMenuItem {
         let edit = NSMenu(title: "Edit")
-        for (t, a, k) in [("Undo", "undo:", "z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
+        for (t, a, k) in [("Undo", "undo:", "z"), ("Redo", "redo:", "Z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
             edit.addItem(withTitle: t, action: Selector((a)), keyEquivalent: k)
         }
-        let bar = NSMenu(), i = NSMenuItem()
-        i.submenu = edit; bar.addItem(i)
-        let file = NSMenu(title: "File"), j = NSMenuItem()          // ⌘W for the settings window
-        file.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        j.submenu = file; bar.addItem(j)
-        return bar
+        let i = NSMenuItem(); i.submenu = edit
+        return i
     }
 
     private func icon() {
         let live = voice.state == .listening || voice.state == .hearing
-        item.button?.image = Look.menuBar(dot: unread || live, mouth: mouth)
+        item.button?.image = Look.menuBar(dot: !unread.isEmpty || live, mouth: mouth)
         item.button?.contentTintColor = live ? .systemRed : nil
     }
 
@@ -402,7 +425,7 @@ final class App: NSObject, NSApplicationDelegate {
             panel.keepOnScreen()
         }
         panel.makeKeyAndOrderFront(nil)
-        unread = false; icon()
+        unread.remove(.screen); icon()
         chat.focusTick += 1
         chat.opened()
     }
@@ -506,6 +529,7 @@ final class App: NSObject, NSApplicationDelegate {
                 return t.code == a.code && t.mods == a.mods ? "The same key can't both ask about the screen and talk: \(t.name) asks. Choose another key to talk."
                     : "The key to talk, \(t.name), is taken by another app. Choose another one."
             }
+            if box && !self.replyKeyWorks { return "The key for the reply window, \(Settings.replyKeys[Settings.replyKey].name), is used already, here or by another app. Choose another one." }
             return box ? nil : "That key is taken by another app. The box still opens with \(Settings.hotKeys[Settings.hotKey].name)."
         }) { [weak self] in self?.settings?.close() }))
         w.title = "Ghost AI Settings"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false; w.isRestorable = false; w.sharingType = .none
@@ -545,7 +569,7 @@ final class App: NSObject, NSApplicationDelegate {
                 var id = EventHotKeyID()
                 GetEventParameter(ev, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
                 MainActor.assumeIsolated { if id.id == 3 { let typing = app.bar.isKeyWindow || app.large.window?.isKeyWindow == true      // (a picture beside a reply that is read: the next Esc closes it)
-                    app.voice.esc(); if !typing { app.escToOwnWindow() } } else if id.id == 2 { app.voice.talk() } else { app.toggle() } }
+                    app.voice.esc(); if !typing { app.escToOwnWindow() } } else if id.id == 2 { app.voice.talk() } else if id.id == 4 { app.openReply(byKey: true) } else { app.toggle() } }
                 return noErr
             }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
         }
@@ -554,10 +578,14 @@ final class App: NSObject, NSApplicationDelegate {
         registerHandler()
         if let h = hotkey { UnregisterEventHotKey(h); hotkey = nil }
         if let h = talkHotkey { UnregisterEventHotKey(h); talkHotkey = nil }
+        if let h = replyHotkey { UnregisterEventHotKey(h); replyHotkey = nil }
         defer {                                             // talking gets its key after the question box: the same key goes to the box
             let t = Settings.talkKeys[Settings.talkKey], a = Settings.hotKeys[Settings.hotKey]
             talkKeyWorks = !(hotkeyWorks && t.code == a.code && t.mods == a.mods) && RegisterEventHotKey(UInt32(t.code), UInt32(t.mods), EventHotKeyID(signature: 0x47485343, id: 2),
                 GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &talkHotkey) == noErr
+            let r = Settings.replyKeys[Settings.replyKey]
+            replyKeyWorks = !(hotkeyWorks && r.code == a.code && r.mods == a.mods) && RegisterEventHotKey(UInt32(r.code), UInt32(r.mods), EventHotKeyID(signature: 0x47485343, id: 4),
+                GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &replyHotkey) == noErr
         }
         let k = Settings.hotKeys[Settings.hotKey]
         // exclusive: an app that asks for it later gets an error. One that holds it without asking for that cannot

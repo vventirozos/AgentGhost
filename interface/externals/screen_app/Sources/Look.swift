@@ -45,6 +45,7 @@ struct Ghost: Shape {
 }
 
 enum Look {
+    static let light = Color(red: 0.66, green: 0.57, blue: 1)             // the same for small words on a dark window
     static let accent = Color(red: 0.45, green: 0.35, blue: 0.80)          // the web page's violet, a little stronger
 
     /// `mouth`: how far it is open, 0 to 1, while a file is held over it and while it eats.

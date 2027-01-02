@@ -307,3 +307,6 @@ def test_point_to_and_point_at_look_at_the_screen_too():
     out = run(WAKE + "await say('Hey Ghost, point to.'); await say('The Save button.');")
     assert out["log"][0] != "send:Point to." and out["log"][-1] == "eyes:The Save button.", out["log"]
     assert run(WAKE + "V.typed('point to the word error', false);")["log"] == ["eyes:point to the word error"]
+    # §5CI: a file or an earlier answer goes along: never with a picture, and the bare opening is an ordinary message then
+    for t in ("point to the word error", "look at my screen"):
+        assert run(WAKE + f"V.typed('{t}', true, true);")["log"] == [l.replace("hello", t) for l in run(WAKE + "V.typed('hello', false);")["log"]]

@@ -685,8 +685,8 @@ struct PanelView: View {
             Spacer(minLength: 0)
             if !chat.allowed {
                 Button("Allow…") { chat.permission() }.controlSize(.small).help("Open System Settings → Screen & System Audio Recording")
-                Button { chat.togglePictures() } label: { Image(systemName: chat.textOnly ? "photo" : "eye.slash") }
-                    .buttonStyle(RoundButton(filled: chat.textOnly)).keyboardShortcut("3", modifiers: .command)
+                Button { chat.togglePictures() } label: { Image(systemName: chat.textOnly ? "eye.slash" : "eye.fill") }
+                    .buttonStyle(RoundButton(filled: !chat.textOnly)).keyboardShortcut("3", modifiers: .command)
                     .help(chat.textOnly ? "Send pictures again (⌘3)" : "Ask the next question without pictures (⌘3)")
                     .accessibilityLabel(chat.textOnly ? "Send pictures" : "Without pictures")
             } else {
@@ -697,8 +697,8 @@ struct PanelView: View {
                     Button { chat.selectArea() } label: { Image(systemName: "viewfinder") }.buttonStyle(RoundButton())
                         .keyboardShortcut("4", modifiers: .command).help("Mark an area of the screen and ask about it alone, sharp (⌘4)").accessibilityLabel("Mark an area")
                 }
-                Button { chat.togglePictures() } label: { Image(systemName: chat.textOnly ? "photo" : "eye.slash") }
-                    .buttonStyle(RoundButton()).keyboardShortcut("3", modifiers: .command)
+                Button { chat.togglePictures() } label: { Image(systemName: chat.textOnly ? "eye.slash" : "eye.fill") }
+                    .buttonStyle(RoundButton(filled: !chat.textOnly)).keyboardShortcut("3", modifiers: .command)
                     .help(chat.textOnly ? "Send pictures again (⌘3)" : "Ask the next question without pictures (⌘3)")
                     .accessibilityLabel(chat.textOnly ? "Send pictures" : "Without pictures")
             }
@@ -757,6 +757,7 @@ final class SettingsForm: ObservableObject {
     @Published var address = Settings.address
     @Published var dashboard = Settings.dashboard
     @Published var talkKey = Settings.talkKey
+    @Published var replyKey = Settings.replyKey
     @Published var output = Settings.output
     @Published var key = Settings.key
     @Published var words = Settings.hiddenWords.joined(separator: ", ")
@@ -784,13 +785,14 @@ struct SettingsView: View {
             }
             Picker("Ask about the screen with", selection: $f.hotKey) { ForEach(Settings.hotKeys.indices, id: \.self) { Text(Settings.hotKeys[$0].name).tag($0) } }
             Picker("Talk with", selection: $f.talkKey) { ForEach(Settings.talkKeys.indices, id: \.self) { Text(Settings.talkKeys[$0].name).tag($0) } }
+            Picker("Open the reply window with", selection: $f.replyKey) { ForEach(Settings.replyKeys.indices, id: \.self) { Text(Settings.replyKeys[$0].name).tag($0) } }
             Picker("Ghost is heard through", selection: $f.output) { ForEach(Settings.outputs, id: \.id) { Text($0.name).tag($0.id) } }
             Text("Speakers: the microphone hears Ghost's own voice, so nothing is listened to while it reads. Esc or the bar's button stops the reading, and Ghost listens. Headphones: talk over it to stop it. Automatic goes by the output in use. In every mode Esc also stops the listening (nothing is sent) and a request Ghost is working on; for that time other apps do not get the key.").font(.caption).foregroundStyle(.secondary)
             Toggle("Open at login", isOn: $f.atLogin)
             if !f.problem.isEmpty { Label(f.problem, systemImage: "exclamationmark.triangle.fill").font(.caption) }
             HStack { Spacer(); Button("Cancel", action: close).keyboardShortcut(.cancelAction); Button("Save") {
                 guard Settings.setKey(f.key) else { f.problem = "The key could not be saved in the Keychain."; return }
-                Settings.address = f.address; Settings.dashboard = f.dashboard; Settings.talkKey = f.talkKey; Settings.output = f.output
+                Settings.address = f.address; Settings.dashboard = f.dashboard; Settings.talkKey = f.talkKey; Settings.replyKey = f.replyKey; Settings.output = f.output
                 Settings.hiddenWords = Settings.words(f.words); Settings.show(f.shownAgain)
                 Settings.hotKey = f.hotKey
                 if let m = saved() { f.hotKey = Settings.hotKey; f.problem = m; return }

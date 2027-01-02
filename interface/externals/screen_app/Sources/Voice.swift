@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import JavaScriptCore
 
 /// The web interface's side of a spoken conversation: speech to text, text to speech, and ordinary requests in a
@@ -227,11 +228,23 @@ final class Voice: ObservableObject {
     @Published var note = ""
     @Published private(set) var answer = ""             // the whole reply so far, for reading it in writing
     /// The bar is opened to the whole reply. It stays until it is closed.
-    @Published var open = false { didSet { if open != oldValue { if !open { kept = false; mini = false }; idleSince = nil; refresh() } } }
+    @Published var open = false { didSet { if open != oldValue { if open { away = false; onSeen() } else { pinned = false; mini = false }; idleSince = nil; refresh() } } }
     /// Minimized: only the controls and the cloud, small enough for a corner. It stays there until it is closed.
-    @Published var mini = false { didSet { if mini, !open { mini = false }; if mini != oldValue { if mini { kept = true }; onMini() } } }
+    @Published var mini = false { didSet { if mini, !open { mini = false }; if mini != oldValue { if mini { pinned = true }; onMini() } } }
     var onMini: () -> Void = {}
-    private var kept = false                            // opened from the panel: it stays until it is closed, however quiet it is
+    /// It stays until it is closed, however quiet it is: opened by the owner, or pinned.
+    @Published var pinned = false { didSet { if pinned != oldValue { idleSince = nil } } }
+    /// Closed while Ghost works: the request goes on, nothing of it shows or is read, and its reply only marks the ghost in the menu bar.
+    @Published private(set) var away = false
+    var onUnread: () -> Void = {}, onSeen: () -> Void = {}, onFocus: () -> Void = {}
+    /// Why the last request has no whole reply: it can be asked again. "" after the next one.
+    @Published private(set) var failed = ""
+    private var asked = ""                              // the last request as it went out
+    /// Files for the next message, and an answer about the screen that goes along with it into the remembered conversation.
+    let tray = FileChat()
+    @Published private(set) var carried: Turn?
+    @Published private(set) var uploading = false
+    private var sendingFiles: Task<Void, Never>?, trayChanged: AnyCancellable?
     @Published private(set) var recent = false          // a reply just ended: the bar stays a while, to be clicked
     /// Is the pointer on the bar? It does not go away under it. (Asked each time: a bar that appears under a resting
     /// pointer gets no hover event.)
@@ -248,6 +261,8 @@ final class Voice: ObservableObject {
     private var idleSince: Date?
     private var shown = false                           // what the app was last told about `active`
     static let stays: TimeInterval = 12, staysOpen: TimeInterval = 45
+    /// A long reply stays for as long as it takes to read it slowly.
+    static func stays(_ text: String) -> TimeInterval { min(600, max(staysOpen, Double(text.count) / 10)) }
     @Published private(set) var left: Double?           // of the time to answer without the phrase, 1 to 0
     @Published private(set) var level: Double = 0       // the microphone, 0 to 1
     @Published private(set) var out: Double = 0         // the voice, 0 to 1
@@ -287,14 +302,14 @@ final class Voice: ObservableObject {
         rules?.call("forget"); failTone = false       // also when nothing listens any more: words may still wait to be written down
         if state == .listening || state == .hearing { dictate = nil; dictating = false; rules?.call("drop") }
         interrupt()
-        if busy, working { cancel() }
+        if busy, working, !away { cancel() }          // (nobody sees the one behind a closed window)
         refresh()
     }
     /// Esc, while Ghost reads through loudspeakers: what talking over it does with headphones.
     /// A reading asked for in the question box ("Read aloud") only ends: nobody was talking with Ghost.
     func interrupt() { guard speaking else { return }; voiced = false; if aside { hush() } else { rules?.call("interrupt") }; refresh() }
     /// Shown while there is something to see: someone is heard, Ghost works on what was said, or reads.
-    var active: Bool { state == .listening || state == .hearing || working || speaking || !note.isEmpty || open || recent }
+    var active: Bool { state == .listening || state == .hearing || !away && (working || speaking || !note.isEmpty || open || recent) }
     /// Nothing happens any more: the bar only shows what was said.
     var idle: Bool { state != .listening && state != .hearing && !working && !speaking }
     var ready: Bool { Settings.interfaceURL != nil && !Settings.key.isEmpty }
@@ -355,6 +370,7 @@ final class Voice: ObservableObject {
 
     init() {
         speaker.onChange = { [weak self] in self?.refresh() }
+        trayChanged = tray.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
         speaker.onTrouble = { [weak self] t in self?.say(t) }
         mic.onFrame = { [weak self] f in self?.rules?.frame(f) }
         mic.onLost = { [weak self] in self?.rules?.call("micLost") }
@@ -377,10 +393,10 @@ final class Voice: ObservableObject {
     }
     private func refresh() {
         // with nothing going on, the bar leaves by itself: soon when it is small, later when the reply is open in it
-        if idle, open || recent, !kept {
+        if idle, open || recent, !pinned {
             let now = Date()
-            if idleSince == nil || pointerOnBar() || open && (!draft.isEmpty || typingNow()) { idleSince = now }
-            if let t = idleSince, now.timeIntervalSince(t) > (open ? Voice.staysOpen : Voice.stays) { idleSince = nil; recent = false; open = false }
+            if idleSince == nil || pointerOnBar() || open && (!draft.isEmpty || !tray.files.isEmpty || carried != nil || typingNow()) { idleSince = now }
+            if let t = idleSince, now.timeIntervalSince(t) > (open ? Voice.stays(answer) : Voice.stays) { idleSince = nil; recent = false; open = false }
         } else { idleSince = nil }
         let s = State(rawValue: rules?.call("state")?.toString() ?? "") ?? .off
         if s != state { state = s; onState() }
@@ -396,7 +412,7 @@ final class Voice: ObservableObject {
         // deaf and Esc away from every app with nothing in the air
         if speaker.busy || !sp { soundAt = Date() }
         sounds = sp && (speaker.busy || Date().timeIntervalSince(soundAt) < 8)
-        let esc = (sounds || pageReads) && loud || working || s == .listening || s == .hearing
+        let esc = (sounds || pageReads) && loud || working && !away || s == .listening || s == .hearing
         if esc != escOn { escOn = esc; onEsc(esc) }
         let line = speaker.current
         if speaking, !line.isEmpty, line != reply { reply = line }
@@ -447,6 +463,8 @@ final class Voice: ObservableObject {
         }
     }
 
+    func break_(_ why: String) { failed = why }
+
     /// For the check with recordings: the microphone is a file, the loudspeaker is nobody. Gives the events in order.
     var trace: [String]?
     func feed(_ f: [Float]) { rules?.frame(f) }
@@ -459,16 +477,30 @@ final class Voice: ObservableObject {
         guard ready else { say("Set the dashboard's address and the key in Settings first."); return }
         rules?.call("talk"); refresh()
     }
-    /// The bar's button: whatever happens now ends. Reading first, then listening, then the request.
+    /// The close button: the window goes, and with it the listening and the reading. A request goes on, and its reply waits.
+    func putAway() {
+        let busy = working
+        stopUpload(); dictate = nil; dictating = false; failTone = false; rules?.call("forget")
+        rules?.call("drop")                                 // also a microphone that is still opening
+        if busy { rules?.call("stopped") } else { unpoint() }        // nobody waits for it: nothing is listened to after it
+        voiced = false; hush(); away = busy; recent = false; note = ""; open = false; refresh()
+    }
+    /// The red button: what it names ends, and nothing else. Reading first, then a file on its way, then the request.
+    func stopRun() {
+        if speaking || uploading { stopNow(); return }
+        rules?.call("forget"); cancel(); refresh()
+    }
+    /// Esc in the window: whatever happens now ends. Reading first, then listening, then the request.
     func stopNow() {
         let was = idle, listened = state == .listening || state == .hearing
+        if uploading, !speaking { stopUpload(); refresh(); return }
         dictate = nil; dictating = false; failTone = false
         rules?.call("forget")
-        if was { unpoint(); recent = false; note = ""; open = false; refresh(); return }      // only the bar is left: it goes
+        if was { putAway(); return }                     // only the bar is left: it goes
         if speaking { voiced = false; hush() } else if listened { rules?.call("drop") } else if working { cancel() }
         note = ""; refresh()
     }
-    func newConversation() { rules?.call("forget"); rules?.call("fresh"); unpoint(); eyes?.restart(); seeing = false; withScreen = false; draft = ""; failTone = false; cancel(); hush(); move(); said = ""; reply = ""; lastReply = ""; answer = ""; past = []; if !mini { open = false }; recent = false }
+    func newConversation() { rules?.call("forget"); rules?.call("fresh"); unpoint(); eyes?.restart(); seeing = false; withScreen = false; draft = ""; failTone = false; cancel(); hush(); move(); said = ""; reply = ""; lastReply = ""; answer = ""; past = []; failed = ""; stopUpload(); tray.clear(); carried = nil; recent = false; askFocus += 1 }
     /// Every window goes to the new conversation. A request that was just stopped may still be ending there.
     private func move() {
         let new = UUID().uuidString
@@ -483,7 +515,7 @@ final class Voice: ObservableObject {
         }
     }
     /// "Clear": only what the window shows goes. The conversation goes on, and Ghost still knows it.
-    func clearScreen() { guard !working else { return }; said = ""; answer = ""; past = []; recent = false; askFocus += 1; onClear(); refresh() }
+    func clearScreen() { guard !working else { return }; said = ""; answer = ""; past = []; failed = ""; recent = false; askFocus += 1; onClear(); refresh() }
     /// A typed or dictated request from elsewhere in the app, in the same conversation.
     @Published var draft = ""                           // typed under the written reply
     @Published var withScreen = false                   // and it goes with a picture of the screen, the private way
@@ -491,18 +523,56 @@ final class Voice: ObservableObject {
     var wantsKeys = false                               // also when it only appears now
     var typingNow: () -> Bool = { false }               // the bar has the keyboard
     /// The panel's button: the written view, also with nothing in it yet, ready to be typed in.
-    func show() { note = ""; wantsKeys = true; open = true; mini = false; kept = true; askFocus += 1; refresh() }
+    func show() { note = ""; away = false; open = true; mini = false; pinned = true; focus(); refresh() }
+    /// It is open already, large or small: its field is to be typed in.
+    func focus() { wantsKeys = true; askFocus += 1; onFocus() }
+    /// The cloud, clicked: the whole conversation; the small window opens first.
+    func cloudClicked() { if mini { mini = false } else { onCloud() } }
+    /// The microphone beside the field. What is said goes where the eye says: with a picture of the screen, or as an ordinary request.
+    func speakHere() {
+        if dictate != nil || (withScreen || along) && state != .listening && state != .hearing {
+            dictation { [weak self] t in DispatchQueue.main.async { guard let self else { return }; self.draft = self.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? t : self.draft + " " + t; self.type() } }
+        } else { talk() }
+    }
+    /// Something goes with the next message that no picture of the screen may go with.
+    var along: Bool { carried != nil || !tray.files.isEmpty }
+    /// The eye, switched by hand. What is being listened to began under the other sign, so it ends: no word may go another way than the window says.
+    func look(_ on: Bool) { withScreen = on && !along; rules?.call("fresh"); rules?.call("drop"); refresh() }
+    func attach(_ urls: [URL]) { tray.add(urls); if !tray.notice.isEmpty { say(tray.notice) }; if !tray.files.isEmpty { look(false); open = true }; askFocus += 1 }
+    /// The answer about the screen goes into the conversation Ghost remembers: inside the next message, because only what is sent is kept.
+    func carry() { guard seeing, !working, !answer.isEmpty else { return }; carried = Turn(said: said, answer: answer); look(false); focus() }
+    func leaveOut() { carried = nil }
+    static func carrying(_ t: String, _ c: Turn?) -> String { c.map { t + "\n\n(About my screen I asked: “\($0.said)” You answered: “\($0.answer)”)" } ?? t }
+    /// The failed request once more, the way it went.
+    func again() {
+        guard !working, !failed.isEmpty, !asked.isEmpty else { return }
+        dictate = nil; dictating = false; send(asked, spoken: false, eyes: seeing)
+    }
+    private func stopUpload() { sendingFiles?.cancel(); sendingFiles = nil; uploading = false }
     var fieldAt = CGRect.zero                           // where it is in the bar, from the top left
     private var typing = false
     func type() {
         let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
-        guard ready else { say("Set the dashboard's address and the key in Settings first."); return }
+        guard !t.isEmpty, !uploading else { return }
+        guard ready, let base = Settings.interfaceURL else { say("Set the dashboard's address and the key in Settings first."); return }
+        guard !tray.files.isEmpty else { go(t); return }
+        uploading = true
+        sendingFiles = Task {                                // what was typed stays in the field until its files are there
+            await moving?.value
+            let key = Settings.key, own = session, id = await VoiceWire.current(own, move: false, base: base, key: key) ?? own
+            let wrong = await tray.upload(session: id, base: base, key: key) { _ in }
+            guard !Task.isCancelled else { return }
+            uploading = false; sendingFiles = nil
+            if wrong.isEmpty { go(FileChat.compose(t, tray.taken()), plain: true) } else { say(wrong) }
+        }
+    }
+    private func go(_ words: String, plain: Bool = false) {
+        let plain = plain || carried != nil, t = Voice.carrying(words, carried)
         dictate = nil; dictating = false                // (the question box waited for spoken words: these are not for it)
         typing = true; defer { typing = false }
-        let went = rules?.call("typed", t, withScreen)?.toBool() ?? false
+        let went = rules?.call("typed", t, withScreen, plain)?.toBool() ?? false
         draft = ""
-        if went { note = "" } else { withScreen = true; say("What do you want to know about your screen?") }
+        if went { note = ""; carried = nil } else { withScreen = true; say("What do you want to know about your screen?") }
         askFocus += 1; refresh()
     }
     /// What the loudspeaker says now, for the ring that goes with it: "" before the first word; nil when nothing is read.
@@ -514,7 +584,7 @@ final class Voice: ObservableObject {
     /// A sentence as the voice says it ("5 → 6" is read "5 to 6").
     func spoken(_ t: String) -> String { rules?.speech(t, first: false, final: true).chunks.joined(separator: " ") ?? t }
     /// One sentence read aloud on request (an answer about the screen).
-    func readAloud(_ t: String) { hush(); reply = ""; aside = true; open = false; speakText(rules?.speech(t, first: false, final: true).chunks ?? [], always: true) }
+    func readAloud(_ t: String) { hush(); reply = ""; aside = true; speakText(rules?.speech(t, first: false, final: true).chunks ?? [], always: true) }
 
     func say(_ t: String) {
         note = t; noteTask?.cancel()
@@ -605,7 +675,7 @@ final class Voice: ObservableObject {
 
     /// `follow`: asked by the app itself right after a reply (words that waited): that reply goes on being read.
     private func send(_ t: String, follow: Bool = false, spoken: Bool = true, eyes look: Bool = false) {
-        if dictated(t) { return }
+        if !follow, dictated(t) { return }                   // (what waited is not what is being said now)
         if look, let eyes { see(t, eyes, follow: follow, spoken: spoken); return }
         guard let base = Settings.interfaceURL, !Settings.key.isEmpty else { say("Set the dashboard's address and the key in Settings first."); return }
         trace?.append("send: " + t)
@@ -638,7 +708,7 @@ final class Voice: ObservableObject {
                 case .step(let s): self.step = s; self.cut = false
                 case .unparsed: self.held = true
                 case .taken: taken = true; self.unsent = true
-                case .stopped: self.dropped(); self.hush(); self.say("Stopped.")      // in another window
+                case .stopped: let unseen = self.away; self.dropped(); self.hush(); if !unseen { self.say("Stopped.") }      // in another window
                 case .failed(let m): failure = m
                 case .finished: break
                 }
@@ -655,15 +725,17 @@ final class Voice: ObservableObject {
         unpoint(); Remote.forget()
         if !follow { hush() }
         if !said.isEmpty, !answer.isEmpty { past.append(Turn(said: said, answer: answer)); if past.count > 12 { past.removeFirst() } }
+        if !follow { away = false }
+        asked = t; failed = ""
         aside = false; byVoice = spoken; failTone = false; began = Date().timeIntervalSince1970
         working = true; said = t; reply = ""; step = ""; text = ""; pending = ""; first = false; read = false; task = ""; turnID = ""; note = ""
-        voiced = speak; broke = false; cut = false; held = false; added = 0; answer = ""; recent = false
+        voiced = speak && !away; broke = false; cut = false; held = false; added = 0; answer = ""; recent = false
     }
     /// A question about the screen: the question box's way, private, with a picture of now, and the answer read aloud.
     private func see(_ t: String, _ eyes: Chat, follow: Bool, spoken: Bool) {
         guard eyes.ready else { say("Set the agent's address and the key in Settings first."); return }
         trace?.append("look: " + t)
-        begin(t, follow: follow, spoken: spoken); seeing = true; withScreen = true; given = ""; step = sight()
+        begin(t, follow: follow, spoken: spoken); seeing = true; withScreen = !along; given = ""; step = sight()
         let turn = voiceTurn
         job = Task {
             for _ in 0..<60 where eyes.working { try? await Task.sleep(for: .milliseconds(50)) }       // one that was stopped is still ending
@@ -720,24 +792,28 @@ final class Voice: ObservableObject {
         self.answer = rules?.clean(answer).trimmingCharacters(in: .whitespacesAndNewlines) ?? answer
         // the reply stays to be clicked and read; one that is not read aloud is shown in writing at once
         if !answer.isEmpty {
-            if !(speak && voiced) || Media.toSee(self.answer) { open = true }
-            recent = true
+            if !away, !(speak && voiced) || Media.toSee(self.answer) { open = true }
+            recent = !away
         }
         if !answer.isEmpty { lastReply = answer } else if seeing { lastReply = "" }
         trace?.append(failure.isEmpty ? "answer: " + answer : "failed: " + failure)
-        if speak, byVoice, !failure.isEmpty || answer.isEmpty { failTone = true }      // the clock sounds it, when nothing is read any more
-        if !failure.isEmpty { say(failure) } else if answer.isEmpty && !Task.isCancelled { say("The agent sent no answer.") }
+        if speak, byVoice, !away, !failure.isEmpty || answer.isEmpty { failTone = true }      // the clock sounds it, when nothing is read any more
+        failed = !failure.isEmpty ? failure : answer.isEmpty && !Task.isCancelled ? "The agent sent no answer." : ""
+        if !failed.isEmpty { say(failed); if !away { open = true } }      // it stays there, with "Try again"
         working = false; unsent = false; step = ""; job = nil; task = ""; turnID = ""
         let unread = added > 0; added = 0
         if let kind = later.first?.eyes {             // in the order it was said; what goes the same way goes together
             let now = later.prefix { $0.eyes == kind }.map(\.text); later.removeFirst(now.count)
             send(now.joined(separator: "\n"), follow: true, spoken: byVoice, eyes: kind)
         }
+        let unseen = away
+        if away, !working { away = false; note = ""; recent = false; onUnread() }
         if unread, let base = Settings.interfaceURL {              // said meanwhile, accepted, and never read by the agent
             let id = session, turn = voiceTurn
             Task {
                 let left = await VoiceWire.leftovers(session: id, base: base, key: Settings.key)
                 guard !left.isEmpty, session == id, voiceTurn == turn else { return }
+                if unseen, !active { away = true }              // the window was closed: this one goes on behind it too
                 if working { later += left.map { ($0, false) } } else { send(left.joined(separator: "\n"), follow: true, spoken: byVoice) }
             }
         }
@@ -747,10 +823,10 @@ final class Voice: ObservableObject {
         if dictated(t) { return }
         // the agent can not take it into what it does now: a picture belongs to its own question, and a private one takes nothing
         // and what is not sent yet can not be added to: the agent would put it into another window's request
-        if look && eyes != nil || seeing || unsent { later.append((t, look)); say("Next: “" + (t.count > 80 ? t.prefix(80) + "…" : t) + "”"); return }
+        if look && eyes != nil || seeing || unsent { later.append((t, look)); away = false; say("Next: “" + (t.count > 80 ? t.prefix(80) + "…" : t) + "”"); return }
         guard let base = Settings.interfaceURL else { return }
         let id = session, turn = voiceTurn
-        said = t; voiced = speak; added += 1
+        away = false; said = t; voiced = speak; added += 1
         Task {
             let (path, status) = (try? await VoiceWire.add(t, session: id, base: base, key: Settings.key)) ?? ("queue", "")
             guard session == id, voiceTurn == turn else { return }          // stopped meanwhile: it was for that request
@@ -761,7 +837,7 @@ final class Voice: ObservableObject {
     /// The request is over without a reply, wherever it was stopped: nothing of it, and nothing that waited for it, goes on.
     private func dropped() {
         rules?.call("stopped"); unpoint()
-        voiceTurn += 1; job = nil; later = []; unsent = false; added = 0
+        voiceTurn += 1; job = nil; later = []; unsent = false; added = 0; away = false
         working = false; step = ""; task = ""; turnID = ""
     }
     private func cancel() {
@@ -789,7 +865,7 @@ final class Voice: ObservableObject {
     private var line: Task<Void, Never>?
     private var lines: [Task<Void, Never>] = []          // all of them since the last stop: the one fetching is the oldest
     private func speakText(_ chunks: [String], always: Bool = false) {
-        guard !chunks.isEmpty, speak || always, let base = Settings.interfaceURL else { return }
+        guard !chunks.isEmpty, speak && !away || always, let base = Settings.interfaceURL else { return }
         if pageReads { if always { onHush() } else { voiced = false; return } }      // one at a time, and none from the middle on
         let mine = speechTurn, before = line
         fetching += chunks.count; refresh()

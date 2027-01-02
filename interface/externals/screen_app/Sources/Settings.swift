@@ -98,6 +98,15 @@ enum Settings {
         set { defaults.set(newValue, forKey: "talkKey") }
     }
 
+    /// The keys that open the reply window, ready to be typed in. The first is also a choice for the question box, which gets it first.
+    static let replyKeys: [(name: String, code: Int, mods: Int)] = [
+        ("⌃⌥G", kVK_ANSI_G, controlKey | optionKey), ("⌃⌥R", kVK_ANSI_R, controlKey | optionKey), ("⌃⇧G", kVK_ANSI_G, controlKey | shiftKey),
+    ]
+    static var replyKey: Int {
+        get { min(max(defaults.integer(forKey: "replyKey"), 0), replyKeys.count - 1) }
+        set { defaults.set(newValue, forKey: "replyKey") }
+    }
+
     /// Never captured, whatever is asked. The user adds to it from the menu.
     static let builtInHidden: Set<String> = [
         "com.apple.keychainaccess", "com.apple.Passwords", "com.1password.1password", "com.agilebits.onepassword7",
