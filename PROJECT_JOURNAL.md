@@ -65796,3 +65796,11 @@ Operator: "proceed with 1-3", then "plan is to retire the current sentiment mode
 - **Checks:** self-test, real windows, and deliberate mistakes in the new rules (each has to fail the check written for it). The fixes after the reader had tests, but no second look by a reader.
 - **Trap:** two shell loops that wait with `pgrep -f NAME` see each other's command line and wait for ever.
 - **Open, from the evaluation:** one set of colours and badges in all boxes, the panel's layout (Cloud is a switch, Mark an area is hidden in the … menu), Settings in groups, Reduce Motion for the glow, pasted pictures, files from the Finder's menu, a macOS notification for long requests, the boxes' fixed height and place.
+
+## §5CJ — Mac app 0.9.1: what waiting costs (operator 2027-01-02: "it consumes a lot of resources on my laptop, 15% impact on power with the animation off ... why?" → "proceed")
+
+- **Measured on the laptop, "Hey Ghost" on, nothing happening:** a steady 15 % of a core. `sample`: about 85 % of the main thread's work was SwiftUI laying out `VoiceBarView` and `PopoverView`, because `Voice.level` was `@Published` and changes with every noise. `pmset -g assertions`: the output device had been held open by the app since its first sound.
+- **The second cause, seen only in the reading before the install:** "Hey Ghost" off and still 23 %. `Voice.trail` (the wave) was `@Published` too and moved ten times a second while the window was merely open. The same window in the old and the new code on eve: open 7.6 % → 0.3 %, small 3.6 % → 0.4 %, closed 0.3 % → 0.1 %. The first explanation to the owner named only the microphone.
+- **Fix:** levels in their own `Sound` object, watched by the two small views; the clock slows to 0.5 s when calm; `Speaker` gives the loudspeaker back after 10 s.
+- **Found by its own check:** stopping the engine and starting it again left the next clip unfinished, so the voice would have hung. `rebuild()` instead.
+- **Stays:** the open microphone (Hey Ghost needs it) and the Mac kept awake by it.

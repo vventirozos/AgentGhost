@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Combine
 import JavaScriptCore
 import SwiftUI
 
@@ -12,7 +13,7 @@ enum SelfTest {
         if let i = CommandLine.arguments.firstIndex(of: "--only-windows"), CommandLine.arguments.count > i + 1 {
             let bad = await windows(URL(fileURLWithPath: CommandLine.arguments[i + 1])); print(bad == 0 ? "all passed" : "\(bad) failed"); return bad == 0 ? 0 : 1
         }
-        if let only = CommandLine.arguments.contains("--only-viewer") ? viewer : CommandLine.arguments.contains("--only-drag") ? dragging : nil {
+        if let only = CommandLine.arguments.contains("--only-viewer") ? viewer : CommandLine.arguments.contains("--only-calm") ? calm : CommandLine.arguments.contains("--only-drag") ? dragging : nil {
             var bad = 0; await only { n, ok in if !ok { bad += 1 }; print(ok ? "ok   " : "FAIL ", n) }; print(bad == 0 ? "all passed" : "\(bad) failed"); return bad == 0 ? 0 : 1
         }
         var bad = 0
@@ -624,6 +625,7 @@ enum SelfTest {
               && ["https://example.com/api/download/a.png", "https://example.com:8080/api/download/a.png", "/api/sessions/a-long-name-1", "http://ghost.example:8080/api/download/a.png", "https://ghost.example/api/download/a.png", "//example.com/api/download/a.png", "/api/download/", "/api/download/../sessions", "/api/sessions", "file:///api/download/a", "a.png"].allSatisfy { Media.own($0, base: ours) == nil })
         await viewer(check)
         await dragging(check)
+        await calm(check)
         let mixed = Media.pictures(in: "See ![a](/api/download/a.png) and ![b](/api/download/b_(1).png \"B\") or ![c](https://example.com/c.png)", base: ours)
         check("pictures are taken out of a line, those of others stay text", mixed.found.map(\.alt) == ["a", "b"] && mixed.found.map(\.path) == ["/api/download/a.png", "/api/download/b_(1).png"] && mixed.rest == "See  and  or ![c](https://example.com/c.png)"
               && Media.pictures(in: "`![a](/api/download/a.png)`", base: ours).found.isEmpty)
@@ -956,6 +958,40 @@ enum SelfTest {
         big.show(it, from: box); try? await Task.sleep(for: .milliseconds(500)); check("asked for again, the same window comes to the front", big.window === w)
         big.putAway(); check("closed, the other window is back in its place", big.window == nil && box.frame.origin == home && w?.contentView == nil)
         clicked = Date(); big.show(it, from: box); big.putAway(); try? await Task.sleep(for: .milliseconds(500)); check("put away before it opened, it stays away", big.window == nil)
+    }
+
+    /// What it costs to wait: `--only-calm`.
+    private static func calm(_ check: (String, Bool) -> Void) async {
+        func wait(_ ms: Int) async { try? await Task.sleep(for: .milliseconds(ms)) }
+        let wake = Settings.wake, speak = Settings.speak; defer { Settings.wake = wake; Settings.speak = speak }
+        Settings.wake = false
+        let v = Voice(); v.start(); await wait(700)
+        check("with nothing going on, the clock is slow", v.calm && v.pacing == 0.5)
+        v.wakeForCheck(); await wait(900); check("waiting for the phrase, it is quick again", v.state == .waiting && v.pacing == 0.1)
+        var drawn = 0, meter = 0, seen = false; v.meterSeen = { seen }
+        let a = v.objectWillChange.sink { drawn += 1 }, b = v.sound.objectWillChange.sink { meter += 1 }; defer { a.cancel(); b.cancel() }
+        func noise() async -> (Double, Double) {      // a room that is not quiet, for a second; the lowest and the highest level
+            var lo = 1.0, hi = 0.0
+            for i in 0..<30 { let l: Float = i / 4 % 2 == 0 ? 0.02 : 0.002; v.feed((0..<512).map { _ in Float.random(in: -l...l) }); await wait(32); lo = min(lo, v.level); hi = max(hi, v.level) }
+            return (lo, hi)
+        }
+        let (lo, hi) = await noise()
+        check("a noisy room draws no window again while Ghost waits", hi - lo > 0.02 && v.state == .waiting && drawn == 0 && meter == 0)
+        seen = true; _ = await noise(); check("the panel's meter moves while it is seen, and only the meter", meter > 2 && drawn == 0)
+        seen = false; await wait(250); check("and lies still when the panel is gone", v.sound.level == 0)
+        v.pose(.listening, level: 0.4); v.tick(); check("the wave ends flat", !v.sound.trail.contains { $0 != 0 })
+        let o = Voice(); o.start(); o.pose(.off, said: "q", reply: "a"); o.open = true; o.pinned = true; await wait(400)
+        var again = 0; let c = o.objectWillChange.sink { again += 1 }, d = o.sound.objectWillChange.sink { again += 1 }; defer { c.cancel(); d.cancel() }
+        await wait(1000); check("a reply window that is only open is not drawn again", o.active && again == 0); o.open = false
+        let s = Speaker(); s.restsAfter = 0.4
+        let f = Speaker.clipFormat; let quiet = AVAudioPCMBuffer(pcmFormat: f, frameCapacity: 4800)!; quiet.frameLength = 4800
+        s.play(quiet); let ran = s.running
+        if ran {
+            await wait(150); let during = s.running; for _ in 0..<40 where s.running { await wait(50) }
+            check("the loudspeaker is given back after the last sound", during && !s.busy && !s.running)
+            s.play(quiet); check("and taken again for the next one", s.running && s.busy); for _ in 0..<40 where s.busy { await wait(50) }
+            check("which is heard to its end", !s.busy && s.clips == 2); s.stop()
+        } else { print("--    no loudspeaker here: giving it back is not checked") }
     }
 
     /// The voice window in the hand: `--only-drag`.

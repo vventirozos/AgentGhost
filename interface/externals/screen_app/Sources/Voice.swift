@@ -215,6 +215,18 @@ final class Rules {
     }
 }
 
+/// How loud it is, for the two small views that show it.
+@MainActor
+final class Sound: ObservableObject {
+    @Published private(set) var level = 0.0
+    @Published var trail = [Double](repeating: 0, count: 22)      // the last levels of whoever makes a sound, for the wave
+    func meter(_ l: Double) { if l != level { level = l } }
+    /// nil: no wave is shown. The next one begins flat.
+    func wave(_ l: Double?) {
+        if let l { trail.removeFirst(); trail.append(l) } else if trail.contains(where: { $0 != 0 }) { trail = [Double](repeating: 0, count: trail.count) }
+    }
+}
+
 /// A spoken conversation with the agent: the microphone, the rules, the requests and the voice.
 @MainActor
 final class Voice: ObservableObject {
@@ -264,9 +276,12 @@ final class Voice: ObservableObject {
     /// A long reply stays for as long as it takes to read it slowly.
     static func stays(_ text: String) -> TimeInterval { min(600, max(staysOpen, Double(text.count) / 10)) }
     @Published private(set) var left: Double?           // of the time to answer without the phrase, 1 to 0
-    @Published private(set) var level: Double = 0       // the microphone, 0 to 1
-    @Published private(set) var out: Double = 0         // the voice, 0 to 1
-    @Published private(set) var trail = [Double](repeating: 0, count: 22)      // the last levels of whoever makes a sound, for the wave
+    /// Ten times a second these change. Nothing here is @Published: every window would be drawn again each time (that was
+    /// 15 % of a processor core, all day, while Ghost only waited for "Hey Ghost"). What shows them watches `sound`.
+    private(set) var level = 0.0                        // the microphone, 0 to 1
+    private(set) var out = 0.0                          // the voice, 0 to 1
+    let sound = Sound()
+    var meterSeen: () -> Bool = { false }               // the panel with the microphone's meter is on the screen
     @Published private(set) var devices: [AudioDevice] = []
     /// Words for the question box instead of a request: the next thing heard goes there, and the listening ends.
     var dictate: ((String) -> Void)?
@@ -362,6 +377,7 @@ final class Voice: ObservableObject {
     private var given = "", seenAt = Date.distantPast   // of its answer: what was handed on already; when the last one ended
     static let remembers: TimeInterval = 600            // after that a question about the screen begins a new conversation
     private var clock: Timer?
+    var pacing: TimeInterval { clock?.timeInterval ?? 0 }
     private var byVoice = false, failTone = false, began = 0.0      // of the last request: when it was sent, in seconds since 1970
     private var retry: Task<Void, Never>?
     private var noteTask: Task<Void, Never>?
@@ -383,10 +399,10 @@ final class Voice: ObservableObject {
     /// Starts the clock and, when it was on, the waiting for "Hey Ghost".
     func start() {
         guard clock == nil else { return }
-        clock = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
+        run(0.1)
         if wake { rules?.call("setWake", true) }
     }
-    private func tick() {
+    func tick() {
         if failTone, !speaking { failTone = false; speaker.fell() }
         let now = Date(); rules?.call("tick", min(1, now.timeIntervalSince(lastTick))); lastTick = now
         refresh(); onTick()
@@ -416,7 +432,8 @@ final class Voice: ObservableObject {
         if esc != escOn { escOn = esc; onEsc(esc) }
         let line = speaker.current
         if speaking, !line.isEmpty, line != reply { reply = line }
-        if active { trail.removeFirst(); trail.append(speaking ? out : state == .hearing || state == .listening ? level : 0) }
+        sound.meter(meterSeen() ? level : 0)
+        sound.wave(active && !idle ? speaking ? out : state == .hearing || state == .listening ? level : 0 : nil)
         // the dictation ended without a word (silence, Esc, the bar's button): the next request is a request again
         // (not at once: when the Talk key ends the listening, the words are still being written down)
         if dictate != nil {
@@ -429,6 +446,19 @@ final class Voice: ObservableObject {
             if calmSince == nil { calmSince = Date() } else if Date().timeIntervalSince(calmSince!) > 3 { micStale = false; calmSince = nil; if micOpen { rules?.call("again", true) } }
         } else { calmSince = nil }
         if shown != active { shown = active; onActive() }
+        pace()
+    }
+    /// Nothing listens, works or is shown: a look twice a second is enough.
+    var calm: Bool { state == .off && idle && !active && !pageReads && !escOn && dictate == nil && !micStale && micOpening == 0 && !failTone && !uploading }
+    private func pace() {
+        let every = calm ? 0.5 : 0.1
+        guard let c = clock, c.timeInterval != every else { return }
+        run(every)
+    }
+    private func run(_ every: TimeInterval) {
+        clock?.invalidate()
+        let c = Timer(timeInterval: every, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
+        c.tolerance = every / 5; RunLoop.main.add(c, forMode: .default); clock = c
     }
     /// The question box's microphone: listen once, and hand over the words.
     func dictation(_ to: @escaping (String) -> Void) {
@@ -456,8 +486,9 @@ final class Voice: ObservableObject {
     func pose(_ s: State, working w: Bool = false, speaking sp: Bool = false, said q: String = "", reply a: String = "", left l: Double? = nil, level lv: Double = 0, looks: String? = nil) {
         seeing = looks != nil; withScreen = seeing; step = looks ?? ""
         state = s; working = w; speaking = sp; said = q; reply = a; left = l; level = lv; answer = a
+        sound.meter(lv)
         let seed: Double = sp ? 5 : 2
-        trail = (0..<22).map { (i: Int) -> Double in
+        sound.trail = (0..<22).map { (i: Int) -> Double in
             let x: Double = sin((Double(i) * 7 + seed) * 0.9), y: Double = cos((Double(i) + 2) * 0.37)
             return 0.15 + 0.8 * abs(x * y)
         }

@@ -174,6 +174,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         voice.unpoint = { [weak self] in self?.eyes.unpoint() }
         chat.unpoint = { [weak self] in self?.pointing += 1; self?.pointer.hide() }
         chat.closeEnlarged = { [weak self] in self?.large.putAway() }
+        voice.meterSeen = { [weak self] in self?.popover?.isVisible ?? false }
         voice.onSeen = { [weak self] in guard let self, self.unread.remove(.reply) != nil else { return }; self.icon() }
         voice.onFocus = { [weak self] in if let b = self?.bar, b.isVisible { b.makeKey() } }
         for p in [panel, filePanel, popover, bar] as [NSPanel] { p.canHide = false }      // ⌘H is for the chat window: Ghost stays within reach

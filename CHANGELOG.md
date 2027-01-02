@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2027-01-02 — Ghost AI 0.9.1: much less power while it waits
+
+- The app used 15 to 23% of a processor core while nothing happened. It drew its windows again ten times a second: with "Hey Ghost" on at every change of the room's noise, and also whenever the reply window was simply open. Now only the small meter and the sound wave are drawn, and only while you can see them.
+- The loudspeaker is released ten seconds after the last sound. Before, it stayed open until the app was closed. The open microphone ("Hey Ghost") still costs a little and keeps the Mac awake. (§5CJ)
+
 ## 2027-01-02 — Ghost AI 0.9: everything you need is in the reply window
 
 - ⌃⌥G opens the reply window ready to type. It now has New, a microphone, a + for files, Open in Chat, and a pin that keeps it open. The small window has a field too, and a click on its cloud brings the replies back.

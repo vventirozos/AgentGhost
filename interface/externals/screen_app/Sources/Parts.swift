@@ -78,13 +78,21 @@ struct Orb: View {
     }
 }
 
+/// The microphone's level as a row of marks.
+struct MicMeter: View {
+    @ObservedObject var sound: Sound
+    var body: some View {
+        HStack(spacing: 2) { ForEach(0..<40, id: \.self) { i in Capsule().fill(Double(i) / 40 < sound.level ? Color.green : Color.primary.opacity(0.12)).frame(height: 3) } }
+    }
+}
+
 /// The last levels as bars, the newest at the right.
 struct Wave: View {
-    let levels: [Double]
+    @ObservedObject var sound: Sound
     var color = Color.primary
     var body: some View {
         HStack(spacing: 3) {
-            ForEach(Array(levels.enumerated()), id: \.offset) { _, l in Capsule().fill(color.opacity(0.9)).frame(width: 3, height: 4 + 22 * min(1, max(0, l))) }
+            ForEach(Array(sound.trail.enumerated()), id: \.offset) { _, l in Capsule().fill(color.opacity(0.9)).frame(width: 3, height: 4 + 22 * min(1, max(0, l))) }
         }.frame(height: 26).accessibilityHidden(true)
     }
 }
@@ -221,7 +229,7 @@ struct PopoverView: View {
                 Line(icon: "speaker.wave.2", title: "Read replies aloud") { Toggle("Read replies aloud", isOn: $voice.speak).labelsHidden().toggleStyle(.switch).controlSize(.small) }
                 Divider()
                 Line(icon: "mic", title: "Microphone") { DevicePick(input: true, uid: $voice.micUID, devices: voice.devices) }
-                HStack(spacing: 2) { ForEach(0..<40, id: \.self) { i in Capsule().fill(Double(i) / 40 < voice.level ? Color.green : Color.primary.opacity(0.12)).frame(height: 3) } }
+                MicMeter(sound: voice.sound)
                     .padding(.leading, 27).padding(.bottom, 6).accessibilityHidden(true)
                 Divider()
                 Line(icon: "headphones", title: "Speaker") { DevicePick(input: false, uid: $voice.speakerUID, devices: voice.devices) }
@@ -351,7 +359,7 @@ struct VoiceBarView: View {
                 }
             }
             Spacer(minLength: 8)
-            if thinking { if !voice.open { Thinking() } } else if !voice.idle { Wave(levels: voice.trail, color: voice.speaking ? Look.accent : .primary) }
+            if thinking { if !voice.open { Thinking() } } else if !voice.idle { Wave(sound: voice.sound, color: voice.speaking ? Look.accent : .primary) }
             if canOpen, !voice.open { Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary).accessibilityHidden(true) }
             if voice.escOn { Text("esc").font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.secondary).padding(.horizontal, 5).padding(.vertical, 2)
                 .background(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Color.primary.opacity(0.25))).help("Esc stops this, from any app").accessibilityLabel("Escape stops this") }

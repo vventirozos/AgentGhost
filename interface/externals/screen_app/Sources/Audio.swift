@@ -280,6 +280,17 @@ final class Speaker {
     var dry = false
     private var turn = 0                           // a clip that ends after a stop belongs to an older number
     private var watch: NSObjectProtocol?
+    /// The loudspeaker is given back this long after the last sound: held open, it costs power and keeps the Mac awake.
+    var restsAfter = 10.0
+    private var resting: Task<Void, Never>?
+    var running: Bool { engine.isRunning }
+    private func rest() {
+        resting?.cancel()
+        resting = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(self?.restsAfter ?? 0))
+            if !Task.isCancelled, let self, !self.busy, self.engine.isRunning { self.rebuild() }        // (an engine only stopped and started again plays nothing)
+        }
+    }
     var onChange: () -> Void = {}
     /// The chosen loudspeaker did not work (the Mac's own was tried instead), or none did.
     var onTrouble: (String) -> Void = { _ in }
@@ -300,6 +311,7 @@ final class Speaker {
         engine.stop(); engine = AVAudioEngine(); player = AVAudioPlayerNode(); tones = AVAudioPlayerNode(); wired = nil; meter = Meter()
     }
     private func ready(_ format: AVAudioFormat) -> Bool {
+        resting?.cancel()
         if wired == nil {
             if let d = device, !Devices.use(d, on: engine.outputNode.audioUnit) { return false }
             engine.attach(player); engine.attach(tones)
@@ -325,6 +337,8 @@ final class Speaker {
         queue.append((clip, text)); next()
         return true
     }
+    /// For the self-test: a clip that is there already.
+    func play(_ clip: AVAudioPCMBuffer) { queue.append((clip, "")); next() }
     private func next() {
         guard !playing, !queue.isEmpty else { return }
         let (clip, text) = queue.removeFirst()
@@ -341,7 +355,7 @@ final class Speaker {
             onChange(); return
         }
         player.scheduleBuffer(clip, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            DispatchQueue.main.async { guard let self, self.turn == mine else { return }; self.playing = false; self.current = ""; self.next(); self.onChange() }
+            DispatchQueue.main.async { guard let self, self.turn == mine else { return }; self.playing = false; self.current = ""; self.next(); if !self.busy { self.rest() }; self.onChange() }
         }
         if !held { player.play() }
         onChange()
@@ -349,7 +363,7 @@ final class Speaker {
     /// Nothing more of this reply is heard.
     func stop() {
         turn += 1; queue = []; playing = false; current = ""; aloud = []; held = false
-        if wired != nil { player.stop() }
+        if wired != nil { player.stop(); rest() }
         player.volume = 1
         onChange()
     }
@@ -365,11 +379,13 @@ final class Speaker {
     nonisolated static let toneFormat = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
     /// Up: it listens. Down: it stopped.
     func chime(up: Bool) {
+        defer { rest() }
         guard !dry, ready(wired ?? Speaker.clipFormat), let b = Speaker.tone(up ? [660, 990] : [660, 440]) else { return }
         tones.scheduleBuffer(b, at: nil, options: .interrupts); tones.play()
     }
     /// A spoken request came to nothing: three quiet falling notes.
     func fell() {
+        defer { rest() }
         guard !dry, ready(wired ?? Speaker.clipFormat), let b = Speaker.tone([440, 349, 262], loud: 0.05) else { return }
         tones.scheduleBuffer(b, at: nil, options: .interrupts); tones.play()
     }
