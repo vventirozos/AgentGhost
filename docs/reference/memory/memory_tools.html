@@ -944,7 +944,7 @@
 <h2 id="4yz">§4YZ (2026-12-22): requests kept out of the notes, the newest ones when nothing matches</h2>
   <ul>
     <li><strong>Before a note is stored.</strong> A note worded like a request ("The user requested a healthcheck.") is shown to the worker model with the question whether it is about the owner. Only a clear no drops it; an error or an unclear answer stores it as before. A plain statement, "remember that …" and a fact written to a profile field are not asked about (<code>attribution.maybe_a_request</code>, <code>GhostAgent._only_a_request</code>).</li>
-    <li><strong>When a recall about the owner finds nothing.</strong> <code>recall</code> adds the 5 newest remembered notes under "THE LAST THINGS THE OWNER TOLD ME (NOT matched to the query …)". Replaced notes and notes holding an on-request value are left out. Any other recall is unchanged.</li>
+    <li><strong>When a recall about the owner finds nothing.</strong> <code>recall</code> adds the 5 newest remembered notes in a section of their own. Replaced notes and notes holding an on-request value are left out. (Since <a href="#5cg">§5CG</a> also the closest ones, and beside any result the notes that name something of the query.)</li>
     <li><strong>Not in every prompt.</strong> Tried and dropped: with the notes always in view, the agent raised them at "hello".</li>
   </ul>
 <p>Pins: <code>tests/test_4yz_notes.py</code>.</p>
@@ -1066,6 +1066,11 @@
   <li>The retry of the section above now concerns an erase for good, and the steps that are no move.</li>
 </ul>
 <p>Pins: <code>tests/test_5ba_use.py</code>.</p>
+
+  <h2 id="5cg">Recall reaches the notes <span class="tag">2027-01-02 &sect;5CG</span></h2>
+  <p><strong>What failed.</strong> “How is my uncle” was answered with the town he lives in, over a note that he broke his wrist: one profile line counted as the answer. “Which printer do I have” found nothing, though the right note was the closest of all, just past the bar.</p>
+  <p>Recall now ends with <em>What the owner told me earlier</em> (<code>_latest_notes</code>): up to five notes that name something of the query, beside any result (a whole word in common when the query may be about the owner: “my”, “I”, “user …”; otherwise a name written as one in both, or two words). One that stood under “probably UNRELATED” moves here; and, when nothing answered a question about the owner, also the five closest notes whatever their distance and the five newest. The section says that it is not graded and that most of it is about something else. Hidden values, replaced notes, scheduled jobs' rows and plans that are over are left out, and nothing is shown when the profile could not be read.</p>
+  <p>A note that is a plan says so with its last day. After that day recall shows it as over, behind the current notes; whether it happened is not known from it. Said again, remembered or corrected after that day it holds again. A replaced note reads “a newer note replaced it”. “How do I use tmux” or “user namespace docker” is not a question about the owner and stays a search that found nothing. Pins: <code>tests/test_5cg_conversation_notes.py</code>, <code>tests/test_4yz_notes.py</code>.</p>
 
   <footer><a href="../../index.html">← Back to index</a></footer>
 </main>

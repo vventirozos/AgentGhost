@@ -703,7 +703,8 @@ def _stored_row_state(meta) -> str:
     meta = meta if isinstance(meta, dict) else {}
     if str(meta.get("type") or "").strip().lower() in RETIRED_ROW_TYPES:
         return "retired"
-    return "superseded" if meta.get("superseded") else "live"
+    from ..memory.conversation_notes import expired
+    return "superseded" if meta.get("superseded") or expired(meta) else "live"      # §5CG: a plan whose day is over
 
 
 def _said_in() -> dict:
@@ -3398,8 +3399,15 @@ def _recall_source_line(m_type, meta, superseded: bool = False) -> str:
         s = f"MEMORY NOTE ({'saved ' + d if d else 'undated'})"
         if src and src.lower() not in ("unknown", t.lower()):
             s += f" · {src}"
-    if superseded:
-        s += " — OLDER — the profile holds a newer value"
+    from ..memory.conversation_notes import expired
+    over, until = expired(meta), str((meta or {}).get("until") or "")
+    if superseded and _meta_flag((meta or {}).get("superseded")):
+        s += (" — OLDER — a newer note replaced it" if (meta or {}).get("replaced_by") == "note"
+              else " — OLDER — the profile holds a newer value")
+    elif over:
+        s += f" — A PLAN whose last day was {over}: it is over; whether it happened is not noted here"
+    elif until:
+        s += f" — A PLAN, until {until}"
     return "SOURCE: " + s
 
 
@@ -3494,18 +3502,32 @@ def _recall_history_lines(fact_ledger, profile_memory, idx, profile_failed: bool
 
 #: §4YZ: how many of the newest notes a recall about the owner shows when nothing matched
 _LATEST_NOTES_MAX = 5
+#: §5CG: …and how many of the closest ones, whatever their distance
+_CLOSEST_NOTES_MAX = 5
 #: …and the words that make a query one about the owner here (or their name). Not "i" ("how do i vacuum postgres", "I/O")
 #: nor "user" ("user permissions in linux")
 _LATEST_NOTES_CUE = frozenset({"my", "mine", "myself", "μου"})
 #: read by core/evidence_gate.py: a result with this section is not an empty one
-LATEST_NOTES_HEAD = "### THE LAST THINGS THE OWNER TOLD ME"
+LATEST_NOTES_HEAD = "### WHAT THE OWNER TOLD ME EARLIER"
+
+
+#: §5CG: …and the owner asking for what is theirs without "my" ("which car do I have"), or the agent ("does the user have a
+#: car"). Short on purpose: each wider form read technical questions as personal ("how do I use tmux", "the user's home directory")
+_ABOUT_OWNER_RE = re.compile(
+    r"^(?!\s*(?:how(?!\s+many)|why|when)\b).*\b(?:do\s+i|does\s+the\s+(?:user|owner))\s+(?:have|own|drive|ride|play|like|prefer)\b(?!\s+to\b)",
+    re.I | re.S)
+#: …and what may be one ("user's printer", "which printer do I use") or not ("user namespace docker"): it needs a word of the
+#: note, and only the notes that have it are shown
+_MAYBE_ABOUT_OWNER_RE = re.compile(
+    r"(?!.*\bhow\s+(?:do|can|may|should|could|would|to)\b)(?:\s*(?:the\s+)?(?:user|owner)\b|.*\b(?:i(?![/.-])|(?:does|did|is|has)\s+the\s+user)\b)",
+    re.I | re.S)
 
 
 def _latest_notes_asked(query, owner_names) -> bool:
     """Is the query about the owner, for the newest-notes section? "about me", not "tell me about postgres"."""
     from ..memory.recall_rules import _words
     words = _words(str(query))
-    return bool(set(words) & (_LATEST_NOTES_CUE | set(owner_names or ()))) or any(
+    return bool(set(words) & (_LATEST_NOTES_CUE | set(owner_names or ()))) or bool(_ABOUT_OWNER_RE.search(str(query))) or any(
         b == "me" and a in ("about", "with", "for") for a, b in zip(words, words[1:]))
 
 
@@ -3530,20 +3552,72 @@ _HIDDEN_SMALL_WORDS = frozenset({"the", "and", "with", "has", "have", "his", "he
                                  "was", "are", "not", "but", "who", "very"})
 
 
-def _latest_notes(memory_system, visible) -> list:
-    """The newest remembered notes (kept from a conversation, or on "remember that …"), newest first, one line each. ``visible(text)``: may it be shown?
-    Superseded notes are left out. [] when the store cannot be read."""
+#: written with a capital, and nobody's name
+_DAYS_AND_MONTHS = frozenset(w.lower() for w in ("Monday Tuesday Wednesday Thursday Friday Saturday Sunday January February March "
+                                                 "April May June July August September October November December").split())
+
+
+def _notes_that_name(query, rows, owner_names=(), about_owner=True) -> list:
+    """The rows ``(when, text, …)`` that share a content word with the query, as a whole word; the owner's name is none. Off a
+    question about the owner one common word says nothing ("football api rate limit" over "Kosmas plays football"): it takes
+    two words, or a name, written as one in both ("will a mutex deadlock here" is not about the neighbour Will)."""
+    def words(text) -> dict:
+        out: dict = {}
+        for w in re.findall(r"[^\W_]+", str(text)):
+            f = _graph_fold(w)
+            if len(f) >= 3 and f not in _EPISODE_FILTER_STOP and not f.isdigit():
+                out[_episode_word(f)] = out.get(_episode_word(f), False) or w[0].isupper()
+        return out
+    q = words(query)
+    spoken = re.findall(r"[^\W_]+", str(query))
+    if len(spoken) > 2 and len(spoken[0]) > 2:             # a sentence begins with a capital: no name by that
+        q.update(dict.fromkeys(words(spoken[0]), False))
+    asked = set(q) - {_episode_word(_graph_fold(str(n))) for n in owner_names or ()} - {"owner"}
+
+    def named(text) -> bool:
+        said = words(text)
+        both = asked & set(said)
+        return len(both) >= (1 if about_owner else 2) or any(said[w] and q[w] for w in both - _DAYS_AND_MONTHS)
+    return [r for r in rows if named(r[1])]
+
+
+def _naming_notes(query, rows, owner_names=()) -> list:
+    return _notes_that_name(query, rows, owner_names, _latest_notes_asked(query, owner_names)
+                            or bool(_MAYBE_ABOUT_OWNER_RE.match(str(query))))
+
+
+def _latest_notes(memory_system, visible, query="", owner_names=(), unanswered=True) -> dict:
+    """The remembered notes (kept from a conversation, or on "remember that …") to put beside a recall, ``{text: its line}``:
+    those that name something of the query, newest first; and when it is ``unanswered`` the closest ones and the newest.
+    ``visible(text)``: may it be shown? Replaced notes and plans that are over are left out. Empty when the store cannot be read.
+
+    §5CG: the newest five alone were shown, and only when nothing else was found. "How is my uncle" was answered with
+    the town he lives in, over a note that he broke his wrist; "which printer do I have" found nothing, the right note
+    being the closest of all, just past the bar."""
+    from ..memory.conversation_notes import expired
     try:
         got = memory_system.collection.get(where={"type": {"$in": ["auto", "manual"]}},
                                            include=["documents", "metadatas"])
-        rows = [(str((m or {}).get("timestamp") or ""), str(d or "")) for d, m in
-                zip(got["documents"], got["metadatas"])
-                if not _meta_flag((m or {}).get("superseded")) and not (m or {}).get("task_id")]     # a scheduled job's row
+        rows = [(str((m or {}).get("timestamp") or ""), str(d or ""), str((m or {}).get("until") or ""))
+                for d, m in zip(got["documents"], got["metadatas"])
+                if not _meta_flag((m or {}).get("superseded")) and not (m or {}).get("task_id")     # a scheduled job's row
+                and not expired(m)]
     except Exception as e:  # noqa: BLE001 — an addition: recall says what it said before
         logger.debug("latest notes not read: %s: %s", type(e).__name__, e)
-        return []
-    rows = sorted((r for r in rows if r[1].strip() and visible(r[1])), reverse=True)[:_LATEST_NOTES_MAX]
-    return [f"- {at[:10] or 'undated'}: {_neutralise_recall_text(text)[:300]}" for at, text in rows]
+        return {}
+    rows = sorted((r for r in rows if r[1].strip() and visible(r[1])), reverse=True)
+    picked = _naming_notes(query, rows, owner_names)[:_LATEST_NOTES_MAX]
+    if unanswered:
+        near: dict = {}
+        if query and len(rows) > _LATEST_NOTES_MAX:
+            try:
+                near = {str(x["text"]): i for i, x in enumerate(memory_system.search_advanced(
+                    str(query), limit=_CLOSEST_NOTES_MAX, where={"type": {"$in": ["auto", "manual"]}}, record_retrievals=False))}
+            except Exception as e:  # noqa: BLE001
+                logger.debug("closest notes not read: %s: %s", type(e).__name__, e)
+        picked += sorted((r for r in rows if r[1] in near), key=lambda r: near[r[1]]) + rows[:_LATEST_NOTES_MAX]
+    return {text: f"- {at[:10] or 'undated'}: {_neutralise_recall_text(text)[:300]}" + (f" (a plan, until {until})" if until else "")
+            for at, text, until in picked}
 
 
 async def tool_recall(query: str = None, memory_system=None, graph_memory=None, session_store=None,
@@ -3563,6 +3637,7 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
     if _public():
         return ToolOutcome.rejected(_PUBLIC_RECALL_BLOCK, reason_code="owner_data_blocked")
     from ..memory.vector import AMBIENT_EXCLUDED_TYPES as _EXCL
+    from ..memory.conversation_notes import expired as _plan_over
     _types_out = list(_EXCL)
     try:
         # KB review 10-30: unscoped, the 8k manual chunks and caption rows
@@ -3777,7 +3852,8 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
             continue
         if score < RECALL_KEEP_D:
             valid_rows.append({"res": res, "score": float(score), "text": text, "type": str(m_type),
-                               "meta": meta, "gate": _gate, "superseded": _meta_flag(meta.get("superseded")),
+                               "meta": meta, "gate": _gate, "superseded": _meta_flag(meta.get("superseded")) or bool(_plan_over(meta)),
+                               "replaced": _meta_flag(meta.get("superseded")),
                                "named": bool(res.get("_owner_named"))})
 
     _past_cut[0] = False       # later gates (edges, history) count as before
@@ -4150,10 +4226,32 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
     # C11: a row the writer marked `superseded` (the profile value it states
     # was replaced) is not shown beside the current fact, and goes last otherwise
     if owner_fact_chunks or _od:
-        valid_rows = [r for r in valid_rows if not r["superseded"]]
+        valid_rows = [r for r in valid_rows if not r["replaced"]]       # a plan that is over is shown, and says so
     # §4WN (B6): cut AFTER the filters — the closest 10 by distance, THEN the
     # superseded last among them (r10: sorting superseded-last before the cut let
     # ten weaker current rows push out a superseded best match the original showed)
+    # §4YZ: a question about the owner that no fact or note answered: the few newest notes, said as unmatched. "What do
+    # you remember about my trip" found nothing, over "they are probably going to get the BMW and go on their own": no
+    # distance links the two, and the same notes in every prompt had the agent raise a hospital at "hello".
+    # Only with a profile that was READ, on-request rule included: these rows matched nothing, and it alone says what is
+    # hidden (review: a description came out over a corrupt profile). A past conversation does not count as an answer: it
+    # is often this very question, asked before.
+    # §5CG: and beside ANY result the notes that name something of the query (`_latest_notes`).
+    # It is looked up before the rows are labelled: a note that names it, 0.40 away, stood under "probably UNRELATED"
+    # ("how is Zoe" over "Zoe is expecting a baby"). It moves to the notes' own section.
+    _latest: dict = {}
+    if _idx is not None and not getattr(_idx, "rule_failures", None):
+        _unanswered = (_latest_notes_asked(query, _owner_names)
+                       and not _owner_answered and not _graph_section and not _history_section
+                       and not any(r["score"] < RECALL_MEDIUM_D and r["type"] != "episode" and not r["superseded"]
+                                   for r in _shown_slice(valid_rows)))
+        _weak = {x[1] for x in _naming_notes(query, [("", str(r["res"].get("text"))) for r in valid_rows
+                                                     if r["score"] >= RECALL_MEDIUM_D and not _ungradable], _owner_names)}
+        _shown_now = {str(r["res"].get("text")) for r in _shown_slice(valid_rows)} - _weak
+        _latest = await asyncio.to_thread(_latest_notes, memory_system,
+                                          lambda t: t not in _shown_now and not _near_a_hidden_value(t, _idx),
+                                          query, _owner_names, _unanswered)
+        valid_rows = [r for r in valid_rows if str(r["res"].get("text")) not in _latest]
     valid_rows = _shown_slice(valid_rows)
     valid_rows.sort(key=lambda r: (r["superseded"], r["score"]))
     # §4WN (A2) r2: a near-duplicate ordering ("the older may be replaced") was
@@ -4324,27 +4422,16 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
             "different wording (a synonym, or just the key entity's name). Ingested "
             "documents are not searched here: use knowledge_base(action='query', filename=…)."
         )
-    # §4YZ: a question about the owner that no fact or note answered: the few newest notes, said as unmatched. "What do
-    # you remember about my trip" found nothing, over "they are probably going to get the BMW and go on their own": no
-    # distance links the two, and the same notes in every prompt had the agent raise a hospital at "hello".
-    # Only with a profile that was READ, on-request rule included: these rows matched nothing, and it alone says what is
-    # hidden (review: a description came out over a corrupt profile). A past conversation does not count as an answer: it
-    # is often this very question, asked before.
-    if (_idx is not None and not getattr(_idx, "rule_failures", None)
-            and _latest_notes_asked(query, _owner_names)
-            and not _owner_answered and not _graph_section and not _history_section
-            and not any(r["score"] < RECALL_MEDIUM_D and r["type"] != "episode" and not r["superseded"]
-                        for r in valid_rows)):
-        _shown_now = {str(r["res"].get("text")) for r in valid_rows}
-        _latest = await asyncio.to_thread(_latest_notes, memory_system,
-                                          lambda t: t not in _shown_now and not _near_a_hidden_value(t, _idx))
-        if _latest:
-            _nothing = False
-            out = out.replace(" Say that it is not stored instead of repeating the recall.",
-                              " When the notes at the end do not answer it either, say that it is not stored instead "
-                              "of repeating the recall.")
-            out += (f"\n\n{LATEST_NOTES_HEAD} (NOT matched to the query; one may be about it in other words. Use one "
-                    "only if it plainly is, and say what it does not tell you):\n" + "\n".join(_latest))
+    if _latest:
+        _nothing = False
+        out = out.replace(" Say that it is not stored instead of repeating the recall.",
+                          " When the notes at the end do not answer it either, say that it is not stored instead "
+                          "of repeating the recall.")
+        out = out.replace("Before concluding the memory doesn't exist, try ONE more recall",
+                          "See the notes at the end first. When they do not answer it, try ONE more recall")
+        out += (f"\n\n{LATEST_NOTES_HEAD} (from my notes, NOT graded against the query: most are about something "
+                "else. Use one only if it plainly answers the question, and say what it does not tell you):\n"
+                + "\n".join(_latest.values()))
     # §4WM r1 (F6): rows held back because the profile could not be read are said
     if _held_back[0]:
         _notes.append(f"NOTE: the profile could not be read, so {_held_back[0]} stored row(s) that cannot be checked "

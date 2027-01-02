@@ -121,16 +121,18 @@ HEAD = M.LATEST_NOTES_HEAD
 
 
 @pytest.mark.parametrize("q", ["what do you remember about my trip ?", "my trip", "Elena holiday",
-                               "what do you know about me ?"])
+                               "what do you know about me ?", "does the user have a boat",
+                               "which car do I have"])
 async def test_a_question_nothing_answers_shows_the_newest_notes(tmp_path, q):
     out = str(await M.tool_recall(query=q, memory_system=_store([(VOLVO, "2026-12-20T05:00:00Z")]),
                                   profile_memory=_profile(tmp_path)))
-    assert f"{HEAD} (NOT matched to the query" in out and f"- 2026-12-20: {VOLVO}" in out
+    assert f"{HEAD} (from my notes, NOT graded against the query" in out and f"- 2026-12-20: {VOLVO}" in out
 
 
 @pytest.mark.parametrize("q", ["postgres vacuum settings", "how do i vacuum postgres", "I/O scheduler linux",
                                "user permissions in linux", "owner of a file chown", "our solar system",
-                               "tell me about postgres vacuum", "give me the vacuum settings"])
+                               "tell me about postgres vacuum", "give me the vacuum settings", "user guide postgres",
+                               "how do I install nginx"])
 async def test_a_question_not_about_the_owner_does_not(tmp_path, q):
     out = str(await M.tool_recall(query=q, memory_system=_store([(VOLVO, "2026-12-20")]),
                                   profile_memory=_profile(tmp_path)))

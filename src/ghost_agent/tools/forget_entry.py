@@ -87,8 +87,9 @@ class _Trace:
 
     # each returns the row as it stays; the same object when nothing of it goes
     def note(self, text: str, meta: dict) -> str:
+        from ..memory.conversation_notes import written_from
         mine = str(meta.get("field") or "").lower() in {".".join(e) for e in self.entries} or (
-            meta.get("req_id") and str(meta["req_id"]) in self.rids)
+            bool(written_from(meta) & self.rids))
         return O.without_values(text, self.vals) if mine else text
 
     def episode(self, row: dict) -> Optional[dict]:

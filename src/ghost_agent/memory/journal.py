@@ -4,6 +4,7 @@ import re
 import threading
 import time
 import os
+import uuid
 from pathlib import Path
 
 logger = logging.getLogger("GhostAgent")
@@ -116,6 +117,15 @@ _TRANSIENT_MESSAGE_MARKERS = (
 # (the request was rejected on its own merits and will be rejected again).
 _HTTP_5XX_IN_MESSAGE = re.compile(r"\bhttp[ /]?5\d\d\b|\b5\d\d\s+(?:server error|internal|bad gateway|service unavailable)\b")
 _HTTP_4XX_IN_MESSAGE = re.compile(r"\bhttp[ /]?4\d\d\b")
+
+
+def is_upstream_refusal(exc: BaseException) -> bool:
+    """§5CG: the server answered with a 4xx that the same request gets again (not "too many", not a timeout)."""
+    code = getattr(getattr(exc, "response", None), "status_code", None)
+    if code is None:
+        said = _HTTP_4XX_IN_MESSAGE.search(str(exc).lower())
+        code = said.group(0)[-3:] if said else 0
+    return 400 <= int(code) < 500 and int(code) not in (401, 403, 404, 408, 409, 425, 429)
 
 
 def is_upstream_transient(exc: BaseException) -> bool:
@@ -273,7 +283,9 @@ class MemoryJournal:
         self.max_capacity = max_capacity
         self._lock = threading.RLock()
         self._recovered = False
-        self._forgets: list = []         # §4YV: (when, edit) of this process's forgets
+        self._forgets: list = []         # §4YV: (number, edit) of this process's forgets
+        self._forgets_made = 0
+        self._said_after: dict = {}      # §5CG: a message's `qid` -> how many forgets had been made when it was queued
         if not self.file_path.exists():
             self._save([])
         self.purge_old_corrupt_sidecars()       # §5AS (G12)
@@ -521,7 +533,7 @@ class MemoryJournal:
             # §4WM: the timeout counter too; §4WM r2 (E10): and the gate counter
             # §4WN (A6): and `committed` (the stages a retry skips) — the
             # requeued copy carries it, the staged original does not
-            _volatile = ("retries", "node_down", "timeouts", "gate_retries", "committed")
+            _volatile = ("retries", "conv_tries", "node_down", "timeouts", "gate_retries", "committed")
             if isinstance(entry, dict) and any(k in entry for k in _volatile):
                 e = {k: v for k, v in entry.items() if k not in _volatile}
             return json.dumps(e, sort_keys=True)
@@ -664,7 +676,10 @@ class MemoryJournal:
             # WHEN it was said (§4KZ): a re-queued older item must not
             # overwrite a newer fact when it is finally consolidated
             import time as _t
-            journal.append({"type": item_type, "data": data, "ts": _t.time()})
+            qid = uuid.uuid4().hex          # §5CG: which message it is, whatever a forget cuts out of it
+            if self._forgets_made:
+                self._said_after[qid] = self._forgets_made
+            journal.append({"type": item_type, "data": data, "ts": _t.time(), "qid": qid})
             if len(journal) > self.max_capacity:
                 # Was silently DROPPING the oldest until 2026-07-23 (~25
                 # back-to-back turns overflowed the old cap of 50 before the
@@ -682,6 +697,53 @@ class MemoryJournal:
                     self.max_capacity, surplus,
                 )
             self._save(journal)
+
+    def waiting(self) -> list:
+        """Everything still to be read, oldest first, left where it is (§5CG: is a conversation ready?); also what a drain
+        left staged and could not put back."""
+        with self._lock:
+            over, hot = self._read_overflow(), self.load()
+            return self._left_staged(over + hot) + over + hot
+
+    def _left_staged(self, queue: list) -> list:
+        """The staged items that do not wait in ``queue`` too, each as often as it is missing there."""
+        here: dict = {}
+        for it in queue:
+            here[self._dedup_key(it)] = here.get(self._dedup_key(it), 0) + 1
+        left = []
+        for it in self._read_inflight():
+            if here.get(self._dedup_key(it), 0) > 0:
+                here[self._dedup_key(it)] -= 1
+            else:
+                left.append(it)
+        return left
+
+    def take_ready(self, split):
+        """§5CG: ``split(items) -> (ready, waiting)`` over the whole queue: the waiting items stay where they are and
+        ``ready`` comes back as ``split`` made it: lists of items. Those are staged like a drained batch, so a stop at
+        any point loses nothing and doubles nothing: no item moves between the two files, and a start takes out of the
+        staged ones what still waits. What an earlier drain left staged (its disk was full) goes first."""
+        with self._lock:
+            over, hot = self._read_overflow(), self.load()
+            left = self._left_staged(over + hot)
+            if left:
+                over = left + over
+                self._write_overflow(over)
+            ready, _waiting = split(over + hot)
+            if not ready:
+                return []
+            taken = {id(it) for group in ready for it in group}
+            self._atomic_write(self.inflight_path, [it for group in ready for it in group])
+            self._write_overflow([it for it in over if id(it) not in taken])
+            self._save([it for it in hot if id(it) not in taken])
+            return ready
+
+    def drop_conversation(self, keys) -> int:
+        """§5CG: a conversation the owner deleted is not read afterwards; how many of its messages waited. What is said
+        under the same key later is newer than this forget, and stays."""
+        from .conversation_notes import CONV_CHARS, _conv
+        keys = {str(k)[:CONV_CHARS] for k in keys if k}
+        return self.edit_pending(lambda it: (None, True) if _conv(it) in keys else (it, False)) if keys else 0
 
     def _take_all(self) -> list:
         """Shared body of pop_all/drain: stage the batch as in-flight,
@@ -720,7 +782,6 @@ class MemoryJournal:
         and the batch a drain has taken. None drops the item. The drain holds that batch in memory, so the edit is
         kept: `after_forgets` applies it to each item before it is read, and to what comes back. Returns how many
         changed."""
-        import time as _t
         self.purge_old_corrupt_sidecars()       # §5AS (G12)
         with self._lock:
             hot, over, staged = self.load(), self._read_overflow(), self._read_inflight()
@@ -732,15 +793,19 @@ class MemoryJournal:
                 if hits:
                     save([it for it, _c in done if it is not None])
                     seen.update(hits)
-            self._forgets = [*self._forgets[-31:], (_t.time(), edit)]
+            self._forgets_made += 1
+            self._forgets = [*self._forgets, (self._forgets_made, edit)]     # all: a bulk forget makes one per entry
             return len(seen)
 
     def after_forgets(self, item):
         """``item`` as the forgets made since it was said leave it; None when nothing of it is left."""
         with self._lock:
             forgets = list(self._forgets)
-        for at, edit in forgets:
-            if item is not None and float(item.get("ts") or 0) <= at:
+            # §5CG: by the order of things, not by the clock, which may be set back. What this process did not queue
+            # itself is older than all its forgets.
+            before = self._said_after.get(item.get("qid"), 0) if isinstance(item, dict) else 0
+        for number, edit in forgets:
+            if item is not None and number > before:
                 item = edit(item)[0]
         # §5BI: the sentence a deleted profile value came from; asked of the disk, so it holds after a restart too
         from .origins import strip_item

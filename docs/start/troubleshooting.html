@@ -129,7 +129,7 @@ docker info --format '{{.ServerVersion}}'</pre>
 
   <h3>It forgot one specific thing</h3>
   <p>Two very different causes with opposite fixes. Ask it to search for the fact directly. If it <em>can</em> find it on request, the fact is stored fine and the retrieval ranking didn't surface it — that's a ranking problem, not a lost memory. If it can't find it at all, it was never stored.</p>
-  <p>Things mentioned in the last couple of minutes may genuinely not be searchable yet; the queue that files them drains after about two minutes of quiet. <a href="../features/memory.html">More on memory →</a></p>
+  <p>Things you mentioned a moment ago may genuinely not be a note yet: the queue that files them is read after about two minutes of quiet, or, with <code>GHOST_CONVERSATION_NOTES=1</code>, once the conversation has been quiet for 45 minutes. <a href="../features/memory.html">More on memory →</a></p>
 
   <h3>It keeps repeating something wrong about you</h3>
   <p>That entry is in your profile, which is injected into every conversation rather than searched. Correct it directly ("my wife is Maria, not Anna") or use the memory-correction control in the web UI.</p>

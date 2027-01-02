@@ -1287,7 +1287,11 @@ class VectorMemory:
                     _sup = str(_old_meta.get("superseded") or "")
                     if _sup and "superseded" not in metadata:
                         if not _new_ts or _ts_key(_new_ts) > _ts_key(_sup):
-                            metadata = dict(metadata, superseded="")
+                            metadata = dict(metadata, superseded="", **({"replaced_by": ""} if _old_meta.get("replaced_by") else {}))
+                    # §5CG: a plan said again after its last day is not over (a plan said again before it stays one)
+                    from .conversation_notes import expired
+                    if "until" not in metadata and expired(_old_meta, _ts_key(_new_ts) if _ts_key(_new_ts) > 0 else None):
+                        metadata = dict(metadata, until="")
                     # §4WN (A6): a refresh never moves `timestamp` BACKWARDS —
                     # an older replayed item restating identical text made the
                     # row read as stated earlier than it last was
@@ -2745,7 +2749,10 @@ class VectorMemory:
                 # §5AS (V6): the corrected text is CURRENT — the old row's `superseded`
                 # mark went onto it with the rest of the metadata, so correcting a
                 # superseded note left the correction hidden like the note it replaced.
-                new_meta = {k: v for k, v in (old_meta or {"type": "auto"}).items() if k != "superseded"}
+                new_meta = {k: v for k, v in (old_meta or {"type": "auto"}).items() if k not in ("superseded", "replaced_by")}
+                from .conversation_notes import expired
+                if expired(new_meta):           # §5CG: nor is it over (a plan that is not over stays a plan)
+                    del new_meta["until"]
                 if new_id != old_id:
                     # §5AS (V6): ids are md5(text). When the corrected text is ALREADY a row,
                     # the upsert below merged the old row's metadata onto it: an `identity`
@@ -2761,6 +2768,8 @@ class VectorMemory:
                                            f"nothing was changed. Delete the wrong fragment instead.")
                         if _tm.get("superseded"):
                             new_meta["superseded"] = ""     # chroma merges: a key is cleared, not dropped
+                        if _tm.get("until"):
+                            new_meta.setdefault("until", "")
                     # `upsert`, not `add`: Chroma derives the doc id from the
                     # text and SILENTLY IGNORES an `add()` whose id already
                     # exists. If the corrected text hashes to an id already

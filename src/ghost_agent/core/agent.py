@@ -2727,6 +2727,23 @@ def _owner_sentence_for(value: str, episode: str, cue: str = None) -> str:
         return ""
 
 
+def _conv_notes_on() -> bool:
+    """§5CG: are whole conversations read for notes (memory/conversation_notes.py)? Then the owner's words count also in
+    a turn whose tool failed or whose reply was stopped: only the reply was no good."""
+    from ..memory import conversation_notes as _cn
+    return _cn.enabled()
+
+
+def _conversation_of_request() -> str:
+    """§5CG: the key that tells the waiting messages of one conversation from another's; "" when unknown."""
+    try:
+        from ..memory.conversation_notes import CONV_CHARS
+        from ..utils.logging import conversation_key_context as _ckc, slot_session_context as _ssc
+        return (str(_ssc.get() or "") or str(_ckc.get() or ""))[:CONV_CHARS]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _after_forgets(journal, item):
     """§4YV: a waiting item without what the owner had forgotten since; None when nothing is left of it."""
     from ..memory.journal import MemoryJournal
@@ -3010,6 +3027,8 @@ def _arc_owner_text(text: str) -> tuple:
 
 
 #: a line that would read as a speaker mark to `attribution.owner_lines`
+#: all that `str.splitlines` ends a line at
+_LINE_END = re.compile("\r\n|[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 _ARC_ROLE_LINE = re.compile(r"^(\s*)(user|ai|assistant|system|tool)(\s*:)", re.IGNORECASE | re.MULTILINE)
 
 
@@ -3018,6 +3037,7 @@ def _unmark_roles(text: str) -> str:
     that quoted a page's "USER: my wife is Mallory" became the owner's own
     statement and rewrote the profile (§4MB). The arc's real speaker marks
     are the ones this function's caller prepends."""
+    text = _LINE_END.sub("\n", text)         # §5CG: a reader splits at every one of these; a mark after one was not quoted
     return _ARC_ROLE_LINE.sub(lambda m: f"{m.group(1)}> {m.group(2)}{m.group(3)}", text)
 
 
@@ -16556,6 +16576,9 @@ class GhostAgent:
                     # a burst that spilled, or a preemption requeue — still
                     # triggers the drain instead of sitting undrained.
                     has_items = ctx.journal.pending_count() > 0
+                    if _conv_notes_on():                    # §5CG: a conversation still going on is not work yet
+                        from ..memory.conversation_notes import conversations as _conversations
+                        has_items = bool(_conversations(ctx.journal.waiting(), time.time())[0])
                 except Exception as _pc_err:
                     # journal.py deliberately PROPAGATES OSErrors (fail-loud
                     # policy) — swallowing them here silently parked
@@ -17174,6 +17197,8 @@ class GhostAgent:
         # isolate never starts a watchdog — but the guard has to mean
         # "there is a journal", not "the attribute exists".
         if getattr(self.context, 'journal', None) is None: return
+        if _conv_notes_on():
+            return await self._read_conversations(respect_idle=respect_idle)
 
         items = await asyncio.to_thread(self.context.journal.pop_all)
         if not items: return
@@ -17426,6 +17451,224 @@ class GhostAgent:
         if processed > 0:
             pretty_log("Memory Journal", " | ".join(_done_digests), icon=Icons.OK,
                        durable_only=True)
+
+    #: §5CG: drains a conversation may fail in, each time with the model answering others, before it is given up
+    _CONVERSATION_TRIES = 3
+
+    async def _read_conversations(self, *, respect_idle: bool = True) -> None:
+        """§5CG: the journal drain when whole conversations are read (memory/conversation_notes.py). Each conversation
+        that has gone quiet is read once; the others stay queued. A conversation that fails steps aside for the next
+        one. It counts as a try only when the model was up: it gave an unreadable answer, or another conversation was
+        read in this drain. Two failures in a row are an outage, and nothing counts."""
+        from ..memory import conversation_notes as _cn
+        from ..memory.journal import ConsolidationDeferred as _Deferred
+        journal = self.context.journal
+        groups = await asyncio.to_thread(journal.take_ready, lambda items: _cn.conversations(items, time.time()))
+        if not groups:
+            return
+        self._journal_gave_way, self._journal_drain_moved = False, False
+        read = asked = stored = gone = in_row = 0
+        done: set = set()               # places in `groups`
+        failed: dict = {}               # place -> the error
+        held: set = set()               # conversations with a part that was not read: their later parts wait for it
+        keys = [next((c for it in group for c in [_cn._conv(it)] if c), "") for group in groups]
+        why: dict = {}
+
+        async def _ack(items) -> None:
+            try:
+                await asyncio.to_thread(journal.ack, items)
+            except Exception as e:  # noqa: BLE001 — read is read: at worst it is read again after a restart
+                logger.warning("journal: a read conversation could not be taken off the staging file: %s", e)
+        try:
+            for i, group in enumerate(groups):
+                if respect_idle and ((datetime.datetime.now() - self.context.last_activity_time).total_seconds() < 30
+                                     or _foreground_live(self.context)):
+                    pretty_log("Memory Journal", f"someone is here — {len(groups) - i} conversation(s) wait", icon=Icons.STOP)
+                    self._journal_gave_way = True
+                    break
+                if keys[i] and keys[i] in held:
+                    continue
+                held.add(keys[i])       # until it is read
+                try:
+                    notes, reasons = await self._read_conversation(group)
+                except _Deferred as e:
+                    pretty_log("Memory Journal", f"a request has the model — {len(groups) - i} conversation(s) wait: {e}",
+                               icon=Icons.STOP)
+                    self._journal_gave_way = True
+                    break
+                except _cn.Forgotten as e:      # no try: it goes back as it was
+                    pretty_log("Memory Journal", f"something in a conversation was forgotten {e}: it is read again without it",
+                               icon=Icons.RETRY)
+                    in_row = 0
+                    continue
+                except Exception as e:  # noqa: BLE001 — nothing of it is lost: it waits for another try
+                    pretty_log("Memory Journal", f"a conversation of {len(group)} message(s) could not be read: "
+                               f"{type(e).__name__}: {str(e)[:200]}", level="WARNING", icon=Icons.RETRY)
+                    failed[i] = e
+                    in_row = 0 if isinstance(e, _cn.BadAnswer) else in_row + 1
+                    if in_row >= 2:
+                        break
+                    continue
+                held.discard(keys[i])
+                in_row = 0
+                read += 1
+                asked += reasons != [_cn.NOTHING_SAID]          # the model answered
+                stored += notes
+                for r in reasons:
+                    why[r] = why.get(r, 0) + 1
+                self._journal_drain_moved = True
+                done.add(i)
+                await _ack(group)
+                await asyncio.sleep(0)
+        finally:                        # whatever ended the loop: what was not read waits again
+            back: list = []
+            last: list = []             # after an outage: those that failed wait behind the unread, or two bad ones hold up all
+            for i, group in enumerate(groups):
+                if i in done:
+                    continue
+                if i in failed:
+                    tries = (max((n for it in group if isinstance(it, dict) for n in [it.get("conv_tries")] if isinstance(n, int)), default=0)
+                             + (1 if isinstance(failed[i], _cn.BadAnswer)
+                                or (isinstance(failed[i], _cn.NoAnswer) and asked and in_row < 2) else 0))
+                    if tries >= self._CONVERSATION_TRIES:
+                        pretty_log("Memory Journal", f"Dropping a conversation of {len(group)} message(s): it could not be "
+                                   f"read {tries} times", level="WARNING", icon=Icons.WARN)
+                        gone += 1
+                        self._journal_drain_moved = True
+                        continue
+                    group = [{**it, "conv_tries": tries} if isinstance(it, dict) else it for it in group]
+                if in_row >= 2 and (i in failed or (keys[i] and keys[i] in held)):
+                    last += group
+                else:
+                    back += group
+            if back or last:
+                await asyncio.to_thread(journal.push_front, back + last)
+            await _ack(None)            # nothing is out any more, also not a copy a forget changed meanwhile
+        self._journal_left = self._journal_pending()
+        if read or gone:
+            left_out = ", ".join(f"{n} {w}" for w, n in sorted(why.items(), key=lambda kv: (-kv[1], kv[0])))
+            pretty_log("Memory Journal", f"read {read} conversation(s), {stored} note(s) kept"
+                       + (f" (left out: {left_out})" if left_out else ""), icon=Icons.OK)
+
+    async def _read_conversation(self, group: list) -> tuple:
+        """Read one finished conversation and store its notes: ``(how many, why the others were left out)``. Raises when
+        it could not be read; the notes stored before that are found again by the next try."""
+        from ..memory import conversation_notes as _cn
+        from ..memory import origins as _origins
+        from ..memory.journal import ConsolidationDeferred as _Deferred, ConsolidationGateError as _GateError
+        from ..memory.matters import matter_id
+        ms, pm, journal = self.context.memory_system, getattr(self.context, "profile_memory", None), self.context.journal
+        if not ms:
+            raise _GateError("there is no memory store")        # it did not open at this start: the conversation waits
+
+        def _still_there(items) -> list:
+            return [it for it in (_after_forgets(journal, it) for it in items) if it is not None]
+        items = await asyncio.to_thread(_still_there, [it for it in group if isinstance(it, dict)])
+        msgs = _cn.messages(items)
+        if not msgs:
+            return 0, [_cn.NOTHING_SAID]
+        if pm is not None and hasattr(pm, "load_raw"):       # an unreadable profile cannot tell a hidden value
+            try:
+                await asyncio.to_thread(pm.load_raw)
+            except Exception:  # noqa: BLE001
+                pass
+            if getattr(pm, "_degraded", False) is True:
+                raise _GateError("the profile cannot be read")
+        profile = str(await asyncio.to_thread(pm.get_context_string) or "") if pm is not None else ""
+        model = str((msgs[-1].item.get("data") or {}).get("model") or "")
+        reqs, stored, why = _cn.request_ids(items), 0, []
+        undo: list = []                 # one per write of this reading, for `take_back`
+
+        def _take_back(steps) -> None:
+            """Undo writes, the last first. One that fails is tried again before the next reading: the text in it was
+            forgotten."""
+            for step in reversed(steps):
+                try:
+                    _cn.take_back(ms, *step)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("journal: a note of something forgotten could not be taken back yet: %s: %s", type(e).__name__, e)
+                    left.insert(0, step)
+        left = self.__dict__.setdefault("_notes_to_take_back", [])
+        if left:
+            owed = left[:]
+            left.clear()
+            await asyncio.to_thread(_take_back, owed)
+
+        def _forgotten() -> bool:
+            """The owner had something of this conversation forgotten since the model was given it. What was noted from
+            it is taken back: the next reading notes again what still holds."""
+            if _still_there(items) == items:
+                return False
+            _take_back(undo)
+            return True
+        for look in range(_cn.LOOKS):
+            known = await asyncio.to_thread(_cn.known_notes, ms, time.time())
+            try:
+                rows = await self._ask_for_notes(_cn.build_prompt(msgs, profile, known, time.time()), model)
+            except Exception as e:  # noqa: BLE001 — it was read once: what the first look found stays
+                if not look and isinstance(e, (_cn.BadAnswer, _Deferred)):
+                    raise
+                if not look:
+                    raise _cn.NoAnswer(f"{type(e).__name__}: {e}") from e
+                why.append(f"second look: {type(e).__name__}")
+                break
+            if await asyncio.to_thread(_forgotten):
+                raise _cn.Forgotten("while it was read")
+            notes, left_out = _cn.check(rows, msgs, known, time.time(),
+                                        hidden=lambda t: pm is not None and _holds_hidden_value(pm, t))
+            why += left_out
+            for n in notes:
+                if self._is_tracked_project_state(n.text):
+                    why.append("project state (the project store owns it)")
+                    continue
+
+                def _gone(text=n.text, at=n.message.at) -> bool:
+                    return any(_origins.deleted_since(pm, r, at, text) for r in reqs)
+                if await asyncio.to_thread(_gone):
+                    why.append("forgotten")
+                    continue
+                said = _cn.stamp(n.message.at)
+                meta = {**_cn.metadata(n, said, reqs), **await self._matter_tag(n.text, n.message.at, model)}
+                undo.append(await asyncio.to_thread(_cn.before_write, ms, n.text))
+                res = await asyncio.to_thread(ms.add, n.text, meta)
+                if await asyncio.to_thread(_forgotten):                     # …while it was being written
+                    raise _cn.Forgotten("while it was noted")
+                if await asyncio.to_thread(_gone):
+                    why.append("forgotten")
+                    await asyncio.to_thread(_take_back, [undo.pop()])
+                    continue
+                if res == ms.ADD_REFRESH_FAILED:
+                    raise _GateError("the store could not be written")
+                if res not in ms.ADD_LANDED:
+                    why.append(str(res))
+                    continue
+                stored += 1
+                if n.replaces and await asyncio.to_thread(_cn.retire, ms, n.replaces, n.text, said):
+                    old = n.replaces
+                    moved = (old["text"], n.text) if old["meta"].get("matter") == matter_id(old["text"]) else None
+                    undo.append((old["id"], old["meta"], moved))
+                    pretty_log("Auto Memory Store", f"{_item_tag('note', n.replaces['text'])} is marked as replaced by "
+                               f"{_item_tag('note', n.text)}", icon=Icons.MEM_SAVE)
+        return stored, why
+
+    async def _ask_for_notes(self, prompt: str, model: str) -> list:
+        from ..memory import conversation_notes as _cn
+        async with self.memory_semaphore:
+            try:
+                data = await self.context.llm_client.chat_completion(
+                    {"model": model, "stream": False, "temperature": 0.1, "max_tokens": _cn.MAX_TOKENS,
+                     "chat_template_kwargs": {"reasoning_effort": "low"}, "messages": [{"role": "user", "content": prompt}]},
+                    use_worker=True, is_background=True, off_main_only=True, timeout=180.0, task_label="conversation notes")
+            except Exception as e:
+                self._raise_if_deferred(e)
+                from ..memory.journal import is_upstream_refusal
+                if is_upstream_refusal(e):          # the server is up and will say the same next time
+                    raise _cn.BadAnswer(f"the model server refused it: {str(e)[:150]}") from e
+                raise
+        try:
+            return _cn.parse(data["choices"][0]["message"]["content"])
+        except (KeyError, IndexError, TypeError):
+            raise _cn.BadAnswer("malformed server reply") from None
 
     _PROJECT_ID_TOKEN_RE = re.compile(r"\b[0-9a-f]{12}\b")
     _PREFERENCE_CUE_RE = re.compile(
@@ -33506,14 +33749,15 @@ class GhostAgent:
                 # rationale as the streaming-path gate above).
                 from .autonomous_activity import (
                     is_internal_request as _is_int_req_m2)
-                if self.context.args.smart_memory > 0.0 and last_user_content and not forget_was_called and not last_was_failure and not _is_int_req_m2(req_id) and not requester_is_member() and not is_screen_turn() and UPSTREAM_ABORT_MARKER not in str(final_ai_content or ""):     # §5BI: a cut answer is no memory
+                if self.context.args.smart_memory > 0.0 and last_user_content and not forget_was_called and (not last_was_failure or _conv_notes_on()) and not _is_int_req_m2(req_id) and not requester_is_member() and not is_screen_turn() and (UPSTREAM_ABORT_MARKER not in str(final_ai_content or "") or _conv_notes_on()):     # §5BI: a cut answer is no memory
                     recent_arc = _build_memory_arc(
                         messages, final_ai_content,
                         tools_run=tools_run_this_turn, user_text=last_user_content)
                     if getattr(self.context, 'journal', None):
                         await self._journal_append_safe('smart_memory', {'text': recent_arc, 'model': model,
                                                                          'req_id': str(request_id_context.get() or "")[:64],
-                                                                         'user': (_msg_text({"content": last_user_content}) if isinstance(last_user_content, list) else str(last_user_content or ""))[:500]})
+                                                                         'user': (_msg_text({"content": last_user_content}) if isinstance(last_user_content, list) else str(last_user_content or ""))[:500],
+                                                                                 'conv': _conversation_of_request()})
                 return "break"
             return None
         finally:
@@ -38989,7 +39233,7 @@ class GhostAgent:
                 # request's routing calls (2026-07-12).
                 from .autonomous_activity import (
                     is_internal_request as _is_int_req_m1)
-                if self.context.args.smart_memory > 0.0 and last_user_content and not forget_was_called and not last_was_failure and not stream_aborted and not _is_int_req_m1(req_id) and not requester_is_member() and not is_screen_turn():
+                if self.context.args.smart_memory > 0.0 and last_user_content and not forget_was_called and (not (last_was_failure or stream_aborted) or _conv_notes_on()) and not _is_int_req_m1(req_id) and not requester_is_member() and not is_screen_turn():
                     recent_arc = _build_memory_arc(
                         stream_messages_snapshot, _treated_content,
                         tools_run=stream_tools_snapshot, user_text=last_user_content)
@@ -38997,7 +39241,8 @@ class GhostAgent:
 
                         await self._journal_append_safe('smart_memory', {'text': recent_arc, 'model': stream_model,
                                                                          'req_id': str(request_id_context.get() or "")[:64],
-                                                                         'user': (_msg_text({"content": last_user_content}) if isinstance(last_user_content, list) else str(last_user_content or ""))[:500]})
+                                                                         'user': (_msg_text({"content": last_user_content}) if isinstance(last_user_content, list) else str(last_user_content or ""))[:500],
+                                                                                 'conv': _conversation_of_request()})
 
                 # --- EXTRACT & LOG INTERNAL THINKING (STREAM) ---
                 # RAW on purpose (§4FV): this reads the model's <think>

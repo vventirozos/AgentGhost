@@ -497,7 +497,7 @@ async def test_a_failed_task_does_not_fail_the_project_while_work_is_open(ctx, s
     for i in range(3):
         await _step(ctx, pid)
     assert store.get_task(a)["status"] == "FAILED" and store.get_project(pid)["status"] == "ACTIVE"
-    monkeypatch.setattr(PA, "_today", lambda: "2027-01-02")
+    monkeypatch.setattr(PA, "_today", lambda: "2099-01-02")     # another day than the real one of the steps above
     await _step(ctx, pid)
     assert store.get_task(b)["status"] == "DONE" and store.get_project(pid)["status"] == "ACTIVE"
     await _step(ctx, pid)

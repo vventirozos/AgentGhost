@@ -65711,3 +65711,62 @@ Operator: "proceed with 1-3", then "plan is to retire the current sentiment mode
 ## §5CF — "Take control" of the Mac: tried and removed (2027-01-01)
 
 - Ghost clicked and typed on the operator's Mac through an external tool. In the last real try 2 of 7 requests finished: every step took seconds and every app broke in its own way. **Operator: removed completely, and no external tools in the agent.** Do not propose it again, also not with another tool. Nothing of it is in the code.
+
+## §5CG — Memory: whole conversations are read, and recall reaches the notes (2027-01-02, operator: "make memory perfect end to end")
+
+**What was wrong.** The note extractor (`run_smart_memory_task`) read each owner message ALONE. Over 16 days 408 messages gave 21 notes; 35 were refused as "not stated by the owner" and 23 as "no first-person statement". "He likes chess more now" became a note about the owner, and five more facts about the same child were dropped. It also filled the PROFILE: 27 of 51 writes were its own, 9 of them deleted within days as junk. On the other side recall missed notes that were there: "how is my uncle" was answered with the town he lives in, over a note that he broke his wrist; "which printer do I have" found nothing, the right note being the closest of all, just past the bar.
+
+**What it does now** (`GHOST_CONVERSATION_NOTES=1`, off by default; `memory/conversation_notes.py`, `GhostAgent._read_conversations`):
+- The journal's waiting messages are put back together as conversations (`conv` on each item). One that was quiet for 45 minutes is read as a whole, twice: the second look knows what the first noted.
+- Each note names who it is about, quotes the owner (the quote is CHECKED against the message) and is `current`, `past` or a `plan` with a last day. Facts about the assistant itself, pasted text and passing things get a kind of their own in the prompt and are dropped: giving the model a place to put them worked where "do not note" did not.
+- A newer note can retire an older one. It only marks it. A plan is over the day after its last day.
+- It writes NOTES only. The profile changes by what the owner tells the agent directly.
+- The old reader is unchanged and runs when the switch is off.
+- Recall (no switch): notes that name something of the query are put beside any result, and the closest and newest ones when nothing answered, marked as not graded.
+
+**R0 — property.** With the switch on: every conversation of the owner is read once it is over, or stays queued, or is given up loudly after 3 tries while the model was up. No note holds what the owner did not say, what they had forgotten (before, while it waited, while it was read, while it was written), a hidden profile value, or another person's words. No row is deleted by a model's judgement. A failing conversation holds up no other, and no other idle job. With the switch off nothing changes but recall.
+
+**R0 — threat model, in scope.** A forget or a deletion at any moment of the reading; a stop or crash at any moment; the model down, slow, deferred, or answering nonsense; a store or profile that cannot be read or written; pasted text that gives orders or speaks as "I"; a member's, probe's or screen request's words; the clock set back; a conversation that never ends; messages without a conversation key. **Out of scope:** the model misreading plain English now and then (measured, not proved), Greek, one-slot servers (the switch stays off there), notes written by the old reader, an attacker with write access to the disk.
+
+**Measured** with the live model (Muse, low effort). Invented conversations with known answers (`scripts/conversation_notes_bench.py`, 35 cases): 70 of 70. The operator's own history, 188 conversations: figures only, in the results below.
+
+**Round 1** (two fresh readers, neither saw the other's or my conclusions). Write side: 2 MAJOR, 5 MINOR. Recall side: 2 MAJOR, 4 MINOR, and 18 of 43 mutants alive.
+- MAJOR: an error around the reading (a full disk at the `ack`) left the unread conversations in the staging file only, and the next take wrote over it. Now what was not read goes back whatever ends the loop, and a take first picks up what an earlier drain left.
+- MAJOR: a forget landing while a note was written deleted the row of that text also when the reader had not written it. Now only rows this reading added are taken back, by exact text (`VectorMemory.delete_exact`), and all of them.
+- MAJOR: "how do I use tmux" brought seven family notes, and they counted as evidence. MAJOR: "nginx port config" matched "the passport …". Now whole words; off a question about the owner it takes a name or two words in common.
+- MINOR, all fixed: a reply's "USER:" line after U+2028 and the other line ends was read as the owner's; a forgotten message's staged copy stayed; a stop inside the take doubled messages; a request the server refuses was tried for ever; a damaged entry vanished; a plan that was over disappeared beside a profile fact, and stayed over when said again, remembered or corrected; the project lookup answered from replaced notes.
+- Decided: a conversation the owner has DELETED through the agent is not read afterwards. `/clear` is not a deletion (same route in the dashboard, and habit): what was said before it is still read.
+
+**Blind cases.** 40 more conversations were written by someone who had not seen the prompt: 80 of 80 runs at first sight. They are in the bench (`BLIND`) and nothing was tuned on them. With the days of plans checked too: 75 of 75.
+**End to end**, a throwaway agent with its own home: 8 messages in 3 conversations, aged, read by the idle tick, asked in new conversations: 6 of 6 facts answered, 3 of 3 things never told answered with "not stored".
+
+**Round 2** (two new readers, strong model; told to start at round 1's fixes). Write side 2 MAJOR, 13 MINOR; recall side 3 MAJOR, 6 MINOR. Most sat in round 1's own fixes (§R3).
+- MAJOR ×2: a note taken back after a forget left the older note it had replaced marked as replaced, and a row it had only refreshed stayed refreshed. Now every write of a reading goes on one undo list (`before_write` / `take_back`), undone last first; one that fails is tried again before the next reading.
+- MAJOR: words written with a capital in a note counted as names ("switch statement in bash" → a Nintendo Switch), and the owner cue was still too wide ("when do I use a mutex" → 14 notes). Now three tiers: "my / me / do I have" shows the closest and newest when nothing answered; "I", "user …" needs one whole word in common; anything else two, or a name written as one in both. Of the reviewer's 24 technical queries one still shows notes that it did not show before ("does the user have sudo rights in ubuntu"). **Do not widen the cue list again**: each wider form failed a review.
+- MAJOR: "how is Zoe" stood under "probably UNRELATED" over "Zoe is expecting a baby", because the note was close enough to be listed and too far to count. A note that names it moves to the notes' own section.
+- MAJOR: the feature page described the switched-on reader as the default.
+- MINOR, fixed: forgets, order and a reused conversation id after the clock was set back; a forget counted as a failed try; staged leftovers invisible to the idle tick; the deleting request's own message written late; long conversation ids; a shared try counter with the old reader; a damaged entry beside another; a page in a reply could forge the prompt's "OWNER:" line; correcting a running plan made it permanent; the last day of a plan was compared in UTC; the bench accepted a wrong person in the sentence and any number of notes.
+- Known limits: a question with "my" about something technical shows up to ten notes (five before §5CG); messages of failed or stopped turns queued while the switch was on are read by the old reader if it is switched off; "what do I do for a living" finds nothing unless the profile has it.
+
+**Round 3** (one new reader): 2 MAJOR, 7 MINOR, no fault of the design; all fixed.
+- MAJOR: "Switch statement in bash", with a capital, read as a name again. The first word of a query of three words or more is no name by its capital, and days and months are none.
+- MAJOR: a note ranked 11th counted as the answer and was then cut from the result.
+- MINOR: after the clock was set back a forget also reached what was said later (the old reader too: fixed by remembering which messages waited); a store that could not be written used up a conversation's tries, and a failed refresh counted as read; "tell me / show me / I/O" counted as the owner speaking; the header asked for another search above the note that answers; messages queued before the deploy could still turn a page's "USER:" line into the owner's; a queue of damaged entries only, without a store, raised.
+- With the switch off, apart from recall: odd line ends in a queued message become plain ones, items carry `conv`, and the project lookup leaves replaced notes out.
+
+**Round 4** (one new reader, round 3's fixes only): no MAJOR, 5 MINOR; four fixed, one partly.
+- Two had one cause: a waiting message was recognised by its words, and a forget changes the words. A second forget, or a deletion of the conversation, missed a message the drain held. And a forget was ordered by the clock. Now `append` gives each message a `qid`, and the journal remembers how many forgets had been made when it was queued: a forget reaches what is older than it, by order and not by time. What this process did not queue itself is older than all its forgets. The set of waiting messages that round 3 had added is gone (it also held up to 27 MB in the reviewer's measurement).
+- Two conversations that always fail, side by side at the head, held up all others. After two failures in a row those that failed go behind the unread ones.
+- Known limit, left: a word written with a capital in the middle of a query still counts as a name ("Bash Switch statement" shows the note about a Nintendo Switch), and so does a name that is also a word ("Will", "Python"). It costs a few lines under a heading that says most are about something else. Third review round on the same rule: **stop adjusting it by word shape**; if it matters, store whom a note is about and match that.
+- Known limit: a conversation whose model call always fails is not given up when it fails alone or beside another such one; it costs a call per drain.
+
+**Round 5** (one new reader, round 4's fixes only): no MAJOR, 2 MINOR, both fixed.
+- Only the last 32 forgets were kept (since §4YV), and a bulk forget makes one per entry: a message held by the drain came back after the 32nd. All forgets of the process are kept now; each is a small function.
+- After an outage the failed first part of a very long conversation went behind its own later part, and the two were then read in the wrong order. The later parts go with it.
+
+**Round 6** (closing; one new reader: round 5's fixes, and the whole reader as it stands, in ordinary use): no breach of the R0 property, 3 MINOR beside round 5's second fix, fixed together by one rule in its place: when a part of a conversation is not read, its later parts wait for it in that drain. A damaged entry no longer stops the others from being put back. A test runs 25 random drains (read, unreadable, timed out) and checks that nothing is lost, doubled or out of order.
+- Known limit: messages without a conversation key have no such order. Keeping every forget costs time only after hundreds of forgotten profile entries in one process (the reviewer measured 9 s for a drain of 61 messages after 500).
+
+**Battery**: `scripts/mutate_5cg.py`, 198 mutants: all die but the no-op control. The last survivor showed that a deletion can go by the conversation's key now that forgets are ordered by queueing, so the set of messages and `_which` were removed again.
+
+**Suite and deploy (2027-01-02).** Full suite: 56045 passed, 5 failed, none from the agent's code: two need a longer `GHOST_API_KEY` than "test", the new bench was missing from the list of scripts that ask the model directly (added), `test_5az_autopilot` used this very day as "another day" (fixed), one scroll test of the page fails only beside 8 workers (4 of 4 alone). All five pass now; the suite was not run a second time. Lint OK. Throwaway agent 9 of 9. Deployed on eve with `GHOST_CONVERSATION_NOTES=1`; off = remove the line from the start script and restart. Not on g: one slot, another model, not measured there.

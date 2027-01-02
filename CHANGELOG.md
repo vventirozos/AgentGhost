@@ -8,6 +8,15 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2027-01-02 — Ghost reads whole conversations for its notes, and finds them again
+
+- Notes about you are now taken from a whole conversation, about 45 minutes after it ends, and no longer from each message alone. Read alone, "he likes chess more now" became a note about you; now it is one about your son. On 31 old conversations with something worth keeping, every fact was found in three out of three tries, and of 157 with nothing in them two gave a note.
+- A note is marked as true now, past, or a plan with its last day. After that day it is shown as over. When you tell something new, the older note it contradicts is marked as replaced; nothing is deleted.
+- This reading no longer writes to your profile, where half of what it used to add was junk. Your profile changes when you tell Ghost something and it saves it there. "Remember that …" works at once, as before.
+- Asked about you or someone you know, Ghost now also sees your notes that name them, beside the profile. "How is my uncle?" used to be answered with the town he lives in, over a note that he broke his wrist.
+- A conversation you ask Ghost to delete is no longer read for notes afterwards. `/clear` is not a deletion.
+- `GHOST_CONVERSATION_NOTES=1` switches the new reading on; without it messages are read one by one as before. Finding notes better has no switch. (§5CG)
+
 ## 2027-01-01 — No cheerful replies when you are annoyed with Ghost
 
 - When a message of yours sounds annoyed with Ghost or its work, a cheerful, content or curious mood steps back for that one reply: calm and plain, no jokes, no long apology. Ghost owns a real mistake once and puts it right; an answer that was right it keeps, and explains. Teasing does not count as annoyance, though a dry tease can be taken for it. A manner you have set stays as it is. (§5CE)

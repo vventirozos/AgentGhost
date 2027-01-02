@@ -38,6 +38,7 @@ NOT_A_LIVE_TURN = {
     "ablation_eval.py": "boots its own agents on a fresh home; the arms measure what a normal turn learns",
     "ablation_trackb.py": "the same booted agents (ablation_eval._boot)",
     "ablation_trackb2.py": "the same booted agents (ablation_eval._boot)",
+    "conversation_notes_bench.py": "asks the model server to read invented conversations, not the agent",
     "frames_scorer.py": "asks the model server to grade an answer, not the agent",
     "decision_replay.py": "replays a recorded step on the model server; its agent call is the health gate",
 }

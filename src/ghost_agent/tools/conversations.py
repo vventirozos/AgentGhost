@@ -53,6 +53,20 @@ async def _forget_after(agent, context, sid: str, rid: str) -> None:
     while mine is not None and turns.get(rid) is mine:
         await asyncio.sleep(0.1)
     await asyncio.to_thread(_forget_conversation, context, sid)
+    tail = getattr(agent, "_journal_tail", None)                # its message is queued beside the reply
+    if isinstance(tail, asyncio.Future):
+        await asyncio.wait({tail}, timeout=60)
+    await asyncio.to_thread(_drop_unread, context, sid)         # this request queued its message too
+
+
+def _drop_unread(context, sid) -> None:
+    """§5CG: what of a deleted conversation still waits to be read for notes is not read. (Not on /clear: that starts
+    afresh, and what the owner said before it still counts.)"""
+    from ..core.agent import _conv_notes_on
+    from ..core.request_scope import conversation_key_for_session
+    journal = getattr(context, "journal", None)
+    if journal is not None and _conv_notes_on():
+        journal.drop_conversation([str(sid), conversation_key_for_session(sid)])
 
 
 async def delete_conversation(agent, which) -> str:
@@ -97,6 +111,7 @@ async def delete_conversation(agent, which) -> str:
     try:
         await asyncio.to_thread(_forget_conversation, context, sid)
         gone = await asyncio.to_thread(store.delete, sid) if store is not None else False
+        await asyncio.to_thread(_drop_unread, context, sid)
     except Exception as exc:  # noqa: BLE001 — said, never "deleted" over a conversation that is still there
         return ToolOutcome.failed(f"NOT deleted: {type(exc).__name__}: {exc}", reason_code="conversation_delete_failed")
     if sid == current:

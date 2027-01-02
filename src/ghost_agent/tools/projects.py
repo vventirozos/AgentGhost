@@ -376,7 +376,9 @@ async def _not_found_with_recall(context, term) -> str:
                 # KB review 10-30: tool_recall's HIGH band (cosine distance) —
                 # the old `< 1.15` was an L2-era MEDIUM band that admitted
                 # every row (random names measured 0.37–0.43)
-                if score < RECALL_HIGH_D:
+                from ..memory.conversation_notes import expired
+                _meta = h.get("metadata") or {}
+                if score < RECALL_HIGH_D and not _meta.get("superseded") and not expired(_meta):    # §5CG: what holds now
                     hits.append(str(h["text"])[:200])
         except Exception:
             hits = []

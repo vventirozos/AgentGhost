@@ -87,7 +87,9 @@
   <div class="scroll"><table>
     <thead><tr><th>You say</th><th>What happens</th></tr></thead>
     <tbody>
-      <tr><td>“I moved to Thessaloniki last month.”</td><td>The journal picks it up; your profile city is replaced (not added to), and the ledger records the change.</td></tr>
+      <tr><td>“I moved to Thessaloniki last month.”</td><td>Ghost calls its profile tool: your city is replaced (not added to), and the ledger records the change.</td></tr>
+      <tr><td>“We booked Crete, 20 to 27 March.”</td><td>A dated note. With <code>GHOST_CONVERSATION_NOTES=1</code> it is marked as a plan until 27 March: after that day it is shown as over, and “we are not going after all” marks it as replaced.</td></tr>
+      <tr><td>“How is my uncle?”</td><td>Beside the profile (“lives in Volos”) Ghost gets your notes that name him (“broke his wrist on Monday”).</td></tr>
       <tr><td>“Where do I live?”</td><td>Answered from the profile, which is in every prompt.</td></tr>
       <tr><td>“What did we decide about Kosmas's website?”</td><td>Ghost calls <code>recall</code> and searches facts, episodes and past conversations by meaning.</td></tr>
       <tr><td>“Actually my brother is Bruno, not Markos.”</td><td>Single-valued facts are corrected in place.</td></tr>
@@ -101,7 +103,7 @@
 
   <h2 id="how">How it works</h2>
   <ol class="flow">
-    <li><h4>Write</h4><p>Your message goes to the journal straight away. After about two minutes of quiet, a model reads only your own lines, picks out the facts you stated, and files them. A question such as "do you remember my wife?" never counts as stating a fact.</p></li>
+    <li><h4>Write</h4><p>Your message goes to the journal straight away. Two ways of reading it, one at a time. <strong>By default</strong> each message is read by itself after about two minutes of quiet; a model picks out the facts you stated and files them. <strong>With <code>GHOST_CONVERSATION_NOTES=1</code></strong> (on for eve): about 45 minutes after a conversation ends, the model reads it as a whole and notes what you said that is worth keeping: who it is about, and whether it is so now, was so, or is a plan with a last day. “He likes chess more now” becomes a note about your son, because the conversation said who “he” is. What you said about Ghost itself, text you pasted and passing things are not noted. Until then, a search of past conversations finds what you said (<a href="../reference/memory/journal.html#5cg">§5CG</a>).</p></li>
     <li><h4>Prepare each turn</h4><p>Every turn carries your profile, the facts about you and your rules. For a question about yourself, matching facts are searched and added above the conversation ("hydration"). Lists from different stores are merged by rank position, not by raw score, because their scores are not comparable.</p></li>
     <li><h4>Search on demand</h4><p>The rest (general facts, the graph, episodes, past conversations) is searched only when Ghost calls <code>recall</code>. Measured on real turns, adding them to every prompt helped little and sometimes harmed.</p></li>
     <li><h4>Tidy when idle</h4><p>When nobody is talking to it, Ghost drains the journal and consolidates its stores.</p></li>
@@ -114,7 +116,8 @@
 
   <h2 id="limits">Limits and switches</h2>
   <ul>
-    <li>Something you said 30 seconds ago may not be findable yet; the journal drains after a quiet spell.</li>
+    <li>Something you said a moment ago is not a note yet: a message is read after about two minutes of quiet, or with <code>GHOST_CONVERSATION_NOTES=1</code> once the conversation has been quiet for 45 minutes. “Remember that …” is stored at once.</li>
+    <li>With that switch, a conversation that could not be read is tried again; after three tries with the model working it is given up, with a warning in the log.</li>
     <li>"It forgot" means one of two things: never stored, or stored but not found. Ask it to search for the fact directly first.</li>
     <li>A wrong profile entry follows every turn until you correct it. The web console has a memory-correction control for stubborn ones.</li>
     <li>At most ten owner rules; an eleventh is refused until you forget one.</li>
