@@ -43,7 +43,7 @@ enum PageWord: Equatable {
         voice.onStop = { [weak self] in (self?.chat ?? self?.cloud ?? self?.reply)?.stop() }
         voice.onOpen = { [weak self] in self?.openReply(); self?.openCloud() }
         voice.onCloud = { [weak self] in self?.openChat() }
-        voice.onAsked = { [weak self] id in guard let self else { return }; if self.voice.open { self.openReply() }; self.reply?.follow(id) }
+        voice.onAsked = { [weak self] id in guard let self else { return }; if self.voice.open { self.openReply() }; self.reply?.follow(id); if self.voice.mini { self.cloud?.follow(id) } }
         voice.onClear = { [weak self] in self?.reply?.wipe() }
     }
     /// The conversation. While it is open the app has a Dock icon and a place in ⌘Tab.
@@ -72,7 +72,7 @@ enum PageWord: Equatable {
     func toggleCloud() {
         guard address(.cloud) != nil else { settings(); return }
         voice.cloudOn.toggle(); openCloud()
-        if voice.cloudOn { voice.show() }
+        if voice.cloudOn, !voice.open { voice.show() }
     }
     /// The written reply is the page too. Made when the voice window is first opened, and kept: a page nobody sees asks for nothing.
     private func openReply() {
@@ -98,7 +98,7 @@ enum PageWord: Equatable {
         case (.reply, .gone): dropReply()
         case (.reply, .picture(let d, let n)): if let i = NSImage(data: d), i.isValid { voice.enlarge(Large(image: i, title: n, data: d)) }
         case (.reply, .pdf(let p)): if let chat, !shows.isEmpty { openChat(); chat.pdf(p) } else { document = p; openChat() }
-        case (.cloud, .shows(let id)): if !replies.isEmpty, id != replies { cloud?.follow(replies) }
+        case (.cloud, .shows(let id)): if !voice.mini, !replies.isEmpty, id != replies { cloud?.follow(replies) }
         case (.cloud, .gone): dropCloud()
         case (.chat, .reads(let on)), (.reply, .reads(let on)): reads(kind, on)
         case (.chat, .talk): talk()

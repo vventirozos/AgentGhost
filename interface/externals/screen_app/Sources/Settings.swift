@@ -64,6 +64,11 @@ enum Settings {
         get { (defaults.array(forKey: "barPlace") as? [Double]).flatMap { $0.count == 2 ? NSPoint(x: $0[0], y: $0[1]) : nil } }
         set { defaults.set(newValue.map { [Double($0.x), Double($0.y)] }, forKey: "barPlace") }
     }
+    /// The same for the minimized one. nil: the lower right corner.
+    static var miniPlace: NSPoint? {
+        get { (defaults.array(forKey: "miniPlace") as? [Double]).flatMap { $0.count == 2 ? NSPoint(x: $0[0], y: $0[1]) : nil } }
+        set { defaults.set(newValue.map { [Double($0.x), Double($0.y)] }, forKey: "miniPlace") }
+    }
     static var speak: Bool {
         get { defaults.object(forKey: "speak") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "speak") }

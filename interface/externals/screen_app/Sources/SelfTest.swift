@@ -931,18 +931,31 @@ enum SelfTest {
             return CGSize(width: kb.frame.minX - o.x, height: kb.frame.minY - o.y)
         }
         v.open = true; await wait(200); let far = CGSize(width: 60, height: -45)
-        _ = await drag(v.gripAt.midX, v.gripAt.maxY - 30, by: .zero); let shut = !v.open; v.open = true; await wait(200)
+        _ = await drag(v.gripAt.midX, v.gripAt.minY + 30, by: .zero); let shut = !v.open; v.open = true; await wait(200)
         check("a click on the line closes it", shut)
         let line = await drag(v.gripAt.midX, v.gripAt.midY, by: far)
-        _ = await drag(v.gripAt.midX, v.gripAt.maxY - 30, by: .zero); check("and after it a click is a click again", !v.open); v.open = true; await wait(200)
+        _ = await drag(v.gripAt.midX, v.gripAt.minY + 30, by: .zero); check("and after it a click is a click again", !v.open); v.open = true; await wait(200)
         check("the voice window is dragged by its line, and that is no click on it", line == far && ends == 1 && v.open)
         let typed = await drag(v.fieldAt.midX, v.fieldAt.midY, by: far); check("the field does not drag it", typed == .zero && ends == 1)
         let small = kb.frame.height
         v.cloud = Page(.cloud, url: URL(string: "about:blank")!, said: { _ in }); await wait(300)
         check("the cloud is part of the window", abs(kb.frame.height - small - VoiceBarView.cloudTall(v.room)) < 3 && v.cloud?.web.window === kb)
-        let sky = await drag(v.gripAt.midX, v.gripAt.minY + 60, by: far); check("the cloud drags the whole window, without a click", sky == far && clouds == 0 && v.cloud?.web.window === kb)
-        let still = await drag(v.gripAt.midX, v.gripAt.minY + 60, by: .zero); check("a click on the cloud is one", still == .zero && clouds == 1 && v.open)
-        _ = await drag(v.gripAt.midX, v.gripAt.maxY - 30, by: .zero); let hid = !v.open && v.cloud?.web.window == nil; check("closed by a click on the line, the cloud is hidden too", hid); if !hid { print("       open:", v.open, "in a window:", v.cloud?.web.window != nil, v.gripAt) }
+        let sky = await drag(v.gripAt.midX, v.gripAt.maxY - 60, by: far); check("the cloud drags the whole window, without a click", sky == far && clouds == 0 && v.cloud?.web.window === kb)
+        let still = await drag(v.gripAt.midX, v.gripAt.maxY - 60, by: .zero); check("a click on the cloud is one", still == .zero && clouds == 1 && v.open)
+        check("the order: controls, cloud, replies", { let c = v.cloud!.web.convert(v.cloud!.web.bounds, to: nil), top = kb.frame.height - c.maxY; return top > v.gripAt.minY + 60 && kb.frame.height - c.minY < v.fieldAt.minY }())
+        // small
+        v.mini = true; await wait(300); let web = v.cloud?.web
+        check("minimized, only the controls and the cloud are left", kb.frame.width == VoiceBarView.miniWide + 32 && abs(kb.frame.height - VoiceBarView.miniLine - VoiceBarView.miniCloud - 33) < 2 && v.fieldAt == .zero && web?.window === kb && web?.frame.height == VoiceBarView.miniCloud)
+        let tiny = await drag(v.gripAt.midX, v.gripAt.maxY - 40, by: far), head = await drag(v.gripAt.minX + 60, v.gripAt.minY + 20, by: far)
+        check("it is dragged too, by both", tiny == far && head == far && v.mini && clouds == 1)
+        v.newConversation(); check("a new conversation leaves it in its corner", v.open && v.mini); v.pose(.off, said: "When?", reply: "At nine.")
+        _ = await drag(v.gripAt.maxX - 9 - 22 - 7 - 11, v.gripAt.minY + 21, by: .zero); await wait(200); check("its button brings the replies back", v.open && !v.mini && kb.frame.width == 592 && v.fieldAt != .zero)
+        _ = await drag(v.gripAt.maxX - 14 - 28 - 14 - 14, v.gripAt.minY + 34, by: .zero); await wait(200); check("and the other one makes it small", v.open && v.mini)
+        v.open = false; let shutMini = !v.mini; v.mini = true; check("closed, it is not minimized any more, and a closed one can't be", shutMini && !v.mini)
+        v.open = true; await wait(300)
+        let desk = NSRect(x: 0, y: 40, width: 1500, height: 860), nook = BarPanel.nook(desk, cloud: true), lower = BarPanel.corner(nook, size: NSSize(width: 262, height: 215), in: [desk])
+        check("its first place is the lower right corner", lower.x + 262 - 16 == desk.maxX - 12 && lower.y - 215 + 16 == desk.minY + 12)
+        _ = await drag(v.gripAt.midX, v.gripAt.minY + 30, by: .zero); let hid = !v.open && v.cloud?.web.window == nil; check("closed by a click on the line, the cloud is hidden too", hid); if !hid { print("       open:", v.open, "in a window:", v.cloud?.web.window != nil, v.gripAt) }
         v.cloud?.end(); v.cloud = nil; kb.close()
         let one = [NSRect(x: 0, y: 0, width: 1500, height: 900)], big = NSSize(width: 592, height: 700)
         check("a place on a screen that is gone is not used", BarPanel.home(NSPoint(x: 700, y: 916), in: one) != nil && BarPanel.home(NSPoint(x: 2400, y: 500), in: one) == nil)
@@ -1037,7 +1050,13 @@ enum SelfTest {
         check("New in the voice part moves the chat window", await until(chat, "!document.querySelector('#log .msg')", 15)); check("to another one", pages.shows != old)
         let away = !v.open; bar.setFrameOrigin(NSPoint(x: 80, y: 200)); bar.orderFrontRegardless(); v.show()
         check("New closes the voice window; opened again, its cloud has moved too", await until(small, "!document.querySelector('#log .msg')", 15) && away)
-        try? await Task.sleep(for: .seconds(1)); print("       again:", await js(small, "sessionStorage.getItem('ghost_dash_session')") == pages.shows, small.web.window === bar); bar.close()
+        try? await Task.sleep(for: .seconds(1)); print("       again:", await js(small, "sessionStorage.getItem('ghost_dash_session')") == pages.shows, small.web.window === bar)
+        // minimized, the reply's page is hidden and behind: it must not hold the cloud back
+        v.mini = true; try? await Task.sleep(for: .seconds(1)); await picture(small, "cloud-mini"); let one = pages.shows; v.newConversation()
+        _ = await until(chat, "sessionStorage.getItem('ghost_dash_session') !== '\(one)'", 15); try? await Task.sleep(for: .milliseconds(1500))
+        let two = pages.shows, its = await js(small, "sessionStorage.getItem('ghost_dash_session')"); check("minimized, the cloud goes along to a new conversation", v.mini && two != one && its == two)
+        v.mini = false; try? await Task.sleep(for: .seconds(2)); let under = await js(pages.reply ?? small, "sessionStorage.getItem('ghost_dash_session')"), over = await js(small, "sessionStorage.getItem('ghost_dash_session')")
+        check("and brought back, the replies are there too", under == two && over == two); bar.close()
         for id in [old] where PageWord.name(id) { var r = VoiceWire.request(dash, "api/sessions/\(id)", key: key); r.httpMethod = "DELETE"; _ = try? await VoiceWire.checked(r) }
         pages.toggleCloud(); chat.window.close(); pages.reply?.end()
         try? await Task.sleep(for: .milliseconds(500))
@@ -1156,7 +1175,7 @@ enum SelfTest {
         picture(VoiceBarView(voice: voice), "bar-looked"); voice.open = false
         voice.pose(.off, said: "What time does the ferry leave tomorrow?", reply: "The ferry leaves at **9:40** tomorrow, from pier two.\n\n- Tickets: at the kiosk, from 8:30\n- The 11:15 does not run on Sundays\n\nShall I set a reminder?")
         voice.open = true
-        picture(VoiceBarView(voice: voice), "bar-open")
+        picture(VoiceBarView(voice: voice), "bar-open"); voice.mini = true; picture(VoiceBarView(voice: voice), "bar-mini")
         voice.open = false
         voice.pose(.off); voice.note = "Ghost AI may not use the microphone. Switch it on in System Settings → Privacy & Security → Microphone."
         picture(VoiceBarView(voice: voice), "bar-note")

@@ -227,7 +227,10 @@ final class Voice: ObservableObject {
     @Published var note = ""
     @Published private(set) var answer = ""             // the whole reply so far, for reading it in writing
     /// The bar is opened to the whole reply. It stays until it is closed.
-    @Published var open = false { didSet { if open != oldValue { if !open { kept = false }; idleSince = nil; refresh() } } }
+    @Published var open = false { didSet { if open != oldValue { if !open { kept = false; mini = false }; idleSince = nil; refresh() } } }
+    /// Minimized: only the controls and the cloud, small enough for a corner. It stays there until it is closed.
+    @Published var mini = false { didSet { if mini, !open { mini = false }; if mini != oldValue { if mini { kept = true }; onMini() } } }
+    var onMini: () -> Void = {}
     private var kept = false                            // opened from the panel: it stays until it is closed, however quiet it is
     @Published private(set) var recent = false          // a reply just ended: the bar stays a while, to be clicked
     /// Is the pointer on the bar? It does not go away under it. (Asked each time: a bar that appears under a resting
@@ -465,7 +468,7 @@ final class Voice: ObservableObject {
         if speaking { voiced = false; hush() } else if listened { rules?.call("drop") } else if working { cancel() }
         note = ""; refresh()
     }
-    func newConversation() { rules?.call("forget"); rules?.call("fresh"); unpoint(); eyes?.restart(); seeing = false; withScreen = false; draft = ""; failTone = false; cancel(); hush(); move(); said = ""; reply = ""; lastReply = ""; answer = ""; past = []; open = false; recent = false }
+    func newConversation() { rules?.call("forget"); rules?.call("fresh"); unpoint(); eyes?.restart(); seeing = false; withScreen = false; draft = ""; failTone = false; cancel(); hush(); move(); said = ""; reply = ""; lastReply = ""; answer = ""; past = []; if !mini { open = false }; recent = false }
     /// Every window goes to the new conversation. A request that was just stopped may still be ending there.
     private func move() {
         let new = UUID().uuidString
@@ -488,7 +491,7 @@ final class Voice: ObservableObject {
     var wantsKeys = false                               // also when it only appears now
     var typingNow: () -> Bool = { false }               // the bar has the keyboard
     /// The panel's button: the written view, also with nothing in it yet, ready to be typed in.
-    func show() { note = ""; wantsKeys = true; open = true; kept = true; askFocus += 1; refresh() }
+    func show() { note = ""; wantsKeys = true; open = true; mini = false; kept = true; askFocus += 1; refresh() }
     var fieldAt = CGRect.zero                           // where it is in the bar, from the top left
     private var typing = false
     func type() {

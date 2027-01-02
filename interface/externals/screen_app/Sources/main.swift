@@ -8,7 +8,7 @@ class BarPanel: NSPanel {
     var field: () -> CGRect = { .zero }                 // the place to type, from the top left
     var onEsc: () -> Void = {}
     /// It is dragged by the cloud and the line under it. Done here and not by macOS: a web page and a button swallow the press that would move a window.
-    var grip: () -> CGRect = { .zero }, cloud: () -> CGFloat = { 0 }        // cloud: how far down from the grip's top it goes
+    var grip: () -> CGRect = { .zero }, cloud: () -> CGFloat = { 0 }        // cloud: how far up from the grip's lower edge it goes
     var onCloud: () -> Void = {}, onMoved: (_ done: Bool) -> Void = { _ in }
     var mouse: () -> NSPoint = { NSEvent.mouseLocation }
     private var held: (mouse: NSPoint, origin: NSPoint, cloud: Bool)?, moving = false
@@ -18,7 +18,7 @@ class BarPanel: NSPanel {
         switch e.type {
         case .leftMouseDown:
             let p = CGPoint(x: e.locationInWindow.x, y: frame.height - e.locationInWindow.y), g = grip()
-            moving = false; held = g.contains(p) ? (mouse(), frame.origin, p.y < g.minY + cloud()) : nil
+            moving = false; held = g.contains(p) ? (mouse(), frame.origin, p.y > g.maxY - cloud()) : nil
             return held?.cloud == true
         case .leftMouseDragged:
             guard let h = held else { return false }
@@ -50,11 +50,15 @@ class BarPanel: NSPanel {
     /// What it takes from the voice part to be dragged and clicked.
     func hold(_ v: Voice) {
         grip = { [weak v] in v?.gripAt ?? .zero }; onCloud = { [weak v] in v?.onCloud() }
-        cloud = { [weak v] in v.map { $0.open && $0.cloud != nil ? VoiceBarView.cloudTall($0.room) : 0 } ?? 0 }
+        cloud = { [weak v] in v.map { VoiceBarView.cloudTall($0) } ?? 0 }
     }
     /// The screen a place (the middle of the top edge) is on; nil when that screen is not there any more.
     static func home(_ top: NSPoint, in screens: [NSRect]) -> NSRect? { screens.first { $0.insetBy(dx: -1, dy: -1).contains(NSPoint(x: top.x, y: top.y - VoiceBarView.margin - 20)) } }
     /// The upper left corner for that place. A window that grew too long for it goes up, as far as the screen allows, and comes back when it is small again.
+    /// Where a minimized window goes that was never dragged: the lower right corner.
+    static func nook(_ v: NSRect, cloud: Bool) -> NSPoint {
+        NSPoint(x: v.maxX - 12 - VoiceBarView.miniWide / 2, y: v.minY + 12 + VoiceBarView.miniLine + (cloud ? VoiceBarView.miniCloud + 1 : 0) + VoiceBarView.margin)
+    }
     static func corner(_ top: NSPoint, size: NSSize, in screens: [NSRect]) -> NSPoint {
         var y = top.y; let m = VoiceBarView.margin
         if let v = home(top, in: screens), y - size.height + m < v.minY { y = max(y, min(v.maxY + m, v.minY + size.height - m)) }
@@ -305,7 +309,7 @@ final class App: NSObject, NSApplicationDelegate {
         bar.onMoved = { [weak self] done in
             guard let self else { return }
             self.barTop = NSPoint(x: self.bar.frame.midX, y: self.bar.frame.maxY)
-            if done { Settings.barPlace = self.barTop; if let v = self.bar.screen?.visibleFrame { self.voice.room = v.height } }
+            if done { if self.voice.mini { Settings.miniPlace = self.barTop } else { Settings.barPlace = self.barTop }; if let v = self.bar.screen?.visibleFrame { self.voice.room = v.height } }
         }
         voice.typingNow = { [weak self] in self?.bar.isKeyWindow ?? false }
         bar.onEsc = { [weak self] in self?.voice.stopNow() }
@@ -317,6 +321,13 @@ final class App: NSObject, NSApplicationDelegate {
         let host = NSHostingController(rootView: VoiceBarView(voice: voice))
         host.sizingOptions = .preferredContentSize
         bar.contentViewController = host
+        // each size has its place: the window goes there with its next change of size, which follows at once
+        voice.onMini = { [weak self] in
+            guard let self, let here = self.bar.screen ?? NSScreen.main else { return }
+            let all = NSScreen.screens.map(\.visibleFrame), f = here.visibleFrame
+            func there(_ p: NSPoint?) -> NSPoint? { p.flatMap { BarPanel.home($0, in: all) != nil ? $0 : nil } }
+            self.barTop = self.voice.mini ? there(Settings.miniPlace) ?? BarPanel.nook(f, cloud: self.voice.cloud != nil) : there(Settings.barPlace) ?? NSPoint(x: f.midX, y: f.maxY - 10 + VoiceBarView.margin)
+        }
         // it grows downwards when it is opened to the whole reply: the top stays where it is
         NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: bar, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { guard let self, let top = self.barTop else { return }; self.bar.setFrameTopLeftPoint(BarPanel.corner(top, size: self.bar.frame.size, in: NSScreen.screens.map(\.visibleFrame))) }

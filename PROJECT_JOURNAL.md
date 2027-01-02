@@ -65778,3 +65778,9 @@ Operator: "proceed with 1-3", then "plan is to retire the current sentiment mode
 - **Dragging** is the panel's own (`BarPanel.drags`): a web view and SwiftUI's buttons swallow the press. After a drag the pressed view gets its release far away, or the drag would also count as a click.
 - **Opened from the panel it stays** until it is closed: the old cloud did, and 45 seconds would have taken it away.
 - **Trap of the checks:** in a program without the keyboard, a window that could take it and holds a text field swallows a synthetic click on a tap area. "The drag is no click" passed for that reason alone; the check's host accepts the first click now, and the deliberate mistake (release where it was pressed) fails.
+
+### §5CH, app 0.8.1: controls on top, and a small window (operator 2027-01-02: "a minimize / unminimize button … hide the replies and make the whole window really small so it can fit in a corner (including the visualization)")
+
+- **Order:** controls, cloud, replies. **Minimized:** controls and cloud, 230 × 183 points, with a place of its own (first the lower right corner); New leaves it there, closing ends it.
+- **The cloud follows the live conversation by itself while minimized:** the reply's page is hidden then, and its old conversation would have pulled the cloud back after New.
+- A reply with a picture does not open the small window: its first line shows in the controls.

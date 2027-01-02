@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2027-01-02 — Ghost AI 0.8.1: the reply window can be made small
+
+- The order in the reply window is now: the controls, the cloud, the replies.
+- A new button beside the close button hides the replies and makes the window small: only the controls and the cloud, for a corner of the screen. It remembers its own place and stays until you close it. The same button brings the replies back. (§5CH)
+
 ## 2027-01-02 — Ghost AI 0.8: the cloud is part of the reply window
 
 - The cloud has no window of its own any more: it is the top part of the app's reply window and hides with it. Drag the cloud or the line under it and the whole window moves; it opens there next time.

@@ -280,45 +280,75 @@ struct VoiceBarView: View {
         }
     }
     private var canOpen: Bool { !voice.aside && (!voice.said.isEmpty || !voice.answer.isEmpty) }
-    var body: some View {
-        let s = show, mic = voice.state == .listening || voice.state == .hearing, radius: CGFloat = voice.open ? 24 : 34
-        VStack(spacing: 0) {
-          VStack(spacing: 0) {
-            if voice.open, let cloud = voice.cloud {
-                PageView(page: cloud, top: radius).frame(height: VoiceBarView.cloudTall(voice.room)).help("Click for the whole conversation, drag to move the window")
-                    .accessibilityElement().accessibilityLabel("Ghost's cloud").accessibilityAddTraits(.isButton).accessibilityAction { voice.onCloud() }
-                Divider()
+    private var mic: Bool { voice.state == .listening || voice.state == .hearing }
+    private func stop(_ size: CGFloat) -> some View {
+        Button { voice.stopNow() } label: { Image(systemName: voice.idle ? "xmark" : voice.speaking || voice.working && !mic ? "stop.fill" : "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(.primary).frame(width: size, height: size).background(Circle().fill(Color.primary.opacity(0.1))) }
+            .buttonStyle(.plain).help(voice.idle ? "Close" : voice.speaking ? "Stop reading" : mic ? "Stop listening (Esc)" : "Stop the request (Esc)").accessibilityLabel(voice.idle ? "Close" : "Stop")
+    }
+    private var sizeButton: some View {
+        Button { voice.mini.toggle() } label: { Image(systemName: voice.mini ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left").font(.system(size: voice.mini ? 9 : 11, weight: .semibold)).foregroundStyle(.primary)
+            .frame(width: voice.mini ? 22 : 28, height: voice.mini ? 22 : 28).background(Circle().fill(Color.primary.opacity(0.1))) }
+            .buttonStyle(.plain).help(voice.mini ? "Show the replies again" : "Make it small, without the replies").accessibilityLabel(voice.mini ? "Show the replies" : "Minimize")
+    }
+    /// The controls while it is minimized.
+    private var small: some View {
+        let s = show
+        return HStack(spacing: 7) {
+            Orb(size: 26, ring: .red, progress: mic && !voice.speaking ? voice.left : nil)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(s.label).font(.system(size: 9, weight: .semibold)).foregroundStyle(s.color).lineLimit(1)
+                Text(s.text).font(.system(size: 11)).foregroundStyle(.primary).lineLimit(1).truncationMode(voice.speaking || voice.idle || !voice.note.isEmpty ? .tail : .head)
             }
-            HStack(spacing: 14) {
-                Orb(size: 44, ring: .red, progress: mic && !voice.speaking ? voice.left : nil)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(s.label).font(.system(size: 10, weight: .semibold)).foregroundStyle(s.color).lineLimit(1)
-                    if voice.note.isEmpty {
-                        Text(s.text).font(.system(size: 14)).foregroundStyle(.primary).lineLimit(1).truncationMode(voice.speaking || voice.idle ? .tail : .head)
-                    } else {                                              // a note is read whole: two lines, and smaller
-                        Text(s.text).font(.system(size: 12)).foregroundStyle(.primary).lineLimit(2).minimumScaleFactor(0.8).fixedSize(horizontal: false, vertical: true)
-                        if voice.note.contains("System Settings") {
-                            let screen = voice.note.contains("Screen & System Audio")
-                            Button(screen ? "Open the Screen Recording settings" : "Open the Microphone settings") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + (screen ? "ScreenCapture" : "Microphone"))!) }
-                                .buttonStyle(.link).font(.system(size: 11, weight: .semibold))
-                        }
+            Spacer(minLength: 2)
+            sizeButton; stop(22)
+        }
+        .padding(.horizontal, 9).frame(height: VoiceBarView.miniLine)
+        .contentShape(Rectangle()).onTapGesture { voice.mini = false }.help(voice.note.isEmpty ? "Click to show the replies again" : voice.note)
+    }
+    /// The controls: what Ghost does now, and the buttons.
+    private var line: some View {
+        let s = show
+        return HStack(spacing: 14) {
+            Orb(size: 44, ring: .red, progress: mic && !voice.speaking ? voice.left : nil)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(s.label).font(.system(size: 10, weight: .semibold)).foregroundStyle(s.color).lineLimit(1)
+                if voice.note.isEmpty {
+                    Text(s.text).font(.system(size: 14)).foregroundStyle(.primary).lineLimit(1).truncationMode(voice.speaking || voice.idle ? .tail : .head)
+                } else {                                              // a note is read whole: two lines, and smaller
+                    Text(s.text).font(.system(size: 12)).foregroundStyle(.primary).lineLimit(2).minimumScaleFactor(0.8).fixedSize(horizontal: false, vertical: true)
+                    if voice.note.contains("System Settings") {
+                        let screen = voice.note.contains("Screen & System Audio")
+                        Button(screen ? "Open the Screen Recording settings" : "Open the Microphone settings") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + (screen ? "ScreenCapture" : "Microphone"))!) }
+                            .buttonStyle(.link).font(.system(size: 11, weight: .semibold))
                     }
                 }
-                Spacer(minLength: 8)
-                if thinking { Thinking() } else if !voice.idle { Wave(levels: voice.trail, color: voice.speaking ? Look.accent : .primary) }
-                if canOpen { Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary).rotationEffect(.degrees(voice.open ? 180 : 0)).accessibilityHidden(true) }
-                if voice.escOn { Text("esc").font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.secondary).padding(.horizontal, 5).padding(.vertical, 2)
-                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Color.primary.opacity(0.25))).help("Esc stops this, from any app").accessibilityLabel("Escape stops this") }
-                Button { voice.stopNow() } label: { Image(systemName: voice.idle ? "xmark" : voice.speaking || voice.working && !mic ? "stop.fill" : "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(.primary).frame(width: 28, height: 28).background(Circle().fill(Color.primary.opacity(0.1))) }
-                    .buttonStyle(.plain).help(voice.idle ? "Close" : voice.speaking ? "Stop reading" : mic ? "Stop listening (Esc)" : "Stop the request (Esc)").accessibilityLabel(voice.idle ? "Close" : "Stop")
             }
-            .padding(.horizontal, 14).frame(minHeight: 68).padding(.vertical, voice.note.isEmpty ? 0 : 8)
-            .contentShape(Rectangle()).onTapGesture { if canOpen { voice.open.toggle() } }
-            .help(canOpen ? (voice.open ? "Click to close the written reply" : "Click to read the whole reply") : "")
-            .accessibilityAddTraits(canOpen ? .isButton : [])
+            Spacer(minLength: 8)
+            if thinking { Thinking() } else if !voice.idle { Wave(levels: voice.trail, color: voice.speaking ? Look.accent : .primary) }
+            if canOpen { Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary).rotationEffect(.degrees(voice.open ? 180 : 0)).accessibilityHidden(true) }
+            if voice.escOn { Text("esc").font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.secondary).padding(.horizontal, 5).padding(.vertical, 2)
+                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Color.primary.opacity(0.25))).help("Esc stops this, from any app").accessibilityLabel("Escape stops this") }
+            if voice.open { sizeButton }
+            stop(28)
+        }
+        .padding(.horizontal, 14).frame(minHeight: 68).padding(.vertical, voice.note.isEmpty ? 0 : 8)
+        .contentShape(Rectangle()).onTapGesture { if canOpen { voice.open.toggle() } }
+        .help(canOpen ? (voice.open ? "Click to close the written reply" : "Click to read the whole reply") : "")
+        .accessibilityAddTraits(canOpen ? .isButton : [])
+    }
+    var body: some View {
+        let radius: CGFloat = voice.mini ? 16 : voice.open ? 24 : 34
+        VStack(spacing: 0) {
+          VStack(spacing: 0) {
+            if voice.mini { small } else { line }
+            if voice.open, let cloud = voice.cloud {
+                Divider()
+                PageView(page: cloud, bottom: voice.mini ? radius : 0).frame(height: VoiceBarView.cloudTall(voice)).help("Click for the whole conversation, drag to move the window")
+                    .accessibilityElement().accessibilityLabel("Ghost's cloud").accessibilityAddTraits(.isButton).accessibilityAction { voice.onCloud() }
+            }
           }
           .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { voice.gripAt = $0 }
-            if voice.open {
+            if voice.open, !voice.mini {
                 Divider().onAppear { voice.onOpen() }
                 if let page = voice.page, !voice.seeing { PageView(page: page).frame(height: min(VoiceBarView.pageMost(voice.room, cloud: voice.cloud != nil), max(60, voice.pageTall))) } else { written }
                 Divider()
@@ -356,7 +386,7 @@ struct VoiceBarView: View {
             }
         }
         .environment(\.reply, ReplyWorld(session: voice.session, enlarge: { voice.enlarge($0) }, say: { voice.say($0) }))
-        .frame(width: 560).surface(radius)
+        .frame(width: voice.mini ? VoiceBarView.miniWide : 560).surface(radius)
         .overlay { if thinking { Glow(radius: radius) } }
         .padding(VoiceBarView.margin)                         // room for the light around the edge
         .accessibilityElement(children: .contain).accessibilityLabel("Ghost AI voice")
@@ -364,6 +394,9 @@ struct VoiceBarView: View {
     static let margin: CGFloat = 16
     /// The cloud takes what a full reply leaves free of the screen, and the reply gives way where that is too little for both.
     static func cloudTall(_ room: CGFloat) -> CGFloat { min(300, max(160, room - 720)) }
+    static let miniWide: CGFloat = 230, miniLine: CGFloat = 42, miniCloud: CGFloat = 140
+    /// As it is now; 0 without it.
+    static func cloudTall(_ v: Voice) -> CGFloat { !v.open || v.cloud == nil ? 0 : v.mini ? miniCloud : cloudTall(v.room) }
     static func pageMost(_ room: CGFloat, cloud: Bool) -> CGFloat { min(520, max(160, room - 200 - (cloud ? cloudTall(room) : 0))) }
     /// A reply as one line: without the marks of its formatting.
     static func line(_ t: String) -> String {
